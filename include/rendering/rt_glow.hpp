@@ -324,6 +324,21 @@ inline void capTotalStrength(std::vector<PointLight>& lights, size_t first, floa
     for (size_t i = first; i < lights.size(); ++i) lights[i].color *= scale;
 }
 
+/// The most one model's glow patches give together (user decision
+/// 2026-11-29): the same total as its emitters'. A patch's strength grows
+/// with the square root of its power, so a model whose glow falls into
+/// several cells - the Halls of Reflection portal, four patches of some 0.74
+/// - summed to three lamps' worth where one surface glows. Scaled together
+/// (capTotalStrength) from this frame's strengths alone: each patch keeps its
+/// hue, its reach and its share; a model under the total is as it was.
+inline constexpr float kMaxGlowModelStrength = kMaxParticleModelStrength;
+
+/// lights[first..] being one model instance's glow patches: their total held
+/// to kMaxGlowModelStrength.
+inline void capModelGlow(std::vector<PointLight>& lights, size_t first) {
+    capTotalStrength(lights, first, kMaxGlowModelStrength);
+}
+
 /// One emitter's glow in its steady state (U28): what its particles give on
 /// average while it emits at its rate - so many alive at a time (rate x
 /// lifespan), each over its life by its colour (times its texture's mean),

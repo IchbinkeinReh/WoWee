@@ -3307,6 +3307,9 @@ void M2Renderer::collectRtLights(const glm::vec3& eye, float range,
                     out.push_back(l);
                 }
             }
+            // The model's patches together no stronger than its emitters may
+            // be (user decision 2026-11-29, rt_lights::capModelGlow).
+            rt_lights::capModelGlow(out, firstOfInstance);
             continue;
         }
         for (const auto& light : model->lights) {

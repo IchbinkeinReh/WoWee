@@ -202,6 +202,37 @@ TEST_CASE("A model's emitters together are capped at a fire's strength", "[rt_gl
     CHECK(lights[1].color.g == Catch::Approx(lights[1].color.r * 0.5f));  // hue kept
 }
 
+// User decision 2026-11-29: a model's glow patches together at most what its
+// emitters may give (kMaxParticleModelStrength). The Halls of Reflection
+// portal: four patches of about 0.74 each (BP's measurement) - over the total
+// before, at it now; a single small patch is as it was.
+TEST_CASE("A model's glow patches are capped together like its emitters", "[rt_glow]") {
+    CHECK(kMaxGlowModelStrength == kMaxParticleModelStrength);
+    const glm::vec3 purple(0.6f, 0.2f, 1.0f);
+    // 2 x sqrt(power) = 0.74: power 0.1369 at brightness 1.
+    const float area = 0.1369f;
+    std::vector<PointLight> portal;
+    for (int i = 0; i < 4; ++i)
+        portal.push_back(glowLight(glm::vec3(float(i), 0.0f, 0.0f), purple, area, Source::Emissive));
+    float before = 0.0f;
+    for (const auto& l : portal) before += std::max(l.color.r, std::max(l.color.g, l.color.b));
+    CHECK(before == Catch::Approx(2.96f).margin(0.01f));
+    const float reach = portal[0].attenuationEnd;
+    capModelGlow(portal, 0);
+    float after = 0.0f;
+    for (const auto& l : portal) after += std::max(l.color.r, std::max(l.color.g, l.color.b));
+    CHECK(after <= kMaxGlowModelStrength + 1e-5f);
+    CHECK(after == Catch::Approx(kMaxGlowModelStrength));
+    CHECK(portal[0].attenuationEnd == reach);                                  // reach kept
+    CHECK(portal[0].color.r == Catch::Approx(portal[0].color.b * 0.6f));       // hue kept
+
+    std::vector<PointLight> candle{glowLight(glm::vec3(0.0f), glm::vec3(1.0f, 0.6f, 0.2f), 0.01f, Source::Emissive)};
+    const PointLight was = candle[0];
+    capModelGlow(candle, 0);
+    CHECK(candle[0].color == was.color);
+    CHECK(candle[0].attenuationEnd == was.attenuationEnd);
+}
+
 TEST_CASE("The adds give their light, smoke and modulates none", "[rt_glow]") {
     CHECK(particleGlowWeight(4, false) == 1.0f);
     CHECK(particleGlowWeight(3, true) == 1.0f);
