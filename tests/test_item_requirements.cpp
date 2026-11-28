@@ -130,6 +130,29 @@ TEST_CASE("Skill, spell and reputation requirements", "[item_requirements]") {
     CHECK(judgeItemRequirements(rep, p).reputationOk);
 }
 
+TEST_CASE("Honor and city rank requirements (0x006dc3f0)", "[item_requirements]") {
+    auto p = mage();
+    ItemRequirementFacts honor;
+    honor.requiredHonorRank = 9;
+    // Without the fields (not WotLK's table) neither rank is asked.
+    CHECK(judgeItemRequirements(honor, p).usable());
+    p.hasPvpRanks = true;
+    p.highestPvpRank = 8;
+    CHECK_FALSE(judgeItemRequirements(honor, p).honorRankOk);
+    CHECK_FALSE(judgeItemRequirements(honor, p).usable());
+    p.highestPvpRank = 9;
+    CHECK(judgeItemRequirements(honor, p).honorRankOk);
+
+    ItemRequirementFacts city;
+    city.requiredCityRank = 3;  // bit 2 of the medals
+    p.pvpMedals = 0x3;
+    CHECK_FALSE(judgeItemRequirements(city, p).cityRankOk);
+    CHECK_FALSE(judgeItemRequirements(city, p).usable());
+    p.pvpMedals = 0x4;
+    CHECK(judgeItemRequirements(city, p).cityRankOk);
+    CHECK(judgeItemRequirements(city, p).usable());
+}
+
 TEST_CASE("Class and race masks", "[item_requirements]") {
     auto p = mage();
     ItemRequirementFacts f;

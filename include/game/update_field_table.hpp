@@ -351,6 +351,10 @@ enum class UF : uint16_t {
     /// announces a soulstone: the death popup asks this field directly
     /// (0x0051acd0), and its own second button comes and goes with it.
     PLAYER_SELF_RES_SPELL,
+    /// WotLK: the PvP medals, one bit each (+0x1008 +0x1070, blob dword
+    /// 1052), which an item's RequiredCityRank asks for (0x0061dcb0 from
+    /// 0x006dc3f0).
+    PLAYER_FIELD_PVP_MEDALS,
     /// WotLK: what it costs to take back the twelve things the realm is holding
     /// for the player, and when each was sold - twelve dwords at (+0x1008
     /// +0x1074) and twelve at (+0x10a4), which the client's descriptor table

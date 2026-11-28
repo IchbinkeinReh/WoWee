@@ -27,6 +27,8 @@ struct ItemRequirementFacts {
     uint32_t requiredSkill = 0;      ///< SkillLine id
     uint32_t requiredSkillRank = 0;
     uint32_t requiredSpell = 0;
+    uint32_t requiredHonorRank = 0;  ///< +0x48, against the highest PvP rank
+    uint32_t requiredCityRank = 0;   ///< +0x4c, a bit (rank-1) of the PvP medals
     uint32_t requiredReputationFaction = 0;
     uint32_t requiredReputationRank = 0;  ///< 0 hated .. 7 exalted
 };
@@ -47,6 +49,13 @@ struct ItemRequirementPlayer {
     bool knowsRequiredSpell = false;
     /// The player's reputation with the required faction (raw value).
     int32_t requiredFactionValue = 0;
+    /// Whether this expansion's field table has the two PvP rank fields
+    /// below (WotLK); without them neither rank is asked.
+    bool hasPvpRanks = false;
+    /// PLAYER_FIELD_BYTES byte 3 (+0x1008 +0x1067), the highest PvP rank.
+    uint32_t highestPvpRank = 0;
+    /// PLAYER_FIELD_PVP_MEDALS (+0x1008 +0x1070), one bit per medal.
+    uint32_t pvpMedals = 0;
 };
 
 inline constexpr uint32_t kItemFlagProspectable = 0x00040000u;
@@ -67,10 +76,13 @@ struct ItemRequirementVerdict {
     bool skillOk = true;
     bool spellOk = true;
     bool reputationOk = true;
+    bool honorRankOk = true;
+    bool cityRankOk = true;
 
     /// 0x006dc3f0: all of them. The off-hand slot is not one of its tests.
     [[nodiscard]] bool usable() const {
-        return subclassOk && levelOk && classOk && raceOk && skillOk && spellOk && reputationOk;
+        return subclassOk && levelOk && classOk && raceOk && skillOk && spellOk && reputationOk &&
+               honorRankOk && cityRankOk;
     }
 };
 
@@ -96,6 +108,15 @@ inline ItemRequirementVerdict judgeItemRequirements(const ItemRequirementFacts& 
                     player.requiredSkillValue >= static_cast<int32_t>(item.requiredSkillRank);
     }
     if (item.requiredSpell != 0) v.spellOk = player.knowsRequiredSpell;
+    // 0x006dc3f0 after the spell: the honor rank (+0x48) against byte 3 of
+    // PLAYER_FIELD_BYTES, signed, then the city rank (+0x4c) as bit rank-1 of
+    // PLAYER_FIELD_PVP_MEDALS (0x0061dcb0); both ERR_CANT_USE_ITEM (0xa9).
+    if (player.hasPvpRanks) {
+        if (item.requiredHonorRank != 0)
+            v.honorRankOk = static_cast<int32_t>(player.highestPvpRank) >= static_cast<int32_t>(item.requiredHonorRank);
+        if (item.requiredCityRank != 0)
+            v.cityRankOk = (player.pvpMedals & (1u << ((item.requiredCityRank - 1u) & 31u))) != 0;
+    }
     if (item.requiredReputationFaction != 0) {
         const uint32_t rank = item.requiredReputationRank < 8 ? item.requiredReputationRank : 7;
         v.reputationOk = player.requiredFactionValue >= kItemRepRankFloor[rank];

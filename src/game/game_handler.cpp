@@ -6497,10 +6497,23 @@ ItemRequirementVerdict GameHandler::judgeItemRequirements(const ItemQueryRespons
     f.requiredSkill = item.requiredSkill;
     f.requiredSkillRank = item.requiredSkillRank;
     f.requiredSpell = item.requiredSpell;
+    f.requiredHonorRank = item.requiredHonorRank;
+    f.requiredCityRank = item.requiredCityRank;
     f.requiredReputationFaction = item.requiredReputationFaction;
     f.requiredReputationRank = item.requiredReputationRank;
 
     ItemRequirementPlayer p;
+    // The honor and city ranks (WotLK's field table): PLAYER_FIELD_BYTES
+    // byte 3 and PLAYER_FIELD_PVP_MEDALS, as 0x006dc3f0 reads them.
+    if (const uint16_t bytesIndex = fieldIndex(UF::PLAYER_FIELD_BYTES),
+        medalsIndex = fieldIndex(UF::PLAYER_FIELD_PVP_MEDALS);
+        bytesIndex != 0xFFFF && medalsIndex != 0xFFFF) {
+        p.hasPvpRanks = true;
+        if (const auto player = getEntityManager().getEntity(getPlayerGuid())) {
+            p.highestPvpRank = (player->getField(bytesIndex) >> 24) & 0xFFu;
+            p.pvpMedals = player->getField(medalsIndex);
+        }
+    }
     p.level = getPlayerLevel();
     p.race = getPlayerRace();
     p.playerClass = getPlayerClass();

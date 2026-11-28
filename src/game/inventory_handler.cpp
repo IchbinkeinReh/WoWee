@@ -2565,10 +2565,17 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
     // T482: 0x00708c20 asks 0x006dc3f0 (CanUseItem) before anything goes out
     // - a wrapper (ItemFlags 0x200) aside - and stops with its game error:
     // level, class or race, then the proficiency (8, ERR_PROFICIENCY_NEEDED),
-    // then skill and rank, spell and reputation (0xa9, ERR_CANT_USE_ITEM).
-    // Nothing sent, no UNIT_SPELLCAST_SENT.
+    // then skill and rank, spell, honor rank, city rank and reputation (0xa9,
+    // ERR_CANT_USE_ITEM). Before it, on an arena map, its arena test (0xaa,
+    // ERR_CANT_USE_ITEM_IN_ARENA; itemRefusedInArena). Nothing sent, no
+    // UNIT_SPELLCAST_SENT.
     if (const auto* need = owner_.getItemInfo(item.itemId);
         need && need->valid && (need->itemFlags & 0x200u) == 0) {
+        if (owner_.itemRefusedInArena(*need, itemGuid)) {
+            owner_.playGameErrorSound("ERR_CANT_USE_ITEM_IN_ARENA");
+            owner_.addUIError(interfaceString("ERR_CANT_USE_ITEM_IN_ARENA", "You can't use that item in an arena."));
+            return;
+        }
         const ItemRequirementVerdict v = owner_.judgeItemRequirements(*need);
         const bool first = v.levelOk && v.classOk && v.raceOk;
         if (!v.usable()) {

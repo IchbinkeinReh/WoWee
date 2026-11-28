@@ -124,6 +124,27 @@ const std::unordered_map<uint32_t, uint32_t>& enchantUseSpells(pipeline::AssetMa
     return spells;
 }
 
+/// SpellItemEnchantment.dbc's Charges (field 1) of each enchantment with a
+/// USE_SPELL (7) effect that names a spell - what 0x00706f40 answers for an
+/// item carrying one (the row's +4).
+const std::unordered_map<uint32_t, int32_t>& enchantUseCharges(pipeline::AssetManager* am) {
+    static std::unordered_map<uint32_t, int32_t> charges;
+    static bool loaded = false;
+    if (loaded || !am || !am->isInitialized()) return charges;
+    loaded = true;
+    auto dbc = am->loadDBC("SpellItemEnchantment.dbc");
+    if (!dbc || !dbc->isLoaded() || dbc->getFieldCount() < 14) return charges;
+    for (uint32_t r = 0; r < dbc->getRecordCount(); ++r) {
+        for (uint32_t k = 0; k < 3; ++k) {
+            if (dbc->getUInt32(r, 2 + k) == 7 && dbc->getUInt32(r, 11 + k) != 0) {
+                charges[dbc->getUInt32(r, 0)] = static_cast<int32_t>(dbc->getUInt32(r, 1));
+                break;
+            }
+        }
+    }
+    return charges;
+}
+
 std::string lockTypeName(pipeline::AssetManager* am, uint32_t lockType) {
     if (auto dbc = am && am->isInitialized() ? am->loadDBC("LockType.dbc") : nullptr; dbc && dbc->isLoaded()) {
         for (uint32_t i = 0; i < dbc->getRecordCount(); ++i)
@@ -195,6 +216,57 @@ uint32_t GameHandler::itemCopyEnchantUseSpell(uint32_t itemId, uint64_t guid) co
             return it->second;
     }
     return 0;
+}
+
+bool GameHandler::itemRefusedInArena(const ItemQueryResponseData& item, uint64_t guid) const {
+    // 0x00708c20 on an arena map (Map.dbc InstanceType 4), unless the item
+    // has ItemFlags 0x200000: a quest item (Bonding 4, +0x178) or one with
+    // 0x4000000 is refused; so is one whose use has charges under zero
+    // (0x00706f40) or a cooldown or category cooldown over 15 minutes
+    // (0x00707e90) - ERR_CANT_USE_ITEM_IN_ARENA (0xaa).
+    constexpr int kInstanceTypeArena = 4;
+    constexpr uint32_t kItemFlagArenaUsable = 0x00200000u;
+    constexpr uint32_t kItemFlagNotInArena = 0x04000000u;
+    constexpr uint32_t kBondingQuest = 4;
+    constexpr int32_t kLongestArenaCooldownMs = 900000;
+    if (currentMapInstanceType() != kInstanceTypeArena) return false;
+    if ((item.itemFlags & kItemFlagArenaUsable) != 0) return false;
+    if (item.bindType == kBondingQuest || (item.itemFlags & kItemFlagNotInArena) != 0) return true;
+
+    // The item's own figures: its first spell used on Use (trigger 0) -
+    // the template's cooldown and category cooldown as sent, and its charges
+    // (0x00706c50, 0x00706bf0); none such, all zero.
+    int32_t cooldown = 0, categoryCooldown = 0, charges = 0;
+    uint32_t ownSpell = 0;
+    for (const auto& sp : item.spells) {
+        if (sp.spellId == 0 || sp.spellTrigger != 0) continue;
+        cooldown = sp.cooldown;
+        categoryCooldown = sp.categoryCooldown;
+        charges = sp.charges;
+        ownSpell = sp.spellId;
+        break;
+    }
+    // A copy with a used enchantment (0x00706ec0, the first of its twelve
+    // slots with a type 7 effect): that row's charges, and the Spell.dbc
+    // RecoveryTime and CategoryRecoveryTime of the spell 0x00707c60 picks -
+    // the item's own Use spell, else the enchantment's - where the row is
+    // there.
+    if (const auto online = onlineItems_.find(guid); guid != 0 && online != onlineItems_.end()) {
+        const auto& useCharges = enchantUseCharges(services_.assetManager);
+        for (const uint32_t enchant : online->second.enchantIds) {
+            const auto it = enchant != 0 ? useCharges.find(enchant) : useCharges.end();
+            if (it == useCharges.end()) continue;
+            charges = it->second;
+            const uint32_t spell = ownSpell != 0 ? ownSpell : itemCopyEnchantUseSpell(item.entry, guid);
+            loadSpellNameCache();
+            if (const auto row = spellNameCache_.find(spell); spell != 0 && row != spellNameCache_.end()) {
+                cooldown = static_cast<int32_t>(row->second.recoveryMs);
+                categoryCooldown = static_cast<int32_t>(row->second.categoryRecoveryMs);
+            }
+            break;
+        }
+    }
+    return charges < 0 || cooldown > kLongestArenaCooldownMs || categoryCooldown > kLongestArenaCooldownMs;
 }
 
 std::optional<uint32_t> GameHandler::wornItemEnchantUseSpell(uint32_t itemId, uint64_t guid) const {

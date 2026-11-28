@@ -7616,6 +7616,58 @@ TEST_CASE("an item whose requirements are not met is not used (T482)", "[replay]
     CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).size() == 1);
 }
 
+// T482's rest: 0x006dc3f0's honor rank (PLAYER_FIELD_BYTES byte 3) and, on
+// an arena map, 0x00708c20's arena test before it (0xaa).
+TEST_CASE("an item's honor rank and the arena test refuse its use (T482)", "[replay][interface]") {
+    constexpr uint64_t kPotion = 0x4000000000000B42ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    auto& gh = s.handler();
+    carryForAuction(s, 0, kPotion, 33447, 5);
+    auto& info = gh.itemInfoCacheRef()[33447];
+    info.spells[0].spellId = 43185;
+    info.spells[0].spellTrigger = 0;
+    info.spells[0].charges = -1;
+    gh.spellNameCacheRef()[43185].name = "Healing Potion";
+    ui.run("said = nil local f = CreateFrame('Frame') f:RegisterEvent('UI_ERROR_MESSAGE') "
+           "f:SetScript('OnEvent', function(self, e, msg) said = msg end)");
+
+    info.requiredHonorRank = 5;
+    ui.run("UseContainerItem(0, 1)");
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).empty());
+    CHECK(ui.is("said == ERR_CANT_USE_ITEM or said == \"You can't use that item.\""));
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_FIELD_BYTES, 5u << 24}}));
+    ui.run("UseContainerItem(0, 1)");
+    REQUIRE(s.sent().of(Opcode::CMSG_USE_ITEM).size() == 1);
+    info.requiredHonorRank = 0;
+
+    // Nagrand Arena (InstanceType 4): charges under zero are refused.
+    gh.currentMapIdRef() = 559;
+    gh.mapInstanceTypeCacheRef()[559] = 4;
+    ui.run("said = nil UseContainerItem(0, 1)");
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).size() == 1);
+    CHECK(ui.is("said == ERR_CANT_USE_ITEM_IN_ARENA or said == \"You can't use that item in an arena.\""));
+    // ItemFlags 0x200000 lifts the arena test.
+    info.itemFlags |= 0x00200000u;
+    ui.run("UseContainerItem(0, 1)");
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).size() == 2);
+    info.itemFlags &= ~0x00200000u;
+    // Charges kept, a cooldown over 15 minutes refused; 15 minutes is not.
+    info.spells[0].charges = 0;
+    info.spells[0].cooldown = 900001;
+    ui.run("UseContainerItem(0, 1)");
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).size() == 2);
+    info.spells[0].cooldown = 900000;
+    info.spells[0].categoryCooldown = 900001;
+    ui.run("UseContainerItem(0, 1)");
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).size() == 2);
+    info.spells[0].categoryCooldown = 900000;
+    ui.run("UseContainerItem(0, 1)");
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).size() == 3);
+}
+
 // UseInventoryItem's slots (0x005e7c00): the worn slots, the bank and the
 // key ring, not the backpack; the worn item is used where it is worn
 // (0x005e8a60 -> 0x00754390), not the first copy of its entry in the bags.

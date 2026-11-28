@@ -2373,6 +2373,9 @@ public:
     /// `itemId`: its first enchantment of type 7's spell; 0 for none, or
     /// with the item's record not cached.
     uint32_t itemCopyEnchantUseSpell(uint32_t itemId, uint64_t guid) const;
+    /// 0x00708c20's arena test before 0x006dc3f0: on an arena map, the copy
+    /// `guid` of `item` may not be used (ERR_CANT_USE_ITEM_IN_ARENA, 0xaa).
+    bool itemRefusedInArena(const ItemQueryResponseData& item, uint64_t guid) const;
     /// 0x00807980: a spell's cooldown as cast from the item `itemId`.
     spell_history::History::Cooldown itemSpellCooldown(uint32_t spellId, uint32_t itemId) const;
 
@@ -6131,6 +6134,7 @@ public:
 
     // ── World, Map & Zones ───────────────────────────────────────────
     auto& currentMapIdRef() { return currentMapId_; }
+    auto& mapInstanceTypeCacheRef() { return mapInstanceTypeCache_; }
     auto& inInstanceRef() { return inInstance_; }
     auto& playerDifficultyRef() { return playerDifficulty_; }
     auto& worldStateMapIdRef() { return worldStateMapId_; }

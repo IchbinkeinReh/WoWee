@@ -81,8 +81,8 @@ bool ItemQueryResponseData::readCommonRequirements(network::Packet& packet) {
     requiredSkill = packet.readUInt32();
     requiredSkillRank = packet.readUInt32();
     requiredSpell = packet.readUInt32();
-    packet.readUInt32();  // RequiredHonorRank
-    packet.readUInt32();  // RequiredCityRank
+    requiredHonorRank = packet.readUInt32();
+    requiredCityRank = packet.readUInt32();
     requiredReputationFaction = packet.readUInt32();
     requiredReputationRank = packet.readUInt32();
     maxCount = static_cast<int32_t>(packet.readUInt32());  // 1 = Unique
