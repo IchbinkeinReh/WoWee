@@ -7675,6 +7675,8 @@ void registerQuestLuaAPI(lua_State* L) {
                 // the link carries no criteria state at all - it lists none,
                 // rather than listing them all as done.
                 {"GetAchievementLink", [](lua_State* L) -> int {
+            // 0x005b6110 (T490): a number or the usage line.
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetAchievementLink(achievementID)");
             auto* gh = getGameHandler(L);
             const auto id = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
             if (!gh || id == 0) return luaReturnNil(L);

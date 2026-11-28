@@ -16,6 +16,7 @@
 #include "game/client_text_copy.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <iterator>
@@ -279,9 +280,12 @@ static int lua_SendChatMessage(lua_State* L) {
     taint::allowed(L, 0xa);
     auto* gh = getGameHandler(L);
     if (!gh) return 0;
-    const char* msg = luaL_checkstring(L, 1);
-    const char* chatType = luaL_optstring(L, 2, "SAY");
-    const char* target = luaL_optstring(L, 4, "");
+    // 0x0050d170 (T488): the text a string, else its usage line; a type only
+    // when it is one (SAY otherwise), the target only when it is one.
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: SendChatMessage(text [,type] [,language] [,targetPlayer])");
+    const char* msg = lua_tostring(L, 1);
+    const char* chatType = lua_isstring(L, 2) ? lua_tostring(L, 2) : "SAY";
+    const char* target = lua_isstring(L, 4) ? lua_tostring(L, 4) : "";
 
     std::string typeStr(chatType);
     for (char& c : typeStr) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
@@ -314,13 +318,14 @@ static int lua_SendChatMessage(lua_State* L) {
     else if (typeStr == "AFK")       ct = game::ChatType::AFK;
     else if (typeStr == "DND")       ct = game::ChatType::DND;
     else known = false;
-    if (!known) {
-        LOG_WARNING("SendChatMessage: unknown chat type '", typeStr,
-                    "', not sending - SAY would say it out loud");
-        return 0;
-    }
+    if (!known) return luaL_error(L, "SendChatMessage(): Unknown chat type");
+    // An empty text sends nothing - the away and busy replies aside, where
+    // it means the default or clearing them.
+    if (!*msg && ct != game::ChatType::AFK && ct != game::ChatType::DND) return 0;
 
     std::string targetStr(target && *target ? target : "");
+    if (ct == game::ChatType::WHISPER && targetStr.empty())
+        return luaL_error(L, "SendChatMessage(): Whisper message missing target player!");
     // A channel is named on the wire and numbered in the interface.
     // ChatEdit_ParseText stores what GetChannelName answered - an index into
     // the joined list - as the edit box's channelTarget and hands that back
@@ -328,9 +333,13 @@ static int lua_SendChatMessage(lua_State* L) {
     //
     // The number is the channel's slot (0x004fe160), not a place in a list:
     // channel 3 stays 3 when channel 2 is left.
-    if (ct == game::ChatType::CHANNEL && lua_isnumber(L, 4)) {
-        const int index = static_cast<int>(lua_tonumber(L, 4));
-        targetStr = gh->getChannelByIndex(index);
+    //
+    // 0x0050d170 (T488): the target is a number by atoi (0x0076f0d0) - a name
+    // is 0 and sends nothing, "3x" is channel 3 - and none is an error.
+    if (ct == game::ChatType::CHANNEL) {
+        if (targetStr.empty()) return luaL_error(L, "SendChatMessage(): Channel send missing channel number");
+        const int index = std::atoi(targetStr.c_str());
+        targetStr = index >= 1 ? gh->getChannelByIndex(index) : std::string();
         if (targetStr.empty()) {
             LOG_WARNING("SendChatMessage: no joined channel has number ", index, ", not sending");
             return 0;
@@ -2702,6 +2711,8 @@ void registerSocialLuaAPI(lua_State* L) {
                 // row, which the roster and MSG_GUILD_PERMISSIONS fill. A tab
                 // past six, or a rank with no row, has neither: nil, nil, nil, 0.
                 {"GetGuildBankTabPermissions", [](lua_State* L) -> int {
+            // T490: the client's usage line, not luaL's.
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetGuildBankTabPermissions(tab)");
             auto* gh = getGameHandler(L);
             const int tab = static_cast<int>(std::lround(luaL_checknumber(L, 1))) - 1;
             uint32_t flags = 0;
@@ -2888,6 +2899,8 @@ void registerSocialLuaAPI(lua_State* L) {
                 // SelectStationery does (0x0056e0e0) and what puts the Send
                 // button back under the three-check gate.
                 {"SelectStationery", [](lua_State* L) -> int {
+                    // 0x0056e0e0 (T490): a number or the usage line.
+                    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SelectStationery(index)");
                     auto* gh = getGameHandler(L);
                     if (auto* inv = gh ? gh->getInventoryHandler() : nullptr)
                         inv->selectStationery(static_cast<uint32_t>(luaL_optnumber(L, 1, 0)));
@@ -2994,6 +3007,8 @@ void registerSocialLuaAPI(lua_State* L) {
                 // decides. That is the same shape as NewGMTicket's own
                 // already-open refusal - see ChatHandler::submitGmTicket.
                 {"GMResponseNeedMoreHelp", [](lua_State* L) -> int {
+            // 0x005ad150 (T490): a text or the usage line.
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: GMResponseNeedMoreHelp(newTicketDescription)");
             auto* gh = getGameHandler(L);
             const char* text = luaL_optstring(L, 1, "");
             if (!taint::allowed(L, 0x11)) return 0;   // see NewGMTicket

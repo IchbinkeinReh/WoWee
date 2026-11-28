@@ -3730,6 +3730,8 @@ static int lua_WoweeTradeTargetInstance(lua_State* L) {
 // ClickTradeButton(slot [, rightButton]) - put what is held into the slot, or
 // take back what is already there when nothing is held
 static int lua_ClickTradeButton(lua_State* L) {
+    // 0x005879d0 (T490): a number or the usage line.
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: ClickTradeButton(index)");
     auto* gh = getGameHandler(L);
     const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
     if (!gh || i < 1 || i > game::GameHandler::TRADE_SLOT_COUNT) return 0;

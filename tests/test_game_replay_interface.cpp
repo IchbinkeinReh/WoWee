@@ -7787,6 +7787,31 @@ TEST_CASE("a key ring slot answers as an inventory slot (T480)", "[replay][inter
 // a Font's GetAlpha 0x004a4490 a byte * 0.00392156; Animation:IsDelaying
 // 0x00497e90 is false while stopped; the Battle.net getters check their
 // arguments only when connected, so off it they raise nothing.
+// T488: SendChatMessage's own checks (0x0050d170); T490: usage lines.
+TEST_CASE("SendChatMessage and the usage lines as 12340's (T488, T490)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    const auto err = [&](const std::string& call, const std::string& text) {
+        return ui.is("select(2, pcall(function() " + call + " end)):find('" + text + "', 1, true) ~= nil");
+    };
+    CHECK(err("SendChatMessage()", "Usage: SendChatMessage(text [,type] [,language] [,targetPlayer])"));
+    CHECK(err("SendChatMessage('x', 'FOOBAR')", "SendChatMessage(): Unknown chat type"));
+    CHECK(err("SendChatMessage('x', 'WHISPER')", "SendChatMessage(): Whisper message missing target player!"));
+    CHECK(err("SendChatMessage('x', 'CHANNEL', nil, '')", "SendChatMessage(): Channel send missing channel number"));
+    ui.run("SendChatMessage('x', 'CHANNEL', nil, 'nochannel') SendChatMessage('', 'SAY')");
+    CHECK(s.sent().of(Opcode::CMSG_MESSAGECHAT).empty());
+    CHECK(err("NotifyInspect()", "Usage: NotifyInspect(unit)"));
+    CHECK(err("GetAchievementLink()", "Usage: GetAchievementLink(achievementID)"));
+    CHECK(err("SelectStationery()", "Usage: SelectStationery(index)"));
+    CHECK(err("UpdateMapHighlight(1)", "Usage: UpdateMapHighlight(x, y)"));
+    CHECK(err("TakeTaxiNode()", "Usage: TakeTaxiNode(slot)"));
+    CHECK(err("ClickTradeButton()", "Usage: ClickTradeButton(index)"));
+    CHECK(err("GetGuildBankTabPermissions()", "Usage: GetGuildBankTabPermissions(tab)"));
+    CHECK(err("CanEditGuildTabInfo()", "Usage: CanEditGuildTabInfo(tab)"));
+}
+
 // T484: FollowUnit of oneself is nothing at all (0x0072b4a0's first test);
 // T485: DepositGuildBankMoney asks the money before any bank (0x005a5e20).
 TEST_CASE("following oneself is silent, a deposit too large says so (T484, T485)", "[replay][interface]") {

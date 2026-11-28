@@ -1665,8 +1665,11 @@ CHECKS = [
     # 26 on 2026-11-28 (FIXER BM): UseInventoryItem with a slot outside
     # 0x005e7c00's ranges (the backpack, the buyback slots) does nothing and
     # says nothing, as the client's parser answers 0 and 0x005ea630 returns.
+    # 27 on 2026-11-29 (FIXER BQ, T488): SendChatMessage with an empty text
+    # (not AFK/DND) sends nothing and says nothing - 0x0050d170 returns 0
+    # right after the chat type is read.
     ("silent_refusal_check.py",
-     r"^(\d+) state or lookup refusal", 26,
+     r"^(\d+) state or lookup refusal", 27,
      "action bindings that refuse on missing state and say nothing"),
     ("silent_refusal_check.py",
      r"^(\d+) argument-bound refusal", 27,

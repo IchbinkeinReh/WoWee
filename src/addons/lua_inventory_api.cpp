@@ -7517,6 +7517,8 @@ void registerInventoryLuaAPI(lua_State* L) {
                 // (0x01) and for deposit (0x02), the items a day, and the bank
                 // list's allowance, -1 for no limit (0x00c1dc30).
                 {"GetGuildBankTabInfo", [](lua_State* L) -> int {
+            // T490: the client's usage line (0x00a1615c), not luaL's.
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetGuildBankTabInfo(tab)");
             auto* gh = getGameHandler(L);
             const uint32_t rank = gh ? gh->getPlayerGuildRankField() : 0xFFFFFFFFu;
             if (rank == 0xFFFFFFFFu) return 0;
@@ -7862,6 +7864,8 @@ void registerInventoryLuaAPI(lua_State* L) {
                 // row), nil otherwise; a tab past six has no flags
                 // (0x005cc290).
                 {"CanEditGuildTabInfo", [](lua_State* L) -> int {
+            // T490: the client's usage line (0x00a19e50), not luaL's.
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: CanEditGuildTabInfo(tab)");
             auto* gh = getGameHandler(L);
             const int tab = static_cast<int>(std::lround(luaL_checknumber(L, 1))) - 1;
             uint32_t flags = 0;

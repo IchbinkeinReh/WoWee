@@ -178,7 +178,7 @@ int exitInstance(lua_State* L) {
 /// CommentatorGetNumPlayers(faction) (0x00569820): the instance's players
 /// of one side - none without an instance.
 int getNumPlayers(lua_State* L) {
-    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: CommentatorGetNumPlayers(factionIndex)");
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: CommentatorGetNumPlayers(faction)");
     if (static_cast<unsigned>(index(L, 1) - 1) >= 2) return luaL_error(L, "Error: faction index too large");
     lua_pushnumber(L, 0);
     return 1;

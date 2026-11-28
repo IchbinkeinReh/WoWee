@@ -9602,7 +9602,8 @@ void registerSystemLuaAPI(lua_State* L) {
                 // shown, IsTutorialFlagged from TutorialFrame_NewTutorial
                 // before one is queued.
                 {"FlagTutorial", [](lua_State* L) -> int {
-            // 0x00530750 -> 0x00530450.
+            // 0x00530750 -> 0x00530450; no text is the usage line (T490).
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: FlagTutorial(\"tutorial\")");
             const int id = tutorialArg(L);
             if (auto* gh = getGameHandler(L); gh && id >= 0) gh->flagTutorial(static_cast<uint32_t>(id));
             return 0;
@@ -10961,6 +10962,8 @@ void registerSystemLuaAPI(lua_State* L) {
                 // loads on demand - nil leaves the label named and the glow
                 // off, which is the honest half.
                 {"UpdateMapHighlight", [](lua_State* L) -> int {
+            // 0x00545110 (T490): two numbers or the usage line.
+            if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2)) return luaL_error(L, "Usage: UpdateMapHighlight(x, y)");
             auto* svc = getLuaServices(L);
             const float u = static_cast<float>(luaL_optnumber(L, 1, -1.0));
             const float v = static_cast<float>(luaL_optnumber(L, 2, -1.0));
@@ -11399,6 +11402,8 @@ void registerSystemLuaAPI(lua_State* L) {
             return 1;
         }},
                 {"TakeTaxiNode", [](lua_State* L) -> int {
+            // 0x00591680 (T490): a number or the usage line.
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: TakeTaxiNode(slot)");
             auto* gh = getGameHandler(L);
             const uint32_t id = taxiNodeAt(gh, static_cast<int>(luaL_optnumber(L, 1, 0)));
             if (id != 0) gh->activateTaxi(id);
@@ -11768,6 +11773,8 @@ void registerSystemLuaAPI(lua_State* L) {
                 // inspectUnit sends the achievements query alongside on Wrath,
                 // which is what the comparison tab reads.
                 {"NotifyInspect", [](lua_State* L) -> int {
+            // 0x00522870 (T490): a unit (lua_isstring) or the usage line.
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: NotifyInspect(unit)");
             auto* gh = getGameHandler(L);
             if (!gh) return 0;
             const uint64_t guid = resolveUnitGuid(gh, luaL_optstring(L, 1, "target"));
