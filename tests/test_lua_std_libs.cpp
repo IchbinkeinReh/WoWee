@@ -298,3 +298,41 @@ TEST_CASE("the library bodies that are not 5.1.5's", "[lua][stdlib]") {
     CHECK(s.run("return string.lower('A\x80' .. 'B\xC3')") == "ab");
     CHECK(s.run("return ('XY'):lower()") == "xy");
 }
+
+// gsub 0x00853980 checks the replacement at its first use (add_value
+// 0x00853860), getfenv 0x008543e0 answers an environment's __environment,
+// and resume/wrap go through 0x00854c00, which refuses only a dead coroutine
+// itself.
+TEST_CASE("gsub, getfenv and resume as 12340's", "[lua][stdlib]") {
+    State s;
+    CHECK(s.run("return string.gsub('abc', 'x', nil)") == "abc 0");
+    CHECK(s.run("return ('abc'):gsub('b', 'B')") == "aBc 1");
+    CHECK(s.run("return string.gsub('abc', 'b', nil, 0)") == "abc 0");
+    CHECK(s.run("return string.gsub(12, 'x', true)") == "12 0");
+    CHECK(s.run("local ok, e = pcall(function() return string.gsub('abc', 'b', nil) end) "
+                "return ok, e:find(\"bad argument #3 to 'gsub' (string/function/table expected)\", 1, true) ~= nil") ==
+          "false true");
+    CHECK(s.run("local ok, e = pcall(string.gsub, 'abc', '', nil) return ok") == "false");
+    CHECK(s.run("local ok, e = pcall(string.gsub, 'abc', '%', nil) return ok, e:find('malformed', 1, true) ~= nil") ==
+          "false true");
+    CHECK(s.run("local ok, e = pcall(string.gsub, nil, 'x', nil) return ok, e:find('#1', 1, true) ~= nil") ==
+          "false true");
+    CHECK(s.run("return string.gsub('hello world', 'o', {o = '0'})") == "hell0 w0rld 2");
+    CHECK(s.run("local e = {} local proxy = setmetatable({}, {__environment = e}) "
+                "local f = setfenv(function() end, proxy) return getfenv(f) == e") == "true");
+    CHECK(s.run("local f = setfenv(function() end, {x = 1}) return getfenv(f).x") == "1");
+    CHECK(s.run("return getfenv(0) == _G, getfenv(print) == _G") == "true true");
+    CHECK(s.run("local co = coroutine.create(function() end) coroutine.resume(co) return coroutine.resume(co)") ==
+          "false cannot resume dead coroutine");
+    CHECK(s.run("local co co = coroutine.create(function() return coroutine.resume(co) end) "
+                "return coroutine.resume(co)") == "true false cannot resume non-suspended coroutine");
+    CHECK(s.run("local f = coroutine.wrap(function(a) local b = coroutine.yield(a + 1) return b * 2 end) "
+                "return f(1), f(5)") == "2 10");
+    // One that died of an error is not "dead" to 0x00854c00: lua_resume refuses it.
+    CHECK(s.run("local co = coroutine.create(function() error('x') end) coroutine.resume(co) "
+                "return coroutine.resume(co)") == "false cannot resume non-suspended coroutine");
+    CHECK(s.run("local f = coroutine.wrap(function() end) f() return pcall(f)") ==
+          "false cannot resume dead coroutine");
+    CHECK(s.run("return pcall(coroutine.wrap, print)") ==
+          "false bad argument #1 to '?' (Lua function expected)");
+}

@@ -217,6 +217,112 @@ int stringCase(lua_State* L) {
     return 1;
 }
 
+// string.gsub (0x00853980): 5.1.5's body, but the replacement's type is
+// checked where it is used - add_value 0x00853860, on a match - not before
+// the matching starts. So gsub(s, p, nil) answers s, 0 where nothing
+// matches, and with n below one it is never looked at.
+lua_CFunction s_gsub = nullptr;
+int stringGsub(lua_State* L) {
+    const int tr = lua_type(L, 3);
+    if (tr == LUA_TNUMBER || tr == LUA_TSTRING || tr == LUA_TFUNCTION || tr == LUA_TTABLE) return s_gsub(L);
+    size_t len = 0;
+    luaL_checklstring(L, 1, &len);
+    const char* p = luaL_checkstring(L, 2);
+    const int most = luaL_optint(L, 4, static_cast<int>(len) + 1);
+    if (most >= 1) {
+        // Whether the pattern matches where gsub would try it: string.find
+        // walks the same places with the same anchor, and its errors for a
+        // malformed pattern are the same.
+        lua_getglobal(L, "string");
+        lua_getfield(L, -1, "find");
+        lua_remove(L, -2);
+        lua_pushvalue(L, 1);
+        lua_pushstring(L, p);
+        lua_call(L, 2, 1);
+        if (!lua_isnil(L, -1)) return luaL_argerror(L, 3, "string/function/table expected");
+        lua_pop(L, 1);
+    }
+    lua_pushvalue(L, 1);
+    lua_pushinteger(L, 0);
+    return 2;
+}
+
+// getfenv (0x008543e0): 5.1.5's, then the environment's metatable's
+// __environment in its place where there is one (luaL_getmetafield).
+int baseGetfenv(lua_State* L) {
+    if (lua_isfunction(L, 1)) {
+        lua_pushvalue(L, 1);
+    } else {
+        lua_Debug ar;
+        const int level = luaL_optint(L, 1, 1);
+        luaL_argcheck(L, level >= 0, 1, "level must be non-negative");
+        if (lua_getstack(L, level, &ar) == 0) luaL_argerror(L, 1, "invalid level");
+        lua_getinfo(L, "f", &ar);
+        if (lua_isnil(L, -1)) luaL_error(L, "no function environment for tail call at level %d", level);
+    }
+    if (lua_iscfunction(L, -1)) lua_pushvalue(L, LUA_GLOBALSINDEX);
+    else lua_getfenv(L, -1);
+    luaL_getmetafield(L, -1, "__environment");
+    return 1;
+}
+
+// coroutine.resume / wrap (0x00854cb0, 0x00854d30) through 0x00854c00, the
+// older auxresume: only a coroutine with nothing left (status 0, an empty
+// stack) is refused here, as dead; a running or normal one goes on to
+// lua_resume, which says it cannot resume a non-suspended coroutine.
+int auxResume(lua_State* L, lua_State* co, int narg) {
+    if (!lua_checkstack(co, narg)) luaL_error(L, "too many arguments to resume");
+    if (lua_status(co) == 0 && lua_gettop(co) == 0) {
+        lua_pushliteral(L, "cannot resume dead coroutine");
+        return -1;
+    }
+    lua_xmove(L, co, narg);
+    lua_setlevel(L, co);
+    const int status = lua_resume(co, narg);
+    if (status == 0 || status == LUA_YIELD) {
+        const int nres = lua_gettop(co);
+        if (!lua_checkstack(L, nres + 1)) luaL_error(L, "too many results to resume");
+        lua_xmove(co, L, nres);
+        return nres;
+    }
+    lua_xmove(co, L, 1);
+    return -1;
+}
+int coroutineResume(lua_State* L) {
+    lua_State* co = lua_tothread(L, 1);
+    luaL_argcheck(L, co, 1, "coroutine expected");
+    const int r = auxResume(L, co, lua_gettop(L) - 1);
+    if (r < 0) {
+        lua_pushboolean(L, 0);
+        lua_insert(L, -2);
+        return 2;
+    }
+    lua_pushboolean(L, 1);
+    lua_insert(L, -(r + 1));
+    return r + 1;
+}
+int auxWrap(lua_State* L) {
+    lua_State* co = lua_tothread(L, lua_upvalueindex(1));
+    const int r = auxResume(L, co, lua_gettop(L));
+    if (r < 0) {
+        if (lua_isstring(L, -1)) {
+            luaL_where(L, 1);
+            lua_insert(L, -2);
+            lua_concat(L, 2);
+        }
+        lua_error(L);
+    }
+    return r;
+}
+int coroutineWrap(lua_State* L) {
+    lua_State* nl = lua_newthread(L);
+    luaL_argcheck(L, lua_isfunction(L, 1) && !lua_iscfunction(L, 1), 1, "Lua function expected");
+    lua_pushvalue(L, 1);
+    lua_xmove(L, nl, 1);
+    lua_pushcclosure(L, auxWrap, 1);
+    return 1;
+}
+
 const luaL_Reg kBit[] = {
     {"bnot", bitNot},       {"band", bitAnd},       {"bor", bitOr},
     {"bxor", bitXor},       {"lshift", bitLeft},    {"rshift", bitRight},
@@ -303,6 +409,13 @@ void openInterfaceLibs(lua_State* L) {
     lua_setfield(L, -2, "concat");
     lua_pop(L, 1);
     lua_getglobal(L, "string");
+    lua_getfield(L, -1, "gsub");
+    s_gsub = lua_tocfunction(L, -1);
+    lua_pop(L, 1);
+    if (s_gsub) {
+        lua_pushcfunction(L, stringGsub);
+        lua_setfield(L, -2, "gsub");
+    }
     lua_pushcfunction(L, stringCase<false>);
     lua_setfield(L, -2, "lower");
     lua_pushcfunction(L, stringCase<true>);
@@ -316,8 +429,14 @@ void openInterfaceLibs(lua_State* L) {
     if (lua_istable(L, -1)) {
         lua_pushcfunction(L, coroutineRunning);
         lua_setfield(L, -2, "running");
+        lua_pushcfunction(L, coroutineResume);
+        lua_setfield(L, -2, "resume");
+        lua_pushcfunction(L, coroutineWrap);
+        lua_setfield(L, -2, "wrap");
     }
     lua_pop(L, 1);
+    lua_pushcfunction(L, baseGetfenv);
+    lua_setglobal(L, "getfenv");
 
     luaL_register(L, "bit", kBit);
     lua_pop(L, 1);
