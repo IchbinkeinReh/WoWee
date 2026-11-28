@@ -16509,8 +16509,10 @@ void LuaEngine::registerCoreAPI() {
         "        self.shadowR, self.shadowG, self.shadowB, self.shadowA = readColour(r, g, b, a)\n"
         "        fontSet(self, 8)\n"
         "    end,\n"
+        // GetFont (0x004a43f0 -> 0x004a3b60): the face (+0x34, nil for none),
+        // the height and the flags - a new font's nil, 0, ''.
         "    GetFont = function(self)\n"
-        "        return self.font or 'Fonts\\\\FRIZQT__.TTF', self.height, self.outline or ''\n"
+        "        return self.font, self.height or 0, self.outline or ''\n"
         "    end,\n"
         // SetFont(\"font\", height [, flags]) (0x004a43a0 -> 0x004a3a50): a path
         // and a number or the usage error, and 1 for a font that took.
@@ -16640,8 +16642,11 @@ void LuaEngine::registerCoreAPI() {
         // answers no methods at all, and every fontObject:GetTextColor() in the
         // options panels raised on a table with nothing behind it.
         "__WoweeFontMT = fontMT\n"
+        // WoWee's own stand-ins for the fonts fonts.xml and fontstyles.xml
+        // define once the interface loads: each with the face it is drawn
+        // in, which GetFont answers (one made by CreateFont has none).
         "local function font(h, r, g, b)\n"
-        "    return setmetatable({ height = h, r = r, g = g, b = b, a = 1 }, fontMT)\n"
+        "    return setmetatable({ font = 'Fonts\\\\FRIZQT__.TTF', height = h, r = r, g = g, b = b, a = 1 }, fontMT)\n"
         "end\n"
         "GameFontNormal            = font(12, 1.00, 0.82, 0.00)\n"
         "GameFontNormalSmall       = font(10, 1.00, 0.82, 0.00)\n"

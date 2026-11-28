@@ -7793,6 +7793,15 @@ TEST_CASE("widget getters as 12340's (reviews)", "[replay][interface]") {
     Interface ui(s);
     ui.run("rf = CreateFrame('Frame', nil, UIParent) rfs = rf:CreateFontString()");
     CHECK(ui.is("rfs:GetFieldSize() == 8191"));
+    // A new font's face is none (0x004a3b60: nil, 0, ''); one set, or one a
+    // font follows, is answered.
+    ui.run("nf = CreateFont('PlayNewFont')");
+    CHECK(ui.is("select('#', nf:GetFont()) == 3 and nf:GetFont() == nil and select(2, nf:GetFont()) == 0 "
+                "and select(3, nf:GetFont()) == ''"));
+    ui.run("nf:SetFont('Fonts/ARIALN.TTF', 14, 'OUTLINE')");
+    CHECK(ui.is("nf:GetFont() == 'Fonts/ARIALN.TTF' and select(2, nf:GetFont()) == 14"));
+    ui.run("nf2 = CreateFont('PlayNewFont2') nf2:SetFontObject(nf)");
+    CHECK(ui.is("nf2:GetFont() == 'Fonts/ARIALN.TTF'"));
     ui.run("rf:SetBackdropColor(0.5, 0.5, 0.5, 0.5)");
     CHECK(ui.is("select('#', rf:GetBackdropColor()) == 0"));
     ui.run("rf:SetBackdrop({bgFile = 'Interface/Tooltips/UI-Tooltip-Background'}) "
