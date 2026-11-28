@@ -93,16 +93,6 @@ constexpr NothingAnswer kNothings[] = {
 };
 
 constexpr ArgGuard kGuards[] = {
-    {"BNGetConversationInfo", "n", "Usage: BNGetConversationInfo(channel)"},
-    {"BNGetConversationMemberInfo", "nn", "Usage: BNGetConversationMemberInfo(channel,index)"},
-    {"BNGetCustomMessageTable", "t", "Usage: BNGetCustomMessageTable(table)"},
-    {"BNGetFriendInfo", "n", "Usage: BNGetFriendInfo(index)"},
-    {"BNGetFriendInfoByID", "n", "Usage: BNGetFriendInfoByID(ID)"},
-    {"BNGetFriendToonInfo", "nn", "Usage: BNGetToonInfo(friendIndex,toonIndex)"},
-    {"BNGetNumConversationMembers", "n", "Usage: BNGetNumConversationMembers(channel)"},
-    {"BNGetNumFOF", "n", "Usage: BNGetNumFOF(ID,mutual,non)"},
-    {"BNGetNumFriendToons", "n", "Usage: BNGetNumFriendToons(index)"},
-    {"BNGetToonInfo", "n", "Usage: BNGetToonInfo(ID)"},
     {"CalendarEventGetInvite", "n", "Usage: CalendarEventGetInvite(index)"},
     {"CalendarGetDayEvent", "nnn", "Usage: CalendarGetDayEvent([-1.0.1], monthDay, index)"},
     {"CalendarGetHolidayInfo", "nnn", "Usage: CalendarGetHolidayInfo([-1,0,1], monthDay, index)"},

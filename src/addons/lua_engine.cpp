@@ -1934,12 +1934,10 @@ int lua_Frame_GetMinimumWidth(lua_State* L) {
 // function never runs. The guild event log was blank whenever there was
 // anything to put in it, and empty when there was not, so it looked consistent.
 //
-// Our font strings hold a std::string and truncate at nothing, so the true
-// answer is "more than you have". Kept finite anyway, because the caller uses
-// it as a number and a sentinel like HUGE_VAL would read oddly in arithmetic.
+// 0x0048bc70 answers 8191 whatever the string, and the event log stops
+// adding lines there (WoWee answered 1 << 20).
 int lua_Region_GetFieldSize(lua_State* L) {
-    (void)L;
-    lua_pushnumber(L, 1 << 20);
+    lua_pushnumber(L, 8191.0);
     return 1;
 }
 
@@ -9850,25 +9848,20 @@ int pushBackdropColour(lua_State* L, bool border) {
 int lua_Frame_GetBackdropColor(lua_State* L) { return pushBackdropColour(L, false); }
 int lua_Frame_GetBackdropBorderColor(lua_State* L) { return pushBackdropColour(L, true); }
 
-int lua_Frame_SetBackdropColor(lua_State* L) {
-    if (auto* w = widgetOf(L, 1)) {
-        w->backdropColor[0] = static_cast<float>(luaL_optnumber(L, 2, 1.0));
-        w->backdropColor[1] = static_cast<float>(luaL_optnumber(L, 3, 1.0));
-        w->backdropColor[2] = static_cast<float>(luaL_optnumber(L, 4, 1.0));
-        w->backdropColor[3] = static_cast<float>(luaL_optnumber(L, 5, 1.0));
-    }
+/// SetBackdropColor and SetBackdropBorderColor (0x004a1a80, 0x004a1bd0): the
+/// colour as 0x00960420 reads one - r, g, b held to 0..1 and what is no
+/// number 0, the alpha 1 when there is none - kept only by a frame with a
+/// backdrop (+0x208); one without keeps nothing (SetBackdrop starts white).
+static int setBackdropColour(lua_State* L, bool border) {
+    float colour[4];
+    colourArgs(L, 2, colour, 1.0f);
+    auto* w = widgetOf(L, 1);
+    if (!w || !w->hasBackdrop) return 0;
+    std::copy(colour, colour + 4, border ? w->borderColor : w->backdropColor);
     return 0;
 }
-
-int lua_Frame_SetBackdropBorderColor(lua_State* L) {
-    if (auto* w = widgetOf(L, 1)) {
-        w->borderColor[0] = static_cast<float>(luaL_optnumber(L, 2, 1.0));
-        w->borderColor[1] = static_cast<float>(luaL_optnumber(L, 3, 1.0));
-        w->borderColor[2] = static_cast<float>(luaL_optnumber(L, 4, 1.0));
-        w->borderColor[3] = static_cast<float>(luaL_optnumber(L, 5, 1.0));
-    }
-    return 0;
-}
+int lua_Frame_SetBackdropColor(lua_State* L) { return setBackdropColour(L, false); }
+int lua_Frame_SetBackdropBorderColor(lua_State* L) { return setBackdropColour(L, true); }
 
 /// A bar's OnValueChanged(self, value) or OnMinMaxChanged(self, min, max),
 /// with the bar's table at index 1 (0x00961890, 0x00961560, 0x0096c090,
@@ -10040,9 +10033,13 @@ static int fireColorSelect(lua_State* L, float r, float g, float b);
 int lua_ColorSelect_SetColorRGB(lua_State* L) {
     auto* w = widgetOf(L, 1);
     if (!w) return 0;
-    const float r = static_cast<float>(luaL_optnumber(L, 2, 1.0));
-    const float g = static_cast<float>(luaL_optnumber(L, 3, 1.0));
-    const float b = static_cast<float>(luaL_optnumber(L, 4, 1.0));
+    // 0x00971050 reads it with 0x00960420: held to 0..1, what is no number 0,
+    // a byte each.
+    float rgba[4];
+    colourArgs(L, 2, rgba, 1.0f);
+    const float r = rgba[0];
+    const float g = rgba[1];
+    const float b = rgba[2];
     const bool changed = (r != w->pickerColor[0] || g != w->pickerColor[1] ||
                           b != w->pickerColor[2]);
     w->pickerColor[0] = r;
@@ -10109,9 +10106,12 @@ int lua_ColorSelect_GetColorHSV(lua_State* L) {
     lua_pushnumber(L, w ? w->pickerHSV[2] : 1.0);
     return 3;
 }
+/// GetColorRGB (0x009710d0): the colour's bytes (0x009851a0) over 255, in
+/// double (0.00392156862745098).
 int lua_ColorSelect_GetColorRGB(lua_State* L) {
     const auto* w = widgetOf(L, 1);
-    for (int i = 0; i < 3; ++i) lua_pushnumber(L, w ? w->pickerColor[i] : 1.0);
+    for (int i = 0; i < 3; ++i)
+        lua_pushnumber(L, ui::region_colour::byteOf(w ? w->pickerColor[i] : 1.0f) * 0.00392156862745098);
     return 3;
 }
 
@@ -13525,7 +13525,20 @@ void LuaEngine::registerCoreAPI() {
         "function animMeta:GetElapsed() return self.elapsed or 0 end\n"
         "function animMeta:GetRegionParent() return self.group and self.group.parent end\n"
         "function animMeta:SetTarget(t) self.target = t end\n"
-        "function animMeta:IsDelaying() return (self.elapsed or 0) < (self.startDelay or 0) end\n"
+        // IsDelaying (0x004a5150 -> 0x00497e90): only while under way (0 <
+        // progress with the delays < 1, the total not ~0), in the delay before
+        // (the end delay when played in reverse) or after the duration.
+        "function animMeta:IsDelaying()\n"
+        "    local p = self.progressWithDelay or 0\n"
+        "    if p <= 0 or p >= 1 then return false end\n"
+        "    local sd, ed, d = self.startDelay or 0, self.endDelay or 0, self.duration or 0\n"
+        "    local total = ed + d + sd\n"
+        "    if math.abs(total) < 2.3841858e-07 then return false end\n"
+        "    local e, lead, before = self.elapsed or 0\n"
+        "    if self.group and self.group.reversed then lead, before = ed, ed + d else lead, before = sd, d + sd end\n"
+        "    if e < lead then return true end\n"
+        "    return before < e and e < total\n"
+        "end\n"
         "function animMeta:IsPlaying() return self.state == 1 end\n"
         // An animation answers Play, Pause, Stop and Finish as well as its
         // group does. Leaving these off was worse than having no animations
@@ -16537,7 +16550,8 @@ void LuaEngine::registerCoreAPI() {
         "        self.r, self.g, self.b, self.a = self.r or 1, self.g or 1, self.b or 1, n / 255\n"
         "        fontSet(self, 4)\n"
         "    end,\n"
-        "    GetAlpha = function(self) return self.a or 1 end,\n"
+        // GetAlpha (0x004a4490): the colour's alpha byte * 0.00392156.
+        "    GetAlpha = function(self) return colourByte(self.a or 1) end,\n"
         "    SetShadowOffset = function(self, x, y)\n"
         "        if not tonumber(x) or not tonumber(y) then fontUsage(self, 'Usage: %s:SetShadowOffset(x, y)') end\n"
         "        self.shadowX, self.shadowY = tonumber(x), tonumber(y)\n"

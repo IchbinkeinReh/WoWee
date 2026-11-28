@@ -7701,6 +7701,33 @@ TEST_CASE("a key ring slot answers as an inventory slot (T480)", "[replay][inter
     CHECK(ui.is("krTip:NumLines() > 0"));
 }
 
+// Reviews against 12340: FontString:GetFieldSize 0x0048bc70 is 8191;
+// SetBackdropColor 0x004a1a80 reads the colour with 0x00960420 and keeps it
+// only with a backdrop; ColorSelect:GetColorRGB 0x009710d0 answers bytes;
+// a Font's GetAlpha 0x004a4490 a byte * 0.00392156; Animation:IsDelaying
+// 0x00497e90 is false while stopped; the Battle.net getters check their
+// arguments only when connected, so off it they raise nothing.
+TEST_CASE("widget getters as 12340's (reviews)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("rf = CreateFrame('Frame', nil, UIParent) rfs = rf:CreateFontString()");
+    CHECK(ui.is("rfs:GetFieldSize() == 8191"));
+    ui.run("rf:SetBackdropColor(0.5, 0.5, 0.5, 0.5)");
+    CHECK(ui.is("select('#', rf:GetBackdropColor()) == 0"));
+    ui.run("rf:SetBackdrop({bgFile = 'Interface/Tooltips/UI-Tooltip-Background'}) "
+           "rf:SetBackdropColor(0.5, nil, 2) br, bg, bb, ba = rf:GetBackdropColor()");
+    CHECK(ui.is("math.abs(br - 128 * 0.00392156) < 1e-6 and bg == 0 and math.abs(bb - 255 * 0.00392156) < 1e-6 "
+                "and math.abs(ba - 255 * 0.00392156) < 1e-6"));
+    ui.run("cs = CreateFrame('ColorSelect') cs:SetColorRGB(0.5, 0.25, nil) cr, cg, cb = cs:GetColorRGB()");
+    CHECK(ui.is("cr == 128 * 0.00392156862745098 and cg == 64 * 0.00392156862745098 and cb == 0"));
+    ui.run("rfont = CreateFont('ReviewAlphaFont')");
+    CHECK(ui.is("math.abs(rfont:GetAlpha() - 255 * 0.00392156) < 1e-9"));
+    ui.run("rg = rf:CreateAnimationGroup() ra = rg:CreateAnimation('Alpha') ra:SetStartDelay(1) ra:SetDuration(1)");
+    CHECK(ui.is("ra:IsDelaying() == false"));
+    CHECK(ui.is("pcall(BNGetFriendInfo) and pcall(BNGetToonInfo) and pcall(BNGetNumFOF)"));
+}
+
 // T422 (FIXER AD): a key lifted off the keyring (container -2) read as an
 // item off the action bar - the no-source marker was -2 too - so the drop
 // put it back and nothing was sent. 0x005d7ff0 swaps it like any bag item
