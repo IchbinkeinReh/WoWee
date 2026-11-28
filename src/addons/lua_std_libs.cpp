@@ -97,6 +97,126 @@ int tableRemoveMulti(lua_State* L) {
     return count;
 }
 
+// 0x00851a90, the table.remove of 12340's Lua: only an empty list answers
+// nothing. A place outside 1..n is not refused as 5.1.5 refuses it: t[pos] is
+// answered, the entries above it moved down and t[n] cleared - remove(t, 0)
+// moves every entry down one, remove(t, n + 2) answers nil and drops t[n].
+int tableRemove(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TTABLE);
+    const int e = static_cast<int>(lua_objlen(L, 1));
+    int pos = static_cast<int>(luaL_optinteger(L, 2, e));
+    if (e == 0) return 0;
+    lua_rawgeti(L, 1, pos);
+    for (; pos < e; ++pos) {
+        lua_rawgeti(L, 1, pos + 1);
+        lua_rawseti(L, 1, pos);
+    }
+    lua_pushnil(L);
+    lua_rawseti(L, 1, e);
+    return 1;
+}
+
+// 0x00851c30, table.concat: a value that is not a string or number is
+// "bad argument #1 to 'concat' (table contains non-strings)".
+int tableConcat(lua_State* L) {
+    size_t lsep = 0;
+    const char* sep = luaL_optlstring(L, 2, "", &lsep);
+    luaL_checktype(L, 1, LUA_TTABLE);
+    int i = static_cast<int>(luaL_optinteger(L, 3, 1));
+    const int last = lua_isnoneornil(L, 4) ? static_cast<int>(lua_objlen(L, 1))
+                                           : static_cast<int>(luaL_checkinteger(L, 4));
+    luaL_Buffer b;
+    luaL_buffinit(L, &b);
+    for (; i <= last; ++i) {
+        lua_rawgeti(L, 1, i);
+        luaL_argcheck(L, lua_isstring(L, -1), 1, "table contains non-strings");
+        luaL_addvalue(&b);
+        if (i != last) luaL_addlstring(&b, sep, lsep);
+    }
+    luaL_pushresult(&b);
+    return 1;
+}
+
+// 0x00854f20, coroutine.running: the coroutine, or nothing at all - not nil -
+// on the main thread.
+int coroutineRunning(lua_State* L) { return lua_pushthread(L) ? 0 : 1; }
+
+// 0x00851480, math.deg: times 57.29577951308232 (5.1.5 divides by pi/180).
+int mathDeg(lua_State* L) {
+    lua_pushnumber(L, luaL_checknumber(L, 1) * 57.29577951308232);
+    return 1;
+}
+
+// 0x00852210: one UTF-8 character's code and how many bytes it took. A lead
+// byte of 10xxxxxx or a bad follower is 0x80000000 and a string's end inside
+// a character 0xffffffff - both write nothing.
+uint32_t utf8Decode(const unsigned char* p, int& used) {
+    used = 0;
+    uint32_t c = *p;
+    if (c == 0) return 0xffffffffu;
+    ++used;
+    int more;
+    if ((c & 0xfe) == 0xfc) { c &= 1; more = 5; }
+    else if ((c & 0xfc) == 0xf8) { c &= 3; more = 4; }
+    else if ((c & 0xf8) == 0xf0) { c &= 7; more = 3; }
+    else if ((c & 0xf0) == 0xe0) { c &= 0xf; more = 2; }
+    else if ((c & 0xe0) == 0xc0) { c &= 0x1f; more = 1; }
+    else return (c & 0x80) ? 0x80000000u : c;
+    for (int i = 0; i < more; ++i) {
+        const unsigned char b = *++p;
+        if (b == 0) return 0xffffffffu;
+        ++used;
+        if ((b & 0xc0) != 0x80) return 0x80000000u;
+        c = (c << 6) | (b & 0x3fu);
+    }
+    return c;
+}
+
+// 0x00852320: the character back as UTF-8, up to six bytes; past 0x7fffffff none.
+void utf8Encode(uint32_t c, luaL_Buffer& b) {
+    const auto put = [&b](uint32_t v) { luaL_addchar(&b, static_cast<char>(v & 0xffu)); };
+    const auto cont = [&](int shift) { put(((c >> shift) & 0x3fu) | 0x80u); };
+    if (c < 0x80u) { put(c); return; }
+    if (c < 0x800u) { put((c >> 6) | 0xc0u); cont(0); return; }
+    if (c < 0x10000u) { put((c >> 12) | 0xe0u); cont(6); cont(0); return; }
+    if (c < 0x200000u) { put((c >> 18) | 0xf0u); cont(12); cont(6); cont(0); return; }
+    if (c < 0x400000u) { put(((c >> 24) & 0xffu) | 0xf8u); cont(18); cont(12); cont(6); cont(0); return; }
+    if (c > 0x7fffffffu) return;
+    put((((c >> 24) & 0xffu) >> 6) | 0xfcu);
+    put(((c >> 24) & 0x3fu) | 0x80u);
+    cont(18); cont(12); cont(6); cont(0);
+}
+
+// string.lower (0x00852580) and string.upper (0x00852680): by character, not
+// byte - A-Z, U+00C0..U+00DE (the multiplication sign with them) and the
+// Cyrillic U+0410..U+042F move by 0x20, U+0401 to U+0451; upper the other
+// way, U+00DF and U+00FF staying.
+template <bool Upper>
+int stringCase(lua_State* L) {
+    size_t len = 0;
+    const char* s = luaL_checklstring(L, 1, &len);
+    luaL_Buffer b;
+    luaL_buffinit(L, &b);
+    for (size_t at = 0; at < len;) {
+        int used = 0;
+        uint32_t c = utf8Decode(reinterpret_cast<const unsigned char*>(s + at), used);
+        // An embedded zero: the client would read no bytes there and never
+        // get past it; here it is skipped.
+        if (used == 0) used = 1;
+        if (!Upper) {
+            if (c - 0x41u <= 0x19u || c - 0xc0u <= 0x1eu || c - 0x410u <= 0x1fu) c += 0x20;
+            else if (c == 0x401u) c = 0x451u;
+        } else {
+            if (c - 0x61u <= 0x19u || c - 0xe0u <= 0x1eu || c - 0x430u <= 0x1fu) c -= 0x20;
+            else if (c == 0x451u) c = 0x401u;
+        }
+        utf8Encode(c, b);
+        at += static_cast<size_t>(used);
+    }
+    luaL_pushresult(&b);
+    return 1;
+}
+
 const luaL_Reg kBit[] = {
     {"bnot", bitNot},       {"band", bitAnd},       {"bor", bitOr},
     {"bxor", bitXor},       {"lshift", bitLeft},    {"rshift", bitRight},
@@ -177,6 +297,26 @@ void openInterfaceLibs(lua_State* L) {
     lua_getglobal(L, "table");
     lua_pushcfunction(L, tableRemoveMulti);
     lua_setfield(L, -2, "removemulti");
+    lua_pushcfunction(L, tableRemove);
+    lua_setfield(L, -2, "remove");
+    lua_pushcfunction(L, tableConcat);
+    lua_setfield(L, -2, "concat");
+    lua_pop(L, 1);
+    lua_getglobal(L, "string");
+    lua_pushcfunction(L, stringCase<false>);
+    lua_setfield(L, -2, "lower");
+    lua_pushcfunction(L, stringCase<true>);
+    lua_setfield(L, -2, "upper");
+    lua_pop(L, 1);
+    lua_getglobal(L, "math");
+    lua_pushcfunction(L, mathDeg);
+    lua_setfield(L, -2, "deg");
+    lua_pop(L, 1);
+    lua_getglobal(L, "coroutine");
+    if (lua_istable(L, -1)) {
+        lua_pushcfunction(L, coroutineRunning);
+        lua_setfield(L, -2, "running");
+    }
     lua_pop(L, 1);
 
     luaL_register(L, "bit", kBit);

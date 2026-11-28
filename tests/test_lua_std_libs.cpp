@@ -269,3 +269,32 @@ TEST_CASE("the getters answer for what is not there as the client's", "[lua]") {
     CHECK(s.run("return GetCurrencyListInfo(1)") == "x");
     CHECK(s.run("return type(GetRaidRosterInfo)") == "nil");
 }
+
+// 12340's Lua library bodies where they are not 5.1.5's: table.remove
+// 0x00851a90 refuses only an empty list, table.concat 0x00851c30 says
+// "table contains non-strings", coroutine.running 0x00854f20 answers nothing
+// on the main thread, math.deg 0x00851480 multiplies, string.lower/upper
+// 0x00852580/0x00852680 go by UTF-8 character.
+TEST_CASE("the library bodies that are not 5.1.5's", "[lua][stdlib]") {
+    State s;
+    CHECK(s.run("local t = {1, 2, 3} local v = table.remove(t, 5) return v, #t, t[1], t[2]") == "nil 2 1 2");
+    CHECK(s.run("local t = {1, 2, 3} local v = table.remove(t, 0) return v, t[0], t[1], t[2], t[3]") ==
+          "nil 1 2 3 nil");
+    CHECK(s.run("return select('#', table.remove({}))") == "0");
+    CHECK(s.run("local t = {1, 2, 3} return table.remove(t), table.remove(t, 1), t[1], #t") == "3 1 2 1");
+    CHECK(s.run("return table.concat({1, 'a', 2}, '-')") == "1-a-2");
+    CHECK(s.run("local ok, e = pcall(table.concat, {1, {}, 2}) "
+                "return ok, e:find('#1', 1, true) ~= nil, e:find('(table contains non-strings)', 1, true) ~= nil") ==
+          "false true true");
+    CHECK(s.run("return select('#', coroutine.running())") == "0");
+    CHECK(s.run("local co = coroutine.create(function() return type(coroutine.running()) end) "
+                "return coroutine.resume(co)") == "true thread");
+    CHECK(s.run("return math.deg(1) == 1 * 57.29577951308232") == "true");
+    CHECK(s.run("return string.lower('\xC3\x84\xC3\x96\xC3\x9C ABC \xC3\x9F \xD0\x81\xD0\x96')") ==
+          "\xC3\xA4\xC3\xB6\xC3\xBC abc \xC3\x9F \xD1\x91\xD0\xB6");
+    CHECK(s.run("return string.upper('\xC3\xA4\xC3\xB6\xC3\xBC abc \xC3\x9F \xC3\xBF \xD1\x91')") ==
+          "\xC3\x84\xC3\x96\xC3\x9C ABC \xC3\x9F \xC3\xBF \xD0\x81");
+    // A stray follower byte or a cut character writes nothing.
+    CHECK(s.run("return string.lower('A\x80' .. 'B\xC3')") == "ab");
+    CHECK(s.run("return ('XY'):lower()") == "xy");
+}
