@@ -584,6 +584,11 @@ private:
     /// The frame at or above this one that takes a drop, or zero.
     uint32_t dropOwnerOf(uint32_t wid);
     uint32_t clickOwnerOf(uint32_t wid, const char* button);
+    /// The frame a press of button `index` on `wid` drags: the nearest at or
+    /// above it registered for a drag on that button, or zero. A slider or an
+    /// edit box on the way ends the walk with zero (`stopped` says so): the
+    /// press is theirs.
+    uint32_t dragOwnerOf(uint32_t wid, int index, bool* stopped = nullptr);
 
     /// Whether the last dispatched mouse position landed on any FrameXML
     /// widget. Dropping a carried item on the world rather than on a frame is
@@ -598,7 +603,18 @@ public:
         dragThreshold_ = dragThreshold;
         doubleClickSeconds_ = doubleClickSeconds;
     }
+    /// Whether a left press at this point, in window pixels from the top-left
+    /// against the last dispatch's window height, lands on a frame that would
+    /// be dragged by it (dragOwnerOf of the frame the press goes to).
+    [[nodiscard]] bool pointTakesLeftDrag(float x, float y);
+    /// The next left press drags from the first dispatch it is held in, with
+    /// no travel asked of it - a touch held still and then moved (see
+    /// ui::frameXmlArmDrag). Spent by that press: by its drag, or by its
+    /// release if it was no drag after all.
+    void armLeftDrag() { leftDragArmed_ = true; }
+    [[nodiscard]] bool leftDragArmed() const { return leftDragArmed_; }
 private:
+    bool leftDragArmed_ = false;
     uint32_t lastMouseHit_ = 0;
     /// Where the cursor last was, in interface units. Static so a widget
     /// method can reach it without a handle on the engine.

@@ -213,6 +213,24 @@ bool frameXmlPointOwnsMouse(float x, float y) {
     return gPointTest && gPointTest(x, y);
 }
 
+namespace {
+std::function<bool(float, float)> gTakesDrag;
+std::function<void()> gArmDrag;
+} // namespace
+
+void frameXmlSetDragBridge(std::function<bool(float, float)> takesDrag, std::function<void()> armDrag) {
+    gTakesDrag = std::move(takesDrag);
+    gArmDrag = std::move(armDrag);
+}
+
+bool frameXmlPointTakesDrag(float x, float y) {
+    return gTakesDrag && gTakesDrag(x, y);
+}
+
+void frameXmlArmDrag() {
+    if (gArmDrag) gArmDrag();
+}
+
 
 namespace {
 /// Every load-on-demand addon that has actually loaded.

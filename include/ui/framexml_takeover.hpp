@@ -297,6 +297,23 @@ bool frameXmlOwnsMouse();
 void frameXmlSetPointTest(std::function<bool(float, float)> test);
 bool frameXmlPointOwnsMouse(float x, float y);
 
+/// The touch controls' two questions about a drag, which only the widget tree
+/// can answer.
+///
+/// `takesDrag`: whether a left press at this point (window pixels from the
+/// top-left) would belong to a frame registered for a left drag - the same
+/// walk up the parents the mouse dispatch makes when the press travels.
+/// `armDrag`: the next left press is a drag from the first frame it is held,
+/// however little it has travelled. A finger held still on a spell and then
+/// moved has said it is dragging; the mouse's travel threshold is for telling
+/// a click from a drag, which the hold already did.
+///
+/// The Lua engine sets both once its tree is up; without them nothing takes a
+/// drag and arming does nothing.
+void frameXmlSetDragBridge(std::function<bool(float, float)> takesDrag, std::function<void()> armDrag);
+bool frameXmlPointTakesDrag(float x, float y);
+void frameXmlArmDrag();
+
 /// Hand an element back to this client because FrameXML's version was never
 /// built.
 ///

@@ -11806,6 +11806,10 @@ bool LuaEngine::initialize() {
         ui::mouseToTreeSpace(x, y, sLastScreenH_, widgets_.uiScale());
         return widgets_.hitTest(x, y) != 0;
     });
+    // And whether what is there would be dragged, and the drag armed: the
+    // touch controls' hold-then-move (ui::frameXmlSetDragBridge).
+    ui::frameXmlSetDragBridge([this](float x, float y) { return pointTakesLeftDrag(x, y); },
+                              [this] { armLeftDrag(); });
 
     L_ = luaL_newstate();
     ++stateGeneration_;
@@ -11869,6 +11873,7 @@ void LuaEngine::shutdown() {
         // through it after the close would be reading a freed state.
         ui::frameXmlSetCursorBridge(nullptr, nullptr);
         ui::frameXmlSetPointTest(nullptr);
+        ui::frameXmlSetDragBridge(nullptr, nullptr);
         setModifiedClickState(nullptr);
         taint::setEventSink(nullptr);
         lua_close(L_);
@@ -19548,23 +19553,13 @@ void LuaEngine::dispatchMouse(float x, float y, float screenH, MouseButtons butt
             // scroll bar's up and down buttons are its children - a drag off one
             // of those would otherwise pass straight through the bar to the
             // window behind it.
-            uint32_t owner = 0;
             bool stoppedAtSlider = false;
-            for (uint32_t id = pressedWid_[i]; id != 0;) {
-                const auto* cand = widgets_.get(id);
-                if (!cand) break;
-                const bool takes = (i == 0) ? cand->dragLeft
-                                 : (i == 1) ? cand->dragRight
-                                            : false;
-                if (takes) { owner = id; break; }
-                // An edit box likewise: it selects (0x00965660), and what it
-                // is in stays where it is.
-                if (cand->isSlider || cand->isEditBox) { stoppedAtSlider = true; break; }
-                id = cand->parent;
-            }
+            const uint32_t owner = dragOwnerOf(pressedWid_[i], i, &stoppedAtSlider);
             const float mx = x - pressX_[i], my = y - pressY_[i];
+            // A touch held still before it moved is a drag already
+            // (armLeftDrag): the hold told it from a tap.
             const bool movedEnough =
-                mx * mx + my * my >= threshold * threshold;
+                mx * mx + my * my >= threshold * threshold || (i == 0 && leftDragArmed_);
             if (owner == 0) {
                 // The silent case, and the one with nothing to show for it.
                 // A press that travels far enough to be a drag and finds
@@ -19588,6 +19583,7 @@ void LuaEngine::dispatchMouse(float x, float y, float screenH, MouseButtons butt
                 continue;
             }
             if (!movedEnough) continue;
+            if (i == 0) leftDragArmed_ = false;
             draggingWid_ = owner;
             widgets_.setDraggedWidget(draggingWid_);
             draggingButton_ = i;
@@ -19798,7 +19794,11 @@ void LuaEngine::dispatchMouse(float x, float y, float screenH, MouseButtons butt
             }
         } else if (!b.down && buttonDown_[i]) {
             buttonDown_[i] = false;
-            if (i == 0) editDragWid_ = 0;
+            if (i == 0) {
+                editDragWid_ = 0;
+                // The press it was armed for is over, drag or not.
+                leftDragArmed_ = false;
+            }
             if (worldPresses_.up(static_cast<size_t>(i)))
                 if (const auto* world = widgets_.findByName("WorldFrame"); world && world->visible)
                     callFrameScript(world->id, "OnMouseUp", b.name);
@@ -20019,6 +20019,36 @@ uint32_t LuaEngine::dropOwnerOf(uint32_t wid) {
         id = cand->parent;
     }
     return 0;
+}
+
+uint32_t LuaEngine::dragOwnerOf(uint32_t wid, int index, bool* stopped) {
+    if (stopped) *stopped = false;
+    for (uint32_t id = wid; id != 0;) {
+        const auto* cand = widgets_.get(id);
+        if (!cand) break;
+        const bool takes = (index == 0) ? cand->dragLeft
+                         : (index == 1) ? cand->dragRight
+                                        : false;
+        if (takes) return id;
+        // An edit box likewise: it selects (0x00965660), and what it
+        // is in stays where it is.
+        if (cand->isSlider || cand->isEditBox) {
+            if (stopped) *stopped = true;
+            return 0;
+        }
+        id = cand->parent;
+    }
+    return 0;
+}
+
+bool LuaEngine::pointTakesLeftDrag(float x, float y) {
+    if (!L_ || sLastScreenH_ <= 0.0f) return false;
+    ui::mouseToTreeSpace(x, y, sLastScreenH_, widgets_.uiScale());
+    const uint32_t hit = widgets_.hitTest(x, y);
+    if (hit == 0) return false;
+    // Where the press would go (the press path's clickOwnerOf), and up from
+    // there as the drag path walks.
+    return dragOwnerOf(clickOwnerOf(hit, "LeftButton"), 0) != 0;
 }
 
 uint32_t LuaEngine::clickOwnerOf(uint32_t wid, const char* button) {
