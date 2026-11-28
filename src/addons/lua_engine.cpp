@@ -10456,13 +10456,18 @@ int lua_EditBox_SetMultiLine(lua_State* L) {
 int lua_EditBox_HighlightText(lua_State* L) {
     auto* w = widgetOf(L, 1);
     if (!w || !w->isEditBox) return 0;
+    // 0x00976080 -> 0x00963140: both truncated; the start held to 0..len,
+    // an end that is negative, past the text or before the start is the
+    // text's end - an end before the start is not swapped.
     const size_t len = w->editText.size();
     size_t a = 0, b = len;
     if (lua_isnumber(L, 2)) a = static_cast<size_t>(std::max(0.0, lua_tonumber(L, 2)));
-    if (lua_isnumber(L, 3)) b = static_cast<size_t>(std::max(0.0, lua_tonumber(L, 3)));
+    if (lua_isnumber(L, 3)) {
+        const double end = lua_tonumber(L, 3);
+        b = end < 0.0 ? len : static_cast<size_t>(std::min(end, static_cast<double>(len)));
+    }
     if (a > len) a = len;
-    if (b > len) b = len;
-    if (a > b) std::swap(a, b);
+    if (b > len || b < a) b = len;
     w->selStart = a;
     w->selEnd = b;
     // An empty run is no selection: FrameXML calls this with equal offsets to
