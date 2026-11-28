@@ -1177,7 +1177,6 @@ private:
     int bgScoreFaction_ = -1;
     std::vector<BgPlayerPosition> bgPlayerPositions_;
     std::optional<std::chrono::steady_clock::time_point> lastBgPositionRequest_;
-    std::chrono::steady_clock::time_point lastContactListRequest_{};
 
     // LFG / Dungeon Finder
     LfgState lfgState_        = LfgState::None;

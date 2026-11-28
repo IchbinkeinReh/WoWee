@@ -2684,6 +2684,49 @@ TEST_CASE("the ignore list follows SMSG_FRIEND_STATUS (0x006b73a0)", "[replay][i
     CHECK(s.sent().of(Opcode::CMSG_DEL_FRIEND)[0].readUInt64() == kToti);
 }
 
+// ShowFriends asks for the friend list alone (0x006b44f0: CMSG_CONTACT_LIST
+// flags 1, every call), and SMSG_CONTACT_LIST replaces only the lists its
+// mask names (0x006b7dd0) - the ignore row the login list brought stays.
+TEST_CASE("ShowFriends asks for the friends; a list replaces only its mask's lists", "[replay][interface]") {
+    constexpr uint64_t kAnna = 0xA, kMuh = 0xB;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    Interface ui(s);
+    const auto row = [](wowee::network::Packet& p, uint64_t guid, uint32_t flags) {
+        p.writeUInt64(guid);
+        p.writeUInt32(flags);
+        p.writeString("");
+        if (flags & 0x1) p.writeUInt8(0);   // offline
+    };
+    wowee::network::Packet login(wowee::game::wireOpcode(Opcode::SMSG_CONTACT_LIST));
+    login.writeUInt32(7);
+    login.writeUInt32(2);
+    row(login, kAnna, 0x1);
+    row(login, kMuh, 0x2);
+    s.receive(login);
+    CHECK(ui.is("GetNumFriends() == 1 and GetNumIgnores() == 1"));
+    ui.run("ShowFriends() ShowFriends()");
+    const auto asks = s.sent().of(Opcode::CMSG_CONTACT_LIST);
+    REQUIRE(asks.size() == 2);
+    auto first = asks[0];
+    CHECK(first.readUInt32() == 1);
+    // The friends-only answer: the friend list is its one row, the ignore
+    // row is left alone.
+    wowee::network::Packet friends(wowee::game::wireOpcode(Opcode::SMSG_CONTACT_LIST));
+    friends.writeUInt32(1);
+    friends.writeUInt32(1);
+    row(friends, kAnna, 0x1);
+    s.receive(friends);
+    CHECK(ui.is("GetNumFriends() == 1 and GetNumIgnores() == 1"));
+    // An ignore-only answer with no rows empties the ignore list, not the friends.
+    wowee::network::Packet ignores(wowee::game::wireOpcode(Opcode::SMSG_CONTACT_LIST));
+    ignores.writeUInt32(2);
+    ignores.writeUInt32(0);
+    s.receive(ignores);
+    CHECK(ui.is("GetNumFriends() == 1 and GetNumIgnores() == 0"));
+}
+
 // UnitAura's ninth value (0x0053d680): a buff on a unit the player may attack
 // that the player's spellsteal could take. The dispel types come from the
 // last spell learned whose first effect is STEAL_BENEFICIAL_BUFF (126) at

@@ -4370,26 +4370,49 @@ void SocialHandler::handleContactList(network::Packet& packet) {
     if (rem() < 8) { packet.skipAll(); return; }
     owner_.lastContactListMaskRef()  = packet.readUInt32();
     owner_.lastContactListCountRef() = packet.readUInt32();
-    owner_.contactsRef().clear();
+    // Only the lists the mask names are replaced (0x006b7dd0): bit 1 empties
+    // the friend array, 2 the ignore array, 4 the mute array, and a row joins
+    // a list only when its own flags and the mask both name it. ShowFriends
+    // asks for the friends alone (flags 1, 0x006b44f0), so emptying every
+    // list here took the ignore and mute rows away with each panel redraw.
+    const uint32_t mask = owner_.lastContactListMaskRef();
+    constexpr uint32_t kLists = 0x7;
+    {
+        auto& contacts = owner_.contactsRef();
+        for (auto& c : contacts) c.flags &= ~(mask & kLists);
+        contacts.erase(std::remove_if(contacts.begin(), contacts.end(),
+                                      [](const ContactEntry& c) { return (c.flags & kLists) == 0; }),
+                       contacts.end());
+    }
+    if (mask & 0x1) {
+        owner_.friendGuidsRef().clear();
+        owner_.friendsCacheRef().clear();
+    }
     // The ignore rows are the ignore list (0x006b7dd0 fills the ignore array
     // from them): what chat and invites are held against, and what
     // DelIgnore finds by name (T476).
-    if (owner_.lastContactListMaskRef() & 0x2) {
+    if (mask & 0x2) {
         owner_.ignoreListGuidsRef().clear();
         owner_.ignoreCacheRef().clear();
     }
     for (uint32_t i = 0; i < owner_.lastContactListCountRef() && rem() >= 8; ++i) {
         uint64_t guid  = packet.readUInt64();
         if (rem() < 4) break;
-        uint32_t flags = packet.readUInt32();
+        const uint32_t rowFlags = packet.readUInt32();
         std::string note = packet.readString();
         uint8_t status = 0; uint32_t areaId = 0, level = 0, classId = 0;
-        if (flags & 0x1) {
+        // A friend row's status is on the wire whatever the mask says; it is
+        // kept only when the mask names the friend list.
+        if (rowFlags & 0x1) {
             if (rem() < 1) break;
             status = packet.readUInt8();
             if (status != 0 && rem() >= 12) {
                 areaId = packet.readUInt32(); level = packet.readUInt32(); classId = packet.readUInt32();
             }
+        }
+        const uint32_t flags = (rowFlags & kLists & mask) | (rowFlags & ~kLists);
+        if ((flags & kLists) == 0) continue;
+        if (flags & 0x1) {
             owner_.friendGuidsRef().insert(guid);
             auto nit = owner_.getPlayerNameCache().find(guid);
             if (nit != owner_.getPlayerNameCache().end()) owner_.friendsCacheRef()[nit->second] = guid;
@@ -4407,16 +4430,29 @@ void SocialHandler::handleContactList(network::Packet& packet) {
             // time it redraws.
             owner_.queryPlayerName(guid);
         }
-        ContactEntry entry;
-        entry.guid = guid; entry.flags = flags; entry.note = std::move(note);
-        entry.status = status; entry.areaId = areaId; entry.level = level; entry.classId = classId;
+        std::string name;
         auto nit = owner_.getPlayerNameCache().find(guid);
-        if (nit != owner_.getPlayerNameCache().end()) entry.name = nit->second;
+        if (nit != owner_.getPlayerNameCache().end()) name = nit->second;
         if (flags & 0x2) {
             owner_.ignoreListGuidsRef().insert(guid);
-            if (!entry.name.empty()) owner_.ignoreCacheRef()[entry.name] = guid;
+            if (!name.empty()) owner_.ignoreCacheRef()[name] = guid;
         }
-        owner_.contactsRef().push_back(std::move(entry));
+        // One row per player: a list this packet did not name may still
+        // hold them.
+        auto& contacts = owner_.contactsRef();
+        auto cit = std::find_if(contacts.begin(), contacts.end(),
+                                [guid](const ContactEntry& e) { return e.guid == guid; });
+        if (cit == contacts.end()) {
+            contacts.emplace_back();
+            cit = contacts.end() - 1;
+            cit->guid = guid;
+        }
+        cit->flags |= flags;
+        if (!name.empty()) cit->name = name;
+        if (flags & 0x1) {
+            cit->note = std::move(note);
+            cit->status = status; cit->areaId = areaId; cit->level = level; cit->classId = classId;
+        }
     }
     // The one name the client raises for a contact list, 342 again (the ignore
     // and mute lists have their own, 343 and 344, and the mask says which of
@@ -4426,7 +4462,7 @@ void SocialHandler::handleContactList(network::Packet& packet) {
     // whose rows still had a name query outstanding - the row's own query
     // callback raises it once the word arrives instead.
     if (owner_.addonEventCallbackRef()) {
-        owner_.addonEventCallbackRef()("FRIENDLIST_UPDATE", {});
+        if (mask & 0x1) owner_.addonEventCallbackRef()("FRIENDLIST_UPDATE", {});
         if (owner_.lastContactListMaskRef() & 0x2) owner_.addonEventCallbackRef()("IGNORELIST_UPDATE", {});
         if (owner_.lastContactListMaskRef() & 0x4) owner_.addonEventCallbackRef()("MUTELIST_UPDATE", {});
     }
@@ -7669,12 +7705,9 @@ void SocialHandler::setGroupAssistant(uint64_t guid, bool apply) {
 
 void SocialHandler::requestContactList() {
     if (!owner_.isInWorld() || !owner_.getSocket()) return;
-    // Once a second. FriendsFrame_Update calls ShowFriends every time it
-    // redraws, and it redraws on every friend status line - so an unthrottled
-    // send answers each one with a request for the whole list again.
-    const auto now = std::chrono::steady_clock::now();
-    if (now - lastContactListRequest_ < std::chrono::seconds(1)) return;
-    lastContactListRequest_ = now;
+    // Each call sends (0x006b44f0, no throttle): FriendsFrame_Update calls it
+    // when the friends tab is drawn, not on FRIENDLIST_UPDATE, so no answer
+    // asks again.
     // Two names for one request. Vanilla calls it CMSG_FRIEND_LIST and sends
     // it empty; TBC renamed it CMSG_CONTACT_LIST and gave it a flags word.
     // Checked against the opcode maps: classic names only the first, TBC and
@@ -7689,11 +7722,12 @@ void SocialHandler::requestContactList() {
     const uint32_t wire = wireOpcode(Opcode::CMSG_CONTACT_LIST);
     if (wire == 0xFFFF) return;
     network::Packet pkt(static_cast<uint16_t>(wire));
-    // Which lists to send back. AzerothCore reads one uint32 and hands it
-    // straight to SendSocialList; SOCIAL_FLAG_ALL is friend, ignored and muted
-    // together, which is what the panel shows across its three tabs.
-    constexpr uint32_t kSocialFlagAll = 0x07;
-    pkt.writeUInt32(kSocialFlagAll);
+    // Which lists to send back: the friends alone (flags 1, 0x006b44f0). The
+    // answer replaces only the lists its mask names (handleContactList), so
+    // the ignore and mute lists stay as the login list and the realm's
+    // SMSG_FRIEND_STATUS lines left them.
+    constexpr uint32_t kSocialFlagFriend = 0x01;
+    pkt.writeUInt32(kSocialFlagFriend);
     owner_.getSocket()->send(pkt);
 }
 
