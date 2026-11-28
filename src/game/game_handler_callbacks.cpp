@@ -873,8 +873,11 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
         // written, so the list stays empty until an addon asks for it.
 
         // Auto-request played time on login so the character Stats tab is
-        // populated immediately without requiring /played.
-        if (socket) {
+        // populated immediately without requiring /played. Not for WotLK
+        // (T483): there the player object's creation asks (0x006e6b40,
+        // EntityController), the only CMSG_PLAYED_TIME 12340 sends besides
+        // /played - a second here made two answers per login.
+        if (socket && isPreWotlk()) {
             auto ptPkt = RequestPlayedTimePacket::build(false);  // false = don't show in chat
             socket->send(ptPkt);
             LOG_INFO("Auto-requested played time on login");
