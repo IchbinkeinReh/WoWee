@@ -2664,6 +2664,14 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
         owner_.getSpellHandler()->reportLocalCastFailure(useSpellId, kSpellFailedNotReady);
         return;
     }
+    // T486: the use goes through the cast routine, whose vehicle seat test
+    // refuses it as it would the spell (0xad), nothing sent.
+    if (useSpellId != 0 && owner_.getSpellHandler() &&
+        owner_.getSpellHandler()->vehicleSeatRefuses(useSpellId)) {
+        constexpr uint8_t kSpellFailedCantDoThatRightNow = 0xad;
+        owner_.getSpellHandler()->reportLocalCastFailure(useSpellId, kSpellFailedCantDoThatRightNow);
+        return;
+    }
 
     // Pre-WotLK mounts are items, so the same rule applies to them: using the
     // one you are riding dismounts you rather than re-summoning it.

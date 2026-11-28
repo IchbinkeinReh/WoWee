@@ -801,6 +801,12 @@ public:
     /// A cast the client refuses itself, shown as its failure is
     /// (0x00808200): the result's line on the error frame.
     void reportLocalCastFailure(uint32_t spellId, uint8_t result);
+    /// 0x0080cce0 for a player in a vehicle seat (T486): the seat's
+    /// VehicleSeat flags must hold the spell's kind - 0x2000 for a form that
+    /// is no stance (aura 36), 0x1000 for a mount (aura 78), else 0x4000 -
+    /// unless AttributesEx6 0x1000 or Attributes 0x1000000. True: refused
+    /// (0xad, SPELL_FAILED_CANT_DO_THAT_RIGHT_NOW), nothing sent.
+    bool vehicleSeatRefuses(uint32_t spellId);
     /// A cast the client refuses itself (0x00808200 with the cast object
     /// 0x0080cce0 made, its count taken then by 0x00805010): the line as
     /// showPlayerCastFailure gives it, then the cast's end event for the

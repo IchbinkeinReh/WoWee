@@ -286,6 +286,39 @@ TEST_CASE("a passive spell is not cast", "[replay][stancebar]") {
     CHECK(casts() == 1);
 }
 
+// T486: 0x0080cce0 seated in a vehicle - the seat's VehicleSeat flags must
+// hold 0x4000 for an ordinary spell (0x1000 a mount's, 0x2000 a form's), or
+// it is refused with 0xad and nothing goes out.
+TEST_CASE("a vehicle seat without the flag refuses the cast (T486)", "[replay][stancebar]") {
+    constexpr uint64_t kDrake = 0xF150006C2C000079ull;
+    Book book(2);
+    book.initialSpells({kDevotion10, kRetribution, kHolyLight});
+    auto& gh = book.s.handler();
+    const auto casts = [&] { return book.s.sent().of(Opcode::CMSG_CAST_SPELL).size(); };
+    wowee::game::vehicle::VehicleTables tables;
+    wowee::game::vehicle::VehicleRecord drake;
+    drake.id = 99;
+    drake.seatIds[0] = 1522;
+    tables.addVehicle(drake);
+    wowee::game::vehicle::SeatRecord seat;
+    seat.id = 1522;
+    seat.flags = 0x200840au;  // no 0x4000
+    tables.addSeat(seat);
+    auto& roster = gh.vehicleRoster();
+    roster.setTables(&tables);
+    roster.setVehicleId(kDrake, 99);
+    roster.setTransport(Session::kPlayerGuid, kDrake, 0, 0.0f);
+    roster.setSeatState(Session::kPlayerGuid, 0);
+    gh.castSpell(kHolyLight, 0);
+    CHECK(casts() == 0);
+    seat.flags |= 0x4000u;
+    tables.addSeat(seat);
+    gh.castSpell(kHolyLight, 0);
+    CHECK(casts() == 1);
+    roster.leave(Session::kPlayerGuid);
+    roster.setTables(nullptr);
+}
+
 // 0x00802cb0: a spell with no ActiveIconID is never in effect.
 TEST_CASE("Metamorphosis is never the active button", "[replay][stancebar]") {
     Book book(9);

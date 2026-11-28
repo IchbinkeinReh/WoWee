@@ -2470,6 +2470,29 @@ void SpellHandler::pendingCastEnded(uint8_t castCount) {
     }
 }
 
+bool SpellHandler::vehicleSeatRefuses(uint32_t spellId) {
+    // 0x0074b8b0 (in a vehicle) and 0x005d3340 (the seat's VehicleSeat row).
+    const vehicle::SeatRecord* seat = owner_.vehicleRoster().seatOf(owner_.getPlayerGuid());
+    if (!seat) return false;
+    const auto it = owner_.spellNameCacheRef().find(spellId);
+    if (it == owner_.spellNameCacheRef().end()) return false;
+    const auto& e = it->second;
+    constexpr uint32_t kAuraShapeshift = 36, kAuraMounted = 78;
+    uint32_t need = 0;
+    // 0x00800950: a SHAPESHIFT aura to a form without SpellShapeshiftForm
+    // flag 1 (a stance), or to a form with no row.
+    for (int k = 0; k < 3; ++k) {
+        if (e.effectAuraIds[k] != kAuraShapeshift) continue;
+        const auto* form = owner_.shapeshiftFormRow(static_cast<uint8_t>(e.effectMiscValues[k]));
+        if (!form || (form->flags & 0x1u) == 0) { need |= 0x2000u; break; }
+    }
+    // 0x007fde50(spell, 0x4e): a MOUNTED aura among its effects.
+    for (int k = 0; k < 3; ++k)
+        if (e.effectAuraIds[k] == kAuraMounted) { need |= 0x1000u; break; }
+    if (need == 0) need = 0x4000u;
+    return (e.attrEx6 & 0x1000u) == 0 && (e.attr & 0x1000000u) == 0 && (seat->flags & need) != need;
+}
+
 void SpellHandler::castSpell(uint32_t spellId, uint64_t targetGuid) {
     LOG_DEBUG("castSpell: spellId=", spellId, " target=0x", std::hex, targetGuid, std::dec);
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
@@ -2501,6 +2524,12 @@ void SpellHandler::castSpell(uint32_t spellId, uint64_t targetGuid) {
         const auto& e = sit->second;
         const bool attack = e.effectIds[0] == 78 || (e.attr & 0x2u) != 0 || (e.attrEx2 & 0x20u) != 0;
         if (attackStreak_.note(owner_.tutorials().flagged(5), attack)) owner_.triggerTutorial(0x3b);
+    }
+    // T486: then, seated in a vehicle, the seat's flags for the spell's kind.
+    if (vehicleSeatRefuses(spellId)) {
+        constexpr uint8_t kSpellFailedCantDoThatRightNow = 0xad;
+        reportLocalCastFailure(spellId, kSpellFailedCantDoThatRightNow);
+        return;
     }
 
     // Attack routes to auto-attack instead of cast
