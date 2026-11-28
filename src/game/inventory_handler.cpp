@@ -2626,6 +2626,17 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
     if (useSpellId != 0 && itemInfo && itemInfo->valid &&
         !itemUseAllowed(wowBag, wowSlot, itemGuid, *itemInfo, useSpellId))
         return;
+    // T478: the use goes through the cast routine (0x00708c20 -> 0x0080cce0),
+    // whose checks refuse a spell still in the history - its own cooldown,
+    // its category's (the item's template may give it one), the global one,
+    // and the equip cooldown the realm puts on the item (SMSG_ITEM_COOLDOWN)
+    // - with SPELL_FAILED_NOT_READY said here and nothing sent (0x00809000).
+    if (useSpellId != 0 && owner_.getSpellHandler() &&
+        owner_.getSpellHandler()->historyCooldown(useSpellId, item.itemId, false).running) {
+        constexpr uint8_t kSpellFailedNotReady = 67;
+        owner_.getSpellHandler()->reportLocalCastFailure(useSpellId, kSpellFailedNotReady);
+        return;
+    }
 
     // Pre-WotLK mounts are items, so the same rule applies to them: using the
     // one you are riding dismounts you rather than re-summoning it.

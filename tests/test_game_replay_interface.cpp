@@ -7628,7 +7628,7 @@ TEST_CASE("UseInventoryItem uses the slot's own item, in 0x005e7c00's ranges", "
     CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).empty());
     ui.run("UseInventoryItem(24.9)");  // truncated: still the backpack
     CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).empty());
-    ui.run("UseInventoryItem('Trinket0Slot')");  // slot 13 by its name
+    ui.run("UseInventoryItem(13.9)");  // truncated: slot 13
     auto uses = s.sent().of(Opcode::CMSG_USE_ITEM);
     REQUIRE(uses.size() == 1);
     CHECK(uses[0].readUInt8() == 0xFF);
@@ -7638,6 +7638,32 @@ TEST_CASE("UseInventoryItem uses the slot's own item, in 0x005e7c00's ranges", "
     REQUIRE(uses.size() == 2);
     CHECK(uses[1].readUInt8() == 0xFF);
     CHECK(uses[1].readUInt8() == 86);
+}
+
+// T478: an item whose use spell is still in the history - here the equip
+// cooldown SMSG_ITEM_COOLDOWN puts there (0x00807060) - is refused by the
+// cast routine's checks (0x00708c20 -> 0x0080cce0, 0x00809000) with
+// SPELL_FAILED_NOT_READY, and nothing is sent.
+TEST_CASE("an item on cooldown is not used (T478)", "[replay][interface]") {
+    constexpr uint64_t kWater = 0x4000000000000B41ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    auto& gh = s.handler();
+    carryForAuction(s, 0, kWater, 159, 5);
+    auto& info = gh.itemInfoCacheRef()[159];
+    info.spells[0].spellId = 430;
+    info.spells[0].spellTrigger = 0;
+    gh.spellNameCacheRef()[430].name = "Drink";
+    ui.run("UseContainerItem(0, 1)");
+    REQUIRE(s.sent().of(Opcode::CMSG_USE_ITEM).size() == 1);
+    wowee::network::Packet cooldown(wowee::game::wireOpcode(Opcode::SMSG_ITEM_COOLDOWN));
+    cooldown.writeUInt64(kWater);
+    cooldown.writeUInt32(430);
+    s.receive(cooldown);
+    ui.run("UseContainerItem(0, 1)");
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).size() == 1);
 }
 
 // T422 (FIXER AD): a key lifted off the keyring (container -2) read as an
