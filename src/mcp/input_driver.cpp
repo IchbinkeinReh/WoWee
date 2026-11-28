@@ -8,6 +8,7 @@
 
 #include "core/input.hpp"
 #include "mcp/origin.hpp"
+#include "ui/touch_controls.hpp"
 
 namespace wowee::mcp {
 
@@ -210,12 +211,76 @@ void InputDriver::wheel(float clicks) {
     push(e);
 }
 
+void InputDriver::touch(Touch phase, const glm::vec2& at) {
+    // A finger that is not down cannot move or lift; one that is cannot land.
+    if ((phase == Touch::Down) == touching_) return;
+    ui::touchControls().setEmulated(true);
+    touchUsed_ = true;
+    const Uint32 windowId = window_ ? SDL_GetWindowID(window_) : 0;
+    int w = 0, h = 0;
+    if (window_) SDL_GetWindowSize(window_, &w, &h);
+    w = std::max(w, 1);
+    h = std::max(h, 1);
+    const glm::vec2 from = touching_ ? touchAt_ : at;
+    const glm::vec2 point = phase == Touch::Up ? touchAt_ : at;
+    touchAt_ = point;
+    pointer_ = point;
+    pointerHeld_ = true;
+    auto& input = core::Input::getInstance();
+    input.setVirtualMousePosition(point);
+
+    // The mouse SDL makes of the first finger, ahead of the finger itself:
+    // moved there, then its left button.
+    if (phase != Touch::Up) {
+        SDL_Event m{};
+        m.type = SDL_EVENT_MOUSE_MOTION;
+        m.motion.windowID = windowId;
+        m.motion.which = SDL_TOUCH_MOUSEID;
+        m.motion.state = phase == Touch::Move ? SDL_BUTTON_LMASK : 0;
+        m.motion.x = point.x;
+        m.motion.y = point.y;
+        m.motion.xrel = point.x - from.x;
+        m.motion.yrel = point.y - from.y;
+        push(m);
+    }
+    if (phase != Touch::Move) {
+        const bool down = phase == Touch::Down;
+        // As SDL's own state would hold it, so the touch controls mask it.
+        input.setEmulatedDeviceMouseButton(SDL_BUTTON_LEFT, down);
+        SDL_Event b{};
+        b.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+        b.button.windowID = windowId;
+        b.button.which = SDL_TOUCH_MOUSEID;
+        b.button.button = SDL_BUTTON_LEFT;
+        b.button.down = down;
+        b.button.clicks = 1;
+        b.button.x = point.x;
+        b.button.y = point.y;
+        push(b);
+    }
+    SDL_Event f{};
+    f.type = phase == Touch::Down ? SDL_EVENT_FINGER_DOWN
+           : phase == Touch::Move ? SDL_EVENT_FINGER_MOTION
+                                  : SDL_EVENT_FINGER_UP;
+    f.tfinger.touchID = static_cast<SDL_TouchID>(kDevice);
+    f.tfinger.fingerID = 1;
+    f.tfinger.x = point.x / static_cast<float>(w);
+    f.tfinger.y = point.y / static_cast<float>(h);
+    f.tfinger.dx = (point.x - from.x) / static_cast<float>(w);
+    f.tfinger.dy = (point.y - from.y) / static_cast<float>(h);
+    f.tfinger.pressure = phase == Touch::Up ? 0.0f : 1.0f;
+    f.tfinger.windowID = windowId;
+    push(f);
+    touching_ = phase != Touch::Up;
+}
+
 void InputDriver::releasePointer() {
     pointerHeld_ = false;
     core::Input::getInstance().clearVirtualMousePosition();
 }
 
 void InputDriver::releaseAll() {
+    if (touching_) touch(Touch::Up, touchAt_);
     while (!buttons_.empty()) button(buttons_.back(), false);
     if (mods_ != SDL_KMOD_NONE) modifiers(mods_, false);
     while (!held_.empty()) keyUp(held_.back());
@@ -227,6 +292,9 @@ bool InputDriver::filter(const SDL_Event& event, bool handsBusy) {
     };
     switch (event.type) {
         case SDL_EVENT_MOUSE_MOTION:
+            // The touch screen's mouse is this driver's once it has driven one
+            // - its own events, and the touch controls' replays of them.
+            if (touchUsed_ && event.motion.which == SDL_TOUCH_MOUSEID) return false;
             if (event.motion.which == kDevice || !pointerHeld_) return false;
             if (handsBusy || !window_ || SDL_GetKeyboardFocus() != window_) return true;
             // Somebody plays along: the pointer is theirs again.
@@ -235,6 +303,7 @@ bool InputDriver::filter(const SDL_Event& event, bool handsBusy) {
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
         case SDL_EVENT_MOUSE_BUTTON_UP:
             if (event.button.which == kDevice) return false;
+            if (touchUsed_ && event.button.which == SDL_TOUCH_MOUSEID) return false;
             // A press is kept out of the call's own clicking; the release of
             // one from before it is let through, or it would stay pressed.
             if (handsBusy && event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) return true;

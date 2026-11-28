@@ -40,6 +40,11 @@ public:
     /// the left button SDL made of it - read as held, it would turn the right
     /// click into both buttons, which is walking forward.
     void setMouseButtonMasked(int button, bool masked);
+    /// Holds a button down as the device itself would, masked like SDL's own
+    /// state: the MCP server's touch screen, whose pushed events SDL does not
+    /// count as its mouse's buttons, and which the touch controls hold back
+    /// the way they hold back a real finger's.
+    void setEmulatedDeviceMouseButton(int button, bool held);
     /// Reads a button as up, wherever it is held from, until it is let go of:
     /// its press has been spent on something that nothing else may hear.
     void setMouseButtonSpent(int button, bool spent);
@@ -90,6 +95,7 @@ private:
     std::array<bool, NUM_MOUSE_BUTTONS> currentMouseState = {};
     std::array<bool, NUM_MOUSE_BUTTONS> virtualMouseState = {};
     std::array<bool, NUM_MOUSE_BUTTONS> maskedMouseState = {};
+    std::array<bool, NUM_MOUSE_BUTTONS> emulatedDeviceMouseState = {};
     std::array<bool, NUM_MOUSE_BUTTONS> spentMouseState = {};
     std::array<bool, NUM_MOUSE_BUTTONS> previousMouseState = {};
 

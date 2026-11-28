@@ -2707,11 +2707,10 @@ void Application::run() {
 
         SDL_Event event;
         auto nextEvent = [](SDL_Event& e) {
-#ifdef WOWEE_MOBILE
             // A left press the touch controls kept back and have now let
-            // through, ahead of anything SDL queued after it.
-            if (ui::touchControls().takeReplay(e)) return true;
-#endif
+            // through, ahead of anything SDL queued after it. On a desktop
+            // only while the MCP server's touch screen drives them.
+            if (ui::touchControls().active() && ui::touchControls().takeReplay(e)) return true;
             return SDL_PollEvent(&e);
         };
         while (nextEvent(event)) {
@@ -2777,7 +2776,6 @@ void Application::run() {
             // queue - its sticks and buttons are sampled once a frame rather
             // than accumulated out of events.
             core::gamepad().handleEvent(event);
-#ifdef WOWEE_MOBILE
             // The stick and the pinch read the finger events SDL sends
             // alongside the mouse ones. Every panel, slider and action button
             // keeps working through the mouse SDL already makes of the first
@@ -2785,11 +2783,14 @@ void Application::run() {
             // whether the press is a tap, a push or a long press (a right
             // click, with no left click in it), and comes back through
             // nextEvent() when it is let through.
-            {
+            // On a desktop the same, while the MCP server's `touch` tool feeds
+            // them a touch screen (TouchControls::setEmulated).
+            if (ui::touchControls().active()) {
                 int tw = 0, th = 0;
                 if (window) SDL_GetWindowSize(window->getSDLWindow(), &tw, &th);
                 if (ui::touchControls().handleEvent(event, tw, th)) continue;
             }
+#ifdef WOWEE_MOBILE
 
             // A fold, a rotation, split screen, a move to another display, or
             // a safe area that grew or shrank. The swapchain follows the pixel
@@ -6829,19 +6830,25 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
     };
     inGameStep = "gameHandler update";
     updateCheckpoint = "in_game: gameHandler update";
+    if (ui::touchControls().active()) {
+        ui::touchControls().update();
+        if (renderer && renderer->getCameraController()) {
+            auto* cam = renderer->getCameraController();
+            ui::touchControls().setCameraController(cam);
+            // The touch controls turn the view themselves, from whichever finger is
+            // doing it. SDL's own translation of the first finger must not turn it
+            // as well, or a drag counts twice and the stick swings the camera.
+            // A desktop's touch screen (the MCP server's) only while a finger is
+            // down: its mouse turns the view the rest of the time.
 #ifdef WOWEE_MOBILE
-    ui::touchControls().update();
-    if (renderer && renderer->getCameraController()) {
-        auto* cam = renderer->getCameraController();
-        ui::touchControls().setCameraController(cam);
-        // The touch controls turn the view themselves, from whichever finger is
-        // doing it. SDL's own translation of the first finger must not turn it
-        // as well, or a drag counts twice and the stick swings the camera.
-        cam->setRotationSuppressed(true);
-        cam->setSteering(ui::touchControls().isSteering() ||
-                         ui::gamepadControls().isSteering());
-    }
+            cam->setRotationSuppressed(true);
+#else
+            cam->setRotationSuppressed(ui::touchControls().anyFingerDown());
 #endif
+            cam->setSteering(ui::touchControls().isSteering() ||
+                             ui::gamepadControls().isSteering());
+        }
+    }
     runInGameStage("gameHandler->update", [&] {
         if (gameHandler) {
             gameHandler->update(deltaTime);
@@ -7397,12 +7404,12 @@ void Application::render() {
         }
     };
 
-#ifdef WOWEE_MOBILE
     // Drawn into the background list, under everything the interface puts on
     // screen, and only while a thumb is holding it.
-    ui::touchControls().setInWorld(state == AppState::IN_GAME);
-    ui::touchControls().draw();
-#endif
+    if (ui::touchControls().active()) {
+        ui::touchControls().setInWorld(state == AppState::IN_GAME);
+        ui::touchControls().draw();
+    }
 
 #ifdef WOWEE_VR
     // In the world, the frame below is the left eye's and the right eye's

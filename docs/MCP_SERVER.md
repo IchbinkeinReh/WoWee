@@ -84,6 +84,7 @@ character faces (0 ahead, 90 right). Pixels are the window's, from the top left.
 | `move`, `jump`, `stop`, `turn`, `walk_to`, `camera` | the movement keys, the turn keys or a drag, the wheel. `walk_to` plans a way over the loaded ground and walks it by keys, jumping or stepping back where it is stuck |
 | `target`, `interact` | a click on an entity in the world, where the client's own picker finds it - turned to, and looked at from elsewhere, where it is out of the window; `interact` walks up to it first (a fishing bobber it clicks where it floats). `target` with `which` presses the key bound to it, or types the slash command where none is |
 | `click_ui`, `hover`, `mouse` | the mouse on a frame by name, or by pixels. A button of a dialog (StaticPopup1-4) is pressed only with `popup` naming the dialog's `which` (`state` lists it under popups), and not when another dialog shows |
+| `touch` | one finger on the window as a phone's touch screen: `down`, `move` (in `steps` frames), `up`, `tap`, or `drag` (down at `x`, `y`, held `hold` seconds, moved to `to_x`, `to_y`, lifted). The first call turns the client's touch controls on for the rest of the run, as on a phone: a tap is a click, a hold of 0.5 s a right click, a push on the world turns the camera, the left half of the window a movement stick. A hold of 0.4 s on a frame that is dragged (a spell in the book, an action button, a bag slot, a macro, a pet action) arms a drag - moved then, it carries it from its first frame, lifted still it is the right click. The answer has the finger, whether it is `down`, `drag_armed`, the frame under it and what the cursor holds (`GetCursorInfo`) |
 | `key`, `binding`, `type_text`, `slash` | a key, the key a command is bound to, text into an edit box, a slash command through the chat box |
 | `key_down`, `key_up` | a key pressed and left held (the call answers at once), and let go of again; `stop` and a failed call let go of every held key too |
 | `use_action`, `use_item` | an action button by its key or a click, an item in its bag |
@@ -104,6 +105,11 @@ before the frame's events are read - the two ways a device's press goes. Nothing
 called: key bindings, protected actions, edit boxes, the click picking and the camera see a press and cannot tell. While
 the server uses the mouse, the real pointer is kept out; somebody who moves it over the focused window, or clicks, has
 it back.
+
+A touch goes as SDL sends a real finger's: the mouse SDL makes of the first finger (`which` `SDL_TOUCH_MOUSEID`, the
+left button, moved there first) and then the finger event, its left button held in `core::Input` as the device's own, so
+the touch controls hold it back and let it through as they do on a phone. The mouse's own pointer is the finger's while
+it is down; the camera is turned by the touch controls then and by the mouse again once the finger is up.
 
 Two things are no act of a player's and are not pressed: `gm` sends its whisper by the interface's own
 `SendChatMessage`, so that no dialog or edit box is in its way, and selects the character itself first, but for a

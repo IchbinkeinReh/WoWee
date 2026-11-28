@@ -57,6 +57,17 @@ public:
     /// The pointer back to the device.
     void releasePointer();
 
+    /// One finger on a touch screen, in window coordinates from the top
+    /// left, sent as SDL sends a real one: the mouse it makes of the first
+    /// finger (`which` SDL_TOUCH_MOUSEID, left button) and then the finger
+    /// event. Turns the client's touch controls on for the rest of the run
+    /// (ui::TouchControls::setEmulated), so the press is held back, made a
+    /// tap, a push, a long press or a drag as on a phone.
+    enum class Touch { Down, Move, Up };
+    void touch(Touch phase, const glm::vec2& at);
+    [[nodiscard]] bool touching() const { return touching_; }
+    [[nodiscard]] glm::vec2 touchPoint() const { return touchAt_; }
+
     /// Every key and button let go of.
     void releaseAll();
 
@@ -78,6 +89,11 @@ private:
     SDL_Keymod mods_ = SDL_KMOD_NONE;
     bool pointerHeld_ = false;
     glm::vec2 pointer_{0.0f};
+    /// The finger: down or not, where it is, and whether a touch screen has
+    /// been driven at all (its mouse events are then this driver's).
+    bool touching_ = false;
+    bool touchUsed_ = false;
+    glm::vec2 touchAt_{0.0f};
     /// An SDL text event points at its text; kept until it has been read.
     struct Typed {
         std::string text;

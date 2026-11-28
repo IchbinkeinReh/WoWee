@@ -37,7 +37,8 @@ void Input::update() {
     currentMouseState[0] = false;
     for (int i = 1; i < NUM_MOUSE_BUTTONS; ++i) {
         currentMouseState[i] = !spentMouseState[i] &&
-                               (((mouseState & SDL_BUTTON_MASK(i)) != 0 && !maskedMouseState[i]) ||
+                               ((((mouseState & SDL_BUTTON_MASK(i)) != 0 || emulatedDeviceMouseState[i]) &&
+                                  !maskedMouseState[i]) ||
                                 virtualMouseState[i]);
     }
 
@@ -76,6 +77,11 @@ void Input::setVirtualMouseButton(int button, bool held) {
 void Input::setMouseButtonMasked(int button, bool masked) {
     if (button < 0 || button >= NUM_MOUSE_BUTTONS) return;
     maskedMouseState[button] = masked;
+}
+
+void Input::setEmulatedDeviceMouseButton(int button, bool held) {
+    if (button < 0 || button >= NUM_MOUSE_BUTTONS) return;
+    emulatedDeviceMouseState[button] = held;
 }
 
 void Input::setMouseButtonSpent(int button, bool spent) {

@@ -21,6 +21,7 @@
 #include "mcp/ui_view.hpp"
 #include "rendering/camera_controller.hpp"
 #include "rendering/renderer.hpp"
+#include "ui/touch_controls.hpp"
 #include "ui/widget_tree.hpp"
 
 namespace wowee::mcp {
@@ -243,6 +244,103 @@ void mouse(ToolContext& context, const json& args, Script& script) {
         out["pointer"] = json::array({rounded(p.x, 0), rounded(p.y, 0)});
         if (const auto* w = widgetAt(context, p)) out["under"] = widgetLabel(*w);
         else if (const uint64_t picked = pickedAt(context, p)) out["under"] = guidText(picked);
+        return out;
+    }));
+}
+
+/// One finger on the window as a touch screen (InputDriver::touch): down, move
+/// and up by themselves, or a tap, or a drag - down, held `hold` seconds, moved
+/// to (to_x, to_y) in steps of a frame, held there, lifted.
+void touchTool(ToolContext& context, const json& args, Script& script) {
+    using Touch = InputDriver::Touch;
+    const Aftermath after(context);
+    if (screenIsTheUsers(context)) {
+        const std::string where = clientState(context);
+        script.then([where](Script& s) { return s.fail("no touches on the screen " + where); });
+        return;
+    }
+    const std::string action = args["action"].get<std::string>();
+    const bool hasPoint = args.contains("x") && args.contains("y");
+    if (action != "up" && !hasPoint) {
+        script.then([](Script& s) { return s.fail("x and y are wanted"); });
+        return;
+    }
+    const glm::vec2 at = hasPoint ? pointOf(args, "x", "y") : context.input.touchPoint();
+    const double hold = args.value("hold", 0.0);
+    const auto step = [&context](Touch phase, glm::vec2 p) {
+        return [&context, phase, p](Script&) {
+            context.input.touch(phase, p);
+            return Script::Step::Next;
+        };
+    };
+    if (action == "down") {
+        script.then([&context](Script& s) {
+            return context.input.touching() ? s.fail("a finger is already down: up first") : Script::Step::Next;
+        });
+        script.then(step(Touch::Down, at));
+        script.then(Script::frames(2));
+        if (hold > 0.0) script.then(Script::seconds(hold));
+    } else if (action == "move" || action == "up") {
+        script.then([&context](Script& s) {
+            return context.input.touching() ? Script::Step::Next : s.fail("no finger is down: down first");
+        });
+        if (action == "move") {
+            const int steps = args.value("steps", 1);
+            // From wherever the finger is when this runs.
+            auto from = std::make_shared<glm::vec2>(0.0f);
+            script.then([&context, from](Script&) {
+                *from = context.input.touchPoint();
+                return Script::Step::Next;
+            });
+            for (int i = 1; i <= steps; ++i) {
+                script.then([&context, from, at, i, steps](Script&) {
+                    context.input.touch(Touch::Move, glm::mix(*from, at, static_cast<float>(i) / static_cast<float>(steps)));
+                    return Script::Step::Next;
+                });
+                script.then(Script::frames(1));
+            }
+            if (hold > 0.0) script.then(Script::seconds(hold));
+        } else {
+            script.then([&context](Script&) {
+                context.input.touch(Touch::Up, context.input.touchPoint());
+                return Script::Step::Next;
+            });
+        }
+    } else if (action == "tap" || action == "drag") {
+        script.then([&context](Script& s) {
+            return context.input.touching() ? s.fail("a finger is already down: up first") : Script::Step::Next;
+        });
+        script.then(step(Touch::Down, at));
+        script.then(Script::frames(2));
+        if (hold > 0.0) script.then(Script::seconds(hold));
+        if (action == "drag") {
+            if (!args.contains("to_x") || !args.contains("to_y")) {
+                script.then([](Script& s) { return s.fail("to_x and to_y are wanted"); });
+                return;
+            }
+            const glm::vec2 to = pointOf(args, "to_x", "to_y");
+            const int steps = args.value("steps", 12);
+            for (int i = 1; i <= steps; ++i) {
+                script.then(step(Touch::Move, glm::mix(at, to, static_cast<float>(i) / static_cast<float>(steps))));
+                script.then(Script::frames(1));
+            }
+            script.then(Script::frames(3));
+        }
+        script.then([&context](Script&) {
+            context.input.touch(Touch::Up, context.input.touchPoint());
+            return Script::Step::Next;
+        });
+    }
+    script.then(Script::seconds(0.2));
+    script.then(finishWith(context, after, [&context] {
+        json out;
+        const glm::vec2 p = context.input.touchPoint();
+        out["finger"] = json::array({rounded(p.x, 0), rounded(p.y, 0)});
+        out["down"] = context.input.touching();
+        out["drag_armed"] = ui::touchControls().isDragArmed();
+        if (const auto* w = widgetAt(context, p)) out["under"] = widgetLabel(*w);
+        const json cursor = tryQueryLua(context, "return GetCursorInfo()");
+        if (!cursor.is_null()) out["cursor"] = cursor;
         return out;
     }));
 }
@@ -592,6 +690,18 @@ void addPointTools(Toolbox& box) {
                 optional("modifiers", modifiers),
                 optional("wheel", number("turns; up is positive", -20, 20))}),
         mouse, 30.0, Tool::Where::Anywhere));
+    box.push_back(handsTool(
+        "touch",
+        "One finger on the window as a phone's touch screen (turns the touch controls on for the run): down, move, up, "
+        "tap, or drag (down, held `hold` seconds, moved to to_x, to_y, lifted). A hold of 0.4 s or more on a spell, "
+        "action button, bag slot or macro arms a drag; moved then, it carries it; lifted still, it is a right click.",
+        object({required("action", choice("", {"down", "move", "up", "tap", "drag"})),
+                optional("x", number("pixels from the left", 0, 16384)),
+                optional("y", number("pixels from the top", 0, 16384)),
+                optional("to_x", number("of a drag", 0, 16384)), optional("to_y", number("of a drag", 0, 16384)),
+                optional("hold", number("seconds held still after landing (down, tap, drag) or moving", 0, 5)),
+                optional("steps", integer("frames a move or drag takes, 1 / 12 by default", 1, 120))}),
+        touchTool, 30.0, Tool::Where::Anywhere));
     box.push_back(handsTool(
         "target",
         "Target something: an entity by a click on it in the world, or nearest_enemy / nearest_friend / self / last / "
