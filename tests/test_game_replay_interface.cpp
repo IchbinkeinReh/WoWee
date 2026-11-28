@@ -7787,6 +7787,22 @@ TEST_CASE("a key ring slot answers as an inventory slot (T480)", "[replay][inter
 // a Font's GetAlpha 0x004a4490 a byte * 0.00392156; Animation:IsDelaying
 // 0x00497e90 is false while stopped; the Battle.net getters check their
 // arguments only when connected, so off it they raise nothing.
+// T484: FollowUnit of oneself is nothing at all (0x0072b4a0's first test);
+// T485: DepositGuildBankMoney asks the money before any bank (0x005a5e20).
+TEST_CASE("following oneself is silent, a deposit too large says so (T484, T485)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    ui.run("said = nil local f = CreateFrame('Frame') f:RegisterEvent('UI_ERROR_MESSAGE') "
+           "f:SetScript('OnEvent', function(self, e, msg) said = msg end)");
+    ui.run("FollowUnit('player')");
+    CHECK(ui.is("said == nil"));
+    ui.run("DepositGuildBankMoney(GetMoney() + 1)");
+    CHECK(ui.is("said == ERR_NOT_ENOUGH_MONEY or said == \"You don't have enough money.\""));
+    CHECK(s.sent().of(Opcode::CMSG_GUILD_BANK_DEPOSIT_MONEY).empty());
+}
+
 // Reviews (FIXER BQ): GetNumMessages 0x00973640, SetScrollChild 0x00972210,
 // GameTooltip:SetSpell 0x006259e0 and SetQuestLogRewardSpell 0x00626440,
 // the voice getters 0x007db0b0 / 0x007db370 / 0x007db8d0 / 0x004fcdf0 /

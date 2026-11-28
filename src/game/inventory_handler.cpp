@@ -5140,13 +5140,15 @@ void InventoryHandler::buyGuildBankTab() {
 }
 
 void InventoryHandler::depositGuildBankMoney(uint32_t amount) {
-    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || guildBankerGuid_ == 0) return;
-    // 0x005a5e20.
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    // 0x005a5e20: the money first, whatever is open (T485: 0x28,
+    // ERR_NOT_ENOUGH_MONEY); only the sender 0x005a5b00 asks for the banker.
     if (amount > owner_.getMoneyCopper()) {
         owner_.addUIError(uiText("ERR_NOT_ENOUGH_MONEY", "You don't have enough money."));
         owner_.playGameErrorSound("ERR_NOT_ENOUGH_MONEY");
         return;
     }
+    if (guildBankerGuid_ == 0) return;
     auto packet = GuildBankDepositMoneyPacket::build(guildBankerGuid_, amount);
     owner_.getSocket()->send(packet);
 }
