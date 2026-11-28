@@ -1555,10 +1555,7 @@ int lua_Model_SetFogColor(lua_State* L) {
     auto* w = widgetOf(L, 1);
     if (!w) return 0;
     auto part = [&](int at, double fallback) {
-        const double v = lua_isnumber(L, at) ? lua_tonumber(L, at) : fallback;
-        // Outside [0, 1) - and not a number - held as 0x00960420 holds it.
-        const double held = (v >= 0.0 && v < 1.0) ? v : (v < 0.0 || v != v ? 0.0 : 1.0);
-        return static_cast<float>(static_cast<int>(held * 255.0 + 0.5)) / 255.0f;
+        return ui::region_colour::part(lua_isnumber(L, at) ? lua_tonumber(L, at) : fallback);
     };
     w->modelFogColor[0] = part(2, 0.0);
     w->modelFogColor[1] = part(3, 0.0);
@@ -1570,11 +1567,8 @@ int lua_Model_SetFogColor(lua_State* L) {
 // 0x00961200: each byte times 0.00392156 - so 1 reads back as 0.9999978.
 int lua_Model_GetFogColor(lua_State* L) {
     const auto* w = widgetOf(L, 1);
-    for (int i = 0; i < 4; ++i) {
-        const float v = w ? std::clamp(w->modelFogColor[i], 0.0f, 1.0f) : 0.0f;
-        const auto byte = static_cast<float>(static_cast<int>(v * 255.0f + 0.5f));
-        lua_pushnumber(L, static_cast<double>(byte * 0.00392156f));
-    }
+    for (int i = 0; i < 4; ++i)
+        lua_pushnumber(L, ui::region_colour::answered(w ? w->modelFogColor[i] : 0.0f));
     return 4;
 }
 int lua_Model_SetFogNear(lua_State* L) {
