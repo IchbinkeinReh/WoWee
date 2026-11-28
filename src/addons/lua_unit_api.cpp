@@ -2863,15 +2863,14 @@ static int lua_GetUnitMaxHealthModifier(lua_State* L) {
 /// GetInventoryItemCooldown(unit, slot) → start, duration, enable
 /// (0x005e7e60): the player's item there, its use spell or its used
 /// enchantment's as cast from it (0x008090c0), 0, 0, 0 with neither or an
-/// empty slot.
+/// empty slot. Any slot 0x005e7c00 takes - the bags, the bank and the key
+/// ring as well as the equipment (0x00754390 reads them all); WoWee read the
+/// worn 1-19 only.
 static int lua_GetInventoryItemCooldown(lua_State* L) {
     auto* gh = getGameHandler(L);
     const int slot = static_cast<int>(luaL_optnumber(L, 2, 0));
-    if (gh && slot >= 1 && slot <= 19) {
-        const auto& sl = gh->getInventory().getEquipSlot(
-            static_cast<game::EquipSlot>(slot - 1));
-        if (!sl.empty()) return pushItemCopyCooldown(L, gh, sl.item.itemId, sl.item.guid, /*noneIsOff=*/true);
-    }
+    const game::ItemSlot* sp = (gh && slot >= 1) ? inventorySlotItem(gh->getInventory(), slot) : nullptr;
+    if (sp && !sp->empty()) return pushItemCopyCooldown(L, gh, sp->item.itemId, sp->item.guid, /*noneIsOff=*/true);
     lua_pushnumber(L, 0);
     lua_pushnumber(L, 0);
     lua_pushnumber(L, 0);
@@ -4997,11 +4996,11 @@ void registerUnitLuaAPI(lua_State* L) {
                 return luaL_error(L, "Usage: %s(unit, slot)", "GetInventoryItemBroken");
             auto* gh = getGameHandler(L);
             const int slotId = static_cast<int>(luaL_optnumber(L, 2, 0));
-            if (!gh || slotId < 1 || slotId > 19) { luaPushOneOrNil(L, 0); return 1; }
-            const auto& sl = gh->getInventory().getEquipSlot(
-                static_cast<game::EquipSlot>(slotId - 1));
-            luaPushOneOrNil(L, !sl.empty() && sl.item.maxDurability > 0 &&
-                               sl.item.curDurability == 0);
+            // Any slot 0x005e7c00 takes, through 0x00754390 (the bags, bank
+            // and key ring too), not the worn 1-19 alone.
+            const game::ItemSlot* sp = (gh && slotId >= 1) ? inventorySlotItem(gh->getInventory(), slotId) : nullptr;
+            luaPushOneOrNil(L, sp && !sp->empty() && sp->item.maxDurability > 0 &&
+                               sp->item.curDurability == 0);
             return 1;
         }},
                 // CursorCanGoInSlot(slot) (0x005ea880 -> 0x006d4a00): whether

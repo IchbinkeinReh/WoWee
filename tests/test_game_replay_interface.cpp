@@ -7666,6 +7666,41 @@ TEST_CASE("an item on cooldown is not used (T478)", "[replay][interface]") {
     CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).size() == 1);
 }
 
+// T480: the key ring's inventory slots 87-118 are slots 0x005e7c00 takes
+// (0x56-0x75), so GetInventoryItem* and GameTooltip:SetInventoryItem
+// (0x0062e050) read the key there through 0x00754390 - the key ring's
+// tooltip comes only that way in containerframe.lua.
+TEST_CASE("a key ring slot answers as an inventory slot (T480)", "[replay][interface]") {
+    constexpr uint64_t kKey = 0x4000000000000B31ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    auto& gh = s.handler();
+    auto& info = gh.itemInfoCacheRef()[7146];
+    info.entry = 7146;
+    info.valid = true;
+    info.name = "Key";
+    wowee::game::ItemDef key;
+    key.itemId = 7146;
+    key.name = "Key";
+    key.guid = kKey;
+    key.stackCount = 1;
+    REQUIRE(gh.inventoryRef().setKeyringSlot(1, key));
+    gh.keyringSlotGuidsRef()[1] = kKey;
+    CHECK(ui.is("KeyRingButtonIDToInvSlotID(2) == 88"));
+    CHECK(ui.is("GetInventoryItemLink('player', 88) ~= nil"));
+    CHECK(ui.is("GetInventoryItemLink('player', 88):find('item:7146') ~= nil"));
+    CHECK(ui.is("GetInventoryItemID('player', 88) == 7146"));
+    CHECK(ui.is("GetInventoryItemCount('player', 88) == 1"));
+    CHECK(ui.is("GetInventoryItemLink('player', 87) == nil"));
+    ui.run("krTip = CreateFrame('GameTooltip', 'KeyRingAnswerTip', UIParent) "
+           "krTip:SetOwner(UIParent, 'ANCHOR_NONE') "
+           "kr = krTip:SetInventoryItem('player', 88)");
+    CHECK(ui.is("kr == 1"));
+    CHECK(ui.is("krTip:NumLines() > 0"));
+}
+
 // T422 (FIXER AD): a key lifted off the keyring (container -2) read as an
 // item off the action bar - the no-source marker was -2 too - so the drop
 // put it back and nothing was sent. 0x005d7ff0 swaps it like any bag item

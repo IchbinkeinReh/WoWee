@@ -1362,6 +1362,15 @@ inline const game::ItemSlot* inventorySlotItem(const game::Inventory& inv, int s
     if (wire >= bank.bagFirst && wire < bank.bagFirst + bank.bagCount) {
         return &inv.getBankBagItem(wire - bank.bagFirst);
     }
+    // The key ring (87-118 in 3.3.5): 0x005e7c00, which every
+    // GetInventoryItem* function and GameTooltip:SetInventoryItem (0x0062e050)
+    // check the slot with, takes 0x56-0x75, and 0x00754390 reads the player's
+    // item there. containerframe.lua shows a key's tooltip only through
+    // SetInventoryItem("player", KeyRingButtonIDToInvSlotID(id)), so with this
+    // missing no key had a tooltip (T480).
+    if (wire >= bank.keyringFirst && wire < bank.keyringFirst + inv.getKeyringSize()) {
+        return &inv.getKeyringSlot(wire - bank.keyringFirst);
+    }
     return nullptr;
 }
 
