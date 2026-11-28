@@ -248,9 +248,7 @@ network::Packet AuthSessionPacket::build(uint32_t build,
 
     LOG_INFO("CMSG_AUTH_SESSION packet built: ", packet.getSize(), " bytes");
 
-    // Dump full packet for protocol debugging
-    LOG_DEBUG("CMSG_AUTH_SESSION full dump:\n",
-              core::toHexString(packet.getData().data(), packet.getData().size(), true));
+    // No dump of the packet: its bytes spell the account name out.
 
     return packet;
 }

@@ -101,6 +101,9 @@ TEST_CASE("the login packets never log the account name", "[log_privacy]") {
         INFO(line);
         CHECK(line.find("ZZPRIVACYACCT") == std::string::npos);
         CHECK(line.find("zzprivacyacct") == std::string::npos);
+        // Nor its bytes, as a packet dump would show them.
+        CHECK(line.find("5a 5a 50 52 49 56 41 43 59") == std::string::npos);
+        CHECK(line.find("5A 5A 50 52 49 56 41 43 59") == std::string::npos);
     }
 }
 
