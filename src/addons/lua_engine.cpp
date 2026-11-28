@@ -12722,8 +12722,8 @@ void LuaEngine::registerCoreAPI() {
     //
     // gfind is 5.0's name for gmatch. 5.1 renamed it and WoW's 1.12 and 2.4.3
     // interfaces ask for the old one, on the string library and as a bare
-    // global. Defined for every interface rather than only those, because a
-    // name 5.1 dropped is a name nothing here can be shadowing.
+    // global. 3.3.5 does not: dropForeignGlobals puts 12340's string.gfind
+    // (an error) back and takes the global out.
     bootstrap(
         // 0x00816910: a string (or a number, as its text) looked up in the
         // globals, anything else nil.
@@ -16493,7 +16493,12 @@ void LuaEngine::registerCoreAPI() {
         "    fontTouched(f, bit)\n"
         "end\n"
         "local fontMT = { __index = {\n"
-        "    GetTextColor = function(self) return self.r, self.g, self.b, self.a end,\n"
+        // GetTextColor (0x004a4590 -> 0x004a3ca0): the colour's four bytes *
+        // 0.00392156 always - a new font's is white (0x00496870 sets it with
+        // 0x0048bd20(1, 1, 1, 1)), never nils.
+        "    GetTextColor = function(self)\n"
+        "        return colourByte(self.r or 1), colourByte(self.g or 1), colourByte(self.b or 1), colourByte(self.a or 1)\n"
+        "    end,\n"
         // SetTextColor and SetShadowColor (0x004a4500 -> 0x004a3c50, 0x004a45e0
         // -> 0x004a3d40).
         "    SetTextColor = function(self, r, g, b, a)\n"
@@ -16531,13 +16536,19 @@ void LuaEngine::registerCoreAPI() {
         "    end,\n"
         "    GetIndentedWordWrap = function(self) if self.indentedWordWrap then return 1 end end,\n"
         "    GetFontHeight = function(self) return self.height end,\n"
-        // What the setters below keep, answered back.
+        // What the setters below keep, answered back. A new font's
+        // (0x00496870): shadow colour +0x4c 0 - none, alpha too - (an XML
+        // <Shadow> without <Color> is black, 0x00497070), justify flags 0x212
+        // = CENTER and MIDDLE (0x004a47e0 / 0x004a4840 -> 0x008150d0's
+        // table 0x00a44010: 1 LEFT, 2 CENTER, 4 RIGHT, 8 TOP, 0x10 MIDDLE,
+        // 0x20 BOTTOM); colours as bytes (0x004a3dc0).
         "    GetShadowColor = function(self)\n"
-        "        return self.shadowR or 0, self.shadowG or 0, self.shadowB or 0, self.shadowA or colourByte(1)\n"
+        "        return colourByte(self.shadowR or 0), colourByte(self.shadowG or 0), colourByte(self.shadowB or 0),\n"
+        "            colourByte(self.shadowA or 0)\n"
         "    end,\n"
         "    GetShadowOffset = function(self) return self.shadowX or 0, self.shadowY or 0 end,\n"
         "    GetSpacing = function(self) return self.spacing or 0 end,\n"
-        "    GetJustifyH = function(self) return self.justifyH or 'LEFT' end,\n"
+        "    GetJustifyH = function(self) return self.justifyH or 'CENTER' end,\n"
         "    GetJustifyV = function(self) return self.justifyV or 'MIDDLE' end,\n"
         "    GetObjectType = function(self) return 'Font' end,\n"
         // The font object's own setters (0x004a3bc0 and its neighbours), each

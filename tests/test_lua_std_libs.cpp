@@ -168,6 +168,16 @@ TEST_CASE("the functions of other clients are taken out", "[lua]") {
         CHECK(s.run(std::string("return type(") + kept + ")") == "function");
 }
 
+TEST_CASE("3.3.5's string.gfind only says it was renamed, and there is no global gfind", "[lua]") {
+    State s;
+    s.run("string.gfind = string.gmatch gfind = string.gmatch");
+    wowee::addons::dropForeignGlobals(s.L);
+    // 0x00853760.
+    CHECK(s.run("return select(2, pcall(string.gfind, 'abc', 'b'))") == "'string.gfind' was renamed to 'string.gmatch'");
+    CHECK(s.run("return type(gfind)") == "nil");
+    CHECK(s.run("local n = 0 for _ in string.gmatch('a,b', '%a') do n = n + 1 end return n") == "2");
+}
+
 TEST_CASE("the getters raise their usage lines", "[lua]") {
     State s;
     s.run("UnitName = function(...) return 'called', ... end "

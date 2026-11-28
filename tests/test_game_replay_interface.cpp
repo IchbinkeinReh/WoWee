@@ -7726,6 +7726,17 @@ TEST_CASE("widget getters as 12340's (reviews)", "[replay][interface]") {
     ui.run("rg = rf:CreateAnimationGroup() ra = rg:CreateAnimation('Alpha') ra:SetStartDelay(1) ra:SetDuration(1)");
     CHECK(ui.is("ra:IsDelaying() == false"));
     CHECK(ui.is("pcall(BNGetFriendInfo) and pcall(BNGetToonInfo) and pcall(BNGetNumFOF)"));
+    // A new font's colour is white (0x00496870), answered as bytes (0x004a3ca0).
+    CHECK(ui.is("select('#', rfont:GetTextColor()) == 4 and select(4, rfont:GetTextColor()) == 255 * 0.00392156 "
+                "and rfont:GetTextColor() == 255 * 0.00392156 and select(3, rfont:GetTextColor()) == 255 * 0.00392156"));
+    // Its shadow none, its text centred in the middle (0x00496870: +0x4c 0, flags 0x212).
+    CHECK(ui.is("select('#', rfont:GetShadowColor()) == 4 and rfont:GetShadowColor() == 0 "
+                "and select(4, rfont:GetShadowColor()) == 0"));
+    CHECK(ui.is("rfont:GetJustifyH() == 'CENTER' and rfont:GetJustifyV() == 'MIDDLE'"));
+    ui.run("rfont:SetTextColor(0.5, 0, 0.25)");
+    CHECK(ui.is("rfont:GetTextColor() == 128 * 0.00392156 and select(2, rfont:GetTextColor()) == 0"));
+    // Off Battle.net nothing at all (0x00539d70, 0x00535aa0).
+    CHECK(ui.is("select('#', BNGetFriendToonInfo(1, 1)) == 0 and select('#', BNGetCustomMessageTable({})) == 0"));
 }
 
 // T422 (FIXER AD): a key lifted off the keyring (container -2) read as an

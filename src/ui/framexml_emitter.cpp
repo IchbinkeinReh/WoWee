@@ -987,6 +987,10 @@ struct Emitter {
                 line(name + ".shadowG = " + std::to_string(rgba[1]));
                 line(name + ".shadowB = " + std::to_string(rgba[2]));
                 line(name + ".shadowA = " + std::to_string(rgba[3]));
+            } else {
+                // Black (0x00497070 starts the colour at 0xff000000), which
+                // GetShadowColor answers; a font without <Shadow> has none.
+                line(name + ".shadowR, " + name + ".shadowG, " + name + ".shadowB, " + name + ".shadowA = 0, 0, 0, 1");
             }
         }
         // Which way the text sits in its box, which for a font object is most

@@ -470,6 +470,19 @@ void dropForeignGlobals(lua_State* L) {
         lua_pushnil(L);
         lua_setglobal(L, name);
     }
+    // 5.0's gfind, kept for the 1.12/2.4.3 interfaces: 12340's string table
+    // (0x00a478e0) has a gfind that only raises this (0x00853760, 5.1 built
+    // without LUA_COMPAT_GFIND), and no global of that name.
+    lua_getglobal(L, "string");
+    if (lua_istable(L, -1)) {
+        lua_pushcfunction(L, [](lua_State* S) -> int {
+            return luaL_error(S, "'string.gfind' was renamed to 'string.gmatch'");
+        });
+        lua_setfield(L, -2, "gfind");
+    }
+    lua_pop(L, 1);
+    lua_pushnil(L);
+    lua_setglobal(L, "gfind");
 }
 
 }  // namespace wowee::addons

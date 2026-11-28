@@ -1086,19 +1086,6 @@ static int lua_BNNilRow(lua_State* L) {
     return N;
 }
 
-/// BNGetCustomMessageTable(t) → t, online broadcasts, offline broadcasts.
-///
-/// The two counts go straight into the scroll height arithmetic, so they have
-/// to be numbers rather than nil. The table is handed back as it came: the
-/// caller keeps it between calls and replaces it with a fresh one on nil.
-static int lua_BNCustomMessageTable(lua_State* L) {
-    if (lua_istable(L, 1)) lua_pushvalue(L, 1);
-    else                   lua_newtable(L);
-    lua_pushnumber(L, 0.0);
-    lua_pushnumber(L, 0.0);
-    return 3;
-}
-
 static int lua_BNGetNumFriends(lua_State* L) {
     lua_pushnumber(L, 0.0);
     lua_pushnumber(L, 0.0);
@@ -2122,8 +2109,11 @@ void registerSocialLuaAPI(lua_State* L) {
                 {"BNGetBlockedToonInfo",     lua_BNNilRow<2>},
                 {"BNGetFOFInfo",             lua_BNNilRow<4>},
                 {"BNGetInfo", lua_BNNothing},
-                {"BNGetFriendToonInfo",      lua_BNNilRow<12>},
-                {"BNGetCustomMessageTable",  lua_BNCustomMessageTable},
+                // 0x00539d70 / 0x00535aa0: off Battle.net (0x00533c40) nothing
+                // at all - FrameXML asks only once BNConnected() and takes a
+                // nil table for an empty one.
+                {"BNGetFriendToonInfo",      lua_BNNothing},
+                {"BNGetCustomMessageTable",  lua_BNNothing},
                 // The verbs. Nothing to send them to, and a name that is not
                 // there raises where a verb that does nothing simply does
                 // nothing - which is the truth for a client with no
