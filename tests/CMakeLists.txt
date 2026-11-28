@@ -375,7 +375,8 @@ wowee_add_test(test_background_release
 wowee_add_packet_test(test_log_privacy
     SOURCES ${CMAKE_SOURCE_DIR}/src/auth/auth_packets.cpp
             ${CMAKE_SOURCE_DIR}/src/auth/auth_opcodes.cpp
-            ${CMAKE_SOURCE_DIR}/src/auth/big_num.cpp)
+            ${CMAKE_SOURCE_DIR}/src/auth/big_num.cpp
+            ${CMAKE_SOURCE_DIR}/src/auth/srp.cpp)
 
 # ── test_asset_profiles ─────────────────────────────────────
 # The asset sets on offer. Pinned because the upgrades used to be written per

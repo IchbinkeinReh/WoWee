@@ -14,7 +14,7 @@ SRP::SRP() : k(K_VALUE) {
 }
 
 void SRP::initialize(const std::string& username, const std::string& password) {
-    LOG_DEBUG("Initializing SRP with username: ", username);
+    LOG_DEBUG("Initializing SRP");
 
     // Store credentials for later use
     stored_username = username;
@@ -26,7 +26,7 @@ void SRP::initialize(const std::string& username, const std::string& password) {
 }
 
 void SRP::initializeWithHash(const std::string& username, const std::vector<uint8_t>& authHash) {
-    LOG_DEBUG("Initializing SRP with username and pre-computed hash: ", username);
+    LOG_DEBUG("Initializing SRP with a pre-computed hash");
 
     stored_username = username;
     stored_password.clear();

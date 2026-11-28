@@ -68,6 +68,42 @@ inline std::string redactHome(std::string text, const std::string& home) {
     return out;
 }
 
+/// `text` with every whole-word occurrence of the account name written as
+/// "<account>", compared without regard to case - the original keeps the
+/// account's folders in capitals (WTF\Account\<ACCOUNT>, AddOnsSaved\<ACCOUNT>)
+/// while the login lines have it as typed. Whole word by the same rule as
+/// redactHome, so an account "sam" leaves "samwise" alone. A name shorter than
+/// two letters is left, as it would match nearly everything.
+inline std::string redactAccount(std::string text, const std::string& account) {
+    if (account.size() < 2) return text;
+    auto continuesName = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '_' ||
+               static_cast<unsigned char>(c) >= 0x80;
+    };
+    auto lower = [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); };
+    std::string out;
+    out.reserve(text.size());
+    size_t i = 0;
+    while (i < text.size()) {
+        bool match = text.size() - i >= account.size() && (i == 0 || !continuesName(text[i - 1]));
+        for (size_t k = 0; match && k < account.size(); ++k) match = lower(text[i + k]) == lower(account[k]);
+        const size_t end = i + account.size();
+        if (match && (end == text.size() || !continuesName(text[end]))) {
+            out += "<account>";
+            i = end;
+            continue;
+        }
+        out += text[i++];
+    }
+    return out;
+}
+
+/// The account signed in with: every log line written from now on has it as
+/// "<account>" (redactAccount) - in the login lines and in the per-account
+/// paths (WTF\Account\<name>, AddOnsSaved\<name>) alike. Empty for none.
+/// Kept by the logger (logger.cpp).
+void setLogAccountName(const std::string& account);
+
 /// The home directory this process runs under, or empty if it will not say.
 inline std::string homeDirectory() {
 #ifdef _WIN32

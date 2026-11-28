@@ -4,6 +4,7 @@
 #include "network/tcp_socket.hpp"
 #include "network/packet.hpp"
 #include "core/logger.hpp"
+#include "core/log_privacy.hpp"
 #include "core/data_paths.hpp"
 #include <sstream>
 #include <iomanip>
@@ -132,7 +133,8 @@ void AuthHandler::authenticate(const std::string& user, const std::string& pass,
         return;
     }
 
-    LOG_INFO("Starting authentication for user: ", user);
+    core::setLogAccountName(user);
+    LOG_INFO("Starting authentication");
 
     username = user;
     password = pass;
@@ -168,7 +170,8 @@ void AuthHandler::authenticateWithHash(const std::string& user, const std::vecto
         return;
     }
 
-    LOG_INFO("Starting authentication for user (with hash): ", user);
+    core::setLogAccountName(user);
+    LOG_INFO("Starting authentication (with hash)");
 
     username = user;
     password.clear();
@@ -448,7 +451,6 @@ void AuthHandler::handleLogonProofResponse(network::Packet& packet) {
     LOG_INFO("========================================");
     LOG_INFO("   AUTHENTICATION SUCCESSFUL!");
     LOG_INFO("========================================");
-    LOG_INFO("User: ", username);
     LOG_INFO("Session key size: ", sessionKey.size(), " bytes");
 
     if (onSuccess) {

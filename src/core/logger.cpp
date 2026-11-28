@@ -161,11 +161,27 @@ void Logger::ensureFile() {
     lastFlushTime_ = std::chrono::steady_clock::now();
 }
 
+namespace {
+std::mutex& accountNameMutex() { static std::mutex m; return m; }
+std::string& accountNameRef() { static std::string name; return name; }
+}  // namespace
+
+void setLogAccountName(const std::string& account) {
+    std::lock_guard<std::mutex> lock(accountNameMutex());
+    accountNameRef() = account;
+}
+
 void Logger::emitLineLocked(LogLevel level, const std::string& rawMessage) {
-    // Every destination below gets the home directory as "~" - see
-    // log_privacy.hpp. Read once: it does not change while the client runs.
+    // Every destination below gets the home directory as "~" and the account
+    // as "<account>" - see log_privacy.hpp. The home is read once: it does not
+    // change while the client runs.
     static const std::string home = homeDirectory();
-    const std::string message = redactHome(rawMessage, home);
+    std::string account;
+    {
+        std::lock_guard<std::mutex> lock(accountNameMutex());
+        account = accountNameRef();
+    }
+    const std::string message = redactAccount(redactHome(rawMessage, home), account);
     if (const Tap tap = tap_.load(std::memory_order_acquire)) tap(static_cast<int>(level), message);
 
     // Get current time

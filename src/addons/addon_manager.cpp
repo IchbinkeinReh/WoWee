@@ -21,6 +21,7 @@ extern "C" {
 #include "game/handler_types.hpp"
 #include "ui/framexml_takeover.hpp"
 #include "core/logger.hpp"
+#include "core/log_privacy.hpp"
 #include "core/window.hpp"
 #include "core/config_paths.hpp"
 #include <sstream>
@@ -654,6 +655,9 @@ bool AddonManager::isClientAddon(const std::string& basePath) const {
 
 void AddonManager::setClientIdentity(const std::string& account, const std::string& realm) {
     clientAccount_ = account;
+    // Its folders (WTF\Account\<ACCOUNT>, AddOnsSaved\<ACCOUNT>) are in paths
+    // the log names: the logger writes the account as "<account>".
+    if (!account.empty()) core::setLogAccountName(account);
     for (char& c : clientAccount_) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     clientRealm_ = realm;
     readClientAddOnsTxt();

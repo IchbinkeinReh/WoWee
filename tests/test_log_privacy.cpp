@@ -8,6 +8,7 @@
 #include "core/log_privacy.hpp"
 #include "core/logger.hpp"
 #include "auth/auth_packets.hpp"
+#include "auth/srp.hpp"
 #include "game/world_packets.hpp"
 #include "core/application.hpp"
 
@@ -18,7 +19,18 @@ namespace wowee::core {
 Application* Application::instance = nullptr;
 }
 
+using wowee::core::redactAccount;
 using wowee::core::redactHome;
+
+TEST_CASE("the account is written as <account>, in any case, as a whole word", "[log_privacy]") {
+    CHECK(redactAccount("LuaEngine: saved variables to 'C:\\cfg\\AddOnsSaved\\ZZACCT\\SavedVariables\\A.lua'",
+                        "zzacct") ==
+          "LuaEngine: saved variables to 'C:\\cfg\\AddOnsSaved\\<account>\\SavedVariables\\A.lua'");
+    CHECK(redactAccount("WTF/Account/ZzAcct/bindings-cache.wtf", "ZZACCT") ==
+          "WTF/Account/<account>/bindings-cache.wtf");
+    CHECK(redactAccount("zzacctx and xzzacct stay", "zzacct") == "zzacctx and xzzacct stay");
+    CHECK(redactAccount("a b", "a") == "a b");
+}
 
 TEST_CASE("a path under the home directory is written from ~", "[log_privacy]") {
     CHECK(redactHome("manifest.json not found in: /Users/sam/Library/Application Support/Wowee/Data",
@@ -90,4 +102,30 @@ TEST_CASE("the login packets never log the account name", "[log_privacy]") {
         CHECK(line.find("ZZPRIVACYACCT") == std::string::npos);
         CHECK(line.find("zzprivacyacct") == std::string::npos);
     }
+}
+
+// V689 (b): the SRP set-up named the account at DEBUG, and every line that
+// carries it once it is known - a saved-variables path under
+// AddOnsSaved\<ACCOUNT>, a login line - is written with it as <account>.
+TEST_CASE("the account is out of the SRP lines and every line after the login", "[log_privacy]") {
+    auto& logger = wowee::core::Logger::getInstance();
+    logger.setLogLevel(wowee::core::LogLevel::DEBUG);
+    capturedLines().clear();
+    logger.setTap(&captureLine);
+    wowee::auth::SRP srp;
+    srp.initialize("zzprivacyacct", "not-a-real-password");
+    srp.initializeWithHash("zzprivacyacct", std::vector<uint8_t>(20, 1));
+    wowee::core::setLogAccountName("zzprivacyacct");
+    LOG_INFO("Starting authentication for user (with hash): ", "zzprivacyacct");
+    LOG_INFO("LuaEngine: saved variables to 'C:\\cfg\\AddOnsSaved\\ZZPRIVACYACCT\\SavedVariables\\A.lua' (9 bytes)");
+    wowee::core::setLogAccountName("");
+    logger.setTap(nullptr);
+    REQUIRE(capturedLines().size() >= 4);
+    for (const auto& line : capturedLines()) {
+        INFO(line);
+        CHECK(line.find("ZZPRIVACYACCT") == std::string::npos);
+        CHECK(line.find("zzprivacyacct") == std::string::npos);
+        CHECK(line.find("not-a-real-password") == std::string::npos);
+    }
+    CHECK(capturedLines().back().find("AddOnsSaved\\<account>\\SavedVariables") != std::string::npos);
 }
