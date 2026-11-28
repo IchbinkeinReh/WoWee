@@ -3335,29 +3335,55 @@ bool itemUseAllowed(lua_State* L, game::GameHandler* gh, uint32_t itemId, bool w
 // UseInventoryItem(slot) - use what is equipped in a slot
 //
 // How a trinket is clicked on the character sheet. The slot numbers are the
-// interface's, one-based, and the item is used by id the same way the client's
-// own paperdoll uses it.
+// interface's, one-based.
 //
-// 0x005ea630: the unit argument first (0x0060abf0; a word naming no unit does
+// 0x005e7c00 reads the slot: a number truncated, less one, or a slot name
+// (GetInventorySlotInfo's); anything else - nil, an unknown name - leaves
+// its 0, the head. It takes the worn slots and bags 0-22, the bank 39-66, the
+// bank bags 67-73 and the key ring 86-117 (0-based), and -1 (slot 0) as a
+// slot that does nothing; the backpack and the buyback slots are refused.
+// 0x005ea630: then the unit argument (0x0060abf0; a word naming no unit does
 // nothing at all), then 0x005e8a60: the cursor put down (0x00519280(1, 1)),
-// a spell waiting for an item takes this one (0x005210d0), the repair cursor
-// at a vendor repairs it (CMSG_REPAIR_ITEM), and only else is it used
-// (0x00708c20).
+// the slot's item (0x00754390) - a spell waiting for an item takes it
+// (0x005210d0), the repair cursor at a vendor repairs it (CMSG_REPAIR_ITEM),
+// and only else is it used (0x00708c20), where it lies.
 static int lua_UseInventoryItem(lua_State* L) {
     auto* gh = getGameHandler(L);
-    const int slotId = static_cast<int>(luaL_optnumber(L, 1, 0));
-    if (!gh || slotId < 1 || slotId > 19) return 0;
+    int index = 0;
+    if (lua_isnumber(L, 1)) {
+        const double d = lua_tonumber(L, 1);
+        index = d > -1e9 && d < 1e9 ? static_cast<int>(d) - 1 : -2;
+    } else if (lua_isstring(L, 1)) {
+        lua_pushcfunction(L, lua_GetInventorySlotInfo);
+        lua_pushvalue(L, 1);
+        if (lua_pcall(L, 1, 1, 0) == 0 && lua_isnumber(L, -1))
+            index = static_cast<int>(lua_tonumber(L, -1)) - 1;
+        lua_pop(L, 1);
+    }
+    const bool worn = index >= 0 && index <= 0x16;
+    const bool bank = index >= 0x27 && index <= 0x49;
+    const bool keyring = index >= 0x56 && index <= 0x75;
+    if (!gh || !(worn || bank || keyring)) return 0;
     const auto unit = unitUsedOn(L, gh, 2);
     if (!unit) return 0;
     clearCursor(L);
-    const uint64_t guid = gh->getEquipSlotGuid(slotId - 1);
+    const auto& inv = gh->getInventory();
+    const int keyringIndex = index - game::slots::keyringFirst();
+    const game::ItemSlot* slot = nullptr;
+    if (!keyring) slot = inventorySlotItem(inv, index + 1);
+    else if (keyringIndex >= 0 && keyringIndex < inv.getKeyringSize()) slot = &inv.getKeyringSlot(keyringIndex);
+    if (!slot || slot->empty()) return 0;
+    const uint64_t guid = worn ? gh->getEquipSlotGuid(index) : slot->item.guid;
     // A weapon that is worn is as good a target as one in a bag, and the
     // paperdoll's right-click arrives here.
     if (completedItemTarget(L, guid)) return 0;
     if (repairedHeldItem(gh, guid)) return 0;
-    const auto& slot = *inventorySlotItem(gh->getInventory(), slotId);
-    if (!slot.empty() && itemUseAllowed(L, gh, slot.item.itemId, true))
-        gh->useItemById(slot.item.itemId, *unit);
+    if (!itemUseAllowed(L, gh, slot->item.itemId, worn)) return 0;
+    // Used where it lies: by its id it was the first copy in the bags.
+    if (worn) gh->useEquippedItem(index, false, *unit);
+    else if (keyring) gh->useKeyringItem(keyringIndex, false, *unit);
+    // An item in the bank: 0x00708c20 would send the use, which the realm
+    // refuses for a bank slot; WoWee sends nothing.
     return 0;
 }
 

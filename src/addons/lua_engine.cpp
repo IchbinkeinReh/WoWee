@@ -12710,7 +12710,10 @@ void LuaEngine::registerCoreAPI() {
     // global. Defined for every interface rather than only those, because a
     // name 5.1 dropped is a name nothing here can be shadowing.
     bootstrap(
-        "function getglobal(name) return _G[name] end\n"
+        // 0x00816910: a string (or a number, as its text) looked up in the
+        // globals, anything else nil.
+        "function getglobal(n) local t = type(n) if t == 'number' then n = tostring(n) "
+        "elseif t ~= 'string' then return nil end return _G[n] end\n"
         "string.gfind = string.gfind or string.gmatch\n"
         "gfind = string.gfind\n");
 
@@ -16252,7 +16255,8 @@ void LuaEngine::registerCoreAPI() {
         // exposed and are still what a good deal of 3.3.5 code is written with.
         // Blizzard_DebugTools calls getglobal at file scope and failed to load
         // whole without it.
-        "function getglobal(n) return _G[n] end\n"
+        "function getglobal(n) local t = type(n) if t == 'number' then n = tostring(n) "
+        "elseif t ~= 'string' then return nil end return _G[n] end\n"
         // scrub keeps what can cross the secure boundary and drops the rest:
         // strings, numbers and booleans pass, everything else becomes nil.
         // The count has to survive, because securehandlers.lua returns it

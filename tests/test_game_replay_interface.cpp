@@ -2725,6 +2725,35 @@ TEST_CASE("ShowFriends asks for the friends; a list replaces only its mask's lis
     ignores.writeUInt32(0);
     s.receive(ignores);
     CHECK(ui.is("GetNumFriends() == 1 and GetNumIgnores() == 0"));
+    // SetFriendNotes keeps the note on the row at once (0x006b5540).
+    wowee::network::Packet answer(wowee::game::wireOpcode(Opcode::SMSG_NAME_QUERY_RESPONSE));
+    answer.writePackedGuid(kAnna);
+    answer.writeUInt8(0);
+    answer.writeString("Anna");
+    answer.writeString("");
+    for (int i = 0; i < 4; ++i) answer.writeUInt8(i == 0 ? 2 : 0);
+    s.receive(answer);
+    ui.run("SetFriendNotes('anna', 'hi')");
+    CHECK(s.sent().of(Opcode::CMSG_SET_CONTACT_NOTES).size() == 1);
+    CHECK(ui.is("select(7, GetFriendInfo(1)) == 'hi'"));
+}
+
+// AddChatWindowChannel (0x00501db0) reads two arguments; a name with no
+// ChatChannels.dbc row is kept as given with id 0, and one the window holds
+// already - in any case - is not added again (0x00501a70).
+TEST_CASE("AddChatWindowChannel keeps one row per name and reads two arguments", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    const auto count = [&](const char* name) {
+        return "(function() local n = 0 local t = {GetChatWindowChannels(4)} "
+               "for i = 1, #t, 2 do if t[i]:lower() == '" + std::string(name) + "' then n = n + 1 end end "
+               "return n end)()";
+    };
+    CHECK(ui.is("AddChatWindowChannel(4, 'Wowee') == 0"));
+    CHECK(ui.is("AddChatWindowChannel(4, 'WOWEE', 7) == 0"));
+    CHECK(ui.is(count("wowee") + " == 1"));
+    CHECK(ui.is("select('#', AddChatWindowChannel(11, 'Wowee')) == 0"));
 }
 
 // UnitAura's ninth value (0x0053d680): a buff on a unit the player may attack
@@ -7557,6 +7586,58 @@ TEST_CASE("using an item raises UNIT_SPELLCAST_SENT (T423)", "[replay][interface
     ui.run("UseContainerItem(0, 1)");
     REQUIRE(s.sent().of(Opcode::CMSG_USE_ITEM).size() == 1);
     CHECK(ui.is("sent ~= nil and sent:sub(1, 13) == 'player/Drink/'"));
+}
+
+// UseInventoryItem's slots (0x005e7c00): the worn slots, the bank and the
+// key ring, not the backpack; the worn item is used where it is worn
+// (0x005e8a60 -> 0x00754390), not the first copy of its entry in the bags.
+TEST_CASE("UseInventoryItem uses the slot's own item, in 0x005e7c00's ranges", "[replay][interface]") {
+    constexpr uint64_t kCarried = 0x4000000000000C01ull, kWorn = 0x4000000000000C02ull,
+                       kKey = 0x4000000000000C03ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    auto& gh = s.handler();
+    carryForAuction(s, 0, kCarried, 21180, 1);
+    auto& info = gh.itemInfoCacheRef()[21180];
+    info.inventoryType = 12;  // trinket
+    info.spells[0].spellId = 25746;
+    info.spells[0].spellTrigger = 0;
+    gh.spellNameCacheRef()[25746].name = "Damage Absorb";
+    wowee::game::ItemDef worn;
+    worn.itemId = 21180;
+    worn.name = info.name;
+    worn.guid = kWorn;
+    worn.stackCount = 1;
+    REQUIRE(gh.inventoryRef().setEquipSlot(wowee::game::EquipSlot::TRINKET1, worn));
+    gh.equipSlotGuidsRef()[12] = kWorn;
+    auto& key = gh.itemInfoCacheRef()[7146];
+    key.entry = 7146;
+    key.valid = true;
+    key.name = "Key";
+    wowee::game::ItemDef keyDef;
+    keyDef.itemId = 7146;
+    keyDef.name = "Key";
+    keyDef.guid = kKey;
+    keyDef.stackCount = 1;
+    REQUIRE(gh.inventoryRef().setKeyringSlot(0, keyDef));
+    ui.run("UseInventoryItem(24)");  // the backpack's first slot: refused
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).empty());
+    ui.run("UseInventoryItem(0)");   // the ammo's -1: nothing
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).empty());
+    ui.run("UseInventoryItem(24.9)");  // truncated: still the backpack
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).empty());
+    ui.run("UseInventoryItem('Trinket0Slot')");  // slot 13 by its name
+    auto uses = s.sent().of(Opcode::CMSG_USE_ITEM);
+    REQUIRE(uses.size() == 1);
+    CHECK(uses[0].readUInt8() == 0xFF);
+    CHECK(uses[0].readUInt8() == 12);
+    ui.run("UseInventoryItem(87)");  // the key ring's first slot
+    uses = s.sent().of(Opcode::CMSG_USE_ITEM);
+    REQUIRE(uses.size() == 2);
+    CHECK(uses[1].readUInt8() == 0xFF);
+    CHECK(uses[1].readUInt8() == 86);
 }
 
 // T422 (FIXER AD): a key lifted off the keyring (container -2) read as an

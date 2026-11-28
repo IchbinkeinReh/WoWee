@@ -10249,29 +10249,37 @@ void registerSystemLuaAPI(lua_State* L) {
                 // recorded here and never reached the frame that shows it.
                 // Zero is a real answer for a channel that is not zone based,
                 // and passes that test - zero being true in Lua.
+                //
+                // 0x00501db0: a ChatChannels.dbc row whose shortcut is the
+                // name (case-blind) gives its id and its own spelling - and
+                // while there is no real zone text (0x00bd0780) nothing at all
+                // is added or answered; any other name is kept as given with
+                // id 0. A name the window holds already (case-blind,
+                // 0x00501a70) is left as it is; the answer is still the row's
+                // id. Only two arguments are read.
                 {"AddChatWindowChannel", [](lua_State* L) -> int {
             if (!lua_isnumber(L, 1) || !lua_isstring(L, 2))
                 return luaL_error(L, "Usage: AddChatWindowChannel(index, \"channel\")");
             ChatWindowSettings* w = chatWindow(L, 1);
-            const char* name = lua_isstring(L, 2) ? lua_tostring(L, 2) : nullptr;
-            if (!w || !name) return 0;
-            settleWindowChannels(L, *w, lua_tonumber(L, 1) == 1);
-            // A zone channel's shortcut answers its ChatChannels.dbc id, which
-            // is what the frame finds its lines by.
-            int zone = static_cast<int>(luaL_optnumber(L, 3, 0));
+            if (!w) return 0;
+            std::string name = lua_tostring(L, 2);
+            int zone = 0;
             if (auto* gh = getGameHandler(L); gh && gh->getChatHandler()) {
-                for (const auto& r : gh->getChatHandler()->channelRows())
-                    if (game::chat_channels::sameName(r.shortcut, name)) zone = static_cast<int>(r.id);
+                for (const auto& r : gh->getChatHandler()->channelRows()) {
+                    if (!game::chat_channels::sameName(r.shortcut, name)) continue;
+                    const auto t = zoneTexts(L);
+                    if ((t.known ? t.realZone : zoneNameFromId(L)).empty()) return 0;
+                    name = r.shortcut;
+                    zone = static_cast<int>(r.id);
+                    break;
+                }
             }
-            for (auto& c : w->channels) {
-                if (c.first != name) continue;
-                if (zone != 0) c.second = zone;
-                lua_pushnumber(L, c.second);
-                return 1;
-            }
+            settleWindowChannels(L, *w, lua_tonumber(L, 1) == 1);
+            lua_pushnumber(L, zone);
+            for (const auto& c : w->channels)
+                if (game::chat_channels::sameName(c.first, name)) return 1;
             w->channels.emplace_back(name, zone);
             saveInterfaceState();
-            lua_pushnumber(L, zone);
             return 1;
         }},
                 {"RemoveChatWindowChannel", [](lua_State* L) -> int {

@@ -1805,9 +1805,17 @@ void SocialHandler::setFriendNote(const std::string& playerName, const std::stri
         gameError(owner_, ErrTo::Chat, "ERR_FRIEND_NOT_FOUND", "Player not found.");
         return;
     }
+    // 0x006b5540: the row keeps the note at once (its 0x200-byte field) and
+    // FRIENDLIST_UPDATE is raised before CMSG_SET_CONTACT_NOTES goes; the
+    // realm does not answer it.
+    for (auto& c : owner_.contactsRef()) {
+        if (c.guid != guid || !c.isFriend()) continue;
+        c.note = note.substr(0, 0x1ff);
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("FRIENDLIST_UPDATE", {});
+        break;
+    }
     auto packet = SetContactNotesPacket::build(guid, note);
     owner_.getSocket()->send(packet);
-    LOG_INFO("Set friend note for: ", playerName);
 }
 
 static bool sameMuteName(const std::string& a, const std::string& b);

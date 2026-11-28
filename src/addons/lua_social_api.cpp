@@ -44,9 +44,15 @@ static int channelCommand(lua_State* L, game::Opcode opcode, const char* label) 
         return luaL_error(L, "Usage: %s(\"channel\", \"name\")", label);
     const char* ch = lua_tostring(L, 1);
     const char* who = lua_tostring(L, 2);
+    // The channel first (0x004fe160): a number is the joined channel with
+    // that number, and one that names none does nothing - not even the
+    // name's length is looked at then.
+    auto* gh = getGameHandler(L);
+    auto* chat = gh ? gh->getChatHandler() : nullptr;
+    const std::string channel = chat ? chat->resolveChannelArg(ch) : std::string();
+    if (channel.empty()) return 0;
     if (std::strlen(who) > 48) return luaL_error(L, "Name too long");
-    if (auto* gh = getGameHandler(L); gh && *ch)
-        gh->channelModeration(opcode, ch, who, /*allowEmptyTarget=*/true);
+    gh->channelModeration(opcode, channel, who, /*allowEmptyTarget=*/true);
     return 0;
 }
 
@@ -3877,7 +3883,9 @@ void registerSocialLuaAPI(lua_State* L) {
             if (lua_isstring(L, 1) && !lua_isnumber(L, 1)) {
                 name = lua_tostring(L, 1);
             } else {
-                const int idx = static_cast<int>(luaL_optnumber(L, 1, 0));
+                // Rounded as the FPU rounds (0x006b7c90), the row GetFriendInfo
+                // gives for that index.
+                const int idx = static_cast<int>(std::lrint(luaL_optnumber(L, 1, 0)));
                 int found = 0;
                 for (const auto& c : gh->getContacts()) {
                     if (!c.isFriend()) continue;

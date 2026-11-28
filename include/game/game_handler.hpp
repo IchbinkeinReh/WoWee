@@ -5198,7 +5198,9 @@ public:
     void cancelPendingEquip(int index);
     void useItemBySlot(int backpackIndex, bool confirmed = false,
                        uint64_t unitTarget = 0);
-    void useKeyringItem(int index, bool confirmed = false);
+    void useKeyringItem(int index, bool confirmed = false, uint64_t unitTarget = 0);
+    /// What is worn in an equipment slot (0-based), used where it is worn.
+    void useEquippedItem(int equipSlot, bool confirmed = false, uint64_t unitTarget = 0);
     void useItemInBag(int bagIndex, int slotIndex, bool confirmed = false,
                       uint64_t unitTarget = 0);
 

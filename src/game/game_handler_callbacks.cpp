@@ -5372,8 +5372,12 @@ void GameHandler::useItemBySlot(int backpackIndex, bool confirmed, uint64_t unit
     if (inventoryHandler_) inventoryHandler_->useItemBySlot(backpackIndex, confirmed, unitTarget);
 }
 
-void GameHandler::useKeyringItem(int index, bool confirmed) {
-    if (inventoryHandler_) inventoryHandler_->useKeyringItem(index, confirmed);
+void GameHandler::useKeyringItem(int index, bool confirmed, uint64_t unitTarget) {
+    if (inventoryHandler_) inventoryHandler_->useKeyringItem(index, confirmed, unitTarget);
+}
+
+void GameHandler::useEquippedItem(int equipSlot, bool confirmed, uint64_t unitTarget) {
+    if (inventoryHandler_) inventoryHandler_->useEquippedItem(equipSlot, confirmed, unitTarget);
 }
 
 bool GameHandler::isAwaitingGlyphTarget() const {
