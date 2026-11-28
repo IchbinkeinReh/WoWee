@@ -42,9 +42,13 @@ public:
 
     // --- Public API (delegated from GameHandler) ---
     /// `language` 0 is the faction tongue; otherwise a Languages.dbc id the
-    /// caller has already checked the player speaks.
+    /// caller has already checked the player speaks. `linePrepared`: the
+    /// caller has already put the line through preparedLine (SendChatMessage,
+    /// which checks its escapes after the tokens and the slur).
     void sendChatMessage(ChatType type, const std::string& message, const std::string& target = "",
-                         uint32_t language = 0);
+                         uint32_t language = 0, bool linePrepared = false);
+    /// The line as it will be sent: tokens named, slurred when drunk.
+    std::string preparedLine(const std::string& message) { return prepareOutgoingLine(message); }
     void sendAddonMessage(ChatType type, const std::string& message, const std::string& target = "");
     void sendTextEmote(uint32_t textEmoteId, uint64_t targetGuid = 0);
     /// Join a channel the way 0x00507a80 does: a ChatChannels.dbc shortcut

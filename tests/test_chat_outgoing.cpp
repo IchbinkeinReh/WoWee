@@ -73,3 +73,39 @@ TEST_CASE("A quarter of the drunkenness puts the line into SLURRED_SPEECH", "[ch
     Rolls noHic{{0.2f}};
     CHECK(co::slur("hello", 0.5f, std::ref(noHic), nullptr, "%s ...hic!") == "hello");
 }
+
+TEST_CASE("The outgoing line's UTF-8, line break and escape checks", "[chat_outgoing]") {
+    CHECK(co::wellFormedUtf8("plain"));
+    CHECK(co::wellFormedUtf8("Gr\xc3\xbc\xc3\x9f"));
+    CHECK(co::wellFormedUtf8("\xc0\x80"));          // overlong, taken
+    CHECK(co::wellFormedUtf8("cut \xe2\x82"));      // the end cuts it short
+    CHECK_FALSE(co::wellFormedUtf8("\x80"));
+    CHECK_FALSE(co::wellFormedUtf8("\xff"));
+    CHECK_FALSE(co::wellFormedUtf8("\xc3x"));
+
+    std::string a = "one\ntwo";
+    co::cutAtLineBreak(a);
+    CHECK(a == "one");
+    std::string b = "one|ntwo\n";
+    co::cutAtLineBreak(b);
+    CHECK(b == "one");
+    std::string c = "one\rtwo";
+    co::cutAtLineBreak(c);
+    CHECK(c == "one");
+    std::string d = "a\b";
+    co::cutAtLineBreak(d);
+    CHECK(d == "a\b");
+
+    std::string ok = "a || |cff00ff00|Hitem:1|h[x]|h|r b";
+    CHECK(co::escapesAllowed(ok));
+    CHECK(ok == "a || |cff00ff00|Hitem:1|h[x]|h|r b");
+    std::string open = "keep |cff00ff00 cut";
+    CHECK(co::escapesAllowed(open));
+    CHECK(open == "keep ");
+    std::string bad = "a |Tx|t";
+    CHECK_FALSE(co::escapesAllowed(bad));
+    std::string stray = "a |r";
+    CHECK_FALSE(co::escapesAllowed(stray));
+    std::string end = "a |";
+    CHECK_FALSE(co::escapesAllowed(end));
+}

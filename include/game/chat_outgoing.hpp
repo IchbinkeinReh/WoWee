@@ -118,4 +118,57 @@ inline std::string slur(const std::string& text, float factor, const std::functi
     return out;
 }
 
+/// 0x007e0ec0 over 0x0047bd40: every character decodes. A lead byte of
+/// 0x80-0xbf, 0xfe or 0xff, or a sequence byte that is not 10xxxxxx, is
+/// refused; leads up to 0xfd (six bytes) and overlong forms are taken, and a
+/// sequence the terminator cuts short ends the text as well-formed.
+inline bool wellFormedUtf8(const std::string& text) {
+    size_t i = 0;
+    while (i < text.size() && text[i] != '\0') {
+        const auto b = static_cast<unsigned char>(text[i++]);
+        int more = (b & 0xfe) == 0xfc ? 5 : (b & 0xfc) == 0xf8 ? 4 : (b & 0xf8) == 0xf0 ? 3
+                 : (b & 0xf0) == 0xe0 ? 2 : (b & 0xe0) == 0xc0 ? 1 : b < 0x80 ? 0 : -1;
+        if (more < 0) return false;
+        for (; more > 0; --more) {
+            if (i >= text.size() || text[i] == '\0') return true;
+            if ((static_cast<unsigned char>(text[i++]) & 0xc0) != 0x80) return false;
+        }
+    }
+    return true;
+}
+
+/// 0x007e1640: the line ends at its first break - "\r", "\n", or an escaped
+/// "\\n" or "|n".
+inline void cutAtLineBreak(std::string& line) {
+    for (size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        const bool brk = (c == '\\' || c == '|') ? (i + 1 < line.size() && line[i + 1] == 'n')
+                                                 : (c == '\r' || c == '\n');
+        if (brk) { line.resize(i); return; }
+    }
+}
+
+/// SendChatMessage's escape walk (0x0050d170, after 0x007e1640): "||" is a
+/// bar, "|c" runs to its "|r" (0x0076f700 with "|r", 0x009fc5bc) and
+/// everything inside is passed over; a "|c" with no "|r" cuts the line
+/// there. Any other '|' is an invalid escape: false.
+inline bool escapesAllowed(std::string& line) {
+    size_t bar = line.find('|');
+    while (bar != std::string::npos) {
+        const char next = bar + 1 < line.size() ? line[bar + 1] : '\0';
+        size_t from = bar;
+        if (next == 'c') {
+            from = line.find("|r", bar);
+            if (from == std::string::npos) {
+                line.resize(bar);
+                return true;
+            }
+        } else if (next != '|') {
+            return false;
+        }
+        bar = line.find('|', from + 2);
+    }
+    return true;
+}
+
 }  // namespace wowee::game::chat_outgoing

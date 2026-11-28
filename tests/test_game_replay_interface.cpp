@@ -7812,6 +7812,74 @@ TEST_CASE("SendChatMessage and the usage lines as 12340's (T488, T490)", "[repla
     CHECK(err("CanEditGuildTabInfo()", "Usage: CanEditGuildTabInfo(tab)"));
 }
 
+// T488 rest (0x0050d170): the UTF-8 test before the language, the group's
+// types asked of the group (leader types on the wire), the line cut at its
+// first break and its escapes walked after the tokens.
+TEST_CASE("SendChatMessage's text, group and escape checks as 12340's (T488)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    const auto err = [&](const std::string& call, const std::string& text) {
+        return ui.is("select(2, pcall(function() " + call + " end)):find('" + text + "', 1, true) ~= nil");
+    };
+    const auto chats = [&] { return s.sent().of(Opcode::CMSG_MESSAGECHAT); };
+    const auto lastType = [&] {
+        auto p = chats().back();
+        return p.readUInt32();
+    };
+    // The UTF-8 test comes before the language is read.
+    CHECK(err("SendChatMessage('a\\200b', 'SAY', 'NoSuchLanguage')", "SendChatMessage(): Chat message must be UTF-8 text"));
+    CHECK(err("SendChatMessage('x', 'SAY', 'NoSuchLanguage', '')", "SendChatMessage(): Unknown language"));
+    // The language before the whisper's target.
+    CHECK(err("SendChatMessage('x', 'WHISPER', 'NoSuchLanguage')", "SendChatMessage(): Unknown language"));
+    CHECK(err("SendChatMessage('a |Tx|t', 'SAY')", "SendChatMessage(): Invalid escape code in chat message"));
+    CHECK(err("SendChatMessage('a |', 'SAY')", "SendChatMessage(): Invalid escape code in chat message"));
+    CHECK(chats().empty());
+    // Not in a group: party, raid and battleground are refused here.
+    ui.run("SendChatMessage('x', 'PARTY') SendChatMessage('x', 'RAID') SendChatMessage('x', 'BATTLEGROUND') "
+           "SendChatMessage('x', 'RAID_WARNING')");
+    CHECK(chats().empty());
+    // A line break ends the line; an escape after it is never seen.
+    ui.run("SendChatMessage('one\\ntwo |T', 'SAY')");
+    REQUIRE(chats().size() == 1);
+    // "||" and a closed "|c" pass; an open "|c" cuts the line.
+    ui.run("SendChatMessage('a || |cff00ff00|Hitem:1|h[x]|h|r b', 'SAY') SendChatMessage('keep |cff00ff00 cut', 'SAY')");
+    CHECK(chats().size() == 3);
+    {
+        auto p = chats()[0];
+        CHECK(p.readUInt32() == static_cast<uint32_t>(wowee::game::ChatType::SAY));
+        p.readUInt32();
+        CHECK(p.readString() == "one");
+        auto q = chats()[2];
+        q.readUInt32();
+        q.readUInt32();
+        CHECK(q.readString() == "keep ");
+    }
+    // In a party the player leads: PARTY goes out as PARTY_LEADER; RAID still
+    // needs a raid.
+    wowee::network::Packet g(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+    g.writeUInt8(0);
+    for (int i = 0; i < 3; ++i) g.writeUInt8(0);
+    g.writeUInt64(0x1234);
+    g.writeUInt32(1);
+    g.writeUInt32(1);
+    g.writeString("Nah");
+    g.writeUInt64(0x1001);
+    for (int i = 0; i < 4; ++i) g.writeUInt8(i == 0 ? 1 : 0);
+    g.writeUInt64(Session::kPlayerGuid);
+    for (int i = 0; i < 12; ++i) g.writeUInt8(0);
+    s.receive(g);
+    ui.run("SendChatMessage('x', 'PARTY')");
+    REQUIRE(chats().size() == 4);
+    CHECK(lastType() == static_cast<uint32_t>(wowee::game::ChatType::PARTY_LEADER));
+    ui.run("SendChatMessage('x', 'RAID') SendChatMessage('x', 'BATTLEGROUND')");
+    CHECK(chats().size() == 4);
+    ui.run("SendChatMessage('x', 'RAID_WARNING')");   // to the party outside a raid
+    REQUIRE(chats().size() == 5);
+    CHECK(lastType() == static_cast<uint32_t>(wowee::game::ChatType::RAID_WARNING));
+}
+
 // T484: FollowUnit of oneself is nothing at all (0x0072b4a0's first test);
 // T485: DepositGuildBankMoney asks the money before any bank (0x005a5e20).
 TEST_CASE("following oneself is silent, a deposit too large says so (T484, T485)", "[replay][interface]") {

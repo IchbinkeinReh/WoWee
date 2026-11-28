@@ -444,7 +444,7 @@ public:
      * @param target Target name (for whispers, empty otherwise)
      */
     void sendChatMessage(ChatType type, const std::string& message, const std::string& target = "",
-                         uint32_t language = 0);
+                         uint32_t language = 0, bool linePrepared = false);
     void sendAddonMessage(ChatType type, const std::string& message, const std::string& target = "");
     /// 0x006dd9e0: false when the client sends nothing.
     bool sendTextEmote(uint32_t textEmoteId, uint64_t targetGuid = 0);

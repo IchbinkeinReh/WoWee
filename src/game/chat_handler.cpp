@@ -634,7 +634,7 @@ void ChatHandler::registerOpcodes(DispatchTable& table) {
 }
 
 void ChatHandler::sendChatMessage(ChatType type, const std::string& message, const std::string& target,
-                                  uint32_t languageId) {
+                                  uint32_t languageId, bool linePrepared) {
     if (owner_.getState() != WorldState::IN_WORLD) {
         LOG_WARNING("Cannot send chat in state: ", static_cast<int>(owner_.getState()));
         return;
@@ -666,7 +666,7 @@ void ChatHandler::sendChatMessage(ChatType type, const std::string& message, con
         return;
     }
 
-    const std::string sent = prepareOutgoingLine(message);
+    const std::string sent = linePrepared ? message : prepareOutgoingLine(message);
 
     LOG_INFO("OUTGOING CHAT: type=", static_cast<int>(type),
              " (", getChatTypeString(type), ") target='", target, "' msg='", sent.substr(0, 60), "'");

@@ -27,6 +27,8 @@
 #include "addons/chat_color_table.hpp"
 #include "addons/lua_taint.hpp"
 #include "game/chat_handler.hpp"
+#include "game/chat_outgoing.hpp"
+#include "game/group_defines.hpp"
 #include "game/inventory_handler.hpp"
 #include "game/difficulty_change.hpp"
 #include "game/reputation_standing.hpp"
@@ -323,35 +325,14 @@ static int lua_SendChatMessage(lua_State* L) {
     // it means the default or clearing them.
     if (!*msg && ct != game::ChatType::AFK && ct != game::ChatType::DND) return 0;
 
-    std::string targetStr(target && *target ? target : "");
-    if (ct == game::ChatType::WHISPER && targetStr.empty())
-        return luaL_error(L, "SendChatMessage(): Whisper message missing target player!");
-    // A channel is named on the wire and numbered in the interface.
-    // ChatEdit_ParseText stores what GetChannelName answered - an index into
-    // the joined list - as the edit box's channelTarget and hands that back
-    // here, so a bare number has to be turned into the name before it is sent.
-    //
-    // The number is the channel's slot (0x004fe160), not a place in a list:
-    // channel 3 stays 3 when channel 2 is left.
-    //
-    // 0x0050d170 (T488): the target is a number by atoi (0x0076f0d0) - a name
-    // is 0 and sends nothing, "3x" is channel 3 - and none is an error.
-    if (ct == game::ChatType::CHANNEL) {
-        if (targetStr.empty()) return luaL_error(L, "SendChatMessage(): Channel send missing channel number");
-        const int index = std::atoi(targetStr.c_str());
-        targetStr = index >= 1 ? gh->getChannelByIndex(index) : std::string();
-        if (targetStr.empty()) {
-            LOG_WARNING("SendChatMessage: no joined channel has number ", index, ", not sending");
-            return 0;
-        }
-    }
-    // The dead may still whisper and talk to their party, raid, guild,
-    // officers, channels and battleground, and set a DND reply; anything
-    // said aloud (say, yell, emote) or an AFK reply is refused with
-    // ERR_CHAT_WHILE_DEAD (0x0050d170).
-    // The third argument names the language (0x0050d170): a name
-    // Languages.dbc does not carry is a Lua error, and one the player does
-    // not speak (0x006e0640) is refused with ERR_CANT_SPEAK_LANGAGE.
+    // 0x007e0ec0: the text must decode as UTF-8, before anything else is read.
+    if (!game::chat_outgoing::wellFormedUtf8(msg))
+        return luaL_error(L, "SendChatMessage(): Chat message must be UTF-8 text");
+
+    // The third argument names the language (0x0050d170, before the target is
+    // read): a name Languages.dbc does not carry is a Lua error, and one the
+    // player does not speak (0x006e0640) is refused with
+    // ERR_CANT_SPEAK_LANGAGE (error 0x224, a system line without a sound).
     uint32_t languageId = 0;
     if (lua_type(L, 3) == LUA_TSTRING || lua_type(L, 3) == LUA_TNUMBER) {
         const std::string name = lua_tostring(L, 3);
@@ -376,21 +357,99 @@ static int lua_SendChatMessage(lua_State* L) {
             return static_cast<uint32_t>(e.id) == languageId;
         });
         if (!speaks) {
-            gh->playGameErrorSound("ERR_CANT_SPEAK_LANGAGE");
-            gh->addUIError(game::interfaceString("ERR_CANT_SPEAK_LANGAGE",
-                                                 "You can't speak that language."));
+            gh->addSystemChatMessage(game::interfaceString("ERR_CANT_SPEAK_LANGAGE",
+                                                           "You can't speak that language."));
             return 0;
         }
     }
+
+    std::string targetStr(target && *target ? target : "");
+    // The group's types are asked of the group first (0x0050d170): the party
+    // needs someone in party slot 1 (0x004fb0b0) or, in a raid, a battleground
+    // or arena map (0x00572f50, Map.dbc InstanceType 3 or 4); a raid warning
+    // the raid's leader or an assistant (0x00572740) - outside a raid it goes
+    // to the party, which needs its slot 1; the raid and the battleground a
+    // raid. Each refusal is a system line (ERR_NOT_IN_GROUP 0x50,
+    // ERR_NOT_LEADER 0x54, ERR_NOT_IN_RAID 0x1bd, ERR_NOT_IN_BATTLEGROUND
+    // 0x227, table 0x00ac8af0 route 0). The leader's party, raid and
+    // battleground lines go out as the leader's types (0x33, 0x27, 0x2d).
+    const auto& group = gh->getPartyData();
+    const uint64_t me = gh->getPlayerGuid();
+    const bool inRaid = gh->raidRosterSize() != 0;
+    const bool partySlot = game::partySlotGuid(group, me, 1) != 0;
+    const bool leader = group.leaderGuid != 0 && group.leaderGuid == me;
+    auto refuse = [&](const char* key, const char* enUS) {
+        gh->addSystemChatMessage(game::interfaceString(key, enUS));
+        return 0;
+    };
+    if (ct == game::ChatType::WHISPER) {
+        if (targetStr.empty())
+            return luaL_error(L, "SendChatMessage(): Whisper message missing target player!");
+    } else if (ct == game::ChatType::PARTY) {
+        const int instanceType = gh->currentMapInstanceType();
+        if (!partySlot && (!inRaid || (instanceType != 3 && instanceType != 4)))
+            return refuse("ERR_NOT_IN_GROUP", "You aren't in a party.");
+        if (leader) ct = game::ChatType::PARTY_LEADER;
+    } else if (ct == game::ChatType::RAID_WARNING) {
+        if (!inRaid) {
+            if (!partySlot) return refuse("ERR_NOT_IN_GROUP", "You aren't in a party.");
+        } else if (!game::leadsOrAssists(group, me)) {
+            return refuse("ERR_NOT_LEADER", "You are not the party leader.");
+        }
+    } else if (ct == game::ChatType::RAID || ct == game::ChatType::BATTLEGROUND) {
+        if (!inRaid) {
+            return ct == game::ChatType::RAID
+                       ? refuse("ERR_NOT_IN_RAID", "You are not in a raid group.")
+                       : refuse("ERR_NOT_IN_BATTLEGROUND", "You aren't in a battleground.");
+        }
+        if (leader) ct = ct == game::ChatType::RAID ? game::ChatType::RAID_LEADER
+                                                    : game::ChatType::BATTLEGROUND_LEADER;
+    } else if (ct == game::ChatType::CHANNEL) {
+        // A channel is named on the wire and numbered in the interface.
+        // ChatEdit_ParseText stores what GetChannelName answered - an index
+        // into the joined list - as the edit box's channelTarget and hands
+        // that back here, so the number is turned into the name before it is
+        // sent. The number is the channel's slot (0x004fe160), not a place in
+        // a list: channel 3 stays 3 when channel 2 is left.
+        //
+        // 0x0050d170 (T488): the target is a number by atoi (0x0076f0d0) - a
+        // name is 0 and sends nothing, "3x" is channel 3 - and none is an
+        // error.
+        if (targetStr.empty()) return luaL_error(L, "SendChatMessage(): Channel send missing channel number");
+        const int index = std::atoi(targetStr.c_str());
+        targetStr = index >= 1 ? gh->getChannelByIndex(index) : std::string();
+        if (targetStr.empty()) {
+            LOG_WARNING("SendChatMessage: no joined channel has number ", index, ", not sending");
+            return 0;
+        }
+    } else if (ct == game::ChatType::AFK) {
+        // The away reply is set or cleared and nothing more (0x006dc640 /
+        // 0x006d52d0): it returns before the dead test and the line's checks.
+        gh->sendChatMessage(ct, msg, targetStr, languageId);
+        return 0;
+    }
+    // The dead may still whisper and talk to their party, raid, guild,
+    // officers, channels and battleground, and set a DND reply; anything
+    // said aloud (say, yell, emote) is refused with ERR_CHAT_WHILE_DEAD
+    // (0x0050d170, error 0xfe, the red line).
     if (gh->isPlayerDead() || gh->isPlayerGhost()) {
         const bool allowed = ct != game::ChatType::SAY && ct != game::ChatType::YELL &&
-                             ct != game::ChatType::EMOTE && ct != game::ChatType::AFK;
+                             ct != game::ChatType::EMOTE;
         if (!allowed) {
             gh->addUIError(game::interfaceString("ERR_CHAT_WHILE_DEAD", "You can't chat when you're dead!"));
             return 0;
         }
     }
-    gh->sendChatMessage(ct, msg, targetStr, languageId);
+    // Then the line as it goes out: tokens named and slurred (0x00577d00,
+    // 0x00577f60), cut at its first line break (0x007e1640), and its escapes
+    // walked - "||" and "|c...|r" pass, a "|c" without "|r" cuts the line,
+    // anything else is a Lua error.
+    std::string line = msg;
+    if (auto* ch = gh->getChatHandler()) line = ch->preparedLine(line);
+    game::chat_outgoing::cutAtLineBreak(line);
+    if (!game::chat_outgoing::escapesAllowed(line))
+        return luaL_error(L, "SendChatMessage(): Invalid escape code in chat message");
+    gh->sendChatMessage(ct, line, targetStr, languageId, true);
     return 0;
 }
 
