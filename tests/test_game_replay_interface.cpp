@@ -7588,6 +7588,34 @@ TEST_CASE("using an item raises UNIT_SPELLCAST_SENT (T423)", "[replay][interface
     CHECK(ui.is("sent ~= nil and sent:sub(1, 13) == 'player/Drink/'"));
 }
 
+// T482: 0x00708c20 asks 0x006dc3f0 first; an unmet requirement is the
+// client's game error (0xa9 ERR_CANT_USE_ITEM), nothing sent.
+TEST_CASE("an item whose requirements are not met is not used (T482)", "[replay][interface]") {
+    constexpr uint64_t kDummy = 0x4000000000000B41ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    auto& gh = s.handler();
+    carryForAuction(s, 0, kDummy, 4392, 1);
+    auto& info = gh.itemInfoCacheRef()[4392];
+    info.spells[0].spellId = 4072;
+    info.spells[0].spellTrigger = 0;
+    info.requiredSkill = 202;  // Engineering, not learnt
+    info.requiredSkillRank = 185;
+    gh.spellNameCacheRef()[4072].name = "Advanced Target Dummy";
+    ui.run("said, sent = nil, nil local f = CreateFrame('Frame') f:RegisterEvent('UI_ERROR_MESSAGE') "
+           "f:RegisterEvent('UNIT_SPELLCAST_SENT') "
+           "f:SetScript('OnEvent', function(self, e, msg) if e == 'UI_ERROR_MESSAGE' then said = msg else sent = 1 end end)");
+    ui.run("UseContainerItem(0, 1)");
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).empty());
+    CHECK(ui.is("sent == nil and said ~= nil and (said == ERR_CANT_USE_ITEM or said == \"You can't use that item.\")"));
+    info.requiredSkill = 0;
+    info.requiredSkillRank = 0;
+    ui.run("UseContainerItem(0, 1)");
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).size() == 1);
+}
+
 // UseInventoryItem's slots (0x005e7c00): the worn slots, the bank and the
 // key ring, not the backpack; the worn item is used where it is worn
 // (0x005e8a60 -> 0x00754390), not the first copy of its entry in the bags.

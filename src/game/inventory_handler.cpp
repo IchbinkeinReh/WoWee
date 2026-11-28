@@ -2562,6 +2562,26 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
                                        uint64_t unitTarget) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
 
+    // T482: 0x00708c20 asks 0x006dc3f0 (CanUseItem) before anything goes out
+    // - a wrapper (ItemFlags 0x200) aside - and stops with its game error:
+    // level, class or race, then the proficiency (8, ERR_PROFICIENCY_NEEDED),
+    // then skill and rank, spell and reputation (0xa9, ERR_CANT_USE_ITEM).
+    // Nothing sent, no UNIT_SPELLCAST_SENT.
+    if (const auto* need = owner_.getItemInfo(item.itemId);
+        need && need->valid && (need->itemFlags & 0x200u) == 0) {
+        const ItemRequirementVerdict v = owner_.judgeItemRequirements(*need);
+        const bool first = v.levelOk && v.classOk && v.raceOk;
+        if (!v.usable()) {
+            const bool proficiency = first && !v.subclassOk;
+            const char* key = proficiency ? "ERR_PROFICIENCY_NEEDED" : "ERR_CANT_USE_ITEM";
+            owner_.playGameErrorSound(key);
+            owner_.addUIError(interfaceString(key, proficiency
+                                                       ? "You do not have the required proficiency for that item."
+                                                       : "You can't use that item."));
+            return;
+        }
+    }
+
     // Bind-on-use, and not yet bound. Same warning as the equip prompt, one
     // step earlier: using the item is what binds it.
     if (!confirmed && item.bindType == 3 && !item.soulbound) {
