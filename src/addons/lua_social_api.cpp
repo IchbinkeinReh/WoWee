@@ -1078,14 +1078,6 @@ static int lua_BNZero(lua_State* L)  { lua_pushnumber(L, 0.0); return 1; }
 static int lua_BNFalse(lua_State* L) { lua_pushboolean(L, 0); return 1; }
 static int lua_BNNothing(lua_State* L) { (void)L; return 0; }
 
-/// n nils, for the row readers. Each is asked for a row of a list that is
-/// empty, so the count of values matters and none of them does.
-template <int N>
-static int lua_BNNilRow(lua_State* L) {
-    for (int i = 0; i < N; ++i) lua_pushnil(L);
-    return N;
-}
-
 static int lua_BNGetNumFriends(lua_State* L) {
     lua_pushnumber(L, 0.0);
     lua_pushnumber(L, 0.0);
@@ -2105,9 +2097,10 @@ void registerSocialLuaAPI(lua_State* L) {
                 {"BNGetSelectedBlock",       lua_BNZero},
                 {"BNGetSelectedToonBlock",   lua_BNZero},
                 {"BNGetNumFOF", lua_BNNothing},
-                {"BNGetBlockedInfo",         lua_BNNilRow<2>},
-                {"BNGetBlockedToonInfo",     lua_BNNilRow<2>},
-                {"BNGetFOFInfo",             lua_BNNilRow<4>},
+                // 0x0053a540 / 0x00536970 / 0x00537240: nothing off Battle.net.
+                {"BNGetBlockedInfo",         lua_BNNothing},
+                {"BNGetBlockedToonInfo",     lua_BNNothing},
+                {"BNGetFOFInfo",             lua_BNNothing},
                 {"BNGetInfo", lua_BNNothing},
                 // 0x00539d70 / 0x00535aa0: off Battle.net (0x00533c40) nothing
                 // at all - FrameXML asks only once BNConnected() and takes a
