@@ -3611,7 +3611,9 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
                 else if (w->justifyH == "RIGHT") tx = x1 - extent.x;
             }
             float ty = y0 + (boxH - extent.y) * 0.5f;
-            if (w->justifyV == "TOP")         ty = y0;
+            // No vertical bit (SetJustifyV of a horizontal name, 'UNKNOWN')
+            // is drawn from the top.
+            if (w->justifyV == "TOP" || w->justifyV == "UNKNOWN") ty = y0;
             else if (w->justifyV == "BOTTOM") ty = y1 - extent.y;
             tx += pushX;
             ty += pushY;

@@ -8514,7 +8514,8 @@ namespace {
 /// The one justify table both setters read (0x00815080 over 0x00a44010):
 /// LEFT 1, CENTER 2, RIGHT 4, TOP 8, MIDDLE 16, BOTTOM 32, any case. Each
 /// setter keeps its own axis's bits of the match, so a name of the other axis
-/// leaves none set - drawn as the left edge, or the top. Anything else is the
+/// leaves none set - drawn as the left edge, or the top, and answered by the
+/// getters (0x008150d0 finds no bit) as 'UNKNOWN'. Anything else is the
 /// usage error.
 int setJustify(lua_State* L, bool horizontal) {
     auto* w = widgetOf(L, 1);
@@ -8527,8 +8528,8 @@ int setJustify(lua_State* L, bool horizontal) {
         return luaL_error(L, horizontal ? "Usage: %s:SetJustifyH(\"justify\")" : "Usage: %s:SetJustifyV(\"justify\")",
                           w->name.empty() ? "<unnamed>" : w->name.c_str());
     }
-    if (horizontal) w->justifyH = h ? name : "LEFT";
-    else            w->justifyV = v ? name : "TOP";
+    if (horizontal) w->justifyH = h ? name : "UNKNOWN";
+    else            w->justifyV = v ? name : "UNKNOWN";
     w->fontOwn |= ui::font_follow::kStyle;
     return 0;
 }
@@ -16505,7 +16506,8 @@ void LuaEngine::registerCoreAPI() {
         "        fontUsage(self, 'Usage: %s:SetJustify' .. axis .. '(\"justify\")')\n"
         "    end\n"
         "    if justifyAxis[u] == axis then return u end\n"
-        "    return axis == 'H' and 'LEFT' or 'TOP'\n"
+        // No bit of this axis: 0x008150d0's 'UNKNOWN', drawn as LEFT / TOP.
+        "    return 'UNKNOWN'\n"
         "end\n"
         // A colour as the client reads one (0x00960420): r, g and b as numbers,
         // anything else 0, alpha 1 unless one is given, each held to 0 - 1 and

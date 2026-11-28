@@ -28,6 +28,7 @@
 #include "game/inventory_handler.hpp"
 #include "game/group_defines.hpp"
 #include "game/interface_text.hpp"
+#include "game/client_text_copy.hpp"
 #include "game/battleground_flag.hpp"
 #include "game/minimap_tracking.hpp"
 #include "game/known_titles.hpp"
@@ -8449,11 +8450,32 @@ static int lua_GetNumVoiceSessionMembersBySessionID(lua_State* L) {
     return 0;
 }
 
-// GetVoiceStatus(unit [, channel]) (0x007db8d0) and GetMuteStatus(unit [,
-// channel]) (0x004fcdf0): nothing without a unit name (lua_isstring), else
-// nil - no voice session holds anyone.
+// GetMuteStatus(unit [, channel]) (0x004fcdf0): nothing without a unit name
+// (lua_isstring), else nil - no voice session holds anyone (0x00c79f98).
 static int lua_VoiceUnitStatus(lua_State* L) {
     if (!lua_isstring(L, 1)) return 0;
+    lua_pushnil(L);
+    return 1;
+}
+
+// GetVoiceStatus(unit [, channel]) (0x007db8d0): nothing without a string;
+// the name is resolved by 0x004fb580 - a player name the client's name table
+// holds (0x0066ffe0 over 0x00c5d938, any case), else a unit token
+// (0x0060abf0) - and one that names nobody is nothing as well; anyone else
+// nil, as no voice session holds anyone. WoWee's name table is its name cache.
+static int lua_GetVoiceStatus(lua_State* L) {
+    if (!lua_isstring(L, 1)) return 0;
+    auto* gh = getGameHandler(L);
+    if (!gh) return 0;
+    std::string asked = lua_tostring(L, 1);
+    toLowerInPlace(asked);
+    bool named = false;
+    for (const auto& [guid, name] : gh->getPlayerNameCache()) {
+        std::string lower = name;
+        toLowerInPlace(lower);
+        if (guid != 0 && !lower.empty() && lower == asked) { named = true; break; }
+    }
+    if (!named && resolveUnitGuid(gh, asked) == 0) return 0;
     lua_pushnil(L);
     return 1;
 }
@@ -9725,7 +9747,7 @@ void registerSystemLuaAPI(lua_State* L) {
             lua_pushnumber(L, win ? win->getWidth() : 1920);
             return 1;
         }},
-                {"GetVoiceStatus",           lua_VoiceUnitStatus},
+                {"GetVoiceStatus",           lua_GetVoiceStatus},
                 {"GetMuteStatus",            lua_VoiceUnitStatus},
                 {"GetActiveVoiceChannel",    lua_ReturnNil},
                 {"GetVoiceCurrentSessionID", lua_ReturnNil},
@@ -12578,19 +12600,19 @@ void registerSystemLuaAPI(lua_State* L) {
             calendarDraft().flags = gh->getCalendarEventDetail().flags;
             return 0;
         }},
+                // CalendarEventSetTitle(title) (0x005bb210 -> 0x005f1130): a
+                // string, else nothing changes; taken as 0x007e1830 takes it -
+                // 32 characters, 128 bytes, one line, no '|'.
                 {"CalendarEventSetTitle", [](lua_State* L) -> int {
-            // Clipped to what the server accepts. It refuses the whole packet
-            // over 31 characters rather than truncating, so a long title would
-            // silently create nothing at all.
-            std::string title(luaL_optstring(L, 1, ""));
-            if (title.size() > 31) title.resize(31);
-            calendarDraft().title = std::move(title);
+            if (!lua_isstring(L, 1)) return 0;
+            calendarDraft().title = wowee::game::clientTextCopy(lua_tostring(L, 1), 0x20, 0x80, true);
             return 0;
         }},
+                // CalendarEventSetDescription(text) (0x005bb280 -> 0x005f1180):
+                // 256 characters, 1024 bytes, line breaks kept.
                 {"CalendarEventSetDescription", [](lua_State* L) -> int {
-            std::string desc(luaL_optstring(L, 1, ""));
-            if (desc.size() > 255) desc.resize(255);
-            calendarDraft().description = std::move(desc);
+            if (!lua_isstring(L, 1)) return 0;
+            calendarDraft().description = wowee::game::clientTextCopy(lua_tostring(L, 1), 0x100, 0x400, false);
             return 0;
         }},
                 // Interface types count from one and the wire counts from
@@ -12599,10 +12621,12 @@ void registerSystemLuaAPI(lua_State* L) {
                 // CALENDAR_TYPE_RAID = 0. Passed straight through, every event
                 // would be created as the next type along - a raid saved as a
                 // dungeon, with nothing to see but the wrong icon.
+                // 0x005bb2f0 -> 0x005f11d0: a number, else nothing; the type
+                // is the number less one when that is under 5.
                 {"CalendarEventSetType", [](lua_State* L) -> int {
-            const int uiType = static_cast<int>(luaL_optnumber(L, 1, 1));
-            calendarDraft().type =
-                static_cast<uint8_t>(uiType > 0 ? uiType - 1 : 0);
+            if (!lua_isnumber(L, 1)) return 0;
+            const int type = luaToClientInt(L, 1) - 1;
+            if (type < 5) calendarDraft().type = static_cast<uint8_t>(type);
             return 0;
         }},
                 {"CalendarEventSetDate", [](lua_State* L) -> int {
@@ -12635,10 +12659,11 @@ void registerSystemLuaAPI(lua_State* L) {
                 // dropdown button id, which counts from one, and the wire's
                 // CalendarRepeatType counts from zero - so "Never" would have
                 // been sent as "Weekly".
+                // 0x005bb380 -> 0x005f1200: the same, under 4.
                 {"CalendarEventSetRepeatOption", [](lua_State* L) -> int {
-            const int uiOption = static_cast<int>(luaL_optnumber(L, 1, 1));
-            calendarDraft().repeatOption =
-                static_cast<uint8_t>(uiOption > 0 ? uiOption - 1 : 0);
+            if (!lua_isnumber(L, 1)) return 0;
+            const int option = luaToClientInt(L, 1) - 1;
+            if (option < 4) calendarDraft().repeatOption = static_cast<uint8_t>(option);
             return 0;
         }},
                 // CalendarEventSetTextureID(textureIndex) (0x005bb800 ->

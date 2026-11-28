@@ -37,8 +37,11 @@ local function labelPoint(font)
     return 'CENTER'
 end
 
+-- 0x00977450: the normal font (+0x2b0) through 0x004a38f0, and no value
+-- at all without one.
 function mt:GetNormalFontObject()
-    return self.__normalFontObject
+    local font = self.__normalFontObject
+    if font then return font end
 end
 
 function mt:SetFontString(fs)

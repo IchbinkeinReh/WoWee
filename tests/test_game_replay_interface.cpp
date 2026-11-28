@@ -7880,6 +7880,30 @@ TEST_CASE("SendChatMessage's text, group and escape checks as 12340's (T488)", "
     CHECK(lastType() == static_cast<uint32_t>(wowee::game::ChatType::RAID_WARNING));
 }
 
+// Seen by FIXER BQ, decided against 12340 (FIXER BR): SetJustifyH/V of the
+// other axis keep none of their own bits (0x004a4930 / 0x004a49c0 for a font,
+// 0x0048e360 for a font string), which the getters answer as 'UNKNOWN'
+// (0x008150d0); Button:GetNormalFontObject (0x00977450) is no value without a
+// normal font; GetVoiceStatus (0x007db8d0) is nothing for a name that names
+// nobody (0x004fb580).
+TEST_CASE("justify of the other axis, a button without a font, voice of nobody (BR)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("brf = CreateFont('PlayBrFont') brf:SetJustifyH('TOP') brf:SetJustifyV('left')");
+    CHECK(ui.is("brf:GetJustifyH() == 'UNKNOWN' and brf:GetJustifyV() == 'UNKNOWN'"));
+    ui.run("brf:SetJustifyH('right')");
+    CHECK(ui.is("brf:GetJustifyH() == 'RIGHT'"));
+    ui.run("brs = UIParent:CreateFontString() brs:SetJustifyH('BOTTOM') brs:SetJustifyV('CENTER')");
+    CHECK(ui.is("brs:GetJustifyH() == 'UNKNOWN' and brs:GetJustifyV() == 'UNKNOWN'"));
+    ui.run("brs:SetJustifyV('BOTTOM')");
+    CHECK(ui.is("brs:GetJustifyV() == 'BOTTOM'"));
+    ui.run("brb = CreateFrame('Button', 'PlayBrButton', UIParent)");
+    CHECK(ui.is("select('#', brb:GetNormalFontObject()) == 0"));
+    CHECK(ui.is("select('#', GetVoiceStatus('PlayBrNobody')) == 0"));
+    CHECK(ui.is("select('#', GetVoiceStatus('player')) == 1 and GetVoiceStatus('player') == nil"));
+}
+
 // T484: FollowUnit of oneself is nothing at all (0x0072b4a0's first test);
 // T485: DepositGuildBankMoney asks the money before any bank (0x005a5e20).
 TEST_CASE("following oneself is silent, a deposit too large says so (T484, T485)", "[replay][interface]") {
