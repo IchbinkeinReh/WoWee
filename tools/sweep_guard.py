@@ -1662,8 +1662,11 @@ CHECKS = [
     # and says nothing (0x0059ddf0: +0x9c must be 0), and ConfirmLootSlot for a
     # slot that did not ask does nothing (0x00589300: slot != 0x00acee24) -
     # both as the client; ConfirmLootSlot's old guard counted one already.
+    # 26 on 2026-11-28 (FIXER BM): UseInventoryItem with a slot outside
+    # 0x005e7c00's ranges (the backpack, the buyback slots) does nothing and
+    # says nothing, as the client's parser answers 0 and 0x005ea630 returns.
     ("silent_refusal_check.py",
-     r"^(\d+) state or lookup refusal", 25,
+     r"^(\d+) state or lookup refusal", 26,
      "action bindings that refuse on missing state and say nothing"),
     ("silent_refusal_check.py",
      r"^(\d+) argument-bound refusal", 27,
