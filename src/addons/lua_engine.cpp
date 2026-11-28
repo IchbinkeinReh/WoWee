@@ -16,6 +16,7 @@
 #include "addons/binding_lookup.hpp"
 #include "addons/modifier_keys.hpp"
 #include "core/test_frame_shot.hpp"
+#include "core/client_str_to_float.hpp"
 #include "addons/override_bindings.hpp"
 #include "addons/interface_prefetch.hpp"
 #include "ui/font_flags.hpp"
@@ -1548,13 +1549,16 @@ int lua_Model_GetLight(lua_State* L) {
 }
 
 // The model frame's fog (0x009611a0 .. 0x00961470): its colour, each part
-// held to 0..1 and alpha 1 unless given (0x00960420), turns it on.
+// held to 0..1 and alpha 1 unless given (0x00960420), turns it on. Kept as
+// the client keeps it, a byte a part (0x0048bd20: v * 255 + 0.5, cut).
 int lua_Model_SetFogColor(lua_State* L) {
     auto* w = widgetOf(L, 1);
     if (!w) return 0;
     auto part = [&](int at, double fallback) {
         const double v = lua_isnumber(L, at) ? lua_tonumber(L, at) : fallback;
-        return static_cast<float>(v < 0.0 ? 0.0 : (v >= 1.0 ? 1.0 : v));
+        // Outside [0, 1) - and not a number - held as 0x00960420 holds it.
+        const double held = (v >= 0.0 && v < 1.0) ? v : (v < 0.0 || v != v ? 0.0 : 1.0);
+        return static_cast<float>(static_cast<int>(held * 255.0 + 0.5)) / 255.0f;
     };
     w->modelFogColor[0] = part(2, 0.0);
     w->modelFogColor[1] = part(3, 0.0);
@@ -1563,9 +1567,14 @@ int lua_Model_SetFogColor(lua_State* L) {
     w->modelFogEnabled = true;
     return 0;
 }
+// 0x00961200: each byte times 0.00392156 - so 1 reads back as 0.9999978.
 int lua_Model_GetFogColor(lua_State* L) {
     const auto* w = widgetOf(L, 1);
-    for (int i = 0; i < 4; ++i) lua_pushnumber(L, w ? w->modelFogColor[i] : 0.0);
+    for (int i = 0; i < 4; ++i) {
+        const float v = w ? std::clamp(w->modelFogColor[i], 0.0f, 1.0f) : 0.0f;
+        const auto byte = static_cast<float>(static_cast<int>(v * 255.0f + 0.5f));
+        lua_pushnumber(L, static_cast<double>(byte * 0.00392156f));
+    }
     return 4;
 }
 int lua_Model_SetFogNear(lua_State* L) {
@@ -10315,9 +10324,11 @@ int lua_EditBox_AddHistoryLine(lua_State* L) {
     return 0;
 }
 
+// 0x00976010: the text read by the client's SStrToFloat (0x0076fb80), not
+// atof - " 5", "+5" and "0x10" are 0 there, "1e3" 1000, ".5" 0.5.
 int lua_EditBox_GetNumber(lua_State* L) {
     const auto* w = widgetOf(L, 1);
-    lua_pushnumber(L, w ? std::atof(w->editText.c_str()) : 0.0);
+    lua_pushnumber(L, w ? core::clientStrToFloat(w->editText.c_str()) : 0.0);
     return 1;
 }
 /// Text into an edit box at the caret, the way 0x00965960 puts it there for

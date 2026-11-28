@@ -8378,3 +8378,29 @@ TEST_CASE("the quest log's rewards are read by their raw slot", "[replay][interf
         for (uint32_t i = 0; i < 4; ++i) q.rewardItems[i] = {.itemId = 25010 + i, .count = 1};
     CHECK(ui.is("GetNumQuestLogRewards() == 4"));
 }
+
+// 0x00976010 reads an edit box's number with SStrToFloat (0x0076fb80), not atof.
+TEST_CASE("GetNumber reads the text as the client's own reader does", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("nb = CreateFrame('EditBox', 'PlayNumberBox', UIParent) "
+           "function nb.at(t) nb:SetText(t) return nb:GetNumber() end");
+    CHECK(ui.is("nb.at('12abc') == 12 and nb.at('-3.25') == -3.25 and nb.at('.5') == 0.5"));
+    CHECK(ui.is("nb.at('1e3') == 1000 and nb.at('2E+2') == 200 and nb.at('5e-1') == 0.5"));
+    CHECK(ui.is("nb.at(' 5') == 0 and nb.at('+5') == 0 and nb.at('0x10') == 0 and nb.at('') == 0"));
+    CHECK(ui.is("nb.at('4294967296') == 4294967296 and nb.at('12345678901234') == 12345678901234"));
+}
+
+// Model:SetFogColor keeps a byte a part (0x0048bd20: v * 255 + 0.5, cut) and
+// GetFogColor gives each back times 0.00392156 (0x00961200).
+TEST_CASE("a model's fog colour reads back in the client's bytes", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("fm = CreateFrame('Model', 'PlayFogModel', UIParent) fm:SetFogColor(1, 0.5, 0.2) "
+           "fr, fg, fb, fa = fm:GetFogColor()");
+    CHECK(ui.is("math.abs(fr - 255 * 0.00392156) < 1e-6 and math.abs(fa - 255 * 0.00392156) < 1e-6"));
+    CHECK(ui.is("math.abs(fg - 128 * 0.00392156) < 1e-6 and math.abs(fb - 51 * 0.00392156) < 1e-6"));
+    CHECK(ui.is("fr < 1"));
+}
