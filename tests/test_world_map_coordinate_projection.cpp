@@ -299,6 +299,24 @@ TEST_CASE("findZoneByAreaId: exact, and -1 for unknown or zero",
     REQUIRE(findZoneByAreaId(zones, 0) == -1);
 }
 
+// T479: on a continent 0x00547170 ("Normal Map") opens the WorldMapArea row of
+// the player's zone, or the continent when that zone has none there - at the
+// Razorfen Downs entrance (area 722, no row on Kalimdor) the continent, not
+// Dustwallow or the Barrens whose rectangles both hold the spot.
+TEST_CASE("continentZoneForPlayer: a zone without a row opens the continent (0x00547170)",
+          "[world_map][coordinate_projection]") {
+    std::vector<Zone> zones = {
+        makeZone(1, 0,   5000.0f, -5000.0f, 5000.0f, -5000.0f, 0, 0, "Kalimdor"),
+        makeZone(2, 15,  1000.0f, -1000.0f, 1000.0f, -1000.0f, 0, 0, "Dustwallow"),
+        makeZone(3, 17,  1200.0f, -1200.0f, 1200.0f, -1200.0f, 0, 0, "Barrens"),
+    };
+    const glm::vec3 pos = atWow(0.0f, 0.0f);
+    REQUIRE(continentZoneForPlayer(zones, pos, 722) == -1);
+    REQUIRE(continentZoneForPlayer(zones, pos, 17) == 2);
+    // Not told the zone yet: the rectangles still guess.
+    REQUIRE(continentZoneForPlayer(zones, pos, 0) == findZoneForPlayer(zones, pos, 0));
+}
+
 // GetMapInfo's heights (0x00543cd0 / 0x00544ca0).
 TEST_CASE("mapInfoHeight rounds the extents into the 1002-wide frame", "[world_map]") {
     // A zone's rectangle 1.5:1 -> 668.

@@ -503,18 +503,19 @@ void WorldMapFacade::Impl::recenter(const glm::vec3& playerRenderPos) {
         const int z = d.data.zmpZoneAtServer(at.x, at.y);
         return z >= 0 ? z : findZoneByAreaId(d.data.zones(), d.playerZoneId);
     };
-    int playerZone = d.showingEntrance
-        ? entranceZone(d.entranceServer)
+    const bool hasContinent = std::any_of(
+        d.data.zones().begin(), d.data.zones().end(),
+        [](const Zone& z) { return z.areaID == 0 && z.wmaID != 0; });
+    // On a continent the map opens on the WorldMapArea row of the player's
+    // zone, or on the continent when that zone has none there (0x00547170,
+    // "Normal Map") - Hyjal, or the Razorfen Downs / Kraul and Scarlet
+    // Monastery entrance areas, whose AreaTable rows name the instance's map
+    // (T479). Left to the rectangles, a neighbour whose box reached there
+    // was shown instead.
+    int playerZone = d.showingEntrance ? entranceZone(d.entranceServer)
+        : hasContinent ? continentZoneForPlayer(d.data.zones(), displayPlayerRenderPos,
+                                                d.playerZoneId)
         : findZoneForPlayer(d.data.zones(), displayPlayerRenderPos, d.playerZoneId);
-    // A zone on this continent that has no map of its own - Hyjal, in
-    // 3.3.5 - opens the continent, as the real client does. Left to the
-    // rectangles, a neighbour whose box reached into it was shown instead.
-    if (!d.showingEntrance && d.playerZoneId != 0 &&
-        findZoneByAreaId(d.data.zones(), d.playerZoneId) < 0 &&
-        d.data.mapIdForArea(d.playerZoneId) != 0 &&
-        static_cast<int>(d.data.mapIdForArea(d.playerZoneId)) == d.data.currentMapId()) {
-        playerZone = -1;
-    }
 
     // Some zones are stored on a different physical map from the continent
     // shown by the world-map UI. The draenei islands are the important case:
@@ -534,9 +535,6 @@ void WorldMapFacade::Impl::recenter(const glm::vec3& playerRenderPos) {
     // An instance with no map of its own opens on the zone it is entered
     // from, which is what the client calls "Inside Instance"; one with a
     // map of its own has a zone row and is shown below like any zone.
-    const bool hasContinent = std::any_of(
-        d.data.zones().begin(), d.data.zones().end(),
-        [](const Zone& z) { return z.areaID == 0 && z.wmaID != 0; });
     if (playerZone < 0 && !hasContinent && !d.showingEntrance) {
         // An instance map whose rectangle is its dungeon floors' rather
         // than its own: its zone row is the map, wherever the player is.

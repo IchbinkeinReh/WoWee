@@ -170,6 +170,13 @@ int findZoneByAreaId(const std::vector<Zone>& zones, uint32_t areaId) {
     return -1;
 }
 
+int continentZoneForPlayer(const std::vector<Zone>& zones,
+                           const glm::vec3& playerRenderPos,
+                           uint32_t zoneId) {
+    if (zoneId == 0) return findZoneForPlayer(zones, playerRenderPos, 0);
+    return findZoneByAreaId(zones, zoneId);
+}
+
 int findZoneForPlayer(const std::vector<Zone>& zones,
                        const glm::vec3& playerRenderPos,
                        uint32_t authoritativeZoneId) {

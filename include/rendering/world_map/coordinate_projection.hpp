@@ -63,6 +63,17 @@ int findZoneForPlayer(const std::vector<Zone>& zones,
 /// Index of the zone with this AreaID, or -1. Exact, no geometry.
 int findZoneByAreaId(const std::vector<Zone>& zones, uint32_t areaId);
 
+/// The zone a continent's map opens on for a player standing on it
+/// (0x00547170, "Normal Map"): the continent's WorldMapArea row of the
+/// player's zone (0x005204c0's zone: the area, or its parent), or -1 for the
+/// continent itself when that zone has no row there - whatever map the
+/// zone's AreaTable row names (the Razorfen Downs entrance area names the
+/// instance's map) and whichever rectangles the position lies in (T479).
+/// Only an unknown zone (0) falls to the rectangles.
+int continentZoneForPlayer(const std::vector<Zone>& zones,
+                           const glm::vec3& playerRenderPos,
+                           uint32_t zoneId);
+
 /// Whether a zone is one of a continent's: shown on its map (0x00547eb0),
 /// whatever parent it names - Dalaran's is the zone below it.
 bool zoneBelongsToContinent(const std::vector<Zone>& zones,
