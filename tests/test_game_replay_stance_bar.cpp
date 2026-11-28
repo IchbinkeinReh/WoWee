@@ -264,6 +264,28 @@ TEST_CASE("a spell pressed while it is in effect is taken off", "[replay][stance
     }
 }
 
+// T481: 0x0080cce0's first test - a passive spell (Attributes 0x40) is never
+// cast, from the spell book or outright: no packet, no UNIT_SPELLCAST_SENT.
+TEST_CASE("a passive spell is not cast", "[replay][stancebar]") {
+    Book book(2);
+    book.initialSpells({kDevotion10, kRetribution, kHolyLight});
+    auto& gh = book.s.handler();
+    const auto casts = [&] { return book.s.sent().of(Opcode::CMSG_CAST_SPELL).size(); };
+    gh.spellNameCacheRef()[kHolyLight].attr |= 0x40u;
+    bool sentEvent = false;
+    gh.setAddonEventCallback([&](const std::string& name, const std::vector<std::string>&) {
+        if (name == "UNIT_SPELLCAST_SENT") sentEvent = true;
+    });
+    gh.useSpell(kHolyLight, Session::kPlayerGuid);
+    gh.castSpell(kHolyLight, 0);
+    gh.setAddonEventCallback({});
+    CHECK(casts() == 0);
+    CHECK_FALSE(sentEvent);
+    gh.spellNameCacheRef()[kHolyLight].attr &= ~0x40u;
+    gh.castSpell(kHolyLight, 0);
+    CHECK(casts() == 1);
+}
+
 // 0x00802cb0: a spell with no ActiveIconID is never in effect.
 TEST_CASE("Metamorphosis is never the active button", "[replay][stancebar]") {
     Book book(9);

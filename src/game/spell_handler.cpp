@@ -2483,6 +2483,10 @@ void SpellHandler::castSpell(uint32_t spellId, uint64_t targetGuid) {
         owner_.stopAutoRepeat(true);
         return;
     }
+    // 0x0080cce0's first test: a passive spell (Attributes 0x40) is never
+    // cast - no packet, no UNIT_SPELLCAST_SENT, no cooldown (T481: clicking
+    // 'Kaltwetterflug' in the spell book sent CMSG_CAST_SPELL).
+    if (const auto attr = owner_.getSpellAttributes(spellId); attr && (*attr & 0x40u) != 0) return;
     // 0x0080cce0: another spell, not one that repeats (AttributesEx2 0x20),
     // stops a repeat that shoots a wand - EquippedItemClass 2 with subclass
     // bit 19 (0x80000) - the server told (0x00807560(1)).
