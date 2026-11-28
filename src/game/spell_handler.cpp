@@ -2490,7 +2490,18 @@ bool SpellHandler::vehicleSeatRefuses(uint32_t spellId) {
     for (int k = 0; k < 3; ++k)
         if (e.effectAuraIds[k] == kAuraMounted) { need |= 0x1000u; break; }
     if (need == 0) need = 0x4000u;
-    return (e.attrEx6 & 0x1000u) == 0 && (e.attr & 0x1000000u) == 0 && (seat->flags & need) != need;
+    if ((e.attrEx6 & 0x1000u) == 0 && (e.attr & 0x1000000u) == 0 && (seat->flags & need) != need) return true;
+    // Then, for a player's cast on a seat with flag 0x800 or 0x40000000, an
+    // effect whose SummonProperties row (EffectMiscValueB, 0x0065c290 over
+    // 0x00ad4b50) has a Control (+4): refused too, whatever the attributes.
+    // The effect test is the binary's as it stands - at 0x0080cfc2 the
+    // effect (+0x11c + 4i) is compared with the inner loop's counter 0..3,
+    // so effects 0-3 are the ones asked about.
+    if ((seat->flags & 0x40000800u) == 0) return false;
+    for (int k = 0; k < 3; ++k) {
+        if (e.effectIds[k] < 4 && (e.summonControlledMask & (1u << k)) != 0) return true;
+    }
+    return false;
 }
 
 void SpellHandler::castSpell(uint32_t spellId, uint64_t targetGuid) {
@@ -7749,12 +7760,21 @@ void SpellHandler::loadSpellNameCache() const {
     // SummonProperties.dbc's Slot (+0x10, field 4) of the first
     // EffectMiscValueB's row, which tells a companion from other summons
     // (0x008009b0).
+    // Its Control (+4, field 1) for each effect: 0x0080cce0's seat test.
     if (auto props = am->loadDBCOptional("SummonProperties.dbc"); props && props->getFieldCount() > 4) {
-        std::unordered_map<uint32_t, uint32_t> slots;
-        for (uint32_t r = 0; r < props->getRecordCount(); ++r) slots[props->getUInt32(r, 0)] = props->getUInt32(r, 4);
+        std::unordered_map<uint32_t, uint32_t> slots, controls;
+        for (uint32_t r = 0; r < props->getRecordCount(); ++r) {
+            slots[props->getUInt32(r, 0)] = props->getUInt32(r, 4);
+            controls[props->getUInt32(r, 0)] = props->getUInt32(r, 1);
+        }
         for (auto& [sid, entry] : owner_.spellNameCacheRef()) {
             const auto it = slots.find(entry.effectMiscValuesB[0]);
             entry.summonSlot0 = it != slots.end() ? it->second : 0u;
+            entry.summonControlledMask = 0;
+            for (int k = 0; k < 3; ++k) {
+                const auto c = controls.find(entry.effectMiscValuesB[k]);
+                if (c != controls.end() && c->second != 0) entry.summonControlledMask |= static_cast<uint8_t>(1u << k);
+            }
         }
     }
     LOG_INFO("Trainer: Loaded ", owner_.spellNameCacheRef().size(), " spell names from Spell.dbc");

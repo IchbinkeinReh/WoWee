@@ -6550,6 +6550,10 @@ public:
         /// EffectMiscValueB names, 0 without one: 5 is a companion's
         /// (0x008009b0, 0x00802cb0 read it so).
         uint32_t summonSlot0 = 0;
+        /// Bit k: the SummonProperties row EffectMiscValueB[k] names has a
+        /// Control (+4) other than 0 (0x0080cce0's seat test, 0x0065c290
+        /// over 0x00ad4b50).
+        uint8_t summonControlledMask = 0;
         /// Spell.dbc EffectSpellClassMask, three words an effect (+0x1e8):
         /// the spells an effect's aura reaches (0x007fdec0).
         uint32_t effectClassMask[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};

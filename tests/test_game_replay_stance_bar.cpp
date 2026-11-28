@@ -319,6 +319,51 @@ TEST_CASE("a vehicle seat without the flag refuses the cast (T486)", "[replay][s
     roster.setTables(nullptr);
 }
 
+// T486's second test (0x0080cfac): a seat with flag 0x800 or 0x40000000
+// refuses a spell with an effect (one of 0-3, as 0x0080cfc2 compares it)
+// whose EffectMiscValueB names a SummonProperties row with a Control -
+// whatever the spell's attributes.
+TEST_CASE("a vehicle seat refuses a controlled summon (T486)", "[replay][stancebar]") {
+    constexpr uint64_t kDrake = 0xF150006C2C000079ull;
+    Book book(2);
+    book.initialSpells({kDevotion10, kRetribution, kHolyLight});
+    auto& gh = book.s.handler();
+    const auto casts = [&] { return book.s.sent().of(Opcode::CMSG_CAST_SPELL).size(); };
+    wowee::game::vehicle::VehicleTables tables;
+    wowee::game::vehicle::VehicleRecord drake;
+    drake.id = 99;
+    drake.seatIds[0] = 1522;
+    tables.addVehicle(drake);
+    wowee::game::vehicle::SeatRecord seat;
+    seat.id = 1522;
+    seat.flags = 0x4000u | 0x800u;
+    tables.addSeat(seat);
+    auto& roster = gh.vehicleRoster();
+    roster.setTables(&tables);
+    roster.setVehicleId(kDrake, 99);
+    roster.setTransport(Session::kPlayerGuid, kDrake, 0, 0.0f);
+    roster.setSeatState(Session::kPlayerGuid, 0);
+    auto& spell = gh.spellNameCacheRef()[kHolyLight];
+    const auto saved = spell;
+    spell.effectIds[1] = 3;
+    spell.summonControlledMask = 0x2;
+    spell.attr |= 0x1000000u;   // lifts the first test, not this one
+    gh.castSpell(kHolyLight, 0);
+    CHECK(casts() == 0);
+    seat.flags = 0x4000u;       // neither 0x800 nor 0x40000000
+    tables.addSeat(seat);
+    gh.castSpell(kHolyLight, 0);
+    CHECK(casts() == 1);
+    seat.flags = 0x4000u | 0x40000000u;
+    tables.addSeat(seat);
+    spell.effectIds[1] = 28;    // SUMMON itself is not among 0-3
+    gh.castSpell(kHolyLight, 0);
+    CHECK(casts() == 2);
+    spell = saved;
+    roster.leave(Session::kPlayerGuid);
+    roster.setTables(nullptr);
+}
+
 // 0x00802cb0: a spell with no ActiveIconID is never in effect.
 TEST_CASE("Metamorphosis is never the active button", "[replay][stancebar]") {
     Book book(9);
