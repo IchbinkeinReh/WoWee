@@ -77,16 +77,46 @@ long buildNumber(const std::string& tag) {
     return n;
 }
 
+/// Whether a tag carries git describe's "-K-g<hash>" after it.
+bool hasCommitsOnTop(const std::string& tag) {
+    const std::size_t g = tag.rfind("-g");
+    if (g == std::string::npos || g == 0 || g + 2 >= tag.size()) return false;
+    for (std::size_t i = g + 2; i < tag.size(); ++i)
+        if (std::isxdigit(static_cast<unsigned char>(tag[i])) == 0) return false;
+    std::size_t k = g;
+    while (k > 0 && std::isdigit(static_cast<unsigned char>(tag[k - 1])) != 0) --k;
+    return k < g && k > 0 && tag[k - 1] == '-';
+}
+
 }  // namespace
+
+std::string buildTagCommit(const std::string& tag) {
+    if (buildNumber(tag) < 0) return {};
+    const std::size_t at = tag.find('-', 6);
+    std::size_t end = at + 1;
+    while (end < tag.size() && std::isxdigit(static_cast<unsigned char>(tag[end])) != 0) ++end;
+    return tag.substr(at + 1, end - at - 1);
+}
+
+bool needsCommitCompare(const std::string& candidate, const std::string& current) {
+    return buildNumber(candidate) >= 0 && buildNumber(current) >= 0 && hasCommitsOnTop(current);
+}
+
+bool compareSaysNewer(const std::string& status) { return status == "ahead"; }
 
 bool isNewerVersion(const std::string& candidate, const std::string& current) {
     if (candidate.empty() || current.empty()) return false;
 
     // Both build-N-<hash>: the build numbers decide. A build with commits on
-    // top of build-N is not behind release build-N, as for vX.Y.Z below.
+    // top of build-N is not behind release build-N, as for vX.Y.Z below; nor
+    // is it shown to be behind a later build-M, which may be of a commit it
+    // holds - that takes the commits themselves (needsCommitCompare).
     const long theirBuild = buildNumber(candidate);
     const long ourBuild = buildNumber(current);
-    if (theirBuild >= 0 && ourBuild >= 0) return theirBuild > ourBuild;
+    if (theirBuild >= 0 && ourBuild >= 0) {
+        if (hasCommitsOnTop(current)) return false;
+        return theirBuild > ourBuild;
+    }
 
     const std::array<long, 3> them = versionParts(candidate);
     const std::array<long, 3> us = versionParts(current);
@@ -154,7 +184,30 @@ void UpdateCheck::run() {
         return;
     }
 
-    if (isNewerVersion(tag, kVersion)) {
+    bool newer = isNewerVersion(tag, kVersion);
+    const std::string theirCommit = buildTagCommit(tag);
+    const std::string ourCommit = kCommit;
+    if (!theirCommit.empty() && ourCommit != "unknown" &&
+        (ourCommit.compare(0, theirCommit.size(), theirCommit) == 0 ||
+         theirCommit.compare(0, ourCommit.size(), ourCommit) == 0)) {
+        newer = false;   // the release of this very commit
+    } else if (needsCommitCompare(tag, kVersion) && !theirCommit.empty() && ourCommit != "unknown") {
+        // How the release's commit stands to this build's.
+        const std::string path = std::string("/repos/IchbinkeinReh/WoWee/compare/") + ourCommit +
+                                 "..." + theirCommit;
+        const HttpsResponse cmp = httpsGet(kHost, path, agent);
+        std::string status;
+        if (cmp.ok && cmp.status == 200) {
+            try {
+                status = nlohmann::json::parse(cmp.body).value("status", std::string{});
+            } catch (const std::exception&) {
+            }
+        }
+        newer = compareSaysNewer(status);
+        if (status.empty()) LOG_WARNING("Update check: could not compare ", tag, " with this build");
+    }
+
+    if (newer) {
         LOG_WARNING("Update available: ", tag, " (this is ", kVersion, ")");
         std::lock_guard<std::mutex> lock(mutex_);
         newerVersion_ = tag;

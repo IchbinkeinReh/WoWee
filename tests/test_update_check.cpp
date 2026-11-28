@@ -66,7 +66,30 @@ TEST_CASE("build-N tags compare by their build number", "[update]") {
     // A dev build with commits on top of build-482 is not behind it, and is
     // still behind a later one.
     CHECK_FALSE(isNewerVersion("build-482-1a31eac4", "build-482-1a31eac4-72-g1262e42c"));
-    CHECK(isNewerVersion("build-487-f8913a86", "build-482-1a31eac4-72-g1262e42c"));
+    // A higher build number is no proof against a build past its tag: the
+    // release may be of a commit it holds (p-928bbed66, labelled
+    // build-592-6d71c5d1, was offered build-593-9e541e6c, its own ancestor).
+    CHECK_FALSE(isNewerVersion("build-487-f8913a86", "build-482-1a31eac4-72-g1262e42c"));
+    CHECK_FALSE(isNewerVersion("build-593-9e541e6c", "build-592-6d71c5d1-18-g928bbed66"));
+}
+
+// The label names HEAD (git describe --tags), and past its tag the release is
+// judged by GitHub's compare of the two commits: offered only when "ahead".
+TEST_CASE("a build past its tag asks how the commits stand", "[update]") {
+    using wowee::core::needsCommitCompare;
+    using wowee::core::compareSaysNewer;
+    using wowee::core::buildTagCommit;
+    CHECK(needsCommitCompare("build-593-9e541e6c", "build-592-6d71c5d1-18-g928bbed66"));
+    CHECK_FALSE(needsCommitCompare("build-593-9e541e6c", "build-592-6d71c5d1"));
+    CHECK_FALSE(needsCommitCompare("v3.1.31", "build-592-6d71c5d1-18-g928bbed66"));
+    CHECK(compareSaysNewer("ahead"));
+    CHECK_FALSE(compareSaysNewer("identical"));
+    CHECK_FALSE(compareSaysNewer("behind"));
+    CHECK_FALSE(compareSaysNewer("diverged"));
+    CHECK_FALSE(compareSaysNewer(""));
+    CHECK(buildTagCommit("build-593-9e541e6c") == "9e541e6c");
+    CHECK(buildTagCommit("build-592-6d71c5d1-18-g928bbed66") == "6d71c5d1");
+    CHECK(buildTagCommit("v3.1.30").empty());
 }
 
 TEST_CASE("a vX.Y.Z pair still compares as versions", "[update]") {

@@ -31,9 +31,12 @@ endif()
 if(_ci_version)
     set(WOWEE_GIT_VERSION "${_ci_version}")
 elseif(GIT_FOUND)
-    # The last tag reachable from HEAD - the released version this build descends from.
+    # The last tag reachable from HEAD and the commits on top of it, ending in
+    # HEAD's own hash (build-593-9e541e6c-18-g928bbed66). The bare tag named an
+    # older build: p-928bbed66 called itself build-592-6d71c5d1, and the update
+    # check then offered build-593 - a release of a commit it already held.
     execute_process(
-        COMMAND ${GIT_EXECUTABLE} describe --tags --abbrev=0
+        COMMAND ${GIT_EXECUTABLE} describe --tags
         WORKING_DIRECTORY ${SRC_DIR}
         OUTPUT_VARIABLE _git_tag
         OUTPUT_STRIP_TRAILING_WHITESPACE

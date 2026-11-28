@@ -59,4 +59,20 @@ private:
 /// @return true when `candidate` is newer than `current`.
 [[nodiscard]] bool isNewerVersion(const std::string& candidate, const std::string& current);
 
+/// Whether a `build-M-<hash>` release can only be judged against this build
+/// by its commit: this build has commits on top of its own tag
+/// (`build-N-<hash>-K-g<commit>`), so M > N says nothing - the release may be
+/// of a commit this build already holds. Then the update check asks GitHub
+/// how the two commits stand and offers the release only when it is ahead.
+[[nodiscard]] bool needsCommitCompare(const std::string& candidate, const std::string& current);
+
+/// The answer of GitHub's compare (`/compare/<ours>...<theirs>`): only
+/// "ahead" - the release holds every commit of this build and more - is
+/// newer. "identical", "behind", "diverged" and anything unread are not:
+/// nothing is offered that is not shown to be newer.
+[[nodiscard]] bool compareSaysNewer(const std::string& status);
+
+/// The hash of a `build-N-<hash>` tag, or empty.
+[[nodiscard]] std::string buildTagCommit(const std::string& tag);
+
 }  // namespace wowee::core
