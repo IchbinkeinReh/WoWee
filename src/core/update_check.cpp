@@ -151,9 +151,10 @@ void UpdateCheck::start() {
     thread_ = std::thread(&UpdateCheck::run, this);
 }
 
-void UpdateCheck::run() {
-    const std::string agent = std::string("WoWee/") + kVersion;
-    const HttpsResponse reply = httpsGet(kHost, kPath, agent);
+UpdateVerdict decideUpdate(const std::string& ourVersion, const std::string& ourCommit,
+                           const GitHubGet& get) {
+    UpdateVerdict verdict;
+    const HttpsResponse reply = get(kPath);
 
     if (!reply.ok) {
         // Not an error the player needs to see. No connection yet, a proxy,
@@ -163,58 +164,74 @@ void UpdateCheck::run() {
         // that quietly never runs is indistinguishable from one that ran
         // and found nothing. One line a session either way.
         LOG_WARNING("Update check: ", reply.error);
-        finished_.store(true);
-        return;
+        return verdict;
     }
     if (reply.status != 200) {
         LOG_WARNING("Update check: GitHub answered ", reply.status);
-        finished_.store(true);
-        return;
+        return verdict;
     }
 
     std::string tag;
     std::string url;
     try {
         const nlohmann::json doc = nlohmann::json::parse(reply.body);
+        // A tag_name that is not a string throws as well: nothing offered.
         tag = doc.value("tag_name", std::string{});
         url = doc.value("html_url", std::string{});
     } catch (const std::exception& exc) {
         LOG_WARNING("Update check: could not read the reply - ", exc.what());
-        finished_.store(true);
-        return;
+        return verdict;
     }
+    if (tag.empty()) {
+        LOG_WARNING("Update check: the reply names no release");
+        return verdict;
+    }
+    verdict.tag = tag;
+    verdict.url = url;
 
-    bool newer = isNewerVersion(tag, kVersion);
+    bool newer = isNewerVersion(tag, ourVersion);
     const std::string theirCommit = buildTagCommit(tag);
-    const std::string ourCommit = kCommit;
-    if (!theirCommit.empty() && ourCommit != "unknown" &&
+    const bool knowOurs = !ourCommit.empty() && ourCommit != "unknown";
+    if (!theirCommit.empty() && knowOurs &&
         (ourCommit.compare(0, theirCommit.size(), theirCommit) == 0 ||
          theirCommit.compare(0, ourCommit.size(), ourCommit) == 0)) {
         newer = false;   // the release of this very commit
-    } else if (needsCommitCompare(tag, kVersion) && !theirCommit.empty() && ourCommit != "unknown") {
-        // How the release's commit stands to this build's.
-        const std::string path = std::string("/repos/IchbinkeinReh/WoWee/compare/") + ourCommit +
-                                 "..." + theirCommit;
-        const HttpsResponse cmp = httpsGet(kHost, path, agent);
-        std::string status;
-        if (cmp.ok && cmp.status == 200) {
-            try {
-                status = nlohmann::json::parse(cmp.body).value("status", std::string{});
-            } catch (const std::exception&) {
+    } else if (needsCommitCompare(tag, ourVersion)) {
+        newer = false;   // shown newer by the compare only
+        if (!theirCommit.empty() && knowOurs) {
+            // How the release's commit stands to this build's.
+            verdict.compared = std::string("/repos/IchbinkeinReh/WoWee/compare/") + ourCommit +
+                               "..." + theirCommit;
+            const HttpsResponse cmp = get(verdict.compared);
+            if (cmp.ok && cmp.status == 200) {
+                try {
+                    const nlohmann::json doc = nlohmann::json::parse(cmp.body);
+                    if (doc.is_object() && doc.contains("status") && doc["status"].is_string())
+                        verdict.status = doc["status"].get<std::string>();
+                } catch (const std::exception&) {
+                }
             }
+            newer = compareSaysNewer(verdict.status);
         }
-        newer = compareSaysNewer(status);
-        if (status.empty()) LOG_WARNING("Update check: could not compare ", tag, " with this build");
+        if (verdict.status.empty()) LOG_WARNING("Update check: could not compare ", tag, " with this build");
     }
+    verdict.newer = newer;
+    return verdict;
+}
 
-    if (newer) {
-        LOG_WARNING("Update available: ", tag, " (this is ", kVersion, ")");
+void UpdateCheck::run() {
+    const std::string agent = std::string("WoWee/") + kVersion;
+    const UpdateVerdict verdict = decideUpdate(kVersion, kCommit, [&agent](const std::string& path) {
+        return httpsGet(kHost, path, agent);
+    });
+
+    if (verdict.newer) {
+        LOG_WARNING("Update available: ", verdict.tag, " (this is ", kVersion, ")");
         std::lock_guard<std::mutex> lock(mutex_);
-        newerVersion_ = tag;
-        releaseUrl_ = url;
-    } else {
-        LOG_WARNING("Update check: ", kVersion, " is current (newest is ",
-                    tag.empty() ? "unknown" : tag, ")");
+        newerVersion_ = verdict.tag;
+        releaseUrl_ = verdict.url;
+    } else if (!verdict.tag.empty()) {
+        LOG_WARNING("Update check: ", kVersion, " is current (newest is ", verdict.tag, ")");
     }
     finished_.store(true);
 }

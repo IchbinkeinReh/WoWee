@@ -12,9 +12,12 @@
 /// party made on the player's connection.
 
 #include <atomic>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
+
+#include "core/https_get.hpp"
 
 namespace wowee::core {
 
@@ -74,5 +77,25 @@ private:
 
 /// The hash of a `build-N-<hash>` tag, or empty.
 [[nodiscard]] std::string buildTagCommit(const std::string& tag);
+
+/// One GET of api.github.com by path. The check hands httpsGet in; the tests
+/// hand in GitHub's answers.
+using GitHubGet = std::function<HttpsResponse(const std::string& path)>;
+
+/// What the check made of GitHub's answers.
+struct UpdateVerdict {
+    bool newer = false;      ///< offer `tag`
+    std::string tag;         ///< the latest release's tag, or empty
+    std::string url;         ///< its page
+    std::string compared;    ///< the compare path asked, empty when none was
+    std::string status;      ///< the compare's "status", empty when unread
+};
+
+/// The whole decision: the latest release (`/releases/latest`), and for a
+/// build past its tag GitHub's compare of this build's commit with the
+/// release's. A release of this very commit, one shown identical, behind or
+/// diverged, and any answer not read are never offered.
+[[nodiscard]] UpdateVerdict decideUpdate(const std::string& ourVersion, const std::string& ourCommit,
+                                         const GitHubGet& get);
 
 }  // namespace wowee::core
