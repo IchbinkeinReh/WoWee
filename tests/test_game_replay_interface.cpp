@@ -7787,6 +7787,49 @@ TEST_CASE("a key ring slot answers as an inventory slot (T480)", "[replay][inter
 // a Font's GetAlpha 0x004a4490 a byte * 0.00392156; Animation:IsDelaying
 // 0x00497e90 is false while stopped; the Battle.net getters check their
 // arguments only when connected, so off it they raise nothing.
+// Reviews (FIXER BQ): GetNumMessages 0x00973640, SetScrollChild 0x00972210,
+// GameTooltip:SetSpell 0x006259e0 and SetQuestLogRewardSpell 0x00626440,
+// the voice getters 0x007db0b0 / 0x007db370 / 0x007db8d0 / 0x004fcdf0 /
+// 0x007df0b0, the quest blob setters 0x0058e8a0 / 0x0058e920 / 0x0058ea50,
+// CalendarGetMonth 0x005b99f0.
+TEST_CASE("frame and tooltip methods as 12340's (reviews BQ)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("mf = CreateFrame('ScrollingMessageFrame', 'PlayBqMf', UIParent) mf:AddMessage('A') mf:AddMessage('B')");
+    CHECK(ui.is("mf:GetNumMessages() == 2 and mf:GetNumMessages(0) == 2 and mf:GetNumMessages(0.5) == 2 "
+                "and mf:GetNumMessages(7) == 0"));
+
+    ui.run("sf = CreateFrame('ScrollFrame', 'PlayBqSf', UIParent) kid = CreateFrame('Frame', 'PlayBqKid', sf)");
+    ui.run("sf:SetScrollChild('PlayBqKid')");
+    CHECK(ui.is("sf:GetScrollChild() == kid"));
+    ui.run("sf:SetScrollChild('PlayBqNoSuchFrame')");
+    CHECK(ui.is("sf:GetScrollChild() == kid"));
+    ui.run("sf:SetScrollChild(nil)");
+    CHECK(ui.is("sf:GetScrollChild() == nil"));
+    CHECK(ui.is("not pcall(sf.SetScrollChild, sf, sf:CreateTexture()) and "
+                "select(2, pcall(sf.SetScrollChild, sf, sf:CreateTexture())):find('Wrong child object type, expected frame') ~= nil"));
+    CHECK(ui.is("select(2, pcall(sf.SetScrollChild, sf, {})):find(\"Couldn't find 'this' in child object\") ~= nil"));
+    CHECK(ui.is("select(2, pcall(sf.SetScrollChild, sf, true)):find(\"Couldn't find frame named\") ~= nil"));
+    ui.run("outer = CreateFrame('Frame', 'PlayBqOuter', UIParent) sf2 = CreateFrame('ScrollFrame', 'PlayBqSf2', outer)");
+    CHECK(ui.is("select(2, pcall(sf2.SetScrollChild, sf2, outer)):find('Would create a loop adding child PlayBqOuter') ~= nil"));
+
+    ui.run("tip = CreateFrame('GameTooltip', 'PlayBqTip', UIParent)");
+    CHECK(ui.is("select(2, pcall(tip.SetSpell, tip, 0, 'spell')):find('Invalid spell slot in PlayBqTip:SetSpell') ~= nil"));
+    CHECK(ui.is("select(2, pcall(tip.SetSpell, tip, 1025, 'spell')):find('Invalid spell slot') ~= nil"));
+    CHECK(ui.is("select(2, pcall(tip.SetSpell, tip, 1)):find('Invalid spell slot') ~= nil"));
+    CHECK(ui.is("select('#', tip:SetSpell(1024, 'spell')) == 1 and tip:SetSpell(1024, 'spell') == nil"));
+    CHECK(ui.is("select('#', tip:SetQuestLogRewardSpell()) == 0"));
+
+    CHECK(ui.is("select('#', GetVoiceSessionInfo(1)) == 1 and select('#', GetVoiceSessionInfo(32)) == 0 "
+                "and select('#', GetVoiceSessionInfo()) == 0"));
+    CHECK(ui.is("select('#', GetNumVoiceSessionMembersBySessionID(1)) == 0"));
+    CHECK(ui.is("select('#', GetVoiceStatus()) == 0 and select('#', GetVoiceStatus('player')) == 1 "
+                "and select('#', GetMuteStatus()) == 0 and select('#', UnitIsTalking()) == 0 "
+                "and select('#', UnitIsTalking('player')) == 1"));
+    CHECK(ui.is("select('#', CalendarGetMonth('x')) == 4 and CalendarGetMonth('x') == CalendarGetMonth(0)"));
+}
+
 TEST_CASE("widget getters as 12340's (reviews)", "[replay][interface]") {
     Session s;
     s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});

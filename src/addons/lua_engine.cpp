@@ -2688,16 +2688,42 @@ static void fireTooltipScript(lua_State* L, const wowee::ui::Widget* w, const ch
 // clipped. Until now SetVerticalScroll was a no-op and every getter answered
 // zero, so a scroll bar had nothing to report and nothing to move.
 int lua_ScrollFrame_SetScrollChild(lua_State* L) {
-    if (!protectedFrameAllows(L)) return 0;
     auto* tree = wowee::addons::getWidgetTree(L);
     const uint32_t id = widgetIdOf(L, 1);
     if (!tree || id == 0) return 0;
-    tree->markScrollFrame(id);
-    uint32_t childId = 0;
-    if (auto* w = tree->get(id)) {
-        childId = lua_istable(L, 2) ? widgetIdOf(L, 2) : 0;
-        w->scrollChild = childId;
+    // 0x00972210: nil lets the child go, with no protection asked; a name is
+    // the frame of that name, and none of it does nothing; a table must hold
+    // a frame. Anything else is a name not found.
+    const char* who = usageName(L, 1);
+    if (lua_type(L, 2) == LUA_TNIL) {
+        lua_settop(L, 2);
+    } else if (lua_isstring(L, 2)) {
+        const std::string asked = lua_tostring(L, 2);
+        lua_getglobal(L, asked.c_str());
+        if (!lua_istable(L, -1) || widgetIdOf(L, lua_gettop(L)) == 0) return 0;
+        lua_replace(L, 2);
+    } else if (lua_istable(L, 2)) {
+        const auto* child = tree->get(widgetIdOf(L, 2));
+        if (!child) return luaL_error(L, "%s:SetScrollChild(): Couldn't find 'this' in child object", who);
+        if (child->kind != wowee::ui::WidgetKind::Frame)
+            return luaL_error(L, "%s:SetScrollChild(): Wrong child object type, expected frame", who);
+    } else {
+        return luaL_error(L, "%s:SetScrollChild(): Couldn't find frame named '%s'", who, "(null)");
     }
+    uint32_t childId = lua_istable(L, 2) ? widgetIdOf(L, 2) : 0;
+    if (childId != 0) {
+        if (!protectedFrameAllows(L)) return 0;
+        // Up from the scroll frame: meeting the child would be a loop.
+        for (const auto* at = tree->get(id); at; at = at->parent ? tree->get(at->parent) : nullptr) {
+            if (at->id == childId) {
+                const auto* child = tree->get(childId);
+                return luaL_error(L, "%s:SetScrollChild(): Would create a loop adding child %s", who,
+                                  child && !child->name.empty() ? child->name.c_str() : "<unnamed>");
+            }
+        }
+    }
+    tree->markScrollFrame(id);
+    if (auto* w = tree->get(id)) w->scrollChild = childId;
     // The child is placed by the frame that scrolls it, which is the one thing
     // this recorded the relationship without doing.
     //
@@ -5479,7 +5505,28 @@ int lua_Tooltip_SetQuestLogRewardSpell(lua_State* L) {
     if (gh) {
         if (const auto* q = gh->getSelectedQuest()) spellId = q->rewardSpellId;
     }
-    lua_pushboolean(L, spellId && fillSpellTooltip(L, w, gh, spellId) ? 1 : 0);
+    // 0x00626440: the selected quest's reward spell (+0x3c) through 0x006238a0,
+    // and no value back.
+    if (spellId) fillSpellTooltip(L, w, gh, spellId);
+    return 0;
+}
+
+/// __WoweeBookSlotSpell(index, isPet): 0x0053b4a0 - the spell at the zero-based
+/// place `index` of the player's book, or of the pet's with `isPet`; 0 for
+/// none. The Lua GameTooltip:SetSpell checks the slot before it asks.
+static int lua_WoweeBookSlotSpell(lua_State* L) {
+    auto* gh = wowee::addons::getGameHandler(L);
+    const int index = static_cast<int>(lua_tonumber(L, 1));
+    uint32_t spell = 0;
+    if (gh && index >= 0 && index < 0x400) {
+        if (lua_toboolean(L, 2)) {
+            const auto pet = gh->getPetBookSpells();
+            if (static_cast<size_t>(index) < pet.size()) spell = pet[static_cast<size_t>(index)];
+        } else {
+            spell = wowee::addons::spellIdForBookSlot(gh, index + 1);
+        }
+    }
+    lua_pushnumber(L, spell);
     return 1;
 }
 
@@ -7544,8 +7591,9 @@ int lua_MessageFrame_Clear(lua_State* L) {
 int lua_MessageFrame_GetNumMessages(lua_State* L) {
     const auto* w = widgetOf(L, 1);
     if (!w) { lua_pushnumber(L, 0.0); return 1; }
-    if (lua_isnumber(L, 2)) {
-        const double id = lua_tonumber(L, 2);
+    // 0x00973640 -> 0x00969300: the id as an integer (lua_tointeger), and 0 -
+    // none given among it - is every line.
+    if (const int32_t id = luaToClientInt(L, 2); id != 0) {
         lua_Number n = 0;
         for (const auto& m : w->messages) if (m.accessId == id) ++n;
         lua_pushnumber(L, n);
@@ -14680,6 +14728,8 @@ void LuaEngine::registerCoreAPI() {
     // The spell tooltip's builder, for the Lua SetSpellByID that wraps it.
     lua_pushcfunction(L_, lua_Tooltip_SetSpellByID);
     lua_setglobal(L_, "__WoweeTooltipSetSpellByID");
+    lua_pushcfunction(L_, lua_WoweeBookSlotSpell);
+    lua_setglobal(L_, "__WoweeBookSlotSpell");
     lua_pushcfunction(L_, lua_Tooltip_SetUnitAura);
     lua_setglobal(L_, "__WoweeTooltipSetUnitAura");
     // SetAction's macro branch, which the Lua SetAction hands a macro to.
@@ -16174,18 +16224,20 @@ void LuaEngine::registerCoreAPI() {
         // `if ( GameTooltip:SetSpell(...) ) then self.UpdateTooltip = ... end`,
         // so a tooltip that draws but answers nothing never refreshes.
         //
-        // The pet book is declined rather than guessed at. Its slots index the
-        // pet's own spells and GetSpellBookItemInfo walks the player's tabs, so
-        // answering from it would name the wrong spell; false sends the caller
-        // down the branch it takes when there is nothing to show.
-        "local bookItem = GetSpellBookItemInfo\n"
+        // 0x006259e0: a number and a book (lua_isnumber, lua_isstring), the
+        // place slot - 1 truncated within 0 - 1023, else "Invalid spell slot
+        // in %s:SetSpell"; the book "pet" in any case is the pet's (0x0053b4a0).
+        // 1 when the tooltip was filled, else nil.
         "function __WoweeFrameMT:SetSpell(slot, bookType)\n"
+        "    local n, bt = tonumber(slot), type(bookType)\n"
+        "    if not n or (bt ~= 'string' and bt ~= 'number') or not (n - 1 > -1 and n - 1 < 1024) then\n"
+        "        __WoweeUsageError(self, 'Invalid spell slot in %s:SetSpell')\n"
+        "    end\n"
         "    self:ClearLines()\n"
-        "    if bookType == BOOKTYPE_PET then return false end\n"
-        "    local _, spellId = bookItem(slot)\n"
-        "    if not spellId or spellId == 0 then return false end\n"
-        "    self:SetSpellByID(spellId)\n"
-        "    return true\n"
+        "    local pet = tostring(bookType):lower() == 'pet'\n"
+        "    local spellId = __WoweeBookSlotSpell(n - 1, pet)\n"
+        "    if spellId == 0 then return nil end\n"
+        "    if self:SetSpellByID(spellId, pet) then return 1 end\n"
         "end\n"
         // The pet bar's tooltip. PetActionButton_OnEnter calls this for any
         // button without its own tooltip text, which is every real ability the

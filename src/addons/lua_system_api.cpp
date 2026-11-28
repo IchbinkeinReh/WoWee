@@ -8431,15 +8431,30 @@ static int lua_VoiceChat_IsRecordingLoopbackSound(lua_State* L) { lua_pushnumber
 static int lua_VoiceChat_IsPlayingLoopbackSound(lua_State* L) { lua_pushnumber(L, 0); return 1; }
 static int lua_VoiceChat_GetCurrentMicrophoneSignalLevel(lua_State* L) { lua_pushnumber(L, 0); return 1; }
 
-// GetVoiceSessionInfo(i) → name, active
+// GetVoiceSessionInfo(session) → name, active (0x007db0b0): a session number of 0 - 31 not
+// among the sessions (0x00d31aa0, none without voice chat) is one nil;
+// anything else nothing.
 static int lua_GetVoiceSessionInfo(lua_State* L) {
+    if (!lua_isnumber(L, 1)) return 0;
+    const int32_t n = luaToClientInt(L, 1);
+    if (n < 0 || n >= 0x20) return 0;
     lua_pushnil(L);
-    lua_pushnil(L);
-    return 2;
+    return 1;
 }
 
+// GetNumVoiceSessionMembersBySessionID(session) (0x007db370): the members of
+// that session, and nothing for one that is not there - every one here.
 static int lua_GetNumVoiceSessionMembersBySessionID(lua_State* L) {
-    lua_pushnumber(L, 0);
+    (void)L;
+    return 0;
+}
+
+// GetVoiceStatus(unit [, channel]) (0x007db8d0) and GetMuteStatus(unit [,
+// channel]) (0x004fcdf0): nothing without a unit name (lua_isstring), else
+// nil - no voice session holds anyone.
+static int lua_VoiceUnitStatus(lua_State* L) {
+    if (!lua_isstring(L, 1)) return 0;
+    lua_pushnil(L);
     return 1;
 }
 
@@ -9709,8 +9724,8 @@ void registerSystemLuaAPI(lua_State* L) {
             lua_pushnumber(L, win ? win->getWidth() : 1920);
             return 1;
         }},
-                {"GetVoiceStatus",           luaReturnNil},
-                {"GetMuteStatus",            luaReturnNil},
+                {"GetVoiceStatus",           lua_VoiceUnitStatus},
+                {"GetMuteStatus",            lua_VoiceUnitStatus},
                 {"GetActiveVoiceChannel",    lua_ReturnNil},
                 {"GetVoiceCurrentSessionID", lua_ReturnNil},
                 // GetPartyMember(1-4) -> 1 when that party slot holds someone,
@@ -13231,7 +13246,8 @@ void registerSystemLuaAPI(lua_State* L) {
             // The offset is optional: CalendarGetMonth() means the viewed
             // month, and the interface calls it that way and with -1 and 1 in
             // the same breath to fill the leading and trailing cells.
-            const int offset = static_cast<int>(luaL_optnumber(L, 1, 0));
+            // 0x005b99f0: a number truncated, anything else 0 - not an error.
+            const int offset = lua_isnumber(L, 1) ? luaToClientInt(L, 1) : 0;
             const auto viewed = calendarViewedMonth();
             const auto info = wowee::game::calendarMonthAt(
                 viewed.first, viewed.second, offset);

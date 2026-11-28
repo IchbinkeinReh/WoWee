@@ -1483,13 +1483,15 @@ int lua_QuestBlob_EnableMerging(lua_State* L) {
     return 0;
 }
 int lua_QuestBlob_SetMergeThreshold(lua_State* L) {
-    const float v = static_cast<float>(luaL_optnumber(L, 2, 0.25));
-    qb::settings().mergeThreshold = std::clamp(v, 0.1f, 0.5f);
+    // 0x0058e8a0: lua_tonumber, so nothing or a word is 0; below 0.1 (NaN
+    // among it) is 0.1, above 0.5 is 0.5.
+    const float v = static_cast<float>(lua_tonumber(L, 2));
+    qb::settings().mergeThreshold = !(v >= 0.1f) ? 0.1f : v > 0.5f ? 0.5f : v;
     return 0;
 }
 int lua_QuestBlob_SetNumSplinePoints(lua_State* L) {
-    const int n = static_cast<int>(luaL_optnumber(L, 2, 20));
-    qb::settings().splinePoints = std::clamp(n, 8, 30);
+    // 0x0058e920: lua_tointeger (nothing is 0), held to 8 - 30.
+    qb::settings().splinePoints = std::clamp(static_cast<int>(luaToClientInt(L, 2)), 8, 30);
     return 0;
 }
 int lua_QuestBlob_UpdateMouseOverTooltip(lua_State* L) {
@@ -1540,7 +1542,8 @@ int lua_QuestBlob_GetNumTooltips(lua_State* L) {
     return 1;
 }
 int lua_QuestBlob_GetTooltipIndex(lua_State* L) {
-    const auto i = static_cast<long long>(luaL_optnumber(L, 2, 0)) - 1;
+    // 0x0058ea50: lua_tointeger, 0 for none or a word.
+    const auto i = static_cast<long long>(luaToClientInt(L, 2)) - 1;
     const auto& objectives = blobHover().objectives;
     lua_pushnumber(L, i >= 0 && i < static_cast<long long>(objectives.size())
                           ? objectives[static_cast<size_t>(i)] : 0);

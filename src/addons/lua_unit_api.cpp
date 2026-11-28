@@ -1825,7 +1825,12 @@ static int lua_UnitIsControlling(lua_State* L) {
     else lua_pushnil(L);
     return 1;
 }
-static int lua_UnitIsTalking(lua_State* L) { return luaReturnNil(L); }
+// UnitIsTalking(unit) (0x007df0b0): nothing without a unit name
+// (lua_isstring), else nil - nobody talks without voice chat.
+static int lua_UnitIsTalking(lua_State* L) {
+    if (!lua_isstring(L, 1)) return 0;
+    return luaReturnNil(L);
+}
 // UnitInBattleground(unit) (0x0060caa0) → the unit's place in the battle's
 // scoreboard, from 0, while the player is in a battleground or an arena
 // (instance type 3 or 4, 0x00572f50); nil otherwise.
