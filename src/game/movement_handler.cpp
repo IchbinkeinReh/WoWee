@@ -4642,6 +4642,10 @@ void MovementHandler::followGuid(uint64_t guid) {
         LOG_WARNING("Cannot follow: not in world");
         return;
     }
+    // 0x0072b4a0's first test (T484): another unit than oneself, while the
+    // player is the active mover (not driving a vehicle) - else nothing at
+    // all, no line. 0x00729bd0's own 'not oneself' is never reached.
+    if (guid == owner_.getPlayerGuid() || owner_.activeMover() != owner_.getPlayerGuid()) return;
 
     auto target = owner_.getEntityManager().getEntity(guid);
     if (!target) {
