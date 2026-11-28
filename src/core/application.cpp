@@ -7676,10 +7676,14 @@ void Application::render() {
                     }
                 }
                 // The interface's own player arrow on the world map: the map shows
-                // none of its own - where that is hidden, on another floor, neither.
+                // none of its own - where that is hidden, on another floor, neither,
+                // and while its model view is still being made (about a second and
+                // a half after each opening) neither: 12340 has no other arrow
+                // (0x00544750), and the map's fallback marker, placed by the
+                // zone's WorldMapArea bounds rather than the dungeon floor, stood
+                // in the wrong place in instances meanwhile (T477).
                 if (auto* wm = renderer ? renderer->getWorldMap() : nullptr) {
-                    const ui::Widget* arrow = widgets.findByName("PlayerArrowFrame");
-                    wm->setInterfaceDrawsPlayerArrow(arrow && !(arrow->visible && arrow->externalTexture == 0));
+                    wm->setInterfaceDrawsPlayerArrow(widgets.findByName("PlayerArrowFrame") != nullptr);
                 }
                 // OnUpdateModel (0x0095fba0), once all are placed: a script may make frames.
                 for (const uint32_t id : modelsUpdated) engine->runFrameScript(id, "OnUpdateModel");
