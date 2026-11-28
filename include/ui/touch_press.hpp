@@ -41,6 +41,18 @@ enum class PressStep : uint8_t {
     DeliverClick,
 };
 
+/// Where the icon of what the cursor carries goes under a finger: its top-left
+/// corner, for an icon `side` across, the finger at (x, y) in window pixels
+/// from the top-left. Above the finger and centred on it, a finger's breadth
+/// clear of the tip, so the hand carrying it does not hide it - where a mouse
+/// draws it, from the tip down and to the right, is under the hand.
+struct Corner {
+    float x = 0.0f, y = 0.0f;
+};
+[[nodiscard]] inline Corner carriedIconCorner(float x, float y, float side) {
+    return {x - side * 0.5f, y - side * 1.75f};
+}
+
 class HeldPress {
 public:
     /// SDL's left button went down for the finger that is the mouse. Kept

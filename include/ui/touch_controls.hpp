@@ -2,6 +2,8 @@
 
 #include <SDL3/SDL.h>
 
+#include "core/platform.hpp"
+
 #include "ui/touch_press.hpp"
 
 #include <cstdint>
@@ -32,6 +34,16 @@ namespace ui {
  * A finger held still is a right click, which a touch screen otherwise has no
  * way to make: the menu on a unit frame or a name in chat - where Invite is -
  * and interacting with whatever in the world is under the finger.
+ *
+ * On a frame that is dragged - a spell in the book, an action button, a bag
+ * slot, a macro, a pet action - a finger held still is the start of a drag
+ * instead, as the mouse's press and travel are: moved after the hold, the
+ * press goes through where the finger went down and the frame's OnDragStart
+ * runs at once (ui::frameXmlArmDrag); lifted without moving it is still the
+ * right click, on the lift. A finger that moves before the hold drags too, by
+ * the mouse's own travel threshold. Either way it is the mouse's press, travel
+ * and release with the left button, so the frame lets go of what it carries
+ * - OnReceiveDrag, PlaceAction - exactly as under a mouse.
  *
  * The first finger is also the one SDL is reporting as a held mouse button,
  * which would orbit the camera the whole time it was down. So on a touch
@@ -84,6 +96,28 @@ public:
     /// Draws the sticks where the thumbs put them. Nothing when idle.
     void draw() const;
 
+    /// On a desktop, where SDL makes no finger events of its own here, the
+    /// controls are off until something feeds them a touch screen: the MCP
+    /// server's `touch` tool. A phone has them on from the start.
+    void setEmulated(bool emulated) { emulated_ = emulated; }
+    [[nodiscard]] bool active() const {
+#ifdef WOWEE_MOBILE
+        return true;
+#else
+        return emulated_;
+#endif
+    }
+    /// True while any finger the controls know of is down.
+    [[nodiscard]] bool anyFingerDown() const {
+        return mouseFingerId_ != kNoFinger || stickFingerId_ != kNoFinger || lookFingerId_ != kNoFinger;
+    }
+    /// True from a hold on a frame that is dragged until the finger lifts or
+    /// moves: the press is waiting to be a drag or a right click.
+    [[nodiscard]] bool isDragArmed() const { return dragArmed_; }
+
+    /// The clock the long press is timed by, SDL's unless a test sets another.
+    void setClock(uint64_t (*now)()) { now_ = now ? now : &SDL_GetTicks; }
+
     /// Drops the sticks and releases the keys.
     void reset();
 
@@ -112,6 +146,9 @@ private:
     /// How long a finger stays put before it is a right click. Long enough that
     /// a tap is never one, short enough not to feel like waiting.
     static constexpr uint64_t kLongPressMs = 500;
+    /// How long a finger stays put on a frame that is dragged before the press
+    /// is a drag waiting to move (and no longer a tap).
+    static constexpr uint64_t kDragHoldMs = 400;
     /// When the ring that shows a long press coming starts to draw, so a plain
     /// tap does not flash one.
     static constexpr uint64_t kLongPressHintMs = 150;
@@ -160,6 +197,14 @@ private:
     bool longPressFired_ = false;
     bool rightHeld_ = false;
     bool leftMasked_ = false;
+    // The hold on a frame that is dragged: asked once whether the frame is
+    // one, armed when it is, and the right click it still is if the finger
+    // lifts without moving - pressed at the next update.
+    bool dragAsked_ = false;
+    bool dragArmed_ = false;
+    bool rightClickOnLift_ = false;
+    bool emulated_ = false;
+    uint64_t (*now_)() = &SDL_GetTicks;
 
     // The first finger's left button, kept back until the press is a tap, a
     // push or a long press: the press SDL sent, the events to let through
@@ -168,7 +213,7 @@ private:
     // SDL's buttons and not its events: held for the one frame.
     touch::HeldPress leftPress_;
     SDL_Event heldDown_{};
-    SDL_Event replay_[2]{};
+    SDL_Event replay_[3]{};
     int replayCount_ = 0;
     int replayNext_ = 0;
     bool replaying_ = false;
@@ -181,6 +226,17 @@ private:
     /// The press kept back is a press after all: queued, and core::Input
     /// reads SDL's button again.
     void letHeldPressThrough();
+    /// The same, for a finger on the interface that moved: the pointer is put
+    /// back where the finger went down for the press, and then where it is
+    /// now (nowX, nowY). A mouse is pressed where it went down; the finger is already a
+    /// slop away, which on a small button - or a quick swipe - is the next
+    /// button, or none, and the drag never began on what was touched.
+    void letHeldPressThroughWhereItWent(float nowX, float nowY);
+    /// A hold on a frame that is dragged ends with the finger still: the left
+    /// press is never seen, and the right click is made instead.
+    void liftArmedHold();
+    /// The right button pressed for a frame, both ways the game reads it.
+    void pressRight();
     /// Lets core::Input read SDL's left button again.
     void unmaskLeft();
     /// A finger just landed and has been made whatever it is: if it is the

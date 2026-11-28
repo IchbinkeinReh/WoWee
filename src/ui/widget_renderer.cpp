@@ -19,6 +19,7 @@
 
 #include "ui/widget_tree.hpp"
 #include "ui/framexml_takeover.hpp"
+#include "ui/touch_press.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "pipeline/blp_loader.hpp"
 #include "pipeline/stream_wait.hpp"
@@ -2421,8 +2422,14 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
     // exactly like nothing happening.
     if (const std::string& carried = frameXmlCursorItem(); !carried.empty()) {
         if (VkDescriptorSet icon = texture(carried); icon != kMissing) {
-            const ImVec2 at = ImGui::GetIO().MousePos;
+            ImVec2 at = ImGui::GetIO().MousePos;
             const float side = 32.0f * tree.uiScale();
+            // Under a finger the pointer is the finger, and an icon drawn from
+            // its tip down and to the right is under the hand carrying it.
+            if (ImGui::GetIO().MouseSource == ImGuiMouseSource_TouchScreen) {
+                const touch::Corner c = touch::carriedIconCorner(at.x, at.y, side);
+                at = ImVec2(c.x, c.y);
+            }
             ImDrawList* fg = ImGui::GetForegroundDrawList();
             fg->AddImage(reinterpret_cast<ImTextureID>(icon),
                          ImVec2(at.x, at.y),

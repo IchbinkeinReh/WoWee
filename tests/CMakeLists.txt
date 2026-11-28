@@ -4065,6 +4065,9 @@ if(NOT ANDROID)
     target_sources(test_game_replay PRIVATE test_game_replay_macros.cpp)
     target_sources(test_game_replay PRIVATE test_game_replay_owner.cpp)
     target_sources(test_game_replay PRIVATE test_game_replay_pet.cpp)
+    # A finger dragging a spell onto an action slot: SDL's touch events through
+    # the touch controls, ImGui's mouse and the interface's dispatch.
+    target_sources(test_game_replay PRIVATE test_game_replay_touch_drag.cpp)
     register_test_target(test_game_replay)
 endif()
 

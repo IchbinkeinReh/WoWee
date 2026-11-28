@@ -130,8 +130,9 @@ bool TouchControls::handleEvent(const SDL_Event& event, int windowWidth, int win
                 lookY_ = y;
                 lookMoved_ = false;
                 lookTravel_ = 0.0f;
-                lookDownMs_ = SDL_GetTicks();
+                lookDownMs_ = now_();
                 longPressFired_ = false;
+                dragAsked_ = dragArmed_ = false;
             }
             return false;
         }
@@ -154,8 +155,9 @@ bool TouchControls::handleEvent(const SDL_Event& event, int windowWidth, int win
             lookY_ = y;
             lookMoved_ = false;
             lookTravel_ = 0.0f;
-            lookDownMs_ = SDL_GetTicks();
+            lookDownMs_ = now_();
             longPressFired_ = false;
+            dragAsked_ = dragArmed_ = false;
             return false;
         }
 
@@ -193,6 +195,11 @@ bool TouchControls::handleEvent(const SDL_Event& event, int windowWidth, int win
             setMovementKeys(false, false, false, false);
         }
         if (id == lookFingerId_) {
+            // Lifted still after a hold on a frame that is dragged: the right
+            // click it would have been. SDL sends the button's release first,
+            // which has done this already.
+            liftArmedHold();
+            dragArmed_ = dragAsked_ = false;
             lookFingerId_ = kNoFinger;
             lookIsStick_ = false;
             lookMoved_ = false;
@@ -220,9 +227,21 @@ bool TouchControls::handleEvent(const SDL_Event& event, int windowWidth, int win
             lookTravel_ += std::hypot(x - lookX_, y - lookY_);
             if (lookTravel_ >= kLookSlopPixels) lookMoved_ = true;
             // A push, not a tap: the press goes through and the finger drags.
+            // On the interface the press goes where the finger went down, as a
+            // mouse's does; after a hold on a frame that is dragged it is a drag
+            // from its first frame, the mouse's travel already made.
             if (lookMoved_ && id == mouseFingerId_ &&
                 leftPress_.moved() == touch::PressStep::Deliver) {
-                letHeldPressThrough();
+                if (lookIsStick_) {
+                    letHeldPressThrough();
+                } else {
+                    if (dragArmed_) {
+                        LOG_DEBUG("touch: held and moved at ", x, ",", y, " - drag");
+                        frameXmlArmDrag();
+                    }
+                    dragArmed_ = false;
+                    letHeldPressThroughWhereItWent(x, y);
+                }
             }
         }
         // The view follows the finger one to one, the way a held mouse button
@@ -283,6 +302,9 @@ bool TouchControls::handleTouchButton(const SDL_Event& event) {
         leftMasked_ = true;
         return true;
     }
+    // A hold on a frame that is dragged, lifted without moving: the right
+    // click, and the left press nobody saw stays unseen.
+    liftArmedHold();
     switch (leftPress_.buttonUp()) {
     case touch::PressStep::DeliverClick:
         // A tap: the press and this release, one after the other - a click.
@@ -306,7 +328,9 @@ bool TouchControls::takeReplay(SDL_Event& event) {
     if (replayNext_ >= replayCount_) return false;
     event = replay_[replayNext_++];
     if (replayNext_ >= replayCount_) replayCount_ = replayNext_ = 0;
-    replaying_ = true;
+    // Only a button is looked for again in handleTouchButton; the pointer's
+    // moves around a press go through as they are.
+    if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) replaying_ = true;
     return true;
 }
 
@@ -320,6 +344,47 @@ void TouchControls::replayHeldPress(const SDL_Event* release) {
 void TouchControls::letHeldPressThrough() {
     replayHeldPress(nullptr);
     unmaskLeft();
+}
+
+void TouchControls::letHeldPressThroughWhereItWent(float nowX, float nowY) {
+    // The pointer as SDL moves it for the finger: the touch mouse's.
+    const auto motion = [this](float x, float y, SDL_MouseButtonFlags state) {
+        SDL_Event m{};
+        m.type = SDL_EVENT_MOUSE_MOTION;
+        m.motion.timestamp = heldDown_.button.timestamp;
+        m.motion.windowID = heldDown_.button.windowID;
+        m.motion.which = SDL_TOUCH_MOUSEID;
+        m.motion.state = state;
+        m.motion.x = x;
+        m.motion.y = y;
+        return m;
+    };
+    replay_[0] = motion(heldDown_.button.x, heldDown_.button.y, 0);
+    replay_[1] = heldDown_;
+    replay_[2] = motion(nowX, nowY, SDL_BUTTON_LMASK);
+    replayCount_ = 3;
+    replayNext_ = 0;
+    unmaskLeft();
+}
+
+void TouchControls::liftArmedHold() {
+    if (!dragArmed_ || !leftPress_.held()) return;
+    // Dropped: the release that follows is swallowed with it.
+    leftPress_.longPress();
+    dragArmed_ = false;
+    rightClickOnLift_ = true;
+    LOG_DEBUG("touch: hold lifted at ", lookX_, ",", lookY_, " - right click");
+}
+
+void TouchControls::pressRight() {
+    // Both channels, as the gamepad presses its buttons: the world polls
+    // core::Input, and every panel asks ImGui. core::Input still reads the
+    // left button as up (it is masked until the finger lifts), so the world
+    // does not take both buttons for walking forward, and its right click,
+    // which only counts with the left one up, does count.
+    core::Input::getInstance().setVirtualMouseButton(SDL_BUTTON_RIGHT, true);
+    ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Right, true);
+    rightHeld_ = true;
 }
 
 void TouchControls::unmaskLeft() {
@@ -353,6 +418,13 @@ void TouchControls::updateLongPress() {
         ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Right, false);
         rightHeld_ = false;
     }
+    // A hold on a frame that is dragged, lifted still: its right click now,
+    // let go of at the next update as a long press's is.
+    if (rightClickOnLift_) {
+        rightClickOnLift_ = false;
+        if (inWorld_) pressRight();
+        return;
+    }
     // Only the finger SDL is reporting as the mouse: the click lands where the
     // mouse is, and with the other thumb on the movement stick that is under
     // the other thumb.
@@ -360,7 +432,19 @@ void TouchControls::updateLongPress() {
         lookFingerId_ != mouseFingerId_ || pinchA_ != kNoFinger) {
         return;
     }
-    if (SDL_GetTicks() - lookDownMs_ < kLongPressMs) return;
+    const uint64_t heldMs = now_() - lookDownMs_;
+    // On a frame that is dragged - asked once, where the finger is - the hold
+    // is a drag waiting to move, or a right click when it lifts still.
+    if (heldMs >= kDragHoldMs && !dragAsked_ && !lookIsStick_ && leftPress_.held()) {
+        dragAsked_ = true;
+        if (frameXmlPointTakesDrag(lookX_, lookY_)) {
+            LOG_DEBUG("touch: hold at ", lookX_, ",", lookY_, " on a frame that drags - move to drag it");
+            dragArmed_ = true;
+            longPressFired_ = true;
+            return;
+        }
+    }
+    if (heldMs < kLongPressMs) return;
     longPressFired_ = true;
     // The left button SDL pressed for the finger has been held back from
     // everything since it went down (touch::HeldPress), and now never goes
@@ -371,15 +455,7 @@ void TouchControls::updateLongPress() {
     // makes no long press.
     if (!leftPress_.longPress()) return;
     LOG_DEBUG("touch: long press at ", lookX_, ",", lookY_, " - right click");
-
-    // Both channels, as the gamepad presses its buttons: the world polls
-    // core::Input, and every panel asks ImGui. core::Input still reads the
-    // left button as up (it is masked until the finger lifts), so the world
-    // does not take both buttons for walking forward, and its right click,
-    // which only counts with the left one up, does count.
-    input.setVirtualMouseButton(SDL_BUTTON_RIGHT, true);
-    ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Right, true);
-    rightHeld_ = true;
+    pressRight();
 }
 
 void TouchControls::endLongPress() {
@@ -400,6 +476,7 @@ void TouchControls::endLongPress() {
         tapPressed_ = false;
     }
     longPressFired_ = false;
+    dragAsked_ = dragArmed_ = rightClickOnLift_ = false;
 }
 
 void TouchControls::update() {
@@ -441,7 +518,7 @@ void TouchControls::draw() const {
     // front of everything, because the finger is usually on a frame.
     if (lookFingerId_ != kNoFinger && lookFingerId_ == mouseFingerId_ && !lookMoved_ &&
         !longPressFired_ && pinchA_ == kNoFinger && leftPress_.held()) {
-        const uint64_t heldMs = SDL_GetTicks() - lookDownMs_;
+        const uint64_t heldMs = now_() - lookDownMs_;
         if (heldMs >= kLongPressHintMs) {
             if (ImDrawList* fg = ImGui::GetForegroundDrawList()) {
                 const float t = std::min(1.0f, static_cast<float>(heldMs - kLongPressHintMs) /
@@ -452,6 +529,14 @@ void TouchControls::draw() const {
                 fg->PathArcTo(c, r, kTop, kTop + t * 6.2831853f, 40);
                 fg->PathStroke(IM_COL32(255, 255, 255, 170), 0, 4.0f);
             }
+        }
+    }
+    // The hold on a frame that is dragged has taken: a whole ring in gold, so
+    // it shows that moving now carries what is held (and lifting is the right
+    // click it otherwise is).
+    if (dragArmed_ && lookFingerId_ != kNoFinger && !lookMoved_) {
+        if (ImDrawList* fg = ImGui::GetForegroundDrawList()) {
+            fg->AddCircle(ImVec2(lookX_, lookY_), stickRadius() * 0.35f, IM_COL32(255, 209, 0, 220), 40, 5.0f);
         }
     }
 
