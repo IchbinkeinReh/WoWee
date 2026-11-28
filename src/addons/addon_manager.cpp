@@ -1403,14 +1403,20 @@ bool AddonManager::loadFrameXml(const std::string& frameXmlDir) {
         // collides: two different keys can name the same command.
         "  local taken = {}\n"
         "  for k, v in pairs(_G) do\n"
+        // ...and every emote command (EMOTE%d_CMD%d), which ChatEdit_ParseText
+        // tries after SlashCmdList: a registry /sit, /ready or /threat in
+        // SlashCmdList took the emote of that text away (T489).
         "    if type(k) == 'string' and type(v) == 'string' and\n"
-        "       string.sub(k, 1, 6) == 'SLASH_' then\n"
+        "       (string.sub(k, 1, 6) == 'SLASH_' or string.find(k, '^EMOTE%d+_CMD%d+$')) then\n"
         "      taken[string.lower(v)] = true\n"
         "    end\n"
         "  end\n"
         "  for _, name in ipairs(__WoweeClientCommandNames()) do\n"
         "    local slash = '/' .. name\n"
-        "    if not taken[slash] then\n"
+        // A channel number is FrameXML's own (ChatEdit_HandleChatType); one
+        // not joined falls through to HELP_TEXT_SIMPLE, not to the registry's
+        // English 'You are not in channel' line (T487).
+        "    if not taken[slash] and not string.find(name, '^%d+$') then\n"
         "      local key = 'WOWEE_' .. string.upper(name)\n"
         "      _G['SLASH_' .. key .. '1'] = slash\n"
         // Straight to the registry. Going back through the chat path would
