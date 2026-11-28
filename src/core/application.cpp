@@ -7605,6 +7605,8 @@ void Application::render() {
                 };
 
             runRenderStage("addonWidgets/modelFiles", [&] {
+                // Hidden model frames whose views are kept (T477).
+                constexpr size_t kKeptHiddenViews = 4;
                 // Model frames given a model file (CSimpleModel, 0x0095fc30):
                 // each its own off-screen view of the frame's size, posed and
                 // projected as the client does in DDC, the screen with a
@@ -7617,9 +7619,37 @@ void Application::render() {
                 if (screenW > 0.0f && screenH > 0.0f && uiScale > 0.0f) {
                     const float ddcH = rendering::model_frame::ddcHeight(screenW / screenH);
                     const float ddcPerUnit = ddcH / (screenH / uiScale);
+                    // Views kept for hidden frames (see below), and room for
+                    // more made ahead of a frame's first showing.
+                    size_t hiddenViews = 0;
+                    for (const auto& [viewId, kept] : modelFrameViews_) {
+                        const ui::Widget* f = widgets.get(viewId);
+                        if (f && !f->visible) ++hiddenViews;
+                    }
                     for (const uint32_t id : widgets.modelFileFrames()) {
                         ui::Widget* frame = widgets.get(id);
-                        if (!frame || !frame->visible || frame->modelFile.empty()) continue;
+                        if (!frame || frame->modelFile.empty()) continue;
+                        if (!frame->visible) {
+                            // A hidden frame's view is made, and its model
+                            // loaded, before it is first shown: the world
+                            // map's PlayerArrowFrame is there at once on the
+                            // first opening too, as in 12340 (T477).
+                            if (hiddenViews < kKeptHiddenViews && !modelFrameViews_.count(id)) {
+                                ++hiddenViews;
+                                auto& made = modelFrameViews_[id];
+                                made = std::make_unique<rendering::ModelFrameView>();
+                            }
+                            auto found = modelFrameViews_.find(id);
+                            if (found != modelFrameViews_.end() && !found->second->hasModel()) {
+                                const auto dim = [uiScale](float v) {
+                                    return std::max(64, static_cast<int>(v * uiScale + 0.5f));
+                                };
+                                if (found->second->ensureSize(assetManager.get(), dim(frame->rectW),
+                                                              dim(frame->rectH)))
+                                    found->second->setModel(frame->modelFile, frame->modelIconTexture);
+                            }
+                            continue;
+                        }
                         // One held in the middle of a frame without a size is
                         // drawn about that point.
                         constexpr float kPointPad = 32.0f;
@@ -7687,12 +7717,26 @@ void Application::render() {
                 }
                 // OnUpdateModel (0x0095fba0), once all are placed: a script may make frames.
                 for (const uint32_t id : modelsUpdated) engine->runFrameScript(id, "OnUpdateModel");
-                // A frame hidden, gone or cleared lets its view go.
+                // A frame gone or cleared lets its view go. One only hidden
+                // keeps it, as 12340's CSimpleModel keeps its model while
+                // hidden: made anew, the view's renderer took about a second
+                // and a half, so the world map's PlayerArrowFrame showed
+                // nothing for that long after every opening (T477). A few at
+                // most - a kept view costs its renderer's buffers, nothing
+                // per frame (it is drawn only when asked).
+                size_t keptHidden = 0;
                 for (auto it = modelFrameViews_.begin(); it != modelFrameViews_.end();) {
                     if (shown.count(it->first)) { ++it; continue; }
-                    if (ui::Widget* frame = widgets.get(it->first)) {
+                    ui::Widget* frame = widgets.get(it->first);
+                    if (frame) {
                         frame->externalTexture = 0;
                         frame->externalPremultiplied = false;
+                    }
+                    if (frame && !frame->modelFile.empty() &&
+                        keptHidden < kKeptHiddenViews) {
+                        ++keptHidden;
+                        ++it;
+                        continue;
                     }
                     it = modelFrameViews_.erase(it);
                 }
