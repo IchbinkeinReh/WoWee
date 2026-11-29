@@ -658,6 +658,30 @@ TEST_CASE("a unit the server moves takes its movement flags", "[replay][blockspl
     s.handler().setUnitMoveFlagsCallback({});
 }
 
+// 0x00741c30 -> 0x00740ba0 take the player's own unit as well: its movement,
+// the one this client sends, gets the flag, and no ack goes out.
+TEST_CASE("SPLINE_MOVE flags reach the player's own movement (0x00741c30)", "[replay][blockspline]") {
+    using wowee::game::MovementFlags;
+    constexpr auto flag = [](MovementFlags f) { return static_cast<uint32_t>(f); };
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    const auto says = [&](Opcode opcode) {
+        wowee::network::Packet p(wowee::game::wireOpcode(opcode));
+        p.writePackedGuid(Session::kPlayerGuid);
+        s.receive(p);
+        return s.handler().getMovementInfo().flags;
+    };
+    const size_t sentBefore = s.sent().all().size();
+    CHECK((says(Opcode::SMSG_SPLINE_MOVE_SET_WALK_MODE) & flag(MovementFlags::WALKING)) != 0);
+    CHECK((says(Opcode::SMSG_SPLINE_MOVE_SET_RUN_MODE) & flag(MovementFlags::WALKING)) == 0);
+    CHECK((says(Opcode::SMSG_SPLINE_MOVE_WATER_WALK) & flag(MovementFlags::WATER_WALK)) != 0);
+    CHECK((says(Opcode::SMSG_SPLINE_MOVE_LAND_WALK) & flag(MovementFlags::WATER_WALK)) == 0);
+    CHECK((says(Opcode::SMSG_SPLINE_MOVE_ROOT) & flag(MovementFlags::ROOT)) != 0);
+    CHECK((says(Opcode::SMSG_SPLINE_MOVE_UNROOT) & flag(MovementFlags::ROOT)) == 0);
+    CHECK(s.sent().all().size() == sentBefore);
+}
+
 // A vehicle's passenger is in its seat.
 TEST_CASE("a passenger of a vehicle is not flown by its block", "[replay][blockspline]") {
     Session s;

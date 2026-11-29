@@ -230,7 +230,16 @@ void MovementHandler::registerOpcodes(DispatchTable& table) {
             table[change.opcode] = [this, change](network::Packet& packet) {
                 if (!packet.hasRemaining(1)) return;
                 const uint64_t guid = packet.readPackedGuid();
-                if (guid == 0 || guid == owner_.getPlayerGuid()) return;
+                if (guid == 0) return;
+                // 0x00741c30 takes any unit (0x004d4db0 type 8), the player's
+                // own and the one it moves among them: 0x00740ba0 sets the
+                // flag on the unit's movement, which for those is the movement
+                // this client sends. No ack - that is the SMSG_MOVE_* ones'.
+                if (MovementInfo* info = movementFor(guid)) {
+                    if (change.opcode == Opcode::SMSG_SPLINE_MOVE_ROOT) rootMover(*info);
+                    else if (change.opcode == Opcode::SMSG_SPLINE_MOVE_UNROOT) unrootMover(*info);
+                    else info->flags = (info->flags & ~change.mask) | change.set;
+                }
                 splineMoveFlags(guid, change.opcode, change.set, change.mask);
             };
         }
