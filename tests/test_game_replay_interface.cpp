@@ -9870,3 +9870,100 @@ TEST_CASE("GM ticket state gates its calls, CancelSell and DropCursorMoney as 12
     ui.run("DropCursorMoney() CancelSell()");
     CHECK(ui.is("not CursorHasItem()"));
 }
+
+// SMSG_READ_ITEM_OK / _FAILED (0x006d5d90): OK marks the item read (0x00707060,
+// ITEM_FIELD_FLAGS 0x2) and draws its page again (0x00589e90 -> ITEM_TEXT_READY)
+// if it is the item being read; a refusal of reason 0 or 1 draws it too, without
+// the mark; nothing for another item or one this client does not hold.
+TEST_CASE("a read item's page is drawn again on SMSG_READ_ITEM_OK (0x006d5d90)", "[replay][interface]") {
+    constexpr uint64_t kBook = 0x4000000000000123ull, kOther = 0x4000000000000124ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.handler().onlineItemsRef()[kBook] = {};
+    s.handler().bookRef().arrived(77, "Seite eins", 0);
+    s.handler().openBook(77, kBook);
+    ui.run("byReady = 0 byTrans = 0 local f = CreateFrame('Frame') f:RegisterEvent('ITEM_TEXT_READY') "
+           "f:RegisterEvent('ITEM_TEXT_TRANSLATION') "
+           "f:SetScript('OnEvent', function(_, e) if e == 'ITEM_TEXT_READY' then byReady = byReady + 1 "
+           "else byTrans = byTrans + 1 end end)");
+    const auto ok = [&](uint64_t guid) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_READ_ITEM_OK));
+        p.writeUInt64(guid);
+        s.receive(p);
+    };
+    ok(kOther);
+    CHECK(ui.is("byReady == 0"));
+    CHECK(s.handler().getItemFieldFlags(kBook) == 0u);
+    ok(kBook);
+    CHECK(ui.is("byReady == 1"));
+    CHECK(s.handler().getItemFieldFlags(kBook) == 0x2u);
+    const auto failed = [&](uint8_t reason) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_READ_ITEM_FAILED));
+        p.writeUInt64(kBook);
+        p.writeUInt8(reason);
+        if (reason == 1) p.writeUInt32(2500);
+        s.receive(p);
+    };
+    failed(0);
+    CHECK(ui.is("byReady == 2 and byTrans == 0"));
+    failed(1);
+    CHECK(ui.is("byReady == 3 and byTrans == 1"));
+    // Not held any more: nothing.
+    s.handler().onlineItemsRef().erase(kBook);
+    ok(kBook);
+    CHECK(ui.is("byReady == 3"));
+}
+
+// SMSG_ACTION_BUTTONS mode 2 (0x006d8750) locks the bar on the player object
+// (+0x1954): the slot setters 0x005aae80 / 0x005aaa90 change nothing until a
+// mode 1 list clears it.
+TEST_CASE("the action bar is locked between ACTION_BUTTONS modes 2 and 1 (+0x1954)", "[replay][interface]") {
+    using Slot = wowee::game::ActionBarSlot;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    const auto buttons = [&](uint8_t mode) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_ACTION_BUTTONS));
+        p.writeUInt8(mode);
+        if (mode != 2)
+            for (int i = 0; i < 144; ++i) p.writeUInt32(0);
+        s.receive(p);
+    };
+    s.handler().setActionBarSlot(5, Slot::MACRO, 3);
+    CHECK(s.handler().getActionBar()[5].type == Slot::MACRO);
+    buttons(2);
+    CHECK(s.handler().actionBarLocked());
+    s.handler().setActionBarSlot(5, Slot::EMPTY, 0);
+    CHECK(s.handler().getActionBar()[5].type == Slot::MACRO);
+    s.handler().setActionBarSlot(6, Slot::MACRO, 4);
+    CHECK(s.handler().getActionBar()[6].type == Slot::EMPTY);
+    buttons(1);
+    CHECK_FALSE(s.handler().actionBarLocked());
+    s.handler().setActionBarSlot(6, Slot::MACRO, 4);
+    CHECK(s.handler().getActionBar()[6].type == Slot::MACRO);
+}
+
+// DAT_00c23af8 (0x005dff40): SMSG_QUERY_TIME_RESPONSE asks again an hour on, or
+// at the daily reset if sooner; GetQuestResetTime (0x005e6de0) or the quest log
+// rebuild (0x005e6940) sends CMSG_QUERY_TIME once it is due, and only once.
+TEST_CASE("the server time is asked again at the daily reset (DAT_00c23af8)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    const auto answer = [&](uint32_t resetIn) {
+        wowee::network::Packet t(wowee::game::wireOpcode(Opcode::SMSG_QUERY_TIME_RESPONSE));
+        t.writeUInt32(1700000000);
+        t.writeUInt32(resetIn);
+        s.receive(t);
+    };
+    const size_t before = s.sent().of(Opcode::CMSG_QUERY_TIME).size();
+    answer(3600);   // an hour on: not due yet
+    ui.run("GetQuestResetTime()");
+    CHECK(s.sent().of(Opcode::CMSG_QUERY_TIME).size() == before);
+    answer(0);      // the reset is now: due at once
+    ui.run("GetQuestResetTime()");
+    CHECK(s.sent().of(Opcode::CMSG_QUERY_TIME).size() == before + 1);
+    ui.run("GetQuestResetTime()");
+    CHECK(s.sent().of(Opcode::CMSG_QUERY_TIME).size() == before + 1);
+}

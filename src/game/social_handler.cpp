@@ -4212,6 +4212,8 @@ void SocialHandler::handleQueryTimeResponse(network::Packet& packet) {
     // knew how to ask for.
     dailyResetOffset_ = data.timeOffset;
     dailyResetReceivedAt_ = time(nullptr);
+    // DAT_00c23af8: an hour on, or the reset if sooner.
+    serverTimeReAskAt_ = dailyResetReceivedAt_ + std::min<time_t>(3600, static_cast<int32_t>(data.timeOffset));
     // 0x005e08a0 -> 0x005dff40: the clock and the reset are kept, then
     // QUEST_LOG_UPDATE (event 0x125) - the daily quests' reset time is the
     // quest log's to show.
@@ -4226,6 +4228,13 @@ void SocialHandler::handleQueryTimeResponse(network::Packet& packet) {
     char timeStr[64];
     strftime(timeStr, sizeof(timeStr), "%Y-%m-%d %H:%M:%S", &timeInfo);
     owner_.addSystemChatMessage("Server time: " + std::string(timeStr));
+}
+
+void SocialHandler::reAskServerTimeIfDue() {
+    if (serverTimeReAskAt_ == 0 || serverTimeReAskAt_ > time(nullptr)) return;
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    serverTimeReAskAt_ = 0;
+    queryServerTime(false);
 }
 
 uint32_t SocialHandler::getSecondsUntilDailyReset() const {

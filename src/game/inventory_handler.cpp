@@ -509,17 +509,23 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
     };
 
     // ---- Read item (books) (moved from GameHandler) ----
-    table[Opcode::SMSG_READ_ITEM_OK] = [](network::Packet& packet) {
-        packet.skipAll();
+    table[Opcode::SMSG_READ_ITEM_OK] = [this](network::Packet& packet) {
+        // 0x006d5d90 (0xae): the item is marked read (0x00707060) - nothing
+        // more without its object - and its page drawn again if it is the one
+        // being read (0x00589e90 with 1).
+        if (!packet.hasRemaining(8)) return;
+        const uint64_t itemGuid = packet.readUInt64();
+        if (!owner_.markItemRead(itemGuid)) return;
+        owner_.refreshReadItemPage(itemGuid);
     };
     table[Opcode::SMSG_READ_ITEM_FAILED] = [this](network::Packet& packet) {
         // No words: 0x006d5d90 answers a refusal with ITEM_TEXT_TRANSLATION or
         // ITEM_TEXT_CLOSED and nothing on screen. This printed "You cannot
         // read this item." twice, red and in chat.
         //
-        // The item's guid and a reason. 0 reads as SMSG_READ_ITEM_OK does - the
-        // page is already asked for, so there is nothing more. 1 is a text in
-        // a language still being worked out: ITEM_TEXT_TRANSLATION with the
+        // The item's guid and a reason. 0 draws the item's page again, as
+        // SMSG_READ_ITEM_OK does but without marking it read. 1 is a text in
+        // a language still being worked out: the page drawn, then ITEM_TEXT_TRANSLATION with the
         // uint32 after it in seconds ("%f" of milliseconds * 0.001), which is
         // what runs the frame's progress bar. Anything else closes the reading
         // window, if it is this item's.
@@ -527,8 +533,11 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
         const uint64_t itemGuid = packet.readUInt64();
         switch (server_notice::readItemFailure(packet.readUInt8())) {
             case server_notice::ReadItemFailure::Readable:
+                owner_.refreshReadItemPage(itemGuid);
                 break;
             case server_notice::ReadItemFailure::Translate: {
+                // The page drawn as it is first (0x00589e90 with 0).
+                owner_.refreshReadItemPage(itemGuid);
                 if (!packet.hasRemaining(4)) return;
                 char seconds[32];
                 std::snprintf(seconds, sizeof(seconds), "%f",

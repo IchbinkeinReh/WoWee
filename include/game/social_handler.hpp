@@ -97,6 +97,11 @@ public:
     /// Counted down from when the answer arrived rather than stored raw, since
     /// the reply is asked for once and read for the rest of the session.
     [[nodiscard]] uint32_t getSecondsUntilDailyReset() const;
+    /// DAT_00c23af8: an answer asks again an hour later, or at the reset if
+    /// that is sooner (0x005dff40). Once due, the quest log's rebuild
+    /// (0x005e6940) or GetQuestResetTime (0x005e6de0) sends CMSG_QUERY_TIME,
+    /// once (opcode 0x1ce).
+    void reAskServerTimeIfDue();
     /// CMSG_PLAYED_TIME: for the chat (/played) or, as the player's unit is
     /// made, to know it only (0x006e6b40 sends the byte as 0).
     void requestPlayedTime(bool forChat);
@@ -1034,6 +1039,7 @@ private:
     /// no answer yet, which is different from "the reset is now".
     uint32_t dailyResetOffset_ = 0;
     time_t   dailyResetReceivedAt_ = 0;
+    time_t   serverTimeReAskAt_ = 0;   ///< DAT_00c23af8, 0 for none
     bool     announceServerTime_ = false;
     uint32_t levelTimePlayed_ = 0;
 

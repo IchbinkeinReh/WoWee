@@ -7062,6 +7062,8 @@ void registerQuestLuaAPI(lua_State* L) {
                 // reset is now", every time the tooltip is opened.
                 {"GetQuestResetTime", [](lua_State* L) -> int {
             if (auto* gh = getGameHandler(L)) {
+                // 0x005e6de0: a due re-ask (DAT_00c23af8) goes out first.
+                gh->reAskServerTimeIfDue();
                 if (const uint32_t left = gh->getSecondsUntilDailyReset(); left > 0) {
                     lua_pushnumber(L, left);
                     return 1;

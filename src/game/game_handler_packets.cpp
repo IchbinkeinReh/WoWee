@@ -1964,8 +1964,16 @@ void GameHandler::registerCoreOpcodes() {
             if (rem < 1) return;
             mode = packet.readUInt8();
             rem--;
-            if (mode == 2) { packet.skipAll(); return; }
+            // The lock lives on the player object: none, no lock (and mode 1
+            // clears it only with one).
+            const auto self = getEntityManager().getEntity(playerGuid);
+            if (mode == 2) {
+                if (self) actionBarLockedOn_ = self;
+                packet.skipAll();
+                return;
+            }
             if (mode > 2) return;
+            if (mode == 1 && self) actionBarLockedOn_.reset();
             if (mode == 0) actionBar = {};
         }
         const auto known = [this](uint32_t spellId) { return getKnownSpells().count(spellId) != 0; };
@@ -4045,8 +4053,15 @@ void GameHandler::registerRemainingOpcodes() {
     // nil and the refund lock never appeared. The client was never sent this
     // unasked - it is a reply to CMSG_ITEM_REFUND_INFO, and nothing asked.
     dispatchTable_[Opcode::SMSG_ITEM_REFUND_INFO_RESPONSE] = [this](network::Packet& packet) {
+        // 0x006d1650: kept on the item object (+0x3d4); without one the
+        // answer is dropped. Each cost item is asked of the item cache
+        // (0x0067ca30), and no event is raised.
         if (!packet.hasRemaining(8 + 4 * 3)) return;
         const uint64_t itemGuid = packet.readUInt64();
+        if (onlineItems_.find(itemGuid) == onlineItems_.end()) {
+            packet.skipAll();
+            return;
+        }
         ItemRefundInfo info;
         info.money = packet.readUInt32();
         info.honor = packet.readUInt32();
@@ -4057,6 +4072,7 @@ void GameHandler::registerRemainingOpcodes() {
             if (!packet.hasRemaining(8)) break;
             slot.first  = packet.readUInt32();
             slot.second = packet.readUInt32();
+            ensureItemInfo(slot.first);
         }
         if (packet.hasRemaining(8)) {
             packet.readUInt32();                       // always zero
@@ -4065,7 +4081,6 @@ void GameHandler::registerRemainingOpcodes() {
         packet.skipAll();
         info.playedAtAnswer = playedTimeNow();
         itemRefundInfo_[itemGuid] = info;
-        fireAddonEvent("UPDATE_INVENTORY_ALERTS", {});
     };
     // A corpse's looters (0x0071ca50 -> 0x0071bc00): the unit, then the master
     // looter and the one whose turn it is as packed guids, kept on the unit

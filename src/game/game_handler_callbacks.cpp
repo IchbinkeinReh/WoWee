@@ -1493,6 +1493,14 @@ void GameHandler::turnBookPage(bool on) {
     fireAddonEvent("ITEM_TEXT_READY", {});
 }
 
+void GameHandler::refreshReadItemPage(uint64_t itemGuid) {
+    if (itemGuid == 0 || itemGuid != bookObjectGuid_) return;
+    if (onlineItems_.find(itemGuid) == onlineItems_.end()) return;
+    // A page still asked for is drawn when it comes (0x0067e3e0's callback).
+    if (!book_.isOpen() || book_.wanted() != 0) return;
+    fireAddonEvent("ITEM_TEXT_READY", {});
+}
+
 void GameHandler::closeItemText() {
     // 0x0058a1a0 with guid 0: whatever is read - a letter's text, a book used
     // from the bags or a plaque's pages - is let go (0x00518d50) and then
@@ -2152,6 +2160,10 @@ void GameHandler::queryServerTime(bool announce) {
 
 uint64_t GameHandler::getTalentWipeNpcGuid() const {
     return spellHandler_ ? spellHandler_->getTalentWipeNpcGuid() : 0u;
+}
+
+void GameHandler::reAskServerTimeIfDue() {
+    if (socialHandler_) socialHandler_->reAskServerTimeIfDue();
 }
 
 uint32_t GameHandler::getSecondsUntilDailyReset() const {
@@ -3710,8 +3722,15 @@ void GameHandler::handleListStabledPets(network::Packet& packet) {
     if (spellHandler_) spellHandler_->handleListStabledPets(packet);
 }
 
+bool GameHandler::actionBarLocked() const {
+    const auto locked = actionBarLockedOn_.lock();
+    return locked && locked == getEntityManager().getEntity(playerGuid);
+}
+
 void GameHandler::setActionBarSlot(int slot, ActionBarSlot::Type type, uint32_t id) {
     if (slot < 0 || slot >= ACTION_BAR_SLOTS) return;
+    // 0x005aae80 / 0x005aaa90: nothing while the bar is locked (+0x1954).
+    if (actionBarLocked()) return;
     actionBar[slot].type = type;
     actionBar[slot].id = id;
     // Pre-query item information so action bar displays item name instead of "Item" placeholder

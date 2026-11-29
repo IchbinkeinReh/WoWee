@@ -507,6 +507,10 @@ TEST_CASE("how long a thing can be handed back", "[replay][playtest]") {
         p.writeUInt32(since);
         s.receive(p);
     };
+    // 0x006d1650 keeps it on the item object: none, nothing kept.
+    answer(100);
+    CHECK(s.handler().itemRefundLeft(kItem) == 0);
+    s.handler().onlineItemsRef()[kItem] = {};
     answer(100);
     CHECK(s.handler().itemRefundLeft(kItem) == 7100);
     answer(7200);

@@ -895,6 +895,8 @@ public:
     void sendZoneUpdate(uint32_t zoneId);
     /// Seconds until the daily quest reset, or 0 if the server has not said.
     uint32_t getSecondsUntilDailyReset() const;
+    /// SocialHandler::reAskServerTimeIfDue (DAT_00c23af8).
+    void reAskServerTimeIfDue();
     void requestPlayedTime(bool forChat = true);
     void queryWho(const std::string& playerName = "");
     uint32_t getTotalTimePlayed() const;
@@ -2061,6 +2063,10 @@ public:
     std::array<ActionBarSlot, ACTION_BAR_SLOTS>& getActionBar() { return actionBar; }
     const std::array<ActionBarSlot, ACTION_BAR_SLOTS>& getActionBar() const { return actionBar; }
     void setActionBarSlot(int slot, ActionBarSlot::Type type, uint32_t id);
+    /// SMSG_ACTION_BUTTONS mode 2 (0x006d8750) sets +0x1954 on the player
+    /// object, mode 1 clears it: while set, the slot setters 0x005aae80 and
+    /// 0x005aaa90 change nothing. A new player object starts without it.
+    [[nodiscard]] bool actionBarLocked() const;
 
     // Client-side macro text storage (server sends only macro index; text is stored locally)
     const std::string& getMacroText(uint32_t macroId) const;
@@ -4323,6 +4329,18 @@ public:
     void openBook(uint32_t firstPage, uint64_t object);
     /// Turned on or back by a page (0x0058a150, 0x0058a110).
     void turnBookPage(bool on);
+    /// 0x00589e90 for SMSG_READ_ITEM_OK / _FAILED: only the item being read
+    /// (DAT_00bfc948), only while this client holds it, and only with its
+    /// page here - then the page is drawn again (ITEM_TEXT_READY, 0x116).
+    void refreshReadItemPage(uint64_t itemGuid);
+    /// 0x00707060: ITEM_FIELD_FLAGS 0x2 (read) on an item this client holds;
+    /// false for one it does not.
+    bool markItemRead(uint64_t itemGuid) {
+        auto it = onlineItems_.find(itemGuid);
+        if (it == onlineItems_.end()) return false;
+        it->second.flags |= 0x2u;
+        return true;
+    }
     void clearBook() { book_.close(); bookTitle_.clear(); bookMaterial_ = 0; bookObjectGuid_ = 0; }
     /// The object a book being read is from - a game object or an item - which
     /// the reading window opens with (0x0058a1a0 -> 0x0051fce0).
@@ -7451,6 +7469,7 @@ private:
     float craftCastGoGraceSec_ = 0.0f;
 
     std::array<ActionBarSlot, ACTION_BAR_SLOTS> actionBar{};
+    std::weak_ptr<Entity> actionBarLockedOn_;  ///< the player object +0x1954 is set on
     std::unordered_map<uint32_t, std::string> macros_;  // client-side macro text (persisted in char config)
     std::unordered_map<uint32_t, std::string> macroNames_;
     std::unordered_map<uint32_t, std::string> macroIcons_;

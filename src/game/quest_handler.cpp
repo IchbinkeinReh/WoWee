@@ -1350,12 +1350,15 @@ void QuestHandler::flushQuestPoiQueries() {
             ask.push_back(id);
     }
     const uint16_t wire = wireOpcode(Opcode::CMSG_QUEST_POI_QUERY);
-    if (wire == 0xFFFF || ask.empty()) return;
-    if (ask.size() > 25) ask.resize(25);
-    network::Packet pkt(wire);
-    pkt.writeUInt32(static_cast<uint32_t>(ask.size()));
-    for (const uint32_t id : ask) pkt.writeUInt32(id);
-    owner_.getSocket()->send(pkt);
+    if (wire != 0xFFFF && !ask.empty()) {
+        if (ask.size() > 25) ask.resize(25);
+        network::Packet pkt(wire);
+        pkt.writeUInt32(static_cast<uint32_t>(ask.size()));
+        for (const uint32_t id : ask) pkt.writeUInt32(id);
+        owner_.getSocket()->send(pkt);
+    }
+    // The rebuild's end: the clock asked again once due (DAT_00c23af8).
+    owner_.reAskServerTimeIfDue();
 }
 
 void QuestHandler::acceptQuest() {
