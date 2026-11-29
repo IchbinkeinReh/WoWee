@@ -2799,7 +2799,7 @@ uint64_t SpellHandler::enchantWeapon(uint32_t spellId) const {
     const auto& e = it->second;
     // The equipped weapons (0x00754390 with 15, 16), each with its
     // temporary enchantment and the time it has left.
-    const auto weapon = [&](EquipSlot slot, uint32_t timer, uint64_t& guid) {
+    const auto weapon = [&](EquipSlot slot, uint64_t& guid) {
         unit_target::HandWeapon w;
         guid = owner_.getEquipSlotGuid(static_cast<int>(slot));
         const auto item = owner_.onlineItemsRef().find(guid);
@@ -2810,12 +2810,13 @@ uint64_t SpellHandler::enchantWeapon(uint32_t spellId) const {
             w.subClass = info->subClass;
         }
         w.tempEnchant = item->second.temporaryEnchantId;
-        w.remaining = static_cast<int32_t>(owner_.getTempEnchantRemainingMs(timer));
+        // The item's own temporary slot's time left (0x00707120 with 1).
+        w.remaining = static_cast<int32_t>(owner_.itemEnchantTimeLeft(guid, 1));
         return w;
     };
     uint64_t mainGuid = 0, offGuid = 0;
-    const auto main = weapon(EquipSlot::MAIN_HAND, 0, mainGuid);
-    const auto off = weapon(EquipSlot::OFF_HAND, 1, offGuid);
+    const auto main = weapon(EquipSlot::MAIN_HAND, mainGuid);
+    const auto off = weapon(EquipSlot::OFF_HAND, offGuid);
     // The first ENCHANT_ITEM_TEMPORARY (54) effect a weapon takes.
     for (int k = 0; k < 3; ++k) {
         if (e.effectIds[k] != 54) continue;
@@ -9899,48 +9900,23 @@ void SpellHandler::handleItemEnchantTimeUpdate(network::Packet& packet) {
     if (!packet.hasRemaining(24)) {
         packet.skipAll(); return;
     }
-    uint64_t itemGuid    = packet.readUInt64();
-    /*uint32_t enchantmentSlot =*/ packet.readUInt32();
-    uint32_t durationSec = packet.readUInt32();
-    /*uint64_t playerGuid =*/ packet.readUInt64();
+    const uint64_t itemGuid = packet.readUInt64();
+    const uint32_t enchantmentSlot = packet.readUInt32();
+    const int32_t durationSec = static_cast<int32_t>(packet.readUInt32());
+    const uint64_t playerGuid = packet.readUInt64();
 
-    if (itemGuid == 0) return;
-
-    // Map the enchanted item to the weapon slot it is equipped in.
-    static constexpr EquipSlot kWeaponSlots[] = {
-        EquipSlot::MAIN_HAND, EquipSlot::OFF_HAND, EquipSlot::RANGED
-    };
-    uint32_t enchSlot = 0xFFFFFFFF;
-    for (uint32_t i = 0; i < 3; ++i) {
-        if (owner_.getEquipSlotGuid(static_cast<int>(kWeaponSlots[i])) == itemGuid) {
-            enchSlot = i;
-            break;
-        }
+    // 0x006e6330 case 0x1eb: the time is the item's own, per enchantment slot
+    // (0x007070e0: +0x3a4[slot] = now + s*1000, 0 for none) - any item,
+    // equipped or not. One not yet known is kept for it (0x006e61b0) where
+    // the player is known or the world is up, until it comes (0x006e6250).
+    // Nothing is said: the buff frame's enchant buttons and the tooltip read
+    // the time (0x00707120).
+    if (owner_.onlineItemsRef().count(itemGuid) != 0) {
+        owner_.setItemEnchantExpiry(itemGuid, enchantmentSlot, durationSec);
+    } else if (owner_.getEntityManager().getEntity(playerGuid) || owner_.getState() == WorldState::IN_WORLD) {
+        owner_.holdItemEnchantExpiry(itemGuid, enchantmentSlot, durationSec);
     }
-    if (enchSlot > 2) return;  // enchanted item is not an equipped weapon
-
-    uint64_t nowMs = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
-
-    if (durationSec == 0) {
-        // Enchant expired / removed - erase the slot entry
-        owner_.tempEnchantTimersRef().erase(
-            std::remove_if(owner_.tempEnchantTimersRef().begin(), owner_.tempEnchantTimersRef().end(),
-                           [enchSlot](const GameHandler::TempEnchantTimer& t) { return t.slot == enchSlot; }),
-            owner_.tempEnchantTimersRef().end());
-    } else {
-        uint64_t expireMs = nowMs + static_cast<uint64_t>(durationSec) * 1000u;   // 0x007070e0
-        bool found = false;
-        for (auto& t : owner_.tempEnchantTimersRef()) {
-            if (t.slot == enchSlot) { t.expireMs = expireMs; found = true; break; }
-        }
-        if (!found) owner_.tempEnchantTimersRef().push_back({.slot = enchSlot, .expireMs = expireMs});
-        // No warnings: 0x006e6330 keeps the time for the buff frame's
-        // enchant buttons and prints nothing. These were English chat lines
-        // at five minutes and one minute.
-    }
-    LOG_DEBUG("SMSG_ITEM_ENCHANT_TIME_UPDATE: slot=", enchSlot, " dur=", durationSec, "s");
+    LOG_DEBUG("SMSG_ITEM_ENCHANT_TIME_UPDATE: slot=", enchantmentSlot, " dur=", durationSec, "s");
 }
 
 void SpellHandler::handleResumeCastBar(network::Packet& packet) {

@@ -4310,16 +4310,22 @@ public:
     };
     const LevelUpDeltas& getLastLevelUpDeltas() const { return lastLevelUpDeltas_; }
 
-    // Temporary weapon enchant timers (from SMSG_ITEM_ENCHANT_TIME_UPDATE)
-    // Slot: 0=main-hand, 1=off-hand, 2=ranged. Value: expire time (steady_clock ms).
-    struct TempEnchantTimer {
-        uint32_t slot     = 0;
-        uint64_t expireMs = 0;   // std::chrono::steady_clock ms timestamp when it expires
-    };
-    const std::vector<TempEnchantTimer>& getTempEnchantTimers() const { return tempEnchantTimers_; }
-    // Returns remaining ms for a given slot, or 0 if absent/expired.
-    uint32_t getTempEnchantRemainingMs(uint32_t slot) const;
-    static constexpr const char* kTempEnchantSlotNames[] = { "Main Hand", "Off Hand", "Ranged" };
+    // An item's enchantment run-out times, as SMSG_ITEM_ENCHANT_TIME_UPDATE
+    // gives them: per item, per enchantment slot (the item's +0x3a4 array).
+    static constexpr uint32_t kEnchantmentSlots = 12;
+    /// 0x007070e0: the slot runs out `seconds` from now; 0 or less clears it.
+    void setItemEnchantExpiry(uint64_t itemGuid, uint32_t slot, int32_t seconds);
+    /// 0x00707120: the ms left on the slot, 0 for none or run out.
+    [[nodiscard]] uint32_t itemEnchantTimeLeft(uint64_t itemGuid, uint32_t slot) const;
+    /// 0x006e6330 for an item not yet known: kept (0x006e61b0) until the item
+    /// comes (0x006e6250 hands it to 0x007070e0 then).
+    void holdItemEnchantExpiry(uint64_t itemGuid, uint32_t slot, int32_t seconds) {
+        pendingEnchantExpiry_.push_back({itemGuid, slot, seconds});
+    }
+    /// The item came: what was held for it is applied.
+    void itemEnchantExpiryArrived(uint64_t itemGuid);
+    /// The item object went, and its times with it.
+    void forgetItemEnchantExpiry(uint64_t itemGuid) { itemEnchantExpiry_.erase(itemGuid); }
 
     // ---- Readable text (books / scrolls / notes) ----
     // Populated by handlePageTextQueryResponse(); multi-page items chain via nextPageId.
@@ -5847,16 +5853,13 @@ public:
         const auto item = findCarriedItem(itemId);
         return item ? getItemEnchantIds(item->guid) : std::pair<uint32_t, uint32_t>{};
     }
-    /// The temporary enchant's ms left, run down from when it was given, and
-    /// its charges (0x005e8290, 0x005e82c0).
+    /// The temporary enchant's ms left - the run-out time
+    /// SMSG_ITEM_ENCHANT_TIME_UPDATE set for the item's slot 1 (0x00707120),
+    /// not the duration field run down - and its charges (0x005e82c0).
     std::pair<uint32_t, uint32_t> getItemTempEnchantTime(uint64_t guid) const {
         auto it = onlineItems_.find(guid);
         if (it == onlineItems_.end()) return {0, 0};
-        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - it->second.temporaryEnchantSetAt).count();
-        const uint32_t ms = it->second.temporaryEnchantMs;
-        const uint32_t left = elapsed >= static_cast<long long>(ms) ? 0u : ms - static_cast<uint32_t>(elapsed);
-        return {left, it->second.temporaryEnchantCharges};
+        return {itemEnchantTimeLeft(guid, 1), it->second.temporaryEnchantCharges};
     }
     /// Whether the temporary enchant's duration field is set: 0x005eaca0 pushes
     /// nil for the time left when it is 0 (0x005e8290 reads the field itself).
@@ -6106,9 +6109,7 @@ public:
     auto& pendingMoneyDeltaRef() { return pendingMoneyDelta_; }
     auto& pendingMoneyDeltaTimerRef() { return pendingMoneyDeltaTimer_; }
     auto& pendingAutoInspectRef() { return pendingAutoInspect_; }
-    auto& tempEnchantTimersRef() { return tempEnchantTimers_; }
     auto& localLootStateRef() { return localLootState_; }
-    static const auto& getTempEnchantSlotNames() { return kTempEnchantSlotNames; }
 
     // ── Combat & Player Stats ────────────────────────────────────────
     auto& comboPointsRef() { return comboPoints_; }
@@ -6816,12 +6817,12 @@ public:
         uint32_t maxDurability = 0;
         uint32_t permanentEnchantId = 0;
         uint32_t temporaryEnchantId = 0;
-        /// The temporary enchant's time left in ms and its charges
-        /// (ITEM_FIELD_ENCHANTMENT slot 1's second and third words), with
-        /// when the time was given, so it can be run down (0x00707120).
+        /// The temporary enchant's duration field and its charges
+        /// (ITEM_FIELD_ENCHANTMENT slot 1's second and third words). The time
+        /// left is not run down from it: it is SMSG_ITEM_ENCHANT_TIME_UPDATE's
+        /// (itemEnchantTimeLeft, 0x00707120).
         uint32_t temporaryEnchantMs = 0;
         uint32_t temporaryEnchantCharges = 0;
-        std::chrono::steady_clock::time_point temporaryEnchantSetAt{};
         std::array<uint32_t, 3> socketEnchantIds{};
         uint32_t flags = 0;              // ITEM_FIELD_FLAGS (bit 0x1 = soulbound)
         /// ITEM_FIELD_SPELL_CHARGES, all five (STACK_COUNT + 2..6): what is
@@ -8173,8 +8174,10 @@ private:
     NpcLineCallback npcLineCallback_;
     LevelUpCallback levelUpCallback_;
     LevelUpDeltas lastLevelUpDeltas_;
-    std::vector<TempEnchantTimer> tempEnchantTimers_;
-    ItemBook book_;                              // what is read in the item text window
+    std::unordered_map<uint64_t, std::array<uint64_t, kEnchantmentSlots>> itemEnchantExpiry_;  // steady ms, 0 none
+    struct PendingEnchantExpiry { uint64_t item; uint32_t slot; int32_t seconds; };
+    std::vector<PendingEnchantExpiry> pendingEnchantExpiry_;
+    ItemBook book_;                             // what is read in the item text window
     uint64_t bookObjectGuid_ = 0;                // what they are read from, 0 for none
     bool bookPageWithSkill_ = true;              // 0x00589e90's second argument at the last draw
     std::string bookTitle_;                      // name of the object or item those pages belong to

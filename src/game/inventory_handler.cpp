@@ -9052,19 +9052,6 @@ void InventoryHandler::onPlayerNameKnown(uint64_t guid, const std::string& name)
         "You have requested to trade with %s.", {name}));
 }
 
-uint32_t InventoryHandler::getTempEnchantRemainingMs(uint32_t slot) const {
-    uint64_t nowMs = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
-    for (const auto& t : owner_.tempEnchantTimersRef()) {
-        if (t.slot == slot) {
-            return (t.expireMs > nowMs)
-                ? static_cast<uint32_t>(t.expireMs - nowMs) : 0u;
-        }
-    }
-    return 0u;
-}
-
 void InventoryHandler::addMoneyCopper(uint32_t amount) {
     if (amount == 0) return;
     owner_.playerMoneyCopperRef() += amount;

@@ -560,6 +560,8 @@ void GameHandler::selectCharacter(uint64_t characterGuid) {
     // Reset per-character state so previous character data doesn't bleed through
     inventory = Inventory();
     onlineItems_.clear();
+    itemEnchantExpiry_.clear();
+    pendingEnchantExpiry_.clear();
     itemInfoCache_.clear();
     pendingItemQueries_.clear();
     equipSlotGuids_ = {};
@@ -3197,8 +3199,40 @@ void GameHandler::cancelOpenStableAuras() {
     if (spellHandler_) spellHandler_->cancelOpenStableAuras();
 }
 
-uint32_t GameHandler::getTempEnchantRemainingMs(uint32_t slot) const {
-    return inventoryHandler_ ? inventoryHandler_->getTempEnchantRemainingMs(slot) : 0u;
+namespace {
+uint64_t enchantClockMs() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count());
+}
+}  // namespace
+
+void GameHandler::setItemEnchantExpiry(uint64_t itemGuid, uint32_t slot, int32_t seconds) {
+    if (slot >= kEnchantmentSlots) return;
+    if (seconds > 0) {
+        itemEnchantExpiry_[itemGuid][slot] = enchantClockMs() + static_cast<uint64_t>(seconds) * 1000u;
+    } else if (auto it = itemEnchantExpiry_.find(itemGuid); it != itemEnchantExpiry_.end()) {
+        it->second[slot] = 0;
+    }
+}
+
+uint32_t GameHandler::itemEnchantTimeLeft(uint64_t itemGuid, uint32_t slot) const {
+    if (slot >= kEnchantmentSlots) return 0;
+    const auto it = itemEnchantExpiry_.find(itemGuid);
+    if (it == itemEnchantExpiry_.end() || it->second[slot] == 0) return 0;
+    const uint64_t now = enchantClockMs();
+    return it->second[slot] > now ? static_cast<uint32_t>(it->second[slot] - now) : 0u;
+}
+
+void GameHandler::itemEnchantExpiryArrived(uint64_t itemGuid) {
+    for (auto it = pendingEnchantExpiry_.begin(); it != pendingEnchantExpiry_.end();) {
+        if (it->item == itemGuid) {
+            setItemEnchantExpiry(it->item, it->slot, it->seconds);
+            it = pendingEnchantExpiry_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void GameHandler::handlePetSpells(network::Packet& packet) {

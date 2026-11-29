@@ -1000,7 +1000,6 @@ public:
 
     // ---- Methods moved from GameHandler ----
     void initiateTrade(uint64_t targetGuid);
-    uint32_t getTempEnchantRemainingMs(uint32_t slot) const;
     void addMoneyCopper(uint32_t amount);
 
     // ---- Inventory field / rebuild methods (moved from GameHandler) ----

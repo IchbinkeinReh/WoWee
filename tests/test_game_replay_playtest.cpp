@@ -3421,3 +3421,35 @@ TEST_CASE("a loot not asked for is released (0x006d53b0)", "[replay][playtest]")
     answer(1);
     CHECK(s.handler().isLootWindowOpen());
 }
+
+// 0x006e6330 case 0x1eb -> 0x007070e0: the run-out time is the item's own, per
+// enchantment slot, whether worn or not; one for an item not yet known waits
+// for it (0x006e61b0 / 0x006e6250).
+TEST_CASE("an enchant's run-out time is the item's own (0x007070e0)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    constexpr uint64_t kStick = 0x4000000000000E01ull;
+    const auto update = [&](uint32_t slot, uint32_t seconds) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_ITEM_ENCHANT_TIME_UPDATE));
+        p.writeUInt64(kStick);
+        p.writeUInt32(slot);
+        p.writeUInt32(seconds);
+        p.writeUInt64(Session::kPlayerGuid);
+        s.receive(p);
+    };
+    update(1, 1800);  // before the item: kept for it
+    CHECK(s.handler().itemEnchantTimeLeft(kStick, 1) == 0);
+    s.receive(UpdateObject().create(kStick, wowee::game::ObjectType::ITEM,
+                                    {{UF::OBJECT_FIELD_ENTRY, 5043}, {UF::ITEM_FIELD_STACK_COUNT, 1}}));
+    const uint32_t left = s.handler().itemEnchantTimeLeft(kStick, 1);
+    CHECK(left > 1790000);
+    CHECK(left <= 1800000);
+    // Another slot: its own.
+    update(5, 60);
+    CHECK(s.handler().itemEnchantTimeLeft(kStick, 5) > 50000);
+    CHECK(s.handler().itemEnchantTimeLeft(kStick, 1) > 1790000);
+    // 0 clears that slot alone.
+    update(1, 0);
+    CHECK(s.handler().itemEnchantTimeLeft(kStick, 1) == 0);
+    CHECK(s.handler().itemEnchantTimeLeft(kStick, 5) > 50000);
+}

@@ -213,6 +213,7 @@ void EntityController::processOutOfRangeObjects(const std::vector<uint64_t>& gui
         // onlineItems_ alone, which is why the values path has a branch for
         // exactly that case.
         owner_.containerContentsRef().erase(guid);
+        owner_.forgetItemEnchantExpiry(guid);
         if (owner_.onlineItemsRef().erase(guid)) inventoryChanged = true;
 
         auto entity = entityManager.getEntity(guid);
@@ -2268,10 +2269,8 @@ void EntityController::trackItemOnCreate(const UpdateBlock& block, bool& newItem
         if (permEnchIt != block.fields.end()) info.permanentEnchantId    = permEnchIt->second;
         if (tempEnchIt != block.fields.end()) info.temporaryEnchantId    = tempEnchIt->second;
         if (enchBase != 0xFFFF) {
-            if (auto t = block.fields.find(enchBase + 4u); t != block.fields.end()) {
+            if (auto t = block.fields.find(enchBase + 4u); t != block.fields.end())
                 info.temporaryEnchantMs = t->second;
-                info.temporaryEnchantSetAt = std::chrono::steady_clock::now();
-            }
             if (auto c = block.fields.find(enchBase + 5u); c != block.fields.end())
                 info.temporaryEnchantCharges = c->second;
         }
@@ -2312,6 +2311,8 @@ void EntityController::trackItemOnCreate(const UpdateBlock& block, bool& newItem
                 info.signatures = f->second;
         }
         auto [itemIt, isNew] = owner_.onlineItemsRef().insert_or_assign(block.guid, info);
+        // 0x006e6250: run-out times that came before the item.
+        if (isNew) owner_.itemEnchantExpiryArrived(block.guid);
         // A CREATE_OBJECT that re-sends an already-tracked item with a changed stack
         // count (AzerothCore does this when crafting consumes a reagent) must still
         // refresh the built inventory - otherwise bag and crafting-window counts stay
@@ -2448,7 +2449,6 @@ void EntityController::updateItemOnValuesUpdate(const UpdateBlock& block,
             }
         } else if (isItemInInventory && itemTempEnchField != 0xFFFF && key == itemTempEnchField + 1u) {
             it->second.temporaryEnchantMs = val;
-            it->second.temporaryEnchantSetAt = std::chrono::steady_clock::now();
             inventoryChanged = true;
         } else if (isItemInInventory && itemTempEnchField != 0xFFFF && key == itemTempEnchField + 2u) {
             if (it->second.temporaryEnchantCharges != val) {
@@ -4640,6 +4640,7 @@ void EntityController::handleDestroyObject(network::Packet& packet) {
     if (auto* inv = owner_.getInventoryHandler()) inv->socketObjectGone(data.guid);
     // Remove online item/container tracking
     owner_.containerContentsRef().erase(data.guid);
+    owner_.forgetItemEnchantExpiry(data.guid);
     if (owner_.onlineItemsRef().erase(data.guid)) {
         owner_.rebuildOnlineInventory();
     }
