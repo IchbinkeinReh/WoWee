@@ -7596,6 +7596,27 @@ TEST_CASE("a renamed guild bank tab shows its new name at once (0x005a4220)", "[
     CHECK(ui.is("select(2, GetGuildBankTabInfo(1)):find('INV_Misc_Herb_01') ~= nil"));
 }
 
+// 0x006359e0: a guild query answer with an empty name is a not-found one;
+// the cached guild goes (0x0067a4f0). WoWee kept its ranks and emblem.
+TEST_CASE("a guild query answer with no name drops the cached guild (0x006359e0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    auto& gh = s.handler();
+    const auto answer = [&s](const char* name) {
+        wowee::network::Packet query(wowee::game::wireOpcode(Opcode::SMSG_GUILD_QUERY_RESPONSE));
+        query.writeUInt32(917);
+        query.writeString(name);
+        for (int i = 0; i < 10; ++i) query.writeString(i == 0 ? "Meister" : "");
+        for (int i = 0; i < 5; ++i) query.writeUInt32(0);
+        query.writeUInt32(1);
+        s.receive(query);
+    };
+    answer("Fremde Gilde");
+    REQUIRE(gh.lookupGuildName(917) == "Fremde Gilde");
+    answer("");
+    CHECK(gh.lookupGuildName(917).empty());
+}
+
 // T433: 0x006d92d0 case 10 writes the event's rank name (string 1) at its
 // rank (string 0) into the guild's cache entry, and the rank count
 // (string 2); the roster carries no names, so an added or renamed rank kept

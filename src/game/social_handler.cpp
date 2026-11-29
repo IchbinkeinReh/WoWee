@@ -3625,6 +3625,16 @@ uint32_t SocialHandler::getPlayerGuildRankRights() const {
 void SocialHandler::handleGuildQueryResponse(network::Packet& packet) {
     GuildQueryResponseData data;
     if (!owner_.getPacketParsers()->parseGuildQueryResponse(packet, data)) return;
+    // 0x006359e0: an answer with an empty name is a not-found one - the
+    // cached guild is dropped (0x0067a4f0 -> 0x00565030) and its waiters told
+    // so; nothing is kept and nothing is said.
+    if (data.guildId != 0 && data.guildName.empty()) {
+        pendingGuildNameQueries_.erase(data.guildId);
+        if (guildNameCache_.erase(data.guildId) != 0) saveGuildNameCache();
+        guildRankNamesById_.erase(data.guildId);
+        if (guildEmblems_.erase(data.guildId) != 0) ++guildEmblemGeneration_;
+        return;
+    }
     if (data.guildId != 0) {
         pendingGuildNameQueries_.erase(data.guildId);
         if (!data.guildName.empty()) {
