@@ -9048,6 +9048,9 @@ int lua_FontString_SetFontObject(lua_State* L) {
     // belongs to the frame itself, which is what draws the text.
     auto* tree = wowee::addons::getWidgetTree(L);
     wowee::ui::Widget* w = widgetOf(L, 1);
+    // The messages name the object called (the frame wrappers 0x00972860,
+    // 0x00973d70, 0x00975310 hand 0x004a3790 the frame's own name).
+    const std::string whoName = (w && !w->name.empty()) ? w->name : std::string("<unnamed>");
     if (w && w->kind != wowee::ui::WidgetKind::FontString && tree) {
         lua_getfield(L, 1, "__fontString");
         if (lua_istable(L, -1)) {
@@ -9058,7 +9061,7 @@ int lua_FontString_SetFontObject(lua_State* L) {
     // (0x0048d380) A font object, a font's global name, or nil; anything else
     // is the usage error, and a name with no font behind it its own error.
     const int type = lua_type(L, 2);
-    const char* who = (w && !w->name.empty()) ? w->name.c_str() : "<unnamed>";
+    const char* who = whoName.c_str();
     if (type != LUA_TTABLE && type != LUA_TSTRING && type != LUA_TNIL && type != LUA_TNONE)
         return luaL_error(L, "Usage: %s:SetFontObject(font or \"font\" or nil)", who);
     if (type == LUA_TSTRING) {
@@ -14341,9 +14344,16 @@ void LuaEngine::registerCoreAPI() {
         // FrameXML calls RegisterForClicks("LeftButtonUp", "RightButtonUp") on
         // the frames that want a context menu, and without this every frame
         // would answer a right-click whether it wanted one or not.
+        // 0x009781d0: the arguments up to the first that is no string (a
+        // number is one), each adding its buttons; none, or nil first, none.
         "function mt:RegisterForClicks(...)\n"
         "    local set = {}\n"
-        "    for i = 1, select('#', ...) do set[select(i, ...)] = true end\n"
+        "    for i = 1, select('#', ...) do\n"
+        "        local v = select(i, ...)\n"
+        "        local t = type(v)\n"
+        "        if t ~= 'string' and t ~= 'number' then break end\n"
+        "        set[tostring(v)] = true\n"
+        "    end\n"
         "    self.__clicks = set\n"
         "end\n"
 
@@ -18286,12 +18296,28 @@ LuaEngine* engineFrom(lua_State* L) {
 
 }  // namespace
 
+// SetFocus (0x00976410 -> 0x00965120): only a box that is visible (+0xe0,
+// what IsVisible answers, 0x0049fe30) takes the focus.
 int lua_EditBox_SetFocus(lua_State* L) {
-    if (auto* e = engineFrom(L)) e->setEditFocus(widgetIdOf(L, 1));
+    auto* e = engineFrom(L);
+    const auto* w = widgetOf(L, 1);
+    auto* tree = wowee::addons::getWidgetTree(L);
+    if (!e || !w) return 0;
+    bool visible = w->shown;
+    for (uint32_t id = w->parent; visible && tree && id != 0;) {
+        const auto* p = tree->get(id);
+        if (!p) break;
+        visible = p->shown;
+        id = p->parent;
+    }
+    if (visible) e->setEditFocus(widgetIdOf(L, 1));
     return 0;
 }
+// ClearFocus (0x00976450 -> 0x009651f0): only the box that has the focus
+// lets it go; another box's call changes nothing.
 int lua_EditBox_ClearFocus(lua_State* L) {
-    if (auto* e = engineFrom(L)) e->setEditFocus(0);
+    auto* e = engineFrom(L);
+    if (e && e->editFocus() != 0 && e->editFocus() == widgetIdOf(L, 1)) e->setEditFocus(0);
     return 0;
 }
 int lua_EditBox_HasFocus(lua_State* L) {

@@ -222,6 +222,78 @@ static wowee::game::CalendarEventDraft& calendarDraft() {
     return draft;
 }
 
+/// 12340 edits the open event in place (0x00c207ec): the setters compare the
+/// value with the event's and copy it, raising the event's +0x501 byte when it
+/// differed (0x005f1130 and the rest); CalendarEventHaveSettingsChanged answers
+/// that byte (0x005b8a10) and CalendarUpdateEvent sends only with it set,
+/// clearing it (0x005f1ef0). A new event starts with it clear (0x005f1060) and
+/// so does an event read from the server (0x005f2c00).
+///
+/// Here the draft stands for the open event: for a new one it is the event;
+/// for one the server sent, it is filled from that event, and filled again
+/// whenever what the server sent changes (a fresh SMSG_CALENDAR_SEND_EVENT).
+struct CalendarEditState {
+    bool changed = false;          ///< +0x501
+    uint64_t seededFrom = 0;       ///< the sent event the draft was filled from
+    std::string seenTitle, seenDescription;
+    uint32_t seenTime = 0, seenLockout = 0, seenMax = 0;
+    int32_t seenDungeon = -1;
+    uint8_t seenType = 0, seenRepeat = 0;
+    bool timesEdited = false;      ///< a setter gave the sent event a date or time
+};
+static CalendarEditState& calendarEdit() {
+    static CalendarEditState state;
+    return state;
+}
+
+/// The fields the setters change: the new event's draft, or an opened event's
+/// draft, filled from it when it is new or has been sent again.
+static wowee::game::CalendarEventDraft& calendarOpenFields(wowee::game::GameHandler* gh) {
+    auto& d = calendarDraft();
+    if (!gh || gh->isCalendarDraftOpen()) return d;
+    const auto& ev = gh->getCalendarEventDetail();
+    if (ev.eventId == 0) return d;
+    auto& st = calendarEdit();
+    const bool same = st.seededFrom == ev.eventId && st.seenTitle == ev.title &&
+                      st.seenDescription == ev.description && st.seenType == ev.type &&
+                      st.seenRepeat == ev.repeatOption && st.seenMax == ev.maxInvites &&
+                      st.seenDungeon == ev.dungeonId && st.seenTime == ev.eventTimePacked &&
+                      st.seenLockout == ev.timeZoneTimePacked;
+    if (same) return d;
+    d = wowee::game::CalendarEventDraft{};
+    d.title = ev.title;
+    d.description = ev.description;
+    d.type = ev.type;
+    d.repeatOption = ev.repeatOption;
+    d.maxInvites = ev.maxInvites;
+    d.dungeonId = ev.dungeonId;
+    d.flags = ev.flags;
+    d.eventTime = ev.eventTime;
+    d.hasDate = d.hasTime = true;
+    d.lockoutTime = ev.timeZoneTime;
+    // A part of all ones is unset (0x0076c970): day, month, year; hour, minute.
+    const uint32_t lp = ev.timeZoneTimePacked;
+    d.hasLockoutDate = ((lp >> 14) & 0x3F) != 0x3F && ((lp >> 20) & 0x0F) != 0x0F && ((lp >> 24) & 0x1F) != 0x1F;
+    d.hasLockoutTime = ((lp >> 6) & 0x1F) != 0x1F && (lp & 0x3F) != 0x3F;
+    st = CalendarEditState{};
+    st.seededFrom = ev.eventId;
+    st.seenTitle = ev.title;
+    st.seenDescription = ev.description;
+    st.seenType = ev.type;
+    st.seenRepeat = ev.repeatOption;
+    st.seenMax = ev.maxInvites;
+    st.seenDungeon = ev.dungeonId;
+    st.seenTime = ev.eventTimePacked;
+    st.seenLockout = ev.timeZoneTimePacked;
+    return d;
+}
+
+/// A new event's draft starts clear (0x005f1060).
+static void calendarStartNew() {
+    calendarDraft() = wowee::game::CalendarEventDraft{};
+    calendarEdit() = CalendarEditState{};
+}
+
 /// 0x005bb210 / 0x005bb280 / 0x005bb2f0 / 0x005bb380: an event open
 /// (0x00c207ec) that the player may change (GameHandler::
 /// calendarCanEditOpenEvent).
@@ -235,9 +307,15 @@ static bool calendarMayChangeOpenEvent(lua_State* L) {
 /// draft's to match, which is what an edit sends.
 static int calendarSetOpenEventFlag(lua_State* L, uint32_t flag, bool on) {
     auto* gh = getGameHandler(L);
-    if (gh && gh->calendarSetOpenEventFlag(flag, on)) {
-        if (on) calendarDraft().flags |= flag;
-        else calendarDraft().flags &= ~flag;
+    if (gh) {
+        auto& d = calendarOpenFields(gh);
+        const bool had = (d.flags & flag) != 0;
+        if (gh->calendarSetOpenEventFlag(flag, on)) {
+            // 0x005f13b0 / 0x005f13e0: +0x501 when the bit changed.
+            if (had != on) calendarEdit().changed = true;
+            if (on) d.flags |= flag;
+            else d.flags &= ~flag;
+        }
     }
     return 0;
 }
@@ -12255,13 +12333,15 @@ void registerSystemLuaAPI(lua_State* L) {
             // they write holds those fields while the event is not yet sent.
             const bool draftOpen = gh->isCalendarDraftOpen();
             if (!draftOpen && ev.eventId == 0) return none();
-            const auto& d = calendarDraft();
-            const std::string& title = draftOpen ? d.title : ev.title;
-            const std::string& description = draftOpen ? d.description : ev.description;
-            const uint8_t type = draftOpen ? d.type : ev.type;
-            const uint8_t repeatOption = draftOpen ? d.repeatOption : ev.repeatOption;
-            const uint32_t maxInvites = draftOpen ? d.maxInvites : ev.maxInvites;
-            const int32_t dungeonId = draftOpen ? d.dungeonId : ev.dungeonId;
+            // An opened event's fields as the setters left them (in place in
+            // 12340); its dates from the packed times until one is set.
+            const auto& d = calendarOpenFields(gh);
+            const std::string& title = d.title;
+            const std::string& description = d.description;
+            const uint8_t type = d.type;
+            const uint8_t repeatOption = d.repeatOption;
+            const uint32_t maxInvites = d.maxInvites;
+            const int32_t dungeonId = d.dungeonId;
             lua_pushstring(L, title.c_str());
             lua_pushstring(L, description.c_str());
             lua_pushstring(L, gh->lookupName(ev.creatorGuid).c_str());
@@ -12294,7 +12374,7 @@ void registerSystemLuaAPI(lua_State* L) {
                 lua_pushnumber(L, hasTime ? t.hour : -1);
                 lua_pushnumber(L, hasTime ? t.minute : -1);
             };
-            if (draftOpen) {
+            if (draftOpen || calendarEdit().timesEdited) {
                 pushDate(d.eventTime, d.hasDate, d.hasTime);
                 pushDate(d.lockoutTime, d.hasLockoutDate, d.hasLockoutTime);
             } else {
@@ -12585,7 +12665,7 @@ void registerSystemLuaAPI(lua_State* L) {
                 {"CalendarNewEvent", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!gh || !gh->openCalendarNewEvent(wowee::game::CalendarNewKind::Player)) return 0;
-            calendarDraft() = wowee::game::CalendarEventDraft{};
+            calendarStartNew();
             calendarDraft().flags = gh->getCalendarEventDetail().flags;
             return 0;
         }},
@@ -12595,7 +12675,7 @@ void registerSystemLuaAPI(lua_State* L) {
                 {"CalendarNewGuildAnnouncement", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!gh || !gh->openCalendarNewEvent(wowee::game::CalendarNewKind::Announcement)) return 0;
-            calendarDraft() = wowee::game::CalendarEventDraft{};
+            calendarStartNew();
             calendarDraft().flags = gh->getCalendarEventDetail().flags;
             return 0;
         }},
@@ -12606,7 +12686,7 @@ void registerSystemLuaAPI(lua_State* L) {
                 {"CalendarNewGuildEvent", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!gh || !gh->openCalendarNewEvent(wowee::game::CalendarNewKind::GuildEvent)) return 0;
-            calendarDraft() = wowee::game::CalendarEventDraft{};
+            calendarStartNew();
             calendarDraft().flags = gh->getCalendarEventDetail().flags;
             return 0;
         }},
@@ -12620,7 +12700,12 @@ void registerSystemLuaAPI(lua_State* L) {
                 {"CalendarEventSetTitle", [](lua_State* L) -> int {
             if (!lua_isstring(L, 1)) return 0;
             if (!calendarMayChangeOpenEvent(L)) return 0;
-            calendarDraft().title = wowee::game::clientTextCopy(lua_tostring(L, 1), 0x20, 0x80, true);
+            auto& d = calendarOpenFields(getGameHandler(L));
+            // 0x005f1130: compared as given, then copied cut.
+            if (d.title != lua_tostring(L, 1)) {
+                d.title = wowee::game::clientTextCopy(lua_tostring(L, 1), 0x20, 0x80, true);
+                calendarEdit().changed = true;
+            }
             return 0;
         }},
                 // CalendarEventSetDescription(text) (0x005bb280 -> 0x005f1180):
@@ -12628,7 +12713,11 @@ void registerSystemLuaAPI(lua_State* L) {
                 {"CalendarEventSetDescription", [](lua_State* L) -> int {
             if (!lua_isstring(L, 1)) return 0;
             if (!calendarMayChangeOpenEvent(L)) return 0;
-            calendarDraft().description = wowee::game::clientTextCopy(lua_tostring(L, 1), 0x100, 0x400, false);
+            auto& d = calendarOpenFields(getGameHandler(L));
+            if (d.description != lua_tostring(L, 1)) {   // 0x005f1180
+                d.description = wowee::game::clientTextCopy(lua_tostring(L, 1), 0x100, 0x400, false);
+                calendarEdit().changed = true;
+            }
             return 0;
         }},
                 // Interface types count from one and the wire counts from
@@ -12643,17 +12732,28 @@ void registerSystemLuaAPI(lua_State* L) {
             if (!lua_isnumber(L, 1)) return 0;
             if (!calendarMayChangeOpenEvent(L)) return 0;
             const int type = luaToClientInt(L, 1) - 1;
-            if (type < 5) calendarDraft().type = static_cast<uint8_t>(type);
+            auto& d = calendarOpenFields(getGameHandler(L));
+            if (type < 5 && static_cast<uint8_t>(type) != d.type) {   // 0x005f11d0
+                d.type = static_cast<uint8_t>(type);
+                calendarEdit().changed = true;
+            }
             return 0;
         }},
                 {"CalendarEventSetDate", [](lua_State* L) -> int {
             // 0x005bb4a0
             if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2) || !lua_isnumber(L, 3))
                 return luaL_error(L, "Usage: CalendarEventSetDate(month, day, year)");
-            auto& d = calendarDraft();
-            d.eventTime.month = static_cast<int>(luaL_optnumber(L, 1, d.eventTime.month));
-            d.eventTime.day   = static_cast<int>(luaL_optnumber(L, 2, d.eventTime.day));
+            auto& d = calendarOpenFields(getGameHandler(L));
+            const int month = static_cast<int>(luaL_optnumber(L, 1, d.eventTime.month));
+            const int day = static_cast<int>(luaL_optnumber(L, 2, d.eventTime.day));
             const int year    = static_cast<int>(luaL_optnumber(L, 3, d.eventTime.fullYear()));
+            // 0x005f1260: +0x501 when any of the three differs.
+            if (!d.hasDate || month != d.eventTime.month || day != d.eventTime.day ||
+                year != d.eventTime.fullYear())
+                calendarEdit().changed = true;
+            calendarEdit().timesEdited = true;
+            d.eventTime.month = month;
+            d.eventTime.day = day;
             d.eventTime.yearSince2000 = year - 2000;
             // The weekday is part of the packed field, so it has to follow the
             // date rather than be left at whatever the last one was.
@@ -12666,9 +12766,15 @@ void registerSystemLuaAPI(lua_State* L) {
             // 0x005bb5a0
             if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2))
                 return luaL_error(L, "Usage: CalendarEventSetTime(hour, minute)");
-            auto& d = calendarDraft();
-            d.eventTime.hour   = static_cast<int>(luaL_optnumber(L, 1, d.eventTime.hour));
-            d.eventTime.minute = static_cast<int>(luaL_optnumber(L, 2, d.eventTime.minute));
+            auto& d = calendarOpenFields(getGameHandler(L));
+            const int hour = static_cast<int>(luaL_optnumber(L, 1, d.eventTime.hour));
+            const int minute = static_cast<int>(luaL_optnumber(L, 2, d.eventTime.minute));
+            // 0x005f12a0: +0x501 when either differs.
+            if (!d.hasTime || hour != d.eventTime.hour || minute != d.eventTime.minute)
+                calendarEdit().changed = true;
+            calendarEdit().timesEdited = true;
+            d.eventTime.hour = hour;
+            d.eventTime.minute = minute;
             d.hasTime = true;
             return 0;
         }},
@@ -12681,7 +12787,11 @@ void registerSystemLuaAPI(lua_State* L) {
             if (!lua_isnumber(L, 1)) return 0;
             if (!calendarMayChangeOpenEvent(L)) return 0;
             const int option = luaToClientInt(L, 1) - 1;
-            if (option < 4) calendarDraft().repeatOption = static_cast<uint8_t>(option);
+            auto& d = calendarOpenFields(getGameHandler(L));
+            if (option < 4 && static_cast<uint8_t>(option) != d.repeatOption) {   // 0x005f1200
+                d.repeatOption = static_cast<uint8_t>(option);
+                calendarEdit().changed = true;
+            }
             return 0;
         }},
                 // CalendarEventSetTextureID(textureIndex) (0x005bb800 ->
@@ -12693,12 +12803,15 @@ void registerSystemLuaAPI(lua_State* L) {
             if (!lua_isnumber(L, 1))
                 return luaL_error(L, "Usage: CalendarEventSetTextureID(textureIndex)");
             auto* gh = getGameHandler(L);
-            auto& draft = calendarDraft();
+            auto& draft = calendarOpenFields(gh);
             if (!gh || draft.type > 1) return 0;
             const long index = std::lround(lua_tonumber(L, 1)) - 1;
             const auto rows = gh->calendarEventTextures(draft.type == 0 ? 1 : 2);
-            if (index >= 0 && static_cast<size_t>(index) < rows.size())
-                draft.dungeonId = static_cast<int32_t>(rows[static_cast<size_t>(index)].dungeonId);
+            if (index >= 0 && static_cast<size_t>(index) < rows.size()) {
+                const auto id = static_cast<int32_t>(rows[static_cast<size_t>(index)].dungeonId);
+                if (id != draft.dungeonId) calendarEdit().changed = true;   // 0x005f1390
+                draft.dungeonId = id;
+            }
             return 0;
         }},
                 // Editing the open event, and deleting it.
@@ -12716,7 +12829,11 @@ void registerSystemLuaAPI(lua_State* L) {
             if (!gh) return 0;
             const auto& open = gh->getCalendarEventDetail();
             if (open.eventId == 0) return 0;
-            gh->updateCalendarEvent(open.eventId, 0, calendarDraft());
+            // 0x005f1ef0: nothing unless +0x501 is set, which it clears.
+            auto& fields = calendarOpenFields(gh);
+            if (!calendarEdit().changed) return 0;
+            calendarEdit().changed = false;
+            gh->updateCalendarEvent(open.eventId, 0, fields);
             return 0;
         }},
                 {"CalendarRemoveEvent", [](lua_State* L) -> int {
@@ -12731,19 +12848,11 @@ void registerSystemLuaAPI(lua_State* L) {
                 // greys its save button on this, so answering true always
                 // would offer to save an event nobody had touched.
                 {"CalendarEventHaveSettingsChanged", [](lua_State* L) -> int {
+            // 0x005b8a10: the open event's +0x501 byte, false with none open.
             auto* gh = getGameHandler(L);
-            if (!gh) { lua_pushboolean(L, 0); return 1; }
-            const auto& open = gh->getCalendarEventDetail();
-            const auto& d = calendarDraft();
-            const bool changed =
-                open.eventId != 0 &&
-                (d.title != open.title || d.description != open.description ||
-                 d.type != open.type ||
-                 d.eventTime.day != open.eventTime.day ||
-                 d.eventTime.month != open.eventTime.month ||
-                 d.eventTime.hour != open.eventTime.hour ||
-                 d.eventTime.minute != open.eventTime.minute);
-            lua_pushboolean(L, changed ? 1 : 0);
+            if (!gh || !gh->isCalendarEventOpen()) { lua_pushboolean(L, 0); return 1; }
+            calendarOpenFields(gh);
+            lua_pushboolean(L, calendarEdit().changed ? 1 : 0);
             return 1;
         }},
                 // Setting another invitee's status or moderator rank, which
@@ -12956,7 +13065,11 @@ void registerSystemLuaAPI(lua_State* L) {
             if (!gh || !gh->calendarCanEditOpenEvent()) return 0;
             constexpr uint32_t kNoSize = wowee::game::calendar_flag::kAnnouncement |
                                          wowee::game::calendar_flag::kGuildEvent;
-            if ((gh->getCalendarEventDetail().flags & kNoSize) == 0 && size > 1) calendarDraft().maxInvites = size;
+            auto& d = calendarOpenFields(gh);
+            if ((gh->getCalendarEventDetail().flags & kNoSize) == 0 && size > 1 && size != d.maxInvites) {
+                d.maxInvites = size;   // 0x005f1230
+                calendarEdit().changed = true;
+            }
             return 0;
         }},
                 // CalendarEventSetLockoutDate(month, day, year) and
@@ -12983,7 +13096,12 @@ void registerSystemLuaAPI(lua_State* L) {
                 if (gh) gh->calendarSayError("CALENDAR_ERROR_INVALID_DATE", "Enter a valid date.");
                 return 0;
             }
-            auto& d = calendarDraft();
+            auto& d = calendarOpenFields(gh);
+            // 0x005f12e0: +0x501 when any part differs.
+            if (!d.hasLockoutDate || month != d.lockoutTime.month || day != d.lockoutTime.day ||
+                year - 2000 != d.lockoutTime.yearSince2000)
+                calendarEdit().changed = true;
+            calendarEdit().timesEdited = true;
             d.lockoutTime.month = month;
             d.lockoutTime.day = day;
             d.lockoutTime.yearSince2000 = year - 2000;
@@ -13006,7 +13124,11 @@ void registerSystemLuaAPI(lua_State* L) {
                 if (gh) gh->calendarSayError("CALENDAR_ERROR_INVALID_TIME", "Enter a valid time.");
                 return 0;
             }
-            auto& d = calendarDraft();
+            auto& d = calendarOpenFields(gh);
+            if (!d.hasLockoutTime || static_cast<int>(hour) != d.lockoutTime.hour ||
+                static_cast<int>(minute) != d.lockoutTime.minute)
+                calendarEdit().changed = true;   // 0x005f1340
+            calendarEdit().timesEdited = true;
             d.lockoutTime.hour = static_cast<int>(hour);
             d.lockoutTime.minute = static_cast<int>(minute);
             d.hasLockoutTime = true;

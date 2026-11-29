@@ -8975,3 +8975,86 @@ TEST_CASE("AssistUnit says why it cannot and attacks with assistAttack (T503)", 
     CHECK(s.sent().of(Opcode::CMSG_ATTACKSWING).size() == 1);
     ui.run("SetCVar('assistAttack', '0')");
 }
+
+// T505: ERR_COMMAND_NEEDS_TARGET (row 0x145) and ERR_UNKNOWN_MACRO_OPTION_S
+// (row 0x23e) are line type 0 in 12340's table - system chat lines
+// (0x005216f0 -> 0x00509dd0), not UI errors.
+TEST_CASE("a guild command without a name and an unknown macro option are chat lines (T505)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("errs, says = 0, 0 local g = CreateFrame('Frame') g:RegisterEvent('UI_ERROR_MESSAGE') "
+           "g:RegisterEvent('CHAT_MSG_SYSTEM') g:SetScript('OnEvent', function(_, e) "
+           "if e == 'UI_ERROR_MESSAGE' then errs = errs + 1 else says = says + 1 end end)");
+    ui.run("GuildInvite() GuildPromote() SecureCmdOptionParse('[wowee_nonsense] a; b')");
+    CHECK(ui.is("errs == 0"));
+    CHECK(ui.is("says == 3"));
+}
+
+// Reviews: EditBox:SetFocus (0x00965120) takes the focus only for a visible
+// box; ClearFocus (0x009651f0) only lets go of it from the box that has it.
+// Button:RegisterForClicks (0x009781d0) stops at the first argument that is no
+// string.
+TEST_CASE("edit box focus and RegisterForClicks as 12340 takes them", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("a = CreateFrame('EditBox', 'WoweeFocusA', UIParent) b = CreateFrame('EditBox', 'WoweeFocusB', UIParent) "
+           "a:SetAutoFocus(false) b:SetAutoFocus(false) a:Show() b:Show()");
+    ui.run("a:SetFocus()");
+    REQUIRE(ui.is("a:HasFocus()"));
+    ui.run("b:ClearFocus()");
+    CHECK(ui.is("a:HasFocus()"));
+    ui.run("a:ClearFocus()");
+    CHECK_FALSE(ui.is("a:HasFocus()"));
+    ui.run("b:Hide() b:SetFocus()");
+    CHECK_FALSE(ui.is("b:HasFocus()"));
+    ui.run("c = CreateFrame('Button') c:RegisterForClicks('LeftButtonUp', nil, 'RightButtonUp')");
+    CHECK(ui.is("c.__clicks.LeftButtonUp == true and c.__clicks.RightButtonUp == nil"));
+    ui.run("c:RegisterForClicks(nil)");
+    CHECK(ui.is("next(c.__clicks) == nil"));
+}
+
+// CalendarEventHaveSettingsChanged (0x005b8a10) answers the open event's
+// +0x501 byte: set by a setter that changed a value (0x005f1130 compares, then
+// copies), clear when the event is read from the server (0x005f2c00) and after
+// CalendarUpdateEvent, which sends only with it set (0x005f1ef0).
+TEST_CASE("an opened event's settings count as changed only when a setter changed one (0x005b8a10)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    wowee::game::GameHandlerTestAccess::setCharacter(s.handler(), "A", "Locki", Session::kPlayerGuid);
+    s.setConnected(true);
+    Interface ui(s);
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_CALENDAR_SEND_EVENT));
+    p.writeUInt8(0);
+    p.writePackedGuid(Session::kPlayerGuid);
+    p.writeUInt64(4242);
+    p.writeString("Raid");
+    p.writeString("Bring food");
+    p.writeUInt8(1);
+    p.writeUInt8(0);
+    p.writeUInt32(25);
+    p.writeUInt32(static_cast<uint32_t>(-1));
+    p.writeUInt32(0);
+    p.writeUInt32((15u) | (20u << 6) | (4u << 11) | (23u << 14) | (11u << 20) | (26u << 24));
+    p.writeUInt32(0x1FFFFFFFu);
+    p.writeUInt32(0);
+    p.writeUInt32(0);
+    s.receive(p);
+    CHECK_FALSE(ui.is("CalendarEventHaveSettingsChanged()"));
+    ui.run("CalendarEventSetTitle('Raid') CalendarEventSetType(2)");   // the values it has
+    CHECK_FALSE(ui.is("CalendarEventHaveSettingsChanged()"));
+    ui.run("CalendarUpdateEvent()");
+    CHECK(s.sent().of(Opcode::CMSG_CALENDAR_UPDATE_EVENT).empty());
+    ui.run("CalendarEventSetTitle('Raid 2')");
+    CHECK(ui.is("CalendarEventHaveSettingsChanged()"));
+    CHECK(ui.is("select(1, CalendarGetEventInfo()) == 'Raid 2' and select(2, CalendarGetEventInfo()) == 'Bring food'"));
+    ui.run("CalendarUpdateEvent()");
+    REQUIRE(s.sent().of(Opcode::CMSG_CALENDAR_UPDATE_EVENT).size() == 1);
+    auto sent = s.sent().of(Opcode::CMSG_CALENDAR_UPDATE_EVENT).at(0);
+    CHECK(sent.readUInt64() == 4242);
+    sent.readUInt64();
+    CHECK(sent.readString() == "Raid 2");
+    CHECK(sent.readString() == "Bring food");
+    CHECK_FALSE(ui.is("CalendarEventHaveSettingsChanged()"));
+}

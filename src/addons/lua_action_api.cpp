@@ -695,8 +695,10 @@ public:
     }
     bool playerVehicleUi() override { return vehicleUi(gh_.getPlayerGuid()); }
     std::string cursorType() override { return globalString(L_, "GetCursorInfo"); }
+    // 0x005f0040 -> 0x005216f0(0x23e): row type 0, a system chat line (T505).
     void unknownOption(const std::string& name) override {
-        gh_.addUIError(game::interfaceFormat("ERR_UNKNOWN_MACRO_OPTION_S", "Unknown macro option: %s", {name}));
+        gh_.addSystemChatMessage(
+            game::interfaceFormat("ERR_UNKNOWN_MACRO_OPTION_S", "Unknown macro option: %s", {name}));
     }
 
 private:

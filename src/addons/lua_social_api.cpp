@@ -640,13 +640,14 @@ static int lua_GetFriendInfo(lua_State* L) {
 namespace {
 /// The name the guild commands take (GuildInvite, GuildUninvite, GuildPromote,
 /// GuildDemote, GuildSetLeader - 0x00522a20 to 0x00522d60): none is
-/// ERR_COMMAND_NEEDS_TARGET in red rather than a raise, and past 48
+/// ERR_COMMAND_NEEDS_TARGET rather than a raise - row 0x145, line type 0, a
+/// system chat line (0x005216f0 -> 0x00509dd0, T505) - and past 48
 /// characters is the "Name too long" raise. Null when nothing is to be sent.
 const char* guildCommandName(lua_State* L, game::GameHandler* gh) {
     const char* name = lua_isstring(L, 1) ? lua_tostring(L, 1) : nullptr;
     if (!name) {
-        if (gh) gh->addUIError(game::interfaceString("ERR_COMMAND_NEEDS_TARGET",
-                                                     "That command requires a target."));
+        if (gh) gh->addSystemChatMessage(game::interfaceString("ERR_COMMAND_NEEDS_TARGET",
+                                                               "That command requires a target."));
         return nullptr;
     }
     if (std::strlen(name) > 0x30) luaL_error(L, "Name too long");

@@ -4151,8 +4151,9 @@ void GameHandler::registerRemainingOpcodes() {
                 {"ERR_DANCE_SAVE_FAILED", "Failed to save the dance."},
                 {"ERR_DANCE_DELETE_FAILED", "Failed to delete the dance."},
             };
+            // Rows 0x245-0x247 are line type 0: system chat lines (T505).
             if (result < 3) {
-                addUIError(interfaceString(kErrors[result].key, kErrors[result].enUS));
+                addSystemChatMessage(interfaceString(kErrors[result].key, kErrors[result].enUS));
                 playGameErrorSound(kErrors[result].key);
             }
         }
