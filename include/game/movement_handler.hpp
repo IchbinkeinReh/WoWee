@@ -86,6 +86,11 @@ public:
     /// player, a unit the server gave it control of - a vehicle it drives, a
     /// unit it possesses - or none (0). movementInfo is that unit's movement.
     [[nodiscard]] uint64_t activeMover() const;
+    /// +0xa30 0x1000 of a unit but the player: set when a control update
+    /// takes control of it while its UNIT_FIELD_CHARM names a unit
+    /// (0x0071c930(0)), cleared when that field changes (0x00728d60). Such a
+    /// unit is named like the player (0x0071ffc0).
+    [[nodiscard]] bool namedLikePlayer(uint64_t guid) const;
     /// The unit the camera looks through (the camera's +0x88): the farsight
     /// object in view, else the player.
     [[nodiscard]] uint64_t cameraTarget() const;
@@ -653,6 +658,7 @@ private:
     std::unordered_map<uint64_t, vehicle::MoveSpline> moveSplines_;
         MovementInfo heldPlayerMovement_;      ///< the player's while another unit moves
     std::unordered_map<uint64_t, bool> unitControl_;  ///< +0xa30 0x400 of units but the player
+    std::unordered_map<uint64_t, uint64_t> charmingWhenControlLost_;  ///< +0xa30 0x1000: the charm then
     /// A control update for a unit not in view, kept for its create
     /// (0x00716060: DAT_00ca1248..50).
     std::optional<std::pair<uint64_t, bool>> pendingControl_;

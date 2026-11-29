@@ -19,6 +19,7 @@
 #include "core/coordinates.hpp"
 #include "game/game_handler.hpp"
 #include "game/grey_triviality.hpp"
+#include "game/movement_handler.hpp"
 #include "game/unit_name_rules.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "rendering/camera.hpp"
@@ -80,7 +81,9 @@ un::UnitFacts unitFacts(game::GameHandler& gh, const game::Entity& e, const game
     un::UnitFacts f;
     f.isPlayer = e.getType() == game::ObjectType::PLAYER;
     // 0x0071ffc0: the unit the client moves counts as the player (T519).
-    f.activeMover = e.getGuid() == gh.activeMover();
+    // So does one taken over while it charmed another (+0xa30 0x1000).
+    f.activeMover = e.getGuid() == gh.activeMover() ||
+                    (gh.getMovementHandler() && gh.getMovementHandler()->namedLikePlayer(e.getGuid()));
     f.notSelectable = (unit.getUnitFlags() & game::UNIT_FLAG_NOT_SELECTABLE) != 0;
     f.attackable = mayAttack(gh, unit, f.isPlayer);
     const uint16_t bytes1 = game::fieldIndex(game::UF::UNIT_FIELD_BYTES_1);

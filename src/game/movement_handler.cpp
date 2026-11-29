@@ -5031,6 +5031,19 @@ MovementInfo MovementHandler::movementNow(uint64_t guid) const {
     return info;
 }
 
+bool MovementHandler::namedLikePlayer(uint64_t guid) const {
+    const auto it = charmingWhenControlLost_.find(guid);
+    if (it == charmingWhenControlLost_.end()) return false;
+    // 0x00728d60 is UNIT_FIELD_CHARM's change handler: a charm other than
+    // the one held then has cleared the bit.
+    const uint16_t charm = fieldIndex(UF::UNIT_FIELD_CHARM);
+    const auto unit = owner_.getEntityManager().getEntity(guid);
+    if (!unit || charm == 0xFFFF) return false;
+    const uint64_t now =
+        unit->getField(charm) | (static_cast<uint64_t>(unit->getField(static_cast<uint16_t>(charm + 1))) << 32);
+    return now == it->second;
+}
+
 MovementInfo* MovementHandler::movementFor(uint64_t guid) {
     const uint64_t player = owner_.getPlayerGuid();
     const uint64_t owner = moverInfoOwner_ != 0 ? moverInfoOwner_ : player;
@@ -5230,6 +5243,16 @@ void MovementHandler::applyControlUpdate(uint64_t guid, bool allow) {
         }
     } else {
         unitControl_[guid] = allow;
+        // 0x0071c930(0): +0xa30 0x1000 while the unit charms one.
+        if (!allow) {
+            const uint16_t charm = fieldIndex(UF::UNIT_FIELD_CHARM);
+            const auto unit = owner_.getEntityManager().getEntity(guid);
+            const uint64_t charmed = unit && charm != 0xFFFF
+                                         ? unit->getField(charm) |
+                                               (static_cast<uint64_t>(unit->getField(static_cast<uint16_t>(charm + 1))) << 32)
+                                         : 0;
+            if (charmed != 0) charmingWhenControlLost_[guid] = charmed;
+        }
     }
     // 0x0072cca0: the mover follows.
     const uint64_t target = cameraTarget();

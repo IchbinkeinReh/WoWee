@@ -673,6 +673,27 @@ TEST_CASE("a teleport is the named unit's", "[replay][playtest]") {
     CHECK(eye->getY() == Catch::Approx(600.0f));
 }
 
+// T519 (+0xa30 0x1000): a unit whose control is taken while it charms another
+// (0x0071c930(0)) is named like the player until its charm changes (0x00728d60).
+TEST_CASE("a unit taken over while it charms is named like the player", "[replay][playtest]") {
+    constexpr uint64_t kUnit = 0xACull, kOther = 0xADull;
+    Session s;
+    spawnPlayer(s);
+    s.receive(replay::UpdateObject().create(kUnit, wowee::game::ObjectType::UNIT,
+                                            {{UF::UNIT_FIELD_HEALTH, 100},
+                                             {UF::UNIT_FIELD_CHARM, static_cast<uint32_t>(kOther)}}));
+    auto* mh = s.handler().getMovementHandler();
+    REQUIRE(mh);
+    CHECK_FALSE(mh->namedLikePlayer(kUnit));
+    wowee::network::Packet control(wowee::game::wireOpcode(Opcode::SMSG_CLIENT_CONTROL_UPDATE));
+    control.writePackedGuid(kUnit);
+    control.writeUInt8(0);
+    s.receive(control);
+    CHECK(mh->namedLikePlayer(kUnit));
+    s.receive(replay::UpdateObject().values(kUnit, {{UF::UNIT_FIELD_CHARM, 0u}}));
+    CHECK_FALSE(mh->namedLikePlayer(kUnit));
+}
+
 // U7: 0x005488f0. Wintergrasp's "next battle" stood still between the server's answers.
 TEST_CASE("a world state's time left is drawn again every second", "[replay][playtest]") {
     Session s;
