@@ -4429,9 +4429,6 @@ public:
         return charTitlesRows_;
     }
 
-    // Area discovery callback - fires when SMSG_EXPLORATION_EXPERIENCE is received
-    using AreaDiscoveryCallback = std::function<void(const std::string& areaName, uint32_t xpGained)>;
-    void setAreaDiscoveryCallback(AreaDiscoveryCallback cb) { areaDiscoveryCallback_ = std::move(cb); }
 
     // Quest objective progress callback - fires on SMSG_QUESTUPDATE_ADD_KILL / ADD_ITEM
     // questTitle: name of the quest; objectiveName: creature/item name; current/required counts
@@ -8193,7 +8190,6 @@ private:
     GrowthFitCallback growthFitCallback_;
     MountRoomCallback mountRoomCallback_;
     UnitEffectCallback unitEffectCallback_;
-    AreaDiscoveryCallback areaDiscoveryCallback_;
     QuestProgressCallback questProgressCallback_;
     MountCallback mountCallback_;
     TaxiOrientationCallback taxiOrientationCallback_;
