@@ -1257,36 +1257,17 @@ void GameHandler::registerCoreOpcodes() {
             return;
         }
 
-        // UNIT_FIELD_MOUNTDISPLAYID is the authoritative persistent mount
-        // state.  Some realms emit an isolated SMSG_DISMOUNT while processing
-        // damage (notably periodic poison) without actually removing the mount
-        // aura or clearing the update field.  Treating that transient packet as
-        // state made the local model dismount even though the player remained
-        // mounted server-side.  A real dismount also clears the update field;
-        // let that values update drive the visual when the two signals disagree.
-        if (isActiveExpansion("wotlk")) {
-            const uint16_t mountField = fieldIndex(UF::UNIT_FIELD_MOUNTDISPLAYID);
-            auto playerEntity = entityController_->getEntityManager().getEntity(playerGuid);
-            const uint32_t serverMountDisplay =
-                (playerEntity && mountField != 0xFFFF && playerEntity->hasField(mountField))
-                    ? playerEntity->getField(mountField)
-                    : 0;
-            // ...unless the player asked to dismount, in which case a still-set
-            // field is exactly the staleness this packet is arriving to correct.
-            // Discarding it there threw away the one authoritative confirmation
-            // the dismount had.
-            const bool awaitingOurOwnDismount =
-                movementHandler_ && movementHandler_->isDismountPending();
-            if (serverMountDisplay != 0 && !awaitingOurOwnDismount) {
-                LOG_WARNING("Ignoring transient SMSG_DISMOUNT while authoritative mount field is ",
-                            serverMountDisplay,
-                            " casting=", isCasting(),
-                            " channeling=", isChanneling(),
-                            " spell=", getCurrentCastSpellId());
-                return;
-            }
-            if (movementHandler_) movementHandler_->clearDismountPending();
-        }
+        // 0x00741a40: the unit's own mount display (+0x9c0) is cleared at
+        // once, whatever UNIT_FIELD_MOUNTDISPLAYID still says - the realm sends
+        // this before the values update that zeroes the field, and the field's
+        // watcher (0x007419c0 -> 0x00740450) acts only on a change, so the
+        // zero that follows changes nothing. WoWee ignored the packet while
+        // the field was still set (a 'transient dismount' guard of its own),
+        // so the dismount waited for the next values update.
+        // Not reproduced: a vehicle mount carrying passengers (+0xf5c, its
+        // list +0x178 not empty) keeps its display with +0xa30 0x10000000 set,
+        // which IsMounted (0x006125a0) answers nil for.
+        if (movementHandler_) movementHandler_->clearDismountPending();
         currentMountDisplayId_ = 0;
         if (mountCallback_) mountCallback_(0);
     };

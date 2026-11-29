@@ -3199,3 +3199,27 @@ TEST_CASE("a duel's end without a duel says nothing", "[replay][playtest]") {
     complete();
     CHECK(finished == 1);
 }
+
+// 0x00741a40: SMSG_DISMOUNT clears the mount at once, before the values
+// update that zeroes UNIT_FIELD_MOUNTDISPLAYID; the field's watcher
+// (0x00740450) then has no change to act on.
+TEST_CASE("SMSG_DISMOUNT dismounts before the mount field follows (0x00741a40)", "[replay][playtest]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100},
+                   {UF::UNIT_FIELD_MOUNTDISPLAYID, 2404}});
+    auto& gh = s.handler();
+    REQUIRE(gh.isMounted());
+    std::vector<uint32_t> shown;
+    gh.setMountCallback([&](uint32_t display) { shown.push_back(display); });
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_DISMOUNT));
+    p.writePackedGuid(Session::kPlayerGuid);
+    s.receive(p);
+    CHECK_FALSE(gh.isMounted());
+    CHECK(shown == std::vector<uint32_t>{0});
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_MOUNTDISPLAYID, 0}}));
+    CHECK_FALSE(gh.isMounted());
+    CHECK(shown == std::vector<uint32_t>{0});
+    // A new mount after it comes by the field as before.
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_MOUNTDISPLAYID, 2404}}));
+    CHECK(gh.isMounted());
+}
