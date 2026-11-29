@@ -57,6 +57,10 @@ void SRP::feed(const std::vector<uint8_t>& B_bytes,
     this->g = BigNum(g_bytes, true);
     this->N = BigNum(N_bytes, true);
     this->s = BigNum(salt_bytes, true);
+    N_wire = N_bytes;
+    g_wire = g_bytes;
+    s_wire = salt_bytes;
+    B_wire = B_bytes;
 
     if (useHashedK_) {
         // k = H(N | g) (SRP-6a style)
@@ -100,20 +104,9 @@ void SRP::feed(const std::vector<uint8_t>& B_bytes,
     // linger in process memory longer than necessary.
     clearCredentials();
 
-    // Log key values for debugging auth issues
-    auto hexStr = [](const std::vector<uint8_t>& v, size_t maxBytes = 8) -> std::string {
-        std::ostringstream ss;
-        for (size_t i = 0; i < std::min(v.size(), maxBytes); ++i)
-            ss << std::hex << std::setfill('0') << std::setw(2) << static_cast<int>(v[i]);
-        if (v.size() > maxBytes) ss << "...";
-        return ss.str();
-    };
-    auto A_wire = A.toArray(true, 32);
-    auto s_dbg = s.toArray(true);
-    auto B_dbg = B.toArray(true);
-    LOG_INFO("SRP ready: A=", hexStr(A_wire), " M1=", hexStr(M1),
-             " s_nat=", s_dbg.size(), " A_nat=", A.toArray(true).size(),
-             " B_nat=", B_dbg.size());
+    // Sizes only - no key material in the log.
+    LOG_INFO("SRP ready: s_nat=", s.toArray(true).size(), " A_nat=", A.toArray(true).size(),
+             " B_nat=", B.toArray(true).size(), " S_nat=", S.toArray(true).size());
 }
 
 std::vector<uint8_t> SRP::computeAuthHash(const std::string& username,
@@ -162,10 +155,12 @@ void SRP::computeClientEphemeral() {
 void SRP::computeSessionKey() {
     LOG_DEBUG("Computing session key");
 
-    // u = H(A | B) - scrambling parameter
-    // Use natural BigNum sizes to match TrinityCore's UpdateBigNumbers behavior
-    std::vector<uint8_t> A_bytes_u = A.toArray(true);
-    std::vector<uint8_t> B_bytes_u = B.toArray(true);
+    // u = H(A | B) (0x009a83e0): A as 32 little-endian bytes, its zero high
+    // bytes kept (0x009a8b00), and B as the packet's 32 bytes. Hashed at
+    // their natural sizes, a B or A with a zero top byte (1 in 256) gave a
+    // u - and so a proof - the realm refuses (T517).
+    std::vector<uint8_t> A_bytes_u = A.toArray(true, 32);
+    const std::vector<uint8_t>& B_bytes_u = B_wire;
 
     std::vector<uint8_t> AB;
     AB.insert(AB.end(), A_bytes_u.begin(), A_bytes_u.end());
@@ -195,27 +190,7 @@ void SRP::computeSessionKey() {
 
     LOG_DEBUG("Session key S calculated");
 
-    // Interleave the session key to create K
-    // Split S into even and odd bytes, hash each half, then interleave
-    std::vector<uint8_t> S_bytes = S.toArray(true, 32);  // 32 bytes for WoW
-
-    std::vector<uint8_t> S1, S2;
-    for (size_t i = 0; i < 16; ++i) {
-        S1.push_back(S_bytes[i * 2]);       // Even indices
-        S2.push_back(S_bytes[i * 2 + 1]);   // Odd indices
-    }
-
-    // Hash each half
-    std::vector<uint8_t> S1_hash = Crypto::sha1(S1);  // 20 bytes
-    std::vector<uint8_t> S2_hash = Crypto::sha1(S2);  // 20 bytes
-
-    // Interleave the hashes to create K (40 bytes total)
-    K.clear();
-    K.reserve(40);
-    for (size_t i = 0; i < 20; ++i) {
-        K.push_back(S1_hash[i]);
-        K.push_back(S2_hash[i]);
-    }
+    K = interleaveSessionKey(S.toArray(true, 32));
 
     LOG_DEBUG("Interleaved session key K created (", K.size(), " bytes)");
 }
@@ -227,10 +202,9 @@ void SRP::computeProofs(const std::string& username) {
     std::string upperUser = username;
     std::transform(upperUser.begin(), upperUser.end(), upperUser.begin(), ::toupper);
 
-    // Compute H(N) and H(g) using natural BigNum sizes
-    // This matches TrinityCore/AzerothCore's UpdateBigNumbers behavior
-    std::vector<uint8_t> N_bytes = N.toArray(true);
-    std::vector<uint8_t> g_bytes = g.toArray(true);
+    // H(N) and H(g) over the packet's bytes at the packet's lengths.
+    const std::vector<uint8_t>& N_bytes = N_wire;
+    const std::vector<uint8_t>& g_bytes = g_wire;
 
     std::vector<uint8_t> N_hash = Crypto::sha1(N_bytes);
     std::vector<uint8_t> g_hash = Crypto::sha1(g_bytes);
@@ -244,10 +218,10 @@ void SRP::computeProofs(const std::string& username) {
     // Compute H(username)
     std::vector<uint8_t> user_hash = Crypto::sha1(upperUser);
 
-    // Get A, B, and salt as byte arrays - natural sizes for hash inputs
-    std::vector<uint8_t> A_bytes = A.toArray(true);
-    std::vector<uint8_t> B_bytes = B.toArray(true);
-    std::vector<uint8_t> s_bytes = s.toArray(true);
+    // salt and B as the packet's 32 bytes, A as 32 (0x009a83e0; T517).
+    std::vector<uint8_t> A_bytes = A.toArray(true, 32);
+    const std::vector<uint8_t>& B_bytes = B_wire;
+    const std::vector<uint8_t>& s_bytes = s_wire;
 
     // M1 = H( H(N)^H(g) | H(I) | s | A | B | K )
     std::vector<uint8_t> M1_input;
@@ -273,6 +247,28 @@ void SRP::computeProofs(const std::string& username) {
     M2 = Crypto::sha1(M2_input);
 
     LOG_DEBUG("Expected server proof M2 calculated (", M2.size(), " bytes)");
+}
+
+std::vector<uint8_t> SRP::interleaveSessionKey(const std::vector<uint8_t>& S32) {
+    size_t p = 0, len = S32.size();
+    while (len && S32[p] == 0) { ++p; --len; }
+    if (len & 1) { ++p; --len; }
+    std::vector<uint8_t> even, odd;
+    even.reserve(len / 2);
+    odd.reserve(len / 2);
+    for (size_t i = 0; i < len / 2; ++i) {
+        even.push_back(S32[p + 2 * i]);
+        odd.push_back(S32[p + 2 * i + 1]);
+    }
+    const std::vector<uint8_t> h0 = Crypto::sha1(even);
+    const std::vector<uint8_t> h1 = Crypto::sha1(odd);
+    std::vector<uint8_t> K;
+    K.reserve(40);
+    for (size_t i = 0; i < 20; ++i) {
+        K.push_back(h0[i]);
+        K.push_back(h1[i]);
+    }
+    return K;
 }
 
 std::vector<uint8_t> SRP::getA() const {
