@@ -5422,6 +5422,22 @@ TEST_CASE("SMSG handlers reviewed against 12340, second batch (BX)", "[replay][i
     CHECK(ui.is("bxE == 4"));
 }
 
+// SMSG_ALL_ACHIEVEMENT_DATA (0x005b32f0): the lists, then CRITERIA_UPDATE and
+// RECEIVED_ACHIEVEMENT_LIST, bare, in that order.
+TEST_CASE("the achievement list ends with CRITERIA_UPDATE then RECEIVED_ACHIEVEMENT_LIST", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("bxSeen = {} local f = CreateFrame('Frame') f:RegisterEvent('CRITERIA_UPDATE') "
+           "f:RegisterEvent('RECEIVED_ACHIEVEMENT_LIST') "
+           "f:SetScript('OnEvent', function(_, e, a) bxSeen[#bxSeen + 1] = e .. (a and '+' or '') end)");
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_ALL_ACHIEVEMENT_DATA));
+    p.writeUInt32(0xFFFFFFFFu);
+    p.writeUInt32(0xFFFFFFFFu);
+    s.receive(p);
+    CHECK(ui.is("#bxSeen == 2 and bxSeen[1] == 'CRITERIA_UPDATE' and bxSeen[2] == 'RECEIVED_ACHIEVEMENT_LIST'"));
+}
+
 // T511 follow-up: neither AcceptQuest (0x0058cd20) nor ConfirmAcceptQuest
 // (0x0058c910) watches the quest; FrameXML's QuestLogFrame does on
 // QUEST_ACCEPTED (AddQuestWatch(arg1) with AUTO_QUEST_WATCH "1") - once.

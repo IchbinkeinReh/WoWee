@@ -3056,6 +3056,15 @@ void GameHandler::handleAllAchievementData(network::Packet& packet) {
         criteriaProgress_[id] = rec.counter;
         criteriaTimes_[id] = static_cast<uint32_t>(std::time(nullptr)) - rec.timeElapsed;
         noteCriteriaForLatestStats(id, rec.flags);
+        // A timed criteria (Achievement_Criteria time limit, the client row's
+        // +0x34) says TRACKED_ACHIEVEMENT_UPDATE as it is read, "%d%d%d%d":
+        // achievement, criteria, time into it, limit (0x005b32f0).
+        ensureAchievementCriteriaLoaded();
+        const auto idx = getAchievementCriterionIndex(id);
+        if (idx.timeLimit != 0)
+            fireAddonEvent("TRACKED_ACHIEVEMENT_UPDATE",
+                           {std::to_string(idx.achievementId), std::to_string(id),
+                            std::to_string(rec.timeElapsed), std::to_string(idx.timeLimit)});
     }
 
     achievementDataReceived_ = true;
@@ -3064,6 +3073,9 @@ void GameHandler::handleAllAchievementData(network::Packet& packet) {
     // The panel builds its whole tree on this, and it arrives once at login -
     // well before anything opens the panel - so without the event a panel
     // opened later showed the empty state it was built with.
+    // CRITERIA_UPDATE, then RECEIVED_ACHIEVEMENT_LIST, both bare (0x005b32f0's
+    // tail: events 0x259, 0x25a).
+    fireAddonEvent("CRITERIA_UPDATE", {});
     if (addonEventCallback_) addonEventCallback_("RECEIVED_ACHIEVEMENT_LIST", {});
 }
 
