@@ -1377,41 +1377,7 @@ void GameHandler::registerCoreOpcodes() {
     // Spirit healer / resurrect
     dispatchTable_[Opcode::SMSG_SPIRIT_HEALER_CONFIRM] = [this](network::Packet& packet) {
         if (!packet.hasRemaining(8)) return;
-        const uint64_t named = packet.readUInt64();
-        // 0x006db010: for a ghost only (PLAYER_FLAGS 0x10), and only with the
-        // spirit healer a unit in sight no further than its combat reach
-        // (+0xf0) plus 4 yards - centre to centre, in three dimensions. A
-        // packet naming none means the one it named last, and accepts at
-        // once: CMSG_SPIRIT_HEALER_ACTIVATE, no question.
-        if (!isPlayerGhost()) return;
-        const uint64_t npcGuid = named != 0 ? named : spiritHealerConfirmGuid_;
-        const auto healer = npcGuid != 0 ? getEntityManager().getEntity(npcGuid) : nullptr;
-        const auto me = getEntityManager().getEntity(playerGuid);
-        if (!healer || !healer->isUnit() || !me) return;
-        const float reach = static_cast<const Unit&>(*healer).getCombatReach() + 4.0f;
-        const float dx = healer->getX() - me->getX(), dy = healer->getY() - me->getY(),
-                    dz = healer->getZ() - me->getZ();
-        if (dx * dx + dy * dy + dz * dz > reach * reach) return;
-        if (named == 0) {
-            activateSpiritHealer(npcGuid);
-            return;
-        }
-        spiritHealerConfirmGuid_ = named;
-        {
-            resurrectCasterGuid_ = npcGuid;
-            resurrectCasterName_ = "";
-            resurrectIsSpiritHealer_ = true;
-            resurrectRequestPending_ = true;
-            // The spirit healer's prompt is CONFIRM_XP_LOSS, not
-            // RESURRECT_REQUEST - uiparent.lua answers it with the durability
-            // and sickness warning and its Accept calls AcceptXPLoss. Nothing
-            // fired it, and the only thing that could reach
-            // activateSpiritHealer was this client's own gossip window, so with
-            // gossip handed over there was no way left to accept at all.
-            // One "%d", five percent of the level (0x006db010).
-            fireAddonEventValues("CONFIRM_XP_LOSS", {combat_log::Arg::num(
-                npc_interaction::confirmXpLossArg(playerNextLevelXp_))});
-        }
+        confirmSpiritHealer(packet.readUInt64());
     };
     dispatchTable_[Opcode::SMSG_RESURRECT_REQUEST] = [this](network::Packet& packet) {
         // Spell::SendResurrectRequest writes:
@@ -1454,9 +1420,6 @@ void GameHandler::registerCoreOpcodes() {
 
         if (!casterGuid) return;
         resurrectCasterGuid_ = casterGuid;
-        // A creature offering this is a spirit healer, and that is what the
-        // sickness flag says - it is set for every non-player caster.
-        resurrectIsSpiritHealer_ = false;
         resurrectHasSickness_ = sickness;
         resurrectHasTimer_ = hasTimer;
         resurrectRequestPending_ = true;

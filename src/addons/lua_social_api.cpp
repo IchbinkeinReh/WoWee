@@ -4470,12 +4470,9 @@ void registerSocialLuaAPI(lua_State* L) {
                 // (+0xf0 of its fields, wire 66) + 4 yards, measured in 3D; else nothing
                 // is sent (CMSG_SPIRIT_HEALER_ACTIVATE 0x21c).
                 {"AcceptXPLoss", [](lua_State* L) -> int {
-            if (auto* gh = getGameHandler(L)) {
-                const uint64_t healer = gh->resurrectCasterGuidRef();
-                if (healer && gh->isPlayerGhost() && npcWithinInteractRange(gh, healer))
-                    gh->activateSpiritHealer(healer);
-                gh->resurrectRequestPendingRef() = false;
-            }
+            // The spirit healer CONFIRM_XP_LOSS named (0x00c9eb10), never a
+            // resurrect offer (T540: it activated the healer for a bot's res).
+            if (auto* gh = getGameHandler(L)) gh->confirmSpiritHealer(0);
             return 0;
         }},
                 // CheckSpiritHealerDist (0x0051b6e0 -> 0x006d1fc0): the distance
@@ -4485,8 +4482,7 @@ void registerSocialLuaAPI(lua_State* L) {
                 // as the offer stood, however far the player walked.
                 {"CheckSpiritHealerDist", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const uint64_t healer = (gh && gh->resurrectIsSpiritHealerRef()) ? gh->resurrectCasterGuidRef() : 0;
-            luaPushOneOrNil(L, npcWithinInteractRange(gh, healer) ? 1 : 0);
+            luaPushOneOrNil(L, gh && gh->spiritHealerInReach() ? 1 : 0);
             return 1;
         }},
                 // GetResSicknessDuration() → how long the sickness lasts, as
@@ -5336,7 +5332,7 @@ void registerSocialLuaAPI(lua_State* L) {
                 {"ResurrectGetOfferer", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             const uint64_t caster = gh ? gh->resurrectCasterGuidRef() : 0;
-            if (caster != 0 && gh->resurrectRequestPendingRef() && !gh->resurrectIsSpiritHealerRef()) {
+            if (caster != 0 && gh->resurrectRequestPendingRef()) {
                 const std::string& name = gh->lookupName(caster);
                 if (!name.empty()) { lua_pushstring(L, name.c_str()); return 1; }
                 // Asked for, and the answer raises RESURRECT_REQUEST with the

@@ -2540,6 +2540,45 @@ void GameHandler::activateSpiritHealer(uint64_t npcGuid) {
     if (combatHandler_) combatHandler_->activateSpiritHealer(npcGuid);
 }
 
+namespace {
+// 0x006db010 / 0x006d1fc0: the spirit healer a unit in sight, no further
+// than its combat reach (+0xf0) plus 4 yards - centre to centre, in 3D.
+bool spiritHealerBeside(const EntityManager& em, uint64_t healerGuid, uint64_t playerGuid) {
+    const auto healer = healerGuid != 0 ? em.getEntity(healerGuid) : nullptr;
+    const auto me = em.getEntity(playerGuid);
+    if (!healer || !healer->isUnit() || !me) return false;
+    const float reach = static_cast<const Unit&>(*healer).getCombatReach() + 4.0f;
+    const float dx = healer->getX() - me->getX(), dy = healer->getY() - me->getY(),
+                dz = healer->getZ() - me->getZ();
+    return dx * dx + dy * dy + dz * dz <= reach * reach;
+}
+}  // namespace
+
+bool GameHandler::spiritHealerInReach() const {
+    return spiritHealerBeside(getEntityManager(), spiritHealerConfirmGuid_, playerGuid);
+}
+
+void GameHandler::confirmSpiritHealer(uint64_t named) {
+    // 0x006db010, from SMSG_SPIRIT_HEALER_CONFIRM, the healer's click
+    // (0x0073xxxx npc flag 0x4000) and AcceptXPLoss (0x0051b6a0, guid 0):
+    // a ghost only (PLAYER_FLAGS 0x10), and only beside the healer. One named
+    // is remembered (0x00c9eb10) and asked with CONFIRM_XP_LOSS; none named
+    // accepts the remembered one at once. The resurrect offer (0x00c9eab8)
+    // is not touched: AcceptResurrect answers that one alone (0x006d1d30).
+    if (!isPlayerGhost()) return;
+    const uint64_t npcGuid = named != 0 ? named : spiritHealerConfirmGuid_;
+    if (!spiritHealerBeside(getEntityManager(), npcGuid, playerGuid)) return;
+    if (named == 0) {
+        activateSpiritHealer(npcGuid);
+        return;
+    }
+    spiritHealerConfirmGuid_ = named;
+    // One "%d", five percent of the level; uiparent.lua's XP_LOSS popup
+    // answers it and its Accept calls AcceptXPLoss.
+    fireAddonEventValues("CONFIRM_XP_LOSS", {combat_log::Arg::num(
+        npc_interaction::confirmXpLossArg(playerNextLevelXp_))});
+}
+
 void GameHandler::acceptResurrect() {
     if (combatHandler_) combatHandler_->acceptResurrect();
 }
@@ -4432,14 +4471,7 @@ void GameHandler::interactWithNpc(uint64_t guid, bool clickToMove) {
         case ni::Hello::SpiritHealer:
             // 0x006db010: only a ghost, and nothing sent yet - the healer is
             // remembered and CONFIRM_XP_LOSS asks; its accept activates it.
-            if (isPlayerGhost()) {
-                resurrectCasterGuid_ = guid;
-                resurrectCasterName_.clear();
-                resurrectIsSpiritHealer_ = true;
-                resurrectRequestPending_ = true;
-                fireAddonEventValues("CONFIRM_XP_LOSS",
-                                     {combat_log::Arg::num(ni::confirmXpLossArg(playerNextLevelXp_))});
-            }
+            confirmSpiritHealer(guid);
             return;
         case ni::Hello::SpiritGuide:
             // 0x006db180: a ghost asks the battleground's spirit healer when

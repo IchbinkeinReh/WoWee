@@ -8655,14 +8655,53 @@ TEST_CASE("SPIRIT_HEALER_CONFIRM asks a ghost beside the healer (0x006db010)", "
     // Too far: nothing.
     healer->setPosition(me->getX() + 20.0f, me->getY(), me->getZ(), 0.0f);
     s.receive(confirm(kHealer));
-    CHECK_FALSE(s.handler().showResurrectDialog());
+    CHECK(s.handler().spiritHealerConfirmGuid() == 0);
     // Beside the ghost: asked.
     healer->setPosition(me->getX() + 3.0f, me->getY(), me->getZ(), 0.0f);
     s.receive(confirm(kHealer));
-    CHECK(s.handler().showResurrectDialog());
+    CHECK(s.handler().spiritHealerConfirmGuid() == kHealer);
     CHECK(s.sent().of(Opcode::CMSG_SPIRIT_HEALER_ACTIVATE).empty());
     // None named: the last one, accepted at once.
     s.receive(confirm(0));
+    CHECK(s.sent().of(Opcode::CMSG_SPIRIT_HEALER_ACTIVATE).size() == 1);
+}
+
+// T540: the spirit healer (0x00c9eb10) and a resurrect offer (0x00c9eab8)
+// are two things: AcceptResurrect answers the offer (0x006d1d30) whatever the
+// healer asked since, and AcceptXPLoss the healer.
+TEST_CASE("a resurrect offer is not taken over by the spirit healer (T540)", "[replay][interface]") {
+    constexpr uint64_t kHealer = 0xF13000195B001937ull;
+    constexpr uint64_t kPriest = 0xF13001123A000016ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 1}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::PLAYER_FLAGS, 0x10}});
+    s.setConnected(true);
+    s.receive(UpdateObject().create(kHealer, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}}, false));
+    auto healer = s.handler().getEntityManager().getEntity(kHealer);
+    auto me = s.handler().getEntityManager().getEntity(Session::kPlayerGuid);
+    REQUIRE(healer);
+    REQUIRE(me);
+    healer->setPosition(me->getX() + 3.0f, me->getY(), me->getZ(), 0.0f);
+    {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_RESURRECT_REQUEST));
+        p.writeUInt64(kPriest);
+        p.writeUInt32(8);
+        p.writeString("Laurena");
+        p.writeUInt8(0);
+        p.writeUInt8(1);
+        s.receive(p);
+    }
+    {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_SPIRIT_HEALER_CONFIRM));
+        p.writeUInt64(kHealer);
+        s.receive(p);
+    }
+    REQUIRE(s.handler().spiritHealerConfirmGuid() == kHealer);
+    s.handler().acceptResurrect();
+    CHECK(s.sent().of(Opcode::CMSG_SPIRIT_HEALER_ACTIVATE).empty());
+    REQUIRE(s.sent().of(Opcode::CMSG_RESURRECT_RESPONSE).size() == 1);
+    // AcceptXPLoss's call: the healer, beside it.
+    s.handler().confirmSpiritHealer(0);
     CHECK(s.sent().of(Opcode::CMSG_SPIRIT_HEALER_ACTIVATE).size() == 1);
 }
 

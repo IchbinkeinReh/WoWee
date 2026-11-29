@@ -2373,7 +2373,7 @@ float CombatHandler::getCorpseReclaimDelaySec() const {
 // corpse is named where it is in sight; the server judges.
 void CombatHandler::reclaimCorpse() {
     if (!owner_.getSocket()) return;
-    if (!owner_.resurrectIsSpiritHealerRef()) declineResurrect();
+    declineResurrect();
     owner_.getSocket()->send(ReclaimCorpsePacket::build(owner_.corpseGuidRef()));
     LOG_INFO("Sent CMSG_RECLAIM_CORPSE for corpse guid=0x", std::hex, owner_.corpseGuidRef(), std::dec);
 }
@@ -2415,17 +2415,12 @@ void CombatHandler::acceptResurrect() {
                     " offerPending=", owner_.resurrectRequestPendingRef());
         return;
     }
-    if (owner_.resurrectIsSpiritHealerRef()) {
-        auto activate = SpiritHealerActivatePacket::build(owner_.resurrectCasterGuidRef());
-        owner_.getSocket()->send(activate);
-        LOG_INFO("Sent CMSG_SPIRIT_HEALER_ACTIVATE for 0x",
-                 std::hex, owner_.resurrectCasterGuidRef(), std::dec);
-    } else {
-        auto resp = ResurrectResponsePacket::build(owner_.resurrectCasterGuidRef(), true);
-        owner_.getSocket()->send(resp);
-        LOG_INFO("Sent CMSG_RESURRECT_RESPONSE (accept) for 0x",
-                 std::hex, owner_.resurrectCasterGuidRef(), std::dec);
-    }
+    // AcceptResurrect (0x0051aac0 -> 0x006d1d30(1)): CMSG_RESURRECT_RESPONSE
+    // to the offerer, never the spirit healer - that is AcceptXPLoss's.
+    auto resp = ResurrectResponsePacket::build(owner_.resurrectCasterGuidRef(), true);
+    owner_.getSocket()->send(resp);
+    LOG_INFO("Sent CMSG_RESURRECT_RESPONSE (accept) for 0x",
+             std::hex, owner_.resurrectCasterGuidRef(), std::dec);
     owner_.resurrectRequestPendingRef() = false;
     owner_.resurrectPendingRef() = true;
 }

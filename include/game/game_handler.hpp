@@ -3421,6 +3421,15 @@ public:
     /// without a word).
     bool gameObjectUseAllowed(uint64_t guid);
     void activateSpiritHealer(uint64_t npcGuid);
+    /// 0x006db010: a ghost asked by the spirit healer `named` (remembered in
+    /// 0x00c9eb10, CONFIRM_XP_LOSS), or with 0 the one remembered accepted at
+    /// once - each only beside it. Kept apart from a resurrect offer
+    /// (0x00c9eab8), which AcceptResurrect answers (0x006d1d30).
+    void confirmSpiritHealer(uint64_t named);
+    /// 0x006d1fc0 (CheckSpiritHealerDist): the remembered spirit healer in
+    /// sight within its combat reach plus 4 yards.
+    bool spiritHealerInReach() const;
+    uint64_t spiritHealerConfirmGuid() const { return spiritHealerConfirmGuid_; }
     bool isLootWindowOpen() const;
     /// Starting to move, turning or jumping lets go of the loot (0x0072e5d0
     /// and its like -> 0x00523640(1, 1, 0)) - not of an item's, which comes
@@ -6275,7 +6284,6 @@ public:
     auto& lastRepopRequestMsRef() { return lastRepopRequestMs_; }
     auto& pendingSpiritHealerGuidRef() { return pendingSpiritHealerGuid_; }
     auto& resurrectCasterGuidRef() { return resurrectCasterGuid_; }
-    auto& resurrectIsSpiritHealerRef() { return resurrectIsSpiritHealer_; }
     auto& resurrectPendingRef() { return resurrectPending_; }
     auto& resurrectRequestPendingRef() { return resurrectRequestPending_; }
     auto& selfResAvailableRef() { return selfResAvailable_; }
@@ -8296,7 +8304,6 @@ private:
     // (talent wipe confirm state lives in SpellHandler)
     // ---- Pet talent respec confirm dialog ----
     // (pet unlearn confirm state lives in SpellHandler)
-    bool resurrectIsSpiritHealer_ = false;  // true = SMSG_SPIRIT_HEALER_CONFIRM, false = SMSG_RESURRECT_REQUEST
     uint64_t resurrectCasterGuid_ = 0;
     /// The spirit healer SMSG_SPIRIT_HEALER_CONFIRM last named (0x00c9eb10),
     /// which one naming none accepts at once.
