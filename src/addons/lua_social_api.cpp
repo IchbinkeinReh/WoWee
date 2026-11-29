@@ -3853,11 +3853,14 @@ void registerSocialLuaAPI(lua_State* L) {
             if (gh) gh->requestBfMgrQueue(static_cast<uint32_t>(luaToClientInt(L, 1)));
             return 0;
         }},
+                // BattlefieldMgrExitRequest(battleId) (0x0054e200 ->
+                // 0x0054d6d0): the number as lua_tonumber and __ftol2 make it
+                // - nothing or a word is 0 - sent as it is, with the player
+                // there. No battle of the client's own put in for a 0.
                 {"BattlefieldMgrExitRequest", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!gh) return 0;
-            const auto battleId = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
-            gh->requestBfMgrExit(battleId ? battleId : gh->getBfMgrBattleId());
+            gh->requestBfMgrExit(static_cast<uint32_t>(luaToClientInt(L, 1)));
             return 0;
         }},
                 // The area spirit healer, which is how anyone gets up again

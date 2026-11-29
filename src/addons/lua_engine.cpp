@@ -7883,10 +7883,11 @@ int lua_Minimap_GetZoomLevels(lua_State* L) {
 int lua_QuestBlobFrame_DrawQuestBlob(lua_State* L) {
     auto* gh = wowee::addons::getGameHandler(L);
     if (!gh) return 0;
-    const auto questId = static_cast<uint32_t>(luaL_optnumber(L, 2, 0));
+    // 0x005905f0: the quest by lua_tointeger, the flag by lua_toboolean -
+    // none or nil hides it (0x0058fb40), true draws it (0x00590560).
+    const auto questId = static_cast<uint32_t>(lua_tointeger(L, 2));
     if (questId == 0) return 0;
-    // Absent means show, as it does everywhere in this API.
-    const bool show = lua_isnone(L, 3) ? true : lua_toboolean(L, 3) != 0;
+    const bool show = lua_toboolean(L, 3) != 0;
     gh->setQuestBlobShown(questId, show);
     return 0;
 }

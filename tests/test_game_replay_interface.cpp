@@ -8852,3 +8852,20 @@ TEST_CASE("SendChatMessage clears away before the dead test", "[replay][interfac
     // The empty away line only; the dead one's SAY not sent.
     CHECK(said() == before + 1);
 }
+
+// BattlefieldMgrExitRequest (0x0054e200 -> 0x0054d6d0) sends the number it is
+// given as __ftol2 makes it - none is 0 - and no battle of its own.
+TEST_CASE("BattlefieldMgrExitRequest sends the number it is given", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    const auto sent = [&] { return s.sent().of(Opcode::CMSG_BATTLEFIELD_MGR_EXIT_REQUEST); };
+    ui.run("BattlefieldMgrExitRequest(7.9) BattlefieldMgrExitRequest() BattlefieldMgrExitRequest('x')");
+    const auto all = sent();
+    REQUIRE(all.size() == 3);
+    const uint32_t want[3] = {7u, 0u, 0u};
+    for (size_t i = 0; i < 3; ++i) {
+        auto p = all.at(i);
+        CHECK(p.readUInt32() == want[i]);
+    }
+}
