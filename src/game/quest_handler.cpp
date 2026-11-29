@@ -537,7 +537,11 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
             uint8_t status = owner_.getPacketParsers()->readQuestGiverStatus(packet);
             LOG_INFO("SMSG_QUESTGIVER_STATUS: npcGuid=0x", std::hex, npcGuid, std::dec,
                      " status=", static_cast<int>(status));
-            npcQuestStatus_[npcGuid] = static_cast<QuestGiverStatus>(status);
+            // 0x006d11c0 -> 0x00744400: kept on the object, so only for one
+            // in sight; one that comes into sight asks again, and its status
+            // goes with it (entity_controller).
+            if (owner_.getEntityManager().getEntity(npcGuid))
+                npcQuestStatus_[npcGuid] = static_cast<QuestGiverStatus>(status);
         }
     };
 
@@ -549,7 +553,9 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
             if (!packet.hasRemaining(9)) break;
             uint64_t npcGuid = packet.readUInt64();
             uint8_t status = owner_.getPacketParsers()->readQuestGiverStatus(packet);
-            npcQuestStatus_[npcGuid] = static_cast<QuestGiverStatus>(status);
+            // 0x006d1230: each on its object in sight, as the single one.
+            if (owner_.getEntityManager().getEntity(npcGuid))
+                npcQuestStatus_[npcGuid] = static_cast<QuestGiverStatus>(status);
         }
     };
 

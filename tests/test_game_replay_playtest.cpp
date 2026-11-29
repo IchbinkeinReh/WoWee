@@ -3085,6 +3085,33 @@ TEST_CASE("the world-entry list runs at every world entry (T497)", "[replay][pla
     s.handler().setWorldEntryCallback({});
 }
 
+// 0x006d11c0 / 0x006d1230 -> 0x00744400: a quest giver's status is kept on its
+// object, so only for one in sight.
+TEST_CASE("a quest giver's status is kept only for one in sight (0x006d11c0)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    constexpr uint64_t kHere = 0xF130000C3E000011ull;
+    constexpr uint64_t kAway = 0xF130000C3E000012ull;
+    s.receive(UpdateObject().create(kHere, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10}}));
+    const auto status = [&](uint64_t guid) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_QUESTGIVER_STATUS));
+        p.writeUInt64(guid);
+        p.writeUInt8(8);
+        s.receive(p);
+    };
+    status(kHere);
+    status(kAway);
+    CHECK(s.handler().getQuestGiverStatus(kHere) != wowee::game::QuestGiverStatus::NONE);
+    CHECK(s.handler().getQuestGiverStatus(kAway) == wowee::game::QuestGiverStatus::NONE);
+    wowee::network::Packet many(wowee::game::wireOpcode(Opcode::SMSG_QUESTGIVER_STATUS_MULTIPLE));
+    many.writeUInt32(1);
+    many.writeUInt64(kAway);
+    many.writeUInt8(8);
+    s.receive(many);
+    CHECK(s.handler().getQuestGiverStatus(kAway) == wowee::game::QuestGiverStatus::NONE);
+}
+
 // 0x006e6330 -> 0x00707070: SMSG_ITEM_TIME_UPDATE sets the time a held item
 // runs out (+0x3a0), which its tooltip counts down (0x007070b0); nothing for
 // an item not held, and 0 or less clears it.
