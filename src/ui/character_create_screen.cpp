@@ -7,6 +7,7 @@
 #include "core/application.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "pipeline/dbc_layout.hpp"
+#include "game/chr_names.hpp"
 #include <imgui.h>
 #include <algorithm>
 
@@ -596,6 +597,18 @@ void CharacterCreateScreen::render(game::GameHandler& /*gameHandler*/) {
     }
 
     const int raceCount = static_cast<int>(availableRaces_.size());
+    // The races' and classes' names as ChrRaces / ChrClasses give them in the
+    // client's locale, for the chosen gender - the selection screen's words
+    // (T515); the English table only where the DBC has none.
+    const int nameGender = static_cast<int>(genderIndex == 0 ? game::Gender::MALE : game::Gender::FEMALE);
+    const auto raceLabel = [&](game::Race race) {
+        std::string n = game::chrRaceName(assetManager_, static_cast<uint32_t>(race), nameGender).name;
+        return n.empty() ? std::string(game::getRaceName(race)) : n;
+    };
+    const auto classLabel = [&](game::Class cls) {
+        std::string n = game::chrClassName(assetManager_, static_cast<uint32_t>(cls), nameGender).name;
+        return n.empty() ? std::string(game::getClassName(cls)) : n;
+    };
     const auto pickRace = [&](int i) {
         if (raceIndex == i) return;
         raceIndex = i;
@@ -609,7 +622,7 @@ void CharacterCreateScreen::render(game::GameHandler& /*gameHandler*/) {
         who.gap(labelRow);
         beginFlow();
         for (int i = 0; i < allianceRaceCount_; ++i) {
-            if (pill(game::getRaceName(availableRaces_[static_cast<size_t>(i)]), raceIndex == i,
+            if (pill(raceLabel(availableRaces_[static_cast<size_t>(i)]).c_str(), raceIndex == i,
                      kAllianceColour)) {
                 pickRace(i);
             }
@@ -621,7 +634,7 @@ void CharacterCreateScreen::render(game::GameHandler& /*gameHandler*/) {
         who.gap(labelRow);
         beginFlow();
         for (int i = allianceRaceCount_; i < raceCount; ++i) {
-            if (pill(game::getRaceName(availableRaces_[static_cast<size_t>(i)]), raceIndex == i,
+            if (pill(raceLabel(availableRaces_[static_cast<size_t>(i)]).c_str(), raceIndex == i,
                      kHordeColour)) {
                 pickRace(i);
             }
@@ -638,7 +651,7 @@ void CharacterCreateScreen::render(game::GameHandler& /*gameHandler*/) {
         beginFlow();
         for (int i = 0; i < static_cast<int>(availableClasses.size()); ++i) {
             const auto cls = availableClasses[static_cast<size_t>(i)];
-            if (pill(game::getClassName(cls), classIndex == i,
+            if (pill(classLabel(cls).c_str(), classIndex == i,
                      ui::getClassColor(static_cast<uint8_t>(cls)))) {
                 classIndex = i;
             }
