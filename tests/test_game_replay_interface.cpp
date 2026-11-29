@@ -10001,3 +10001,27 @@ TEST_CASE("arena roster and stats of a team not the player's are dropped", "[rep
     stats(7);
     CHECK(ui.is("byR == 1 and byU == 1"));
 }
+
+// T520: FactionToggleAtWar (0x005d1390 -> 0x005d0a10) sends
+// CMSG_SET_FACTION_ATWAR and then, with the player's object, judges the units
+// again (0x0071f8f0(0)): UNIT_FACTION and the quest givers asked again.
+TEST_CASE("toggling a faction's at war judges the units again (T520)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    wowee::network::Packet init(wowee::game::wireOpcode(Opcode::SMSG_INITIALIZE_FACTIONS));
+    init.writeUInt32(4);
+    for (int i = 0; i < 4; ++i) { init.writeUInt8(0x01); init.writeUInt32(0); }
+    s.receive(init);
+    ui.run("byF = 0 local f = CreateFrame('Frame') f:RegisterEvent('UNIT_FACTION') "
+           "f:SetScript('OnEvent', function(_, e, u) if u == 'player' then byF = byF + 1 end end)");
+    const size_t asked = s.sent().of(Opcode::CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY).size();
+    s.handler().setFactionAtWar(2, true);
+    CHECK(s.sent().of(Opcode::CMSG_SET_FACTION_ATWAR).size() == 1);
+    CHECK(s.sent().of(Opcode::CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY).size() == asked + 1);
+    CHECK(ui.is("byF == 1"));
+    s.handler().setFactionAtWar(2, false);
+    CHECK(s.sent().of(Opcode::CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY).size() == asked + 2);
+    CHECK(ui.is("byF == 2"));
+}

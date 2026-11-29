@@ -1,3 +1,4 @@
+#include "game/reaction_refresh.hpp"
 #include "game/game_object_use.hpp"
 #include "game/pet_action.hpp"
 #include "game/reputation_tree.hpp"
@@ -3578,6 +3579,9 @@ void GameHandler::setFactionAtWar(uint32_t repListId, bool atWar) {
     pkt.writeUInt8(atWar ? 1u : 0u);
     socket->send(pkt);
     LOG_DEBUG("CMSG_SET_FACTION_ATWAR: repListId=", repListId, " atWar=", atWar);
+    // Then the units judged again, as SMSG_SET_FACTION_ATWAR does
+    // (0x005d0a10 -> 0x0071f8f0(0) with the player's object; T520).
+    reactionsChanged(*this);
 }
 
 void GameHandler::setFactionInactive(uint32_t repListId, bool inactive) {
