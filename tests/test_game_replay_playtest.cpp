@@ -3301,3 +3301,35 @@ TEST_CASE("a not-found query answer drops the cached record (0x0067b840)", "[rep
     s.receive(noItem);
     CHECK(gh.getItemInfo(2161) == nullptr);
 }
+
+// 0x00806700 -> 0x005ee240: a rune spell's start with its power (0x800)
+// says the player's runes, as its go does; without the power, nothing.
+TEST_CASE("a rune spell's start says the runes (0x00806700)", "[replay][playtest]") {
+    constexpr uint32_t kStrike = 49020;
+    Session s;
+    spawnPlayer(s);
+    auto& gh = s.handler();
+    gh.spellNameCacheRef()[kStrike].name = "Obliterate";
+    gh.spellNameCacheRef()[kStrike].powerType = 5;
+    const auto start = [&](uint32_t flags, uint8_t after) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_SPELL_START));
+        p.writePackedGuid(Session::kPlayerGuid);
+        p.writePackedGuid(Session::kPlayerGuid);
+        p.writeUInt8(1);
+        p.writeUInt32(kStrike);
+        p.writeUInt32(flags);
+        p.writeUInt32(0);
+        p.writeUInt32(0);             // target flags
+        if (flags & 0x800u) p.writeUInt32(0);
+        p.writeUInt8(0x3F);
+        p.writeUInt8(after);
+        for (int i = 0; i < 6; ++i)
+            if ((0x3Fu & (1u << i)) != 0 && (after & (1u << i)) == 0) p.writeUInt8(0);
+        s.receive(p);
+    };
+    REQUIRE(gh.getPlayerRunes().ready == 0xFFFFFFFFu);
+    start(0x200000u, 0x3E);
+    CHECK(gh.getPlayerRunes().ready == 0xFFFFFFFFu);
+    start(0x200800u, 0x3E);
+    CHECK(gh.getPlayerRunes().ready == 0x3Eu);
+}

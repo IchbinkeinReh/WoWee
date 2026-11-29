@@ -5164,6 +5164,17 @@ void SpellHandler::handleSpellStart(network::Packet& packet) {
               " spell=", data.spellId, " castTime=", data.castTime,
               " target=0x", std::hex, data.targetGuid, std::dec);
     if (data.hasPower) castPowerSaid(data.casterUnit, data.spellId, data.power, false);
+    // 0x00806700: with the power (0x800), a rune spell (PowerType 5) of the
+    // player's whose UNIT_FIELD_FLAGS_2 lack 0x100 says its runes as it
+    // begins (0x005ee240), as a go does.
+    if (data.hasPower && data.hasRuneList && data.casterUnit == owner_.getPlayerGuid()) {
+        loadSpellNameCache();
+        const Unit* unit = owner_.getUnitByGuid(data.casterUnit);
+        const auto it = owner_.spellNameCacheRef().find(data.spellId);
+        if (unit && it != owner_.spellNameCacheRef().end() && it->second.powerType == 5 &&
+            (entityField(*unit, UF::UNIT_FIELD_FLAGS_2) & 0x100u) == 0)
+            owner_.runeListChanged(data.runesBefore, data.runesAfter, data.runeProgress);
+    }
     if (isActiveExpansion("wotlk")) owner_.combatLogFeed().castStart(data.casterUnit, data.spellId, data.castFlags);
 
     // Classify spell targeting for animation selection:
@@ -5464,8 +5475,8 @@ void SpellHandler::handleSpellGo(network::Packet& packet) {
             }
         }
         // A rune spell (PowerType 5) of the player's says which runes it
-        // used (0x0080e1b0 -> 0x005ee240).
-        if (data.hasRuneList && data.casterUnit == owner_.getPlayerGuid()) {
+        // used (0x0080e1b0 -> 0x005ee240), given with its power (0x800).
+        if (data.hasPower && data.hasRuneList && data.casterUnit == owner_.getPlayerGuid()) {
             if (const auto it = owner_.spellNameCacheRef().find(data.spellId);
                 it != owner_.spellNameCacheRef().end() && it->second.powerType == 5)
                 owner_.runeListChanged(data.runesBefore, data.runesAfter, data.runeProgress);

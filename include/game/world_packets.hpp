@@ -2795,6 +2795,12 @@ struct SpellStartData {
     /// Cast flag 0x800: the caster's power of the spell's type (0x00806700).
     bool hasPower = false;
     uint32_t power = 0;
+    /// Cast flag 0x200000: the runes ready before and after, and how far
+    /// along its cooldown each one that went is, out of 255.
+    bool hasRuneList = false;
+    uint8_t runesBefore = 0;
+    uint8_t runesAfter = 0;
+    std::array<uint8_t, 8> runeProgress{};
     /// Cast flag 0x20: the ammunition's ItemDisplayInfo id, 0 without
     /// (0x00806700 hands it to 0x007206a0 for a ranged spell).
     uint32_t ammoDisplayId = 0;

@@ -1580,8 +1580,13 @@ bool SpellStartParser::parse(network::Packet& packet, SpellStartData& data) {
                 const uint8_t bit = static_cast<uint8_t>(1u << i);
                 if ((had & bit) != 0 && (now & bit) == 0) {
                     whole = packet.hasRemaining(1);
-                    if (whole) (void)packet.readUInt8();
+                    if (whole) data.runeProgress[i] = packet.readUInt8();
                 }
+            }
+            if (whole) {
+                data.hasRuneList = true;
+                data.runesBefore = had;
+                data.runesAfter = now;
             }
         }
     }
