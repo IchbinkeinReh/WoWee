@@ -5,12 +5,26 @@
 #include "addons/lua_engine.hpp"
 #include "addons/lua_api_helpers.hpp"
 #include "addons/lua_api_registrations.hpp"
+#include "game/chat_handler.hpp"
 
 namespace wowee::addons {
 
 namespace {
 
 int nothing(lua_State*) { return 0; }
+
+/// KBSystem_GetMOTD() (0x00551fb0): the message of the day the realm sent
+/// (SMSG_MOTD's lines, joined by '\n'), nil before any.
+int kbMotd(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    auto* chat = gh ? gh->getChatHandler() : nullptr;
+    if (!chat || chat->motd().empty()) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_pushstring(L, chat->motd().c_str());
+    return 1;
+}
 
 // ---- Voice chat ----
 //
@@ -268,7 +282,7 @@ void registerAbsentLuaAPI(lua_State* L) {
         {"KBArticle_GetData",                        accountMsgNotLoaded<kKbArticleData>},
         // The message of the day and the notice (0x00551fb0, 0x00551ff0):
         // strings the setup would bring, none until then.
-        {"KBSystem_GetMOTD",                         kbServerStatus},
+        {"KBSystem_GetMOTD",                         kbMotd},
         {"KBSystem_GetServerNotice",                 kbServerStatus},
         {"KBQuery_IsLoaded",                         kbNotLoaded},
         {"KBSetup_GetLanguageCount",                 kbLanguageCount},

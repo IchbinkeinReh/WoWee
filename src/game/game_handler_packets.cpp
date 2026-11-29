@@ -1809,11 +1809,13 @@ void GameHandler::registerCoreOpcodes() {
         // 0x007081b0); this printed English "Gems socketed successfully."
         LOG_DEBUG("SMSG_SOCKET_GEMS_RESULT: itemGuid=0x", std::hex, itemGuid, std::dec);
     };
-    dispatchTable_[Opcode::SMSG_ITEM_TIME_UPDATE] = [](network::Packet& packet) {
-        if (packet.hasRemaining(12)) {
-            packet.readUInt64(); // itemGuid
-            packet.readUInt32(); // durationMs
-        }
+    // 0x006e6330: the item (a plain guid) and the seconds it has left, kept
+    // as the wall-clock time it runs out (0x00707070) for its tooltip.
+    dispatchTable_[Opcode::SMSG_ITEM_TIME_UPDATE] = [this](network::Packet& packet) {
+        if (!packet.hasRemaining(12)) return;
+        const uint64_t itemGuid = packet.readUInt64();
+        const auto seconds = static_cast<int32_t>(packet.readUInt32());
+        noteItemTimeUpdate(itemGuid, seconds);
     };
 
     // ---- Batch 6: Spell miss / env damage / control / spell failure ----

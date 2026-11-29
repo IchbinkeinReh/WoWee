@@ -2978,6 +2978,14 @@ void ChatHandler::handleMotd(network::Packet& packet) {
         return;
     }
 
+    // 0x00551660: the lines also make one text, joined by '\n', for
+    // KBSystem_GetMOTD, and KNOWLEDGE_BASE_SYSTEM_MOTD_UPDATED follows
+    // (event 0x1ec), whatever the count.
+    motd_.clear();
+    for (size_t i = 0; i < data.lines.size(); ++i) {
+        if (i > 0) motd_.push_back('\n');
+        motd_ += data.lines[i];
+    }
     if (!data.isEmpty()) {
         LOG_INFO("========================================");
         LOG_INFO("   MESSAGE OF THE DAY");
@@ -2990,6 +2998,7 @@ void ChatHandler::handleMotd(network::Packet& packet) {
         }
         LOG_INFO("========================================");
     }
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("KNOWLEDGE_BASE_SYSTEM_MOTD_UPDATED", {});
 }
 
 } // namespace game

@@ -5680,6 +5680,13 @@ public:
         int destructibleHealth = -1;
     };
     std::optional<GameObjectTooltipFacts> gameObjectTooltipFacts(uint64_t guid);
+    /// What an item this client holds has left by SMSG_ITEM_TIME_UPDATE, in
+    /// seconds (0x007070b0: the time at +0x3a0 that 0x00707070 set, less
+    /// now; 0 when none came or it has run out). The tooltip's ITEM_DURATION.
+    uint32_t itemTimeLeft(uint64_t guid) const;
+    /// SMSG_ITEM_TIME_UPDATE (0x006e6330 -> 0x00707070): the item's end is
+    /// now plus the seconds, none at 0; nothing for an item not held.
+    void noteItemTimeUpdate(uint64_t guid, int32_t seconds);
     /// ITEM_FIELD_DURATION of an item this client holds, 0 when unknown.
     uint32_t getItemDurationByGuid(uint64_t guid) const {
         auto it = onlineItems_.find(guid);
@@ -7297,6 +7304,7 @@ private:
 
     // ---- Online item tracking ----
     std::unordered_map<uint64_t, OnlineItemInfo> onlineItems_;
+    std::unordered_map<uint64_t, int64_t> itemTimeEnds_;   ///< +0x3a0 of items: time() it runs out
     std::unordered_map<uint64_t, ItemRefundInfo> itemRefundInfo_;
     std::set<uint64_t> itemRefundAsked_;
     /// Items created before their template was known, by template entry.

@@ -6255,6 +6255,17 @@ void InventoryHandler::dropItemText() {
 }
 
 void InventoryHandler::handleItemTextQueryResponse(network::Packet& packet) {
+    // 0x00635a40: a byte first, the rest only when it is 0 - the item's guid
+    // and then its text (8000 bytes at most), kept by the item (0x0067f680).
+    // Read as a bare string, the WotLK answer was its leading 0: empty.
+    // Before WotLK the answer is the text's id and the text.
+    if (isActiveExpansion("wotlk")) {
+        if (!packet.hasRemaining(1) || packet.readUInt8() != 0) return;
+        if (!packet.hasRemaining(8)) return;
+        packet.readUInt64();
+    } else if (packet.hasRemaining(4)) {
+        packet.readUInt32();
+    }
     if (!packet.hasRemaining(1)) return;
     std::string text = packet.readString();
     if (!text.empty()) {

@@ -1505,6 +1505,19 @@ void GameHandler::refreshReadItemPage(uint64_t itemGuid, bool withSkill) {
     fireAddonEvent("ITEM_TEXT_READY", {});
 }
 
+uint32_t GameHandler::itemTimeLeft(uint64_t guid) const {
+    const auto it = itemTimeEnds_.find(guid);
+    if (it == itemTimeEnds_.end()) return 0;
+    const int64_t left = it->second - static_cast<int64_t>(std::time(nullptr));
+    return left > 0 ? static_cast<uint32_t>(left) : 0u;
+}
+
+void GameHandler::noteItemTimeUpdate(uint64_t guid, int32_t seconds) {
+    if (onlineItems_.find(guid) == onlineItems_.end()) return;
+    if (seconds > 0) itemTimeEnds_[guid] = static_cast<int64_t>(std::time(nullptr)) + seconds;
+    else itemTimeEnds_.erase(guid);
+}
+
 std::string GameHandler::bookPageShown() {
     const std::string& text = book_.text();
     // 0x00589e90: an item (OBJECT_FIELD_TYPE 0x2) not yet read (ITEM_FIELD_FLAGS

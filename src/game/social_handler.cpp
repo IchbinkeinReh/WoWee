@@ -2393,8 +2393,12 @@ void SocialHandler::handleDuelComplete(network::Packet& packet) {
     // The countdown's timer is cancelled with the duel (0x005cfa90).
     duelCountdownNextAt_.reset();
     duelOpponentGuid_ = 0;
-    // ERR_DUEL_CANCELLED for a duel that never began, in yellow on screen as
-    // the table routes it (0x005cfa90). This was an English chat line.
+    // Only for a duel the client knows of - the flag DUEL_REQUESTED named
+    // (DAT_00c22b58), which is let go here (0x005cfa90): ERR_DUEL_CANCELLED
+    // for one that never began, in yellow on screen as the table routes it,
+    // and DUEL_FINISHED. Without a flag, neither.
+    if (duelArbiterGuid_ == 0) return;
+    duelArbiterGuid_ = 0;
     if (!started)
         gameError(owner_, ErrTo::Info, "ERR_DUEL_CANCELLED", "Duel cancelled.");
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("DUEL_FINISHED", {});

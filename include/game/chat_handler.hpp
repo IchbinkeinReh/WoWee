@@ -197,6 +197,9 @@ public:
     /// panel is not held shut by a query the realm never answers.
     void expireChannelRosterWaits();
     void handleMotd(network::Packet& packet);
+    /// The last SMSG_MOTD's lines joined by '\n' (0x00551660's dynamic string,
+    /// DAT_00bea804), what KBSystem_GetMOTD answers (0x00551fb0); empty before.
+    [[nodiscard]] const std::string& motd() const { return motd_; }
 
     // --- State accessors ---
     std::deque<MessageChatData>& getChatHistory() { return chatHistory_; }
@@ -221,6 +224,7 @@ public:
     std::string pageInLanguage(uint32_t language, const std::string& text, bool withSkill);
 
 private:
+    std::string motd_;
     /// A chat line waiting for a name: its sender's, or that of the player an
     /// NPC's line is written for. See deliverChatMessage.
     struct ChatAwaitingName {

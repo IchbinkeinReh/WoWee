@@ -6876,9 +6876,10 @@ void buildTooltipItemInstance(lua_State* L, game::GameHandler* gh, const game::I
             lua_setfield(L, -2, "cooldownLeft");
         }
     }
-    // How long it has left, for an item that lasts a while
-    // (ITEM_FIELD_DURATION, seconds; 0x007070b0).
-    lua_pushnumber(L, gh->getItemDurationByGuid(instance.guid));
+    // How long it has left, for an item that lasts a while: what
+    // SMSG_ITEM_TIME_UPDATE said, less the time since (0x007070b0 reads
+    // +0x3a0, not ITEM_FIELD_DURATION), 0 without one.
+    lua_pushnumber(L, gh->itemTimeLeft(instance.guid));
     lua_setfield(L, -2, "duration");
     // What is left of its first spell's charges (ITEM_FIELD_SPELL_CHARGES),
     // and of each of the five by place (T439: the line under a spell counts
@@ -16135,7 +16136,7 @@ void LuaEngine::registerCoreAPI() {
         // hours a day.
         "        if data.duration then\n"
         "            local s = data.duration\n"
-        "            if inst and inst.duration and inst.duration > 0 then s = inst.duration end\n"
+        "            if inst and inst.duration then s = inst.duration end\n"
         "            local key, n\n"
         "            if s < 60 then key, n = 'ITEM_DURATION_SEC', s\n"
         "            elseif s < 3600 then\n"

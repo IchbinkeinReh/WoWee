@@ -8,6 +8,7 @@
 #include "game/game_object_type.hpp"
 #include "game/inventory_handler.hpp"
 #include "game_replay.hpp"
+#include "game/chat_handler.hpp"
 #include "game/combat_handler.hpp"
 #include "game/idle_steps.hpp"
 #include "game/movement_handler.hpp"
@@ -3073,4 +3074,92 @@ TEST_CASE("the world-entry list runs at every world entry (T497)", "[replay][pla
     again.erase(std::find(again.begin(), again.end(), Opcode::CMSG_CALENDAR_GET_NUM_PENDING));
     CHECK(order(afterTransfer) == again);
     s.handler().setWorldEntryCallback({});
+}
+
+// 0x006e6330 -> 0x00707070: SMSG_ITEM_TIME_UPDATE sets the time a held item
+// runs out (+0x3a0), which its tooltip counts down (0x007070b0); nothing for
+// an item not held, and 0 or less clears it.
+TEST_CASE("an item's time update is what its tooltip counts down", "[replay][playtest]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    constexpr uint64_t kItem = 0x4000000000000932ull;
+    auto& gh = s.handler();
+    const auto timeUpdate = [&](uint64_t guid, uint32_t seconds) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_ITEM_TIME_UPDATE));
+        p.writeUInt64(guid);
+        p.writeUInt32(seconds);
+        s.receive(p);
+    };
+    timeUpdate(kItem, 600);
+    CHECK(gh.itemTimeLeft(kItem) == 0);
+    s.receive(UpdateObject().create(kItem, wowee::game::ObjectType::ITEM,
+                                    {{UF::OBJECT_FIELD_ENTRY, 50966}, {UF::ITEM_FIELD_STACK_COUNT, 1}}));
+    CHECK(gh.itemTimeLeft(kItem) == 0);
+    timeUpdate(kItem, 600);
+    CHECK(gh.itemTimeLeft(kItem) >= 598);
+    CHECK(gh.itemTimeLeft(kItem) <= 600);
+    timeUpdate(kItem, 0);
+    CHECK(gh.itemTimeLeft(kItem) == 0);
+}
+
+// 0x00635a40: SMSG_ITEM_TEXT_QUERY_RESPONSE is a byte (0 = found), the item's
+// guid and the text; read as a bare string it came out empty.
+TEST_CASE("an item's text answer is read past its byte and guid", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_ITEM_TEXT_QUERY_RESPONSE));
+    p.writeUInt8(0);
+    p.writeUInt64(0x4000000000000933ull);
+    p.writeString("Dear Locki");
+    s.receive(p);
+    CHECK(s.handler().getItemText() == "Dear Locki");
+    wowee::network::Packet none(wowee::game::wireOpcode(Opcode::SMSG_ITEM_TEXT_QUERY_RESPONSE));
+    none.writeUInt8(1);
+    s.receive(none);
+    CHECK(s.handler().getItemText() == "Dear Locki");
+}
+
+// 0x00551660: the message of the day's lines are system lines and, joined by
+// a newline, KBSystem_GetMOTD's text; KNOWLEDGE_BASE_SYSTEM_MOTD_UPDATED follows.
+TEST_CASE("the message of the day is kept for KBSystem_GetMOTD", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    bool updated = false;
+    s.handler().setAddonEventCallback([&](const std::string& e, const std::vector<std::string>&) {
+        if (e == "KNOWLEDGE_BASE_SYSTEM_MOTD_UPDATED") updated = true;
+    });
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_MOTD));
+    p.writeUInt32(2);
+    p.writeString("Welcome");
+    p.writeString("Have fun");
+    s.receive(p);
+    REQUIRE(s.handler().getChatHandler());
+    CHECK(s.handler().getChatHandler()->motd() == std::string("Welcome") + char(10) + "Have fun");
+    CHECK(updated);
+}
+
+// 0x005cfa90: SMSG_DUEL_COMPLETE does something only for a duel the client
+// was told of (the flag DUEL_REQUESTED named).
+TEST_CASE("a duel's end without a duel says nothing", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    int finished = 0;
+    s.handler().setAddonEventCallback([&](const std::string& e, const std::vector<std::string>&) {
+        if (e == "DUEL_FINISHED") ++finished;
+    });
+    const auto complete = [&]() {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_DUEL_COMPLETE));
+        p.writeUInt8(1);
+        s.receive(p);
+    };
+    complete();
+    CHECK(finished == 0);
+    wowee::network::Packet req(wowee::game::wireOpcode(Opcode::SMSG_DUEL_REQUESTED));
+    req.writeUInt64(0xF110000000000777ull);
+    req.writeUInt64(0x0000000000000555ull);
+    s.receive(req);
+    complete();
+    CHECK(finished == 1);
+    complete();
+    CHECK(finished == 1);
 }
