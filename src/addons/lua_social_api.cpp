@@ -4605,6 +4605,14 @@ void registerSocialLuaAPI(lua_State* L) {
             if (index > static_cast<int>(rows.size())) return 0;
             const auto& f = rows[static_cast<size_t>(index) - 1];
             if (!f.hasRep) return 0;
+            // 0x005d0a10 returns for a faction found in the list of headings
+            // (DAT_00c23370, filled by 0x005cfe70 as the rows are built) at
+            // any place but the first: a heading with a standing of its own
+            // (Horde Expedition and the like) is not put at war.
+            if (f.isHeader) {
+                const auto first = std::find_if(rows.begin(), rows.end(), [](const auto& r) { return r.isHeader; });
+                if (first != rows.end() && &*first != &f) return 0;
+            }
             const bool atWar = (f.flags & game::GameHandler::FACTION_FLAG_AT_WAR) != 0;
             gh->setFactionAtWar(f.reputationIndex, !atWar);
             return 0;
