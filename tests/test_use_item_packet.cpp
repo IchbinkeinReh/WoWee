@@ -317,3 +317,56 @@ TEST_CASE("A monster chat line cannot skip past the end of its own packet", "[ch
         REQUIRE_FALSE(MessageChatParser::parse(packet, parsed));
     }
 }
+
+// 0x0050be70: which receivers of a monster line carry a name. WoWee's own test
+// on the top 16 bits read one for a guid whose high word is 0x0001 (no name
+// there) and judged 0xF014 as a pet.
+TEST_CASE("a monster line's receiver name follows 12340's guid test (0x0050be70)", "[chat]") {
+    const std::string message = "Hi";
+    auto parseWith = [&](uint64_t receiver, bool withName) {
+        wowee::network::Packet packet(0);
+        packet.writeUInt8(static_cast<uint8_t>(ChatType::MONSTER_YELL));
+        packet.writeUInt32(static_cast<uint32_t>(ChatLanguage::UNIVERSAL));
+        packet.writeUInt64(0xF130000000000001ull);
+        packet.writeUInt32(0);
+        packet.writeUInt32(2);
+        packet.writeString("X");
+        packet.writeUInt64(receiver);
+        if (withName) {
+            packet.writeUInt32(2);
+            packet.writeString("Y");
+        }
+        packet.writeUInt32(static_cast<uint32_t>(message.size() + 1));
+        packet.writeString(message);
+        packet.writeUInt8(0);
+        MessageChatData parsed;
+        const bool ok = MessageChatParser::parse(packet, parsed);
+        return std::make_pair(ok, parsed);
+    };
+    // A player (high bits clear, low word set): no name.
+    auto [okPlayer, player] = parseWith(0x0000000000000005ull, false);
+    CHECK(okPlayer);
+    CHECK(player.message == message);
+    CHECK(player.receiverName.empty());
+    // An odd high word 0x0001 is still a player's kind: no name.
+    auto [okOdd, odd] = parseWith(0x0001000000000005ull, false);
+    CHECK(okOdd);
+    CHECK(odd.message == message);
+    // A pet (0xF140...): no name.
+    auto [okPet, pet] = parseWith(0xF140000100000005ull, false);
+    CHECK(okPet);
+    CHECK(pet.message == message);
+    // 0xF014 is no pet: named.
+    auto [okF014, f014] = parseWith(0xF014000000000005ull, true);
+    CHECK(okF014);
+    CHECK(f014.receiverName == "Y");
+    CHECK(f014.message == message);
+    // A creature and a vehicle: named.
+    auto [okCreature, creature] = parseWith(0xF130000100000005ull, true);
+    CHECK(okCreature);
+    CHECK(creature.receiverName == "Y");
+    auto [okVehicle, vehicle] = parseWith(0xF150000100000005ull, true);
+    CHECK(okVehicle);
+    CHECK(vehicle.receiverName == "Y");
+    CHECK(vehicle.message == message);
+}

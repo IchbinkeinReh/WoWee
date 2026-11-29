@@ -118,19 +118,17 @@ bool MessageChatParser::parse(network::Packet& packet, MessageChatData& data, bo
             packet.readSizedString(data.senderName);
             // Read receiver GUID (NamedGuid: guid + optional name for non-player targets)
             data.receiverGuid = packet.readUInt64();
-            if (data.receiverGuid != 0) {
-                // WoW GUID type encoding: bits 48-63 identify entity type.
-                // Players have highGuid=0x0000. Pets use 0xF040 (active pet) or
-                // 0xF014 (creature treated as pet). Mask 0xF0FF isolates the type
-                // nibbles while ignoring the server-specific middle bits.
-                constexpr uint16_t kGuidTypeMask   = 0xF0FF;
-                constexpr uint16_t kGuidTypePet     = 0xF040;
-                constexpr uint16_t kGuidTypeVehicle = 0xF014;
-                uint16_t highGuid = static_cast<uint16_t>(data.receiverGuid >> 48);
-                bool isPlayer = (highGuid == 0x0000);
-                bool isPet = ((highGuid & kGuidTypeMask) == kGuidTypePet) ||
-                             ((highGuid & kGuidTypeMask) == kGuidTypeVehicle);
-                if (!isPlayer && !isPet) {
+            {
+                // 0x0050be70 (types 0xc-0x10, 0x29, 0x2a, 0x2f): the receiver's
+                // name follows for a guid that is not a player's
+                // ((hi & 0xF0000000) != 0, or low 0 with hi & 0xF07FFFFF 0)
+                // and not a pet's ((hi & 0xF0F00000) == 0xF0400000).
+                const uint32_t hi = static_cast<uint32_t>(data.receiverGuid >> 32);
+                const uint32_t lo = static_cast<uint32_t>(data.receiverGuid);
+                const bool named = data.receiverGuid != 0 &&
+                                   ((hi & 0xF0000000u) != 0 || (lo == 0 && (hi & 0xF07FFFFFu) == 0)) &&
+                                   (hi & 0xF0F00000u) != 0xF0400000u;
+                if (named) {
                     // The receiver's name, which an NPC's $n is filled from.
                     // Bounds-checked: a length past the end walked the read
                     // position off the buffer, and the message length below
