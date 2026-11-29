@@ -2775,10 +2775,19 @@ void EntityController::onCreatePlayer(const UpdateBlock& block, std::shared_ptr<
             // A death is over where the player's new object has health and is
             // no ghost's: brought back between the maps (0x0073d530 asks the
             // health, whatever the object before it had).
+            //
+            // And said as the watchers say it (T532): a corpse's health back
+            // is 0x0073f3xx -> 0x0073d530(0) -> event 0x101 PLAYER_ALIVE, a
+            // ghost's flag gone is 0x00740570 -> PLAYER_UNGHOST (0x006df710).
+            // UIParent hides the DEATH popup on PLAYER_ALIVE alone; without
+            // it a player brought back by leaving a battleground dead stood
+            // alive under 'Geist freilassen'.
+            const bool wasGhost = owner_.releasedSpiritRef();
             owner_.playerDeadRef() = false;
             owner_.releasedSpiritRef() = false;
             owner_.selfResAvailableRef() = false;
             LOG_INFO("Player alive again in its new object");
+            pendingEvents_.emit(wasGhost ? "PLAYER_UNGHOST" : "PLAYER_ALIVE", {});
         }
         // 0x00528010, a world entered: no corpse and no graveyard, and a ghost
         // asks where its own lies.

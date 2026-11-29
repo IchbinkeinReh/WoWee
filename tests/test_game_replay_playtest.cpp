@@ -1988,22 +1988,33 @@ TEST_CASE("a death is over where the player's new object lives", "[replay][playt
                                          {UF::UNIT_FIELD_MAXHEALTH, 100},
                                          {UF::PLAYER_FLAGS, flags}}));
     };
+    // And told as the watchers tell it (T532: the DEATH popup hides on
+    // PLAYER_ALIVE alone).
+    std::vector<std::string> events;
+    gh.setAddonEventCallback([&](const std::string& event, const std::vector<std::string>&) {
+        if (event == "PLAYER_ALIVE" || event == "PLAYER_UNGHOST") events.push_back(event);
+    });
     SECTION("alive") {
         born(50, 0);
         CHECK_FALSE(gh.isPlayerDead());
         CHECK_FALSE(gh.isPlayerGhost());
+        CHECK(events == std::vector<std::string>{"PLAYER_ALIVE"});
     }
     SECTION("a ghost") {
         born(1, 0x10);
         CHECK(gh.isPlayerDead());
         CHECK(gh.isPlayerGhost());
+        CHECK(events.empty());
         born(50, 0);
         CHECK_FALSE(gh.isPlayerGhost());
+        CHECK(events == std::vector<std::string>{"PLAYER_UNGHOST"});
     }
     SECTION("still dead") {
         born(0, 0);
         CHECK(gh.isPlayerDead());
+        CHECK(events.empty());
     }
+    gh.setAddonEventCallback({});
 }
 
 // Each was raised at once for the first token alone, and with an empty unit for one without any
