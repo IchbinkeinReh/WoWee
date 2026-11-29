@@ -2078,9 +2078,14 @@ void GameHandler::registerCoreOpcodes() {
             // The stats used to be read straight after mana, so the chat's
             // "Stärke steigt um N" lines showed the rage, focus, energy...
             // deltas instead - zero, mostly - and never the stats.
-            if (packet.hasRemaining(4)) {
+            // 0x006e2e90 case 0x1d4 raises the tutorials and PLAYER_LEVEL_UP
+            // whenever the player object exists (0x004038f0), whatever the
+            // level - not only for a level above the one known: the realm's
+            // level field may already have come.
+            if (packet.hasRemaining(4) && entityController_ &&
+                entityController_->getEntityManager().getEntity(playerGuid)) {
                 uint32_t newLevel = packet.readUInt32();
-                if (newLevel > 0) {
+                {
                     lastLevelUpDeltas_ = {};
                     const size_t words = packet.getRemainingSize() / 4;
                     if (words >= 2 + 5) {
@@ -2123,6 +2128,8 @@ void GameHandler::registerCoreOpcodes() {
                         // lines. The sound is LevelUp.m2's $SND (SoundEntries
                         // 888, LevelUp.wav), heard as the effect plays.
                         if (levelUpCallback_) levelUpCallback_(newLevel);
+                    }
+                    {
                         // All nine, in the order the interface reads them:
                         // level, health, power, talent points, then the five
                         // stats. The chat frame tests the third against zero

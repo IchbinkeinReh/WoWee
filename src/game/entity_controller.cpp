@@ -1744,7 +1744,14 @@ bool EntityController::applyPlayerStatFields(const FlatFieldMap& fields,
         }
         else if (pfi.pBytes2 != 0xFFFF && key == pfi.pBytes2) {
             uint8_t bankBagSlots = static_cast<uint8_t>((val >> 16) & 0xFF);
+            // Byte 2: the bank bag slots bought. Its watcher (0x0057b8b0, on
+            // player field byte 0x1a from entering the world, 0x0057ba60)
+            // raises PLAYERBANKBAGSLOTS_CHANGED as it changes - not
+            // SMSG_BUY_BANK_SLOT_RESULT, which says nothing for a purchase.
+            const bool bankBagSlotsChanged =
+                owner_.inventoryRef().getPurchasedBankBagSlots() != bankBagSlots;
             owner_.inventoryRef().setPurchasedBankBagSlots(bankBagSlots);
+            if (!isCreate && bankBagSlotsChanged) pendingEvents_.emit("PLAYERBANKBAGSLOTS_CHANGED", {});
             // Byte 3 (bits 24-31): the rest state - 1 rested, 2 normal - which
             // is the experience bonus, not resting (PLAYER_FLAGS 0x20). Its
             // watcher (0x006da630): UPDATE_EXHAUSTION, and ERR_EXHAUSTION_RESTED

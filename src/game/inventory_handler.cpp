@@ -5280,11 +5280,11 @@ void InventoryHandler::handleBuyBankSlotResult(network::Packet& packet) {
         {"ERR_BANKSLOT_INSUFFICIENT_FUNDS", "You can't afford that."},
         {"ERR_BANKSLOT_NOTBANKER", "That unit is not a banker!"},
     };
+    // PLAYERBANKBAGSLOTS_CHANGED comes from PLAYER_BYTES_2's watcher
+    // (0x0057b8b0) as the realm's count arrives, not from this.
     if (result < 3) {
         owner_.addUIError(uiText(kBankSlotErrors[result].key, kBankSlotErrors[result].enUS));
         owner_.playGameErrorSound(kBankSlotErrors[result].key);
-    } else if (result == 3) {
-        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("PLAYERBANKBAGSLOTS_CHANGED", {});
     }
 }
 

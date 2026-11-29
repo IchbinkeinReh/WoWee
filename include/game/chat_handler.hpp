@@ -200,6 +200,13 @@ public:
     /// The last SMSG_MOTD's lines joined by '\n' (0x00551660's dynamic string,
     /// DAT_00bea804), what KBSystem_GetMOTD answers (0x00551fb0); empty before.
     [[nodiscard]] const std::string& motd() const { return motd_; }
+    /// The last SMSG_CHAT_SERVER_MESSAGE line (0x0050c980 -> 0x00551620,
+    /// dynamic strings at 0x00bea7fc + 0xc / + 0x18): type 3 is the notice
+    /// KBSystem_GetServerNotice answers (0x00551ff0, DAT_00bea81c), any other
+    /// type the status KBSystem_GetServerStatus answers (0x00551fd0,
+    /// DAT_00bea810). None before the first.
+    [[nodiscard]] const std::optional<std::string>& serverStatus() const { return serverStatus_; }
+    [[nodiscard]] const std::optional<std::string>& serverNotice() const { return serverNotice_; }
 
     // --- State accessors ---
     std::deque<MessageChatData>& getChatHistory() { return chatHistory_; }
@@ -225,6 +232,8 @@ public:
 
 private:
     std::string motd_;
+    std::optional<std::string> serverStatus_;
+    std::optional<std::string> serverNotice_;
     /// A chat line waiting for a name: its sender's, or that of the player an
     /// NPC's line is written for. See deliverChatMessage.
     struct ChatAwaitingName {

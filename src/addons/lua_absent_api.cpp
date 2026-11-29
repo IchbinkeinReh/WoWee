@@ -79,11 +79,27 @@ int isBNLogin(lua_State* L) {
 // Never loaded: setup (0xacd53c), query (0xacd5b4) and article (0xacd604)
 // stay short of their loaded state, 2.
 
-/// KBSystem_GetServerStatus() (0x00551fd0): the status text the server
-/// sent (0xbea810), none.
-int kbServerStatus(lua_State* L) {
-    lua_pushnil(L);
+/// Pushes a kept server line, nil before any (0x0084e350 with no string).
+int pushServerLine(lua_State* L, const std::optional<std::string>& line) {
+    if (line) lua_pushstring(L, line->c_str());
+    else lua_pushnil(L);
     return 1;
+}
+
+/// KBSystem_GetServerStatus() (0x00551fd0): the last SMSG_CHAT_SERVER_MESSAGE
+/// line of a type other than 3 (DAT_00bea810, 0x00551620), nil before any.
+int kbServerStatus(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    auto* chat = gh ? gh->getChatHandler() : nullptr;
+    return pushServerLine(L, chat ? chat->serverStatus() : std::optional<std::string>{});
+}
+
+/// KBSystem_GetServerNotice() (0x00551ff0): the last type 3 line
+/// (DAT_00bea81c, 0x00551620), nil before any.
+int kbServerNotice(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    auto* chat = gh ? gh->getChatHandler() : nullptr;
+    return pushServerLine(L, chat ? chat->serverNotice() : std::optional<std::string>{});
 }
 
 /// KBArticle_IsLoaded() / KBQuery_IsLoaded() (0x00551da0, 0x00551b90).
@@ -281,9 +297,9 @@ void registerAbsentLuaAPI(lua_State* L) {
         {"KBQuery_GetTotalArticleCount",             accountMsgNotLoaded<kKbQueryTotal>},
         {"KBArticle_GetData",                        accountMsgNotLoaded<kKbArticleData>},
         // The message of the day and the notice (0x00551fb0, 0x00551ff0):
-        // strings the setup would bring, none until then.
+        // what SMSG_MOTD and SMSG_CHAT_SERVER_MESSAGE type 3 left, none before.
         {"KBSystem_GetMOTD",                         kbMotd},
-        {"KBSystem_GetServerNotice",                 kbServerStatus},
+        {"KBSystem_GetServerNotice",                 kbServerNotice},
         {"KBQuery_IsLoaded",                         kbNotLoaded},
         {"KBSetup_GetLanguageCount",                 kbLanguageCount},
         {"KBSetup_GetLanguageData",                  kbLanguageData},

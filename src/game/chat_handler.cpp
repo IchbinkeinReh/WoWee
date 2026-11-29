@@ -653,6 +653,11 @@ void ChatHandler::registerOpcodes(DispatchTable& table) {
         else if (text.empty()) line = format;
         else line = chat_channels::luaFormat(format, {text});
         addSystemChatMessage(line);
+        // 0x00551620: the same line is kept for the knowledge base - type 3
+        // as the server notice, any other as the server status - and
+        // KNOWLEDGE_BASE_SERVER_MESSAGE (event 0x1ed) follows.
+        (type == 3 ? serverNotice_ : serverStatus_) = line;
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("KNOWLEDGE_BASE_SERVER_MESSAGE", {});
     };
     table[Opcode::SMSG_SERVER_MESSAGE] = serverMessage;
     table[Opcode::SMSG_CHAT_SERVER_MESSAGE] = serverMessage;

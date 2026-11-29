@@ -310,17 +310,27 @@ TEST_CASE("a level gained reaches PLAYER_LEVEL_UP with the stats after the power
         [&levelUps](const std::string& name, const std::vector<std::string>& args) {
             if (name == "PLAYER_LEVEL_UP") levelUps.push_back(args);
         });
-    wowee::network::Packet p(wowee::game::wireOpcode(wowee::game::Opcode::SMSG_LEVELUP_INFO));
-    p.writeUInt32(42);                                      // level
-    p.writeUInt32(150);                                     // health
-    for (uint32_t power : {80u, 0u, 0u, 0u, 0u, 0u, 0u}) {  // mana, rage, focus, energy, happiness, runes, runic power
-        p.writeUInt32(power);
-    }
-    for (uint32_t stat : {1u, 2u, 3u, 4u, 5u}) p.writeUInt32(stat);
-    s.receive(p);
+    const auto levelUp = [&s]() {
+        wowee::network::Packet p(wowee::game::wireOpcode(wowee::game::Opcode::SMSG_LEVELUP_INFO));
+        p.writeUInt32(42);                                      // level
+        p.writeUInt32(150);                                     // health
+        for (uint32_t power : {80u, 0u, 0u, 0u, 0u, 0u, 0u}) {  // mana, rage, focus, energy, happiness, runes, runic power
+            p.writeUInt32(power);
+        }
+        for (uint32_t stat : {1u, 2u, 3u, 4u, 5u}) p.writeUInt32(stat);
+        s.receive(p);
+    };
+    // Nothing without the player object (0x004038f0).
+    levelUp();
+    CHECK(levelUps.empty());
 
+    s.spawnPlayer({});
+    levelUp();
     REQUIRE(levelUps.size() == 1);
     CHECK(levelUps[0] == std::vector<std::string>{"42", "150", "80", "1", "1", "2", "3", "4", "5"});
+    // Again for a level already known: 12340 does not compare levels.
+    levelUp();
+    CHECK(levelUps.size() == 2);
     s.handler().setAddonEventCallback({});
 }
 

@@ -3265,6 +3265,60 @@ TEST_CASE("the message of the day is kept for KBSystem_GetMOTD", "[replay][playt
     CHECK(updated);
 }
 
+// 0x0050c980 -> 0x00551620: a server message is also kept for the knowledge
+// base - type 3 as the notice, any other as the status - and
+// KNOWLEDGE_BASE_SERVER_MESSAGE follows each.
+TEST_CASE("a server message is kept as the server status or notice", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    int raised = 0;
+    s.handler().setAddonEventCallback([&](const std::string& e, const std::vector<std::string>&) {
+        if (e == "KNOWLEDGE_BASE_SERVER_MESSAGE") ++raised;
+    });
+    auto* chat = s.handler().getChatHandler();
+    REQUIRE(chat);
+    CHECK_FALSE(chat->serverStatus().has_value());
+    CHECK_FALSE(chat->serverNotice().has_value());
+    const auto send = [&](uint32_t type, const char* text) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_CHAT_SERVER_MESSAGE));
+        p.writeUInt32(type);
+        p.writeString(text);
+        s.receive(p);
+    };
+    send(3, "Hello");
+    REQUIRE(chat->serverNotice().has_value());
+    CHECK(chat->serverNotice()->find("Hello") != std::string::npos);
+    CHECK_FALSE(chat->serverStatus().has_value());
+    send(1, "15:00");
+    REQUIRE(chat->serverStatus().has_value());
+    CHECK(chat->serverStatus()->find("15:00") != std::string::npos);
+    CHECK(chat->serverNotice()->find("Hello") != std::string::npos);
+    CHECK(raised == 2);
+}
+
+// 0x0057b8b0: PLAYERBANKBAGSLOTS_CHANGED is PLAYER_BYTES_2 byte 2's watcher
+// (player field byte 0x1a), raised as the bought count changes; the purchase's
+// SMSG_BUY_BANK_SLOT_RESULT 3 raises nothing (0x006e2e90).
+TEST_CASE("bank bag slots change by the player's field, not by the purchase answer", "[replay][playtest]") {
+    Session s;
+    s.spawnPlayer({{UF::PLAYER_BYTES_2, 0x00010000u}});
+    int changed = 0;
+    s.handler().setAddonEventCallback([&](const std::string& e, const std::vector<std::string>&) {
+        if (e == "PLAYERBANKBAGSLOTS_CHANGED") ++changed;
+    });
+    wowee::network::Packet result(wowee::game::wireOpcode(Opcode::SMSG_BUY_BANK_SLOT_RESULT));
+    result.writeUInt32(3);
+    s.receive(result);
+    CHECK(changed == 0);
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_BYTES_2, 0x00020000u}}));
+    CHECK(changed == 1);
+    CHECK(s.handler().getInventory().getPurchasedBankBagSlots() == 2);
+    // Another byte of the field changing leaves the slots alone.
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_BYTES_2, 0x01020000u}}));
+    CHECK(changed == 1);
+    s.handler().setAddonEventCallback({});
+}
+
 // 0x005cfa90: SMSG_DUEL_COMPLETE does something only for a duel the client
 // was told of (the flag DUEL_REQUESTED named).
 TEST_CASE("a duel's end without a duel says nothing", "[replay][playtest]") {
