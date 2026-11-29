@@ -4375,8 +4375,17 @@ bool GameHandler::interactionLeft(uint64_t guid) {
     if (guid == playerGuid || onlineItems_.count(guid) != 0) return false;
     const auto object = getEntityManager().getEntity(guid);
     if (!object) return true;
-    const MovementInfo& me = playerMovementInfo();
-    const glm::vec3 away(me.x - object->getX(), me.y - object->getY(), me.z - object->getZ());
+    // Measured from the player object (0x004038f0, its vfunc +0x2c, at
+    // 0x0051feef): a rider is where its seat is, not where the vehicle it
+    // drives - the active mover's movement - stands.
+    glm::vec3 from;
+    if (const auto self = getEntityManager().getEntity(playerGuid)) {
+        from = glm::vec3(self->getX(), self->getY(), self->getZ());
+    } else {
+        const MovementInfo& me = playerMovementInfo();
+        from = glm::vec3(me.x, me.y, me.z);
+    }
+    const glm::vec3 away(from.x - object->getX(), from.y - object->getY(), from.z - object->getZ());
     const float distSq = glm::dot(away, away);
     switch (object->getType()) {
         case ObjectType::PLAYER:
@@ -4387,7 +4396,12 @@ bool GameHandler::interactionLeft(uint64_t guid) {
             // Its bounding radius and four yards, and one that is still
             // spoken to (0x00729530).
             const float limit = static_cast<const Unit&>(*object).getBoundingRadius() + 4.0f;
-            return distSq > limit * limit || !mayInteractWith(guid);
+            const bool tooFar = distSq > limit * limit;
+            const bool refused = !tooFar && !mayInteractWith(guid);
+            if (tooFar || refused)
+                LOG_WARNING("Interaction: unit 0x", std::hex, guid, std::dec, " left - distance ",
+                            std::sqrt(distSq), " limit ", limit, tooFar ? " (too far)" : " (no longer spoken to)");
+            return tooFar || refused;
         }
         case ObjectType::GAMEOBJECT: {
             // One with a reach (0x0070bad0): not to a ghost, not from one

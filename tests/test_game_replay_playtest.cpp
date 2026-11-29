@@ -619,7 +619,37 @@ TEST_CASE("a window closes as its object is left", "[replay][playtest]") {
     CHECK_FALSE(s.handler().isBankOpen());
 }
 
-// T294: 0x00524010: a ghost by a battleground's spirit guide asks it and is let go of by it.
+// T538: measured from the player object (0x0051feef), where a rider sits -
+// not from the movement the client sends, which on a driven vehicle is the
+// vehicle's.
+TEST_CASE("a window is measured from where the player object is", "[replay][playtest]") {
+    constexpr uint64_t kBanker = 0xF130000CED000079ull;
+    Session s;
+    s.setConnected(true);
+    s.handler().setFactionTemplates({{35u, {.id = 35, .faction = 31, .factionGroup = 1, .friendGroup = 1}}});
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100},
+                   {UF::UNIT_FIELD_MAXHEALTH, 100},
+                   {UF::UNIT_FIELD_FACTIONTEMPLATE, 35}});
+    s.receive(replay::UpdateObject().create(kBanker, wowee::game::ObjectType::UNIT,
+                                            {{UF::UNIT_FIELD_HEALTH, 100},
+                                             {UF::UNIT_NPC_FLAGS, 0x20001u},
+                                             {UF::UNIT_FIELD_FACTIONTEMPLATE, 35}}));
+    const auto banker = s.handler().getEntityManager().getEntity(kBanker);
+    const auto self = s.handler().getEntityManager().getEntity(Session::kPlayerGuid);
+    REQUIRE(banker);
+    REQUIRE(self);
+    const auto& me = s.handler().playerMovementInfo();
+    self->setPosition(me.x + 40.0f, me.y, me.z, 0.0f);
+    banker->setPosition(me.x + 41.0f, me.y, me.z, 0.0f);
+    wowee::network::Packet bank(wowee::game::wireOpcode(Opcode::SMSG_SHOW_BANK));
+    bank.writeUInt64(kBanker);
+    s.receive(bank);
+    REQUIRE(s.handler().isBankOpen());
+    s.handler().update(0.016f);
+    CHECK(s.handler().isBankOpen());
+}
+
+// T294:0x00524010: a ghost by a battleground's spirit guide asks it and is let go of by it.
 TEST_CASE("a ghost takes the spirit guide it comes to", "[replay][playtest]") {
     constexpr uint64_t kGuide = 0xF1300033B7000078ull;
     Session s;
