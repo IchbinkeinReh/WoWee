@@ -1428,15 +1428,28 @@ void GameHandler::registerCoreOpcodes() {
         // two hundred and fifty-five - and the dialog was raised offering a
         // resurrection from that. Everything after it was out of step too, so
         // the sickness flag was never read at all.
+        //
+        // 0x006dbd00 reads exactly that many bytes for the name (0x0047b6b0),
+        // then two bytes: the first is what ResurrectHasSickness answers
+        // (0x00c9eac0, 0x005159c0), the second what ResurrectHasTimer answers
+        // (0x00c9eac4, 0x00515a00; the Lua table pairs at file offsets
+        // 0x6c63e8/0x6c63f0 of Wow.exe). The trailing word is not read. So AzerothCore's explicit
+        // zero is the sickness flag and its "sickness" byte the timer flag.
         if (!packet.hasRemaining(12)) { packet.skipAll(); return; }
         const uint64_t casterGuid = packet.readUInt64();
-        /*uint32_t nameLength =*/ packet.readUInt32();
-        std::string casterName = packet.readString();
-        if (packet.hasRemaining(1)) packet.readUInt8();   // the second terminator
+        const uint32_t nameLength = packet.readUInt32();
+        if (!packet.hasRemaining(nameLength)) { packet.skipAll(); return; }
+        std::string casterName;
+        for (uint32_t i = 0; i < nameLength; ++i) {
+            const char c = static_cast<char>(packet.readUInt8());
+            if (c == '\0') {
+                for (++i; i < nameLength; ++i) packet.readUInt8();
+                break;
+            }
+            casterName.push_back(c);
+        }
         const bool sickness = packet.hasRemaining(1) && packet.readUInt8() != 0;
-        // The trailing word is present only when the spell waives the reclaim
-        // delay, so having one means there is no timer to wait out.
-        const bool hasTimer = !packet.hasRemaining(4);
+        const bool hasTimer = packet.hasRemaining(1) && packet.readUInt8() != 0;
         packet.skipAll();
 
         if (!casterGuid) return;

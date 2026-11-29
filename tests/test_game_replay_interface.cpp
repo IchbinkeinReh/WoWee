@@ -8636,6 +8636,43 @@ TEST_CASE("using an item raises UNIT_SPELLCAST_SENT (T423)", "[replay][interface
     CHECK(ui.is("sent ~= nil and sent:sub(1, 13) == 'player/Drink/'"));
 }
 
+// FIXER CL: 0x006dbd00 reads the name by its length, then the byte
+// ResurrectHasSickness answers and the byte ResurrectHasTimer answers;
+// 0x006d8680 turns a summon down at once while dead.
+TEST_CASE("resurrect offer flags and a summon while dead (0x006dbd00, 0x006d8680)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 0}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    REQUIRE(s.handler().isPlayerDead());
+    ui.run("offers = {} summons = 0 local f = CreateFrame('Frame') f:RegisterEvent('RESURRECT_REQUEST') "
+           "f:RegisterEvent('CONFIRM_SUMMON') f:SetScript('OnEvent', function(self, e, a) "
+           "if e == 'CONFIRM_SUMMON' then summons = summons + 1 else offers[#offers + 1] = a end end)");
+    const auto offer = [&](uint8_t first, uint8_t second) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_RESURRECT_REQUEST));
+        p.writeUInt64(0xF130000000000A01ull);
+        p.writeUInt32(5);
+        p.writeString("Anna");
+        p.writeUInt8(first);
+        p.writeUInt8(second);
+        s.receive(p);
+    };
+    offer(0, 1);
+    CHECK(ui.is("offers[1] == 'Anna'"));
+    CHECK(ui.is("ResurrectHasSickness() == nil and ResurrectHasTimer() == 1"));
+    offer(1, 0);
+    CHECK(ui.is("ResurrectHasSickness() == 1 and ResurrectHasTimer() == nil"));
+
+    wowee::network::Packet summon(wowee::game::wireOpcode(Opcode::SMSG_SUMMON_REQUEST));
+    summon.writeUInt64(0x0000000000001001ull);
+    summon.writeUInt32(1519);
+    summon.writeUInt32(120000);
+    s.receive(summon);
+    const auto answers = s.sent().of(Opcode::CMSG_SUMMON_RESPONSE);
+    REQUIRE(answers.size() == 1);
+    CHECK(ui.is("summons == 0"));
+}
+
 // FIXER CL: the use of an item is a pending cast that keeps its item (Spell_C
 // +0x8); an inventory refusal naming the item cancels it before it started
 // (0x006e2e90 -> 0x00806390 -> 0x00806200 with 0x1b, FAILED_QUIET).
