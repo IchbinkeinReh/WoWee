@@ -37,11 +37,14 @@ uint64_t GameHandler::possessedUnit() const {
 unit_pointer::Player GameHandler::unitPointerPlayer() const {
     unit_pointer::Player p;
     auto& entities = getEntityManager();
-    if (cameraTarget() != playerGuid) {
-        p.seesElsewhere = true;
-        p.possesses = possessedUnit() != 0;
-    }
     const auto seat = vehicleRoster_.passenger(playerGuid);
+    // +0x790: the vehicle of the seat, else the transport.
+    const uint64_t ridden = seat ? seat->vehicleGuid : getPlayerTransportGuid();
+    const auto self = entities.getEntity(playerGuid);
+    p.seesElsewhere = movementHandler_ && self &&
+                      unit_pointer::looksElsewhere(movementHandler_->farSightAnnounced(),
+                                                   guidAt(*self, UF::PLAYER_FARSIGHT), ridden);
+    p.possesses = possessedUnit() != 0;  // 0x006dd060
     if (seat && (vehicle::isVehicleGuid(seat->vehicleGuid) || vehicle::isPlayerGuid(seat->vehicleGuid)) &&
         entities.getEntity(seat->vehicleGuid)) {
         const auto* row = vehicleRoster_.seatOf(playerGuid);

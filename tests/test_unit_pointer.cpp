@@ -87,6 +87,15 @@ TEST_CASE("a service: the quest, the icon, the flags in their order", "[pointer]
         CHECK(serviceCursor(flags) == kind);
 }
 
+TEST_CASE("a rider whose sight is on the vehicle still looks from it (T538, 0x00731260)", "[pointer]") {
+    constexpr uint64_t vehicle = 0xF13000844E0022AAull, eye = 0xF1100000000000AAull;
+    CHECK_FALSE(looksElsewhere(false, 0, 0));
+    CHECK_FALSE(looksElsewhere(false, eye, 0));         // not said by CMSG_FAR_SIGHT yet
+    CHECK(looksElsewhere(true, eye, 0));                // far sight on foot
+    CHECK_FALSE(looksElsewhere(true, vehicle, vehicle));  // the warhorse's rider
+    CHECK(looksElsewhere(true, eye, vehicle));          // far sight from a seat
+}
+
 TEST_CASE("looking elsewhere or in a seat of no hands, the sword of the unit possessed alone", "[pointer]") {
     CursorAsk a{.distanceSq = 900.0f, .serviceOffered = true, .npcFlags = 1, .attackable = true};
     a.player.seesElsewhere = true;

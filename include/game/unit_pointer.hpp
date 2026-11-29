@@ -21,6 +21,14 @@ struct Player {
 /// 0x006d7aa0.
 inline constexpr uint32_t kSeatInteracts = 0x80000000u;
 
+/// 0x00731260 / 0x004f7a50: the player looks elsewhere once CMSG_FAR_SIGHT
+/// has said so (+0x1858 0x1) and PLAYER_FARSIGHT (0x004f7310) is not what
+/// the player rides (its vtable +0x40 = +0x790, the transport or vehicle).
+/// A rider whose sight the realm puts on the vehicle still looks from it.
+[[nodiscard]] constexpr bool looksElsewhere(bool farSightAnnounced, uint64_t farsight, uint64_t ridden) {
+    return farSightAnnounced && farsight != ridden;
+}
+
 /// The kinds of ui/cursor_art.hpp; kUnable further on for what is out of
 /// reach. 0 is the pointer as it is.
 inline constexpr int kUnable = 0x1a;
