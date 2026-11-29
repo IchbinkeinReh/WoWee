@@ -66,7 +66,17 @@ public:
             points_.clear();
             replan_ = true;
             blank_ = 0;
-            steer(me, *goal, true, true, dz);
+            // Held at a bank or a wall: off to one side for a while, then
+            // straight at it again (watch() sets the turn).
+            glm::vec3 aim = *goal;
+            if (detourUntil_ > s.now()) {
+                const glm::vec2 ahead = glm::vec2(*goal) - glm::vec2(me);
+                const float c = std::cos(detourTurn_), sn = std::sin(detourTurn_);
+                const glm::vec2 side(ahead.x * c - ahead.y * sn, ahead.x * sn + ahead.y * c);
+                const float len = glm::length(side);
+                if (len > 0.01f) aim = me + glm::vec3(side / len * 12.0f, 0.0f);
+            }
+            steer(me, aim, true, true, dz);
             watch(s, me, *cc);
             return gaveUp_ ? over(s, "no way there was found", false) : Script::Step::Again;
         }
@@ -188,8 +198,31 @@ private:
         const float moved = flat(me, watchedAt_);
         watchedSince_ = s.now();
         watchedAt_ = me;
-        if (moved > 1.2f || !cc.isGrounded()) {
+        // In the air (a jump, a fall, flying) it is not held; swimming it can
+        // be, at a bank too steep or a wall under the water.
+        const bool swimming = cc.isSwimming();
+        if (moved > 1.2f || (!cc.isGrounded() && !swimming)) {
             if (moved > 2.5f) stuckRun_ = 0;
+            return;
+        }
+        if (swimming) {
+            ++stuck_;
+            ++stuckRun_;
+            if (stuckAt_.size() < 6) stuckAt_.push_back(me);
+            if (stuckRun_ >= 10 || detours_ >= 16) {
+                gaveUp_ = true;
+            } else if (stuckRun_ == 1 && jumps_ == 0) {
+                // Out onto a low bank, most often.
+                ++jumps_;
+                append(s, pressKey(context_, SDL_SCANCODE_SPACE, SDL_KMOD_NONE, 0.08));
+            } else {
+                // Along the bank: the same way while that got somewhere, the
+                // other way when it did not, each time further round.
+                if (stuckRun_ > 1 || detourSide_ == 0.0f) detourSide_ = detourSide_ > 0.0f ? -1.0f : 1.0f;
+                ++detours_;
+                detourTurn_ = detourSide_ * std::min(1.5f, 0.8f + 0.15f * static_cast<float>(stuckRun_));
+                detourUntil_ = s.now() + 1.5 + 0.4 * stuckRun_;
+            }
             return;
         }
         ++stuck_;
@@ -249,6 +282,7 @@ private:
         }
         if (jumps_ > 0) out["jumps"] = jumps_;
         if (wides_ > 0) out["wide_looks"] = wides_;
+        if (detours_ > 0) out["swim_detours"] = detours_;
         // What held the character's keys as it ended, where anything did (T402).
         if (!arrived && !context_.app.movementHolds().empty()) out["held_by"] = context_.app.movementHolds();
         if (told_) *told_ = std::move(out);
@@ -286,6 +320,11 @@ private:
     double watchedSince_ = 0.0;
     glm::vec3 watchedAt_{0.0f};
     double backUntil_ = 0.0;
+    /// Swimming, held: the turn off the straight line and until when.
+    double detourUntil_ = 0.0;
+    float detourTurn_ = 0.0f;
+    float detourSide_ = 0.0f;
+    int detours_ = 0;
     int stuck_ = 0;
     int stuckRun_ = 0;
     std::vector<glm::vec3> stuckAt_;

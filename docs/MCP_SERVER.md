@@ -127,7 +127,9 @@ works: it is not laid out then, so there is nothing to click in it, and no pictu
 
 `walk_to` knows the ground the client has loaded, up to 45 yards ahead at a time, and neither water's depth nor
 creatures. Where that near look finds no way on, it looks once more over up to 140 yards round on a three-yard grid
-(at most four times a walk; the answer's `wide_looks`) before it gives up. In water it swims straight at its goal.
+(at most four times a walk; the answer's `wide_looks`) before it gives up. In water it swims straight at its goal;
+held there (a steep bank, a wall under water) it jumps once, then swims off to one side for a while and tries again
+(the answer's `swim_detours`, at most 16), and gives up after ten holds in a row.
 
 ## Security
 
