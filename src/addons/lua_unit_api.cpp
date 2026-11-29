@@ -2363,6 +2363,9 @@ static int lua_UnitAttackPower(lua_State* L) {
 /// whoever asked, including the pet - the pet sheet registers
 /// UNIT_RANGED_ATTACK_POWER and asks for "pet".
 static int lua_UnitRangedAttackPower(lua_State* L) {
+    // 0x00610ca0: a string, else the usage line - UnitAttackPower's, the
+    // one string both share (0x00a234f4).
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: UnitAttackPower(\"unit\")");
     auto* gh = getGameHandler(L);
     std::string who(luaL_optstring(L, 1, "player"));
     toLowerInPlace(who);
@@ -2855,6 +2858,7 @@ static double petStatModifier(game::GameHandler* gh, const game::Unit* unit, boo
 ///
 /// Zero for a unit the gate excludes, which is what the client pushes there.
 static int lua_GetUnitMaxHealthModifier(lua_State* L) {
+    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: GetUnitMaxHealthModifier(\"unit\")");   // 0x00612870
     auto* gh = getGameHandler(L);
     auto* unit = resolveUnit(L, luaL_optstring(L, 1, "player"));
     if (!modifierTarget(gh, unit)) {
@@ -5038,10 +5042,12 @@ void registerUnitLuaAPI(lua_State* L) {
                 //
                 // 0x006127f0 (health) and 0x00612900 (power): petStatModifier.
                 {"GetUnitHealthModifier",   [](lua_State* L) -> int {
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: GetUnitHealthModifier(\"unit\")");
             lua_pushnumber(L, petStatModifier(getGameHandler(L),
                             resolveUnit(L, luaL_optstring(L, 1, "player")), false));
             return 1; }},
                 {"GetUnitPowerModifier",    [](lua_State* L) -> int {
+            if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: GetUnitPowerModifier(\"unit\")");
             lua_pushnumber(L, petStatModifier(getGameHandler(L),
                             resolveUnit(L, luaL_optstring(L, 1, "player")), true));
             return 1; }},
@@ -5065,6 +5071,14 @@ void registerUnitLuaAPI(lua_State* L) {
                 // draws a sweep of `duration` beginning at `start`, so the
                 // start is wound back by however much has already run.
                 {"GetCompanionCooldown", [](lua_State* L) -> int {
+            // 0x0053e490: the type CRITTER or MOUNT (0x0053b600, any case)
+            // and an index other than 0, else the usage line.
+            {
+                std::string t = lua_isstring(L, 1) ? lua_tostring(L, 1) : "";
+                for (char& c : t) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                if ((t != "CRITTER" && t != "MOUNT") || lua_tonumber(L, 2) == 0.0)
+                    return luaL_error(L, "Usage: GetCompanionCooldown(type, index)");
+            }
             auto* gh = getGameHandler(L);
             const char* kind = luaL_optstring(L, 1, "");
             const int index = static_cast<int>(luaL_optnumber(L, 2, 0));

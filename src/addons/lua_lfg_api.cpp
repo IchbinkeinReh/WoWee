@@ -446,6 +446,8 @@ void registerLfgLuaAPI(lua_State* L) {
     // for a dungeon that is not locked: the interface tests `lockedReason ~=
     // 0`, so nil there formatted a reason for every unlocked dungeon.
     {"GetLFDLockInfo", [](lua_State* L) -> int {
+        if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2))
+            return luaL_error(L, "Usage: GetLFDLockInfo(dungeonID, playerIndex)");   // 0x00557930
         auto* gh = getGameHandler(L);
         const lua_Integer dungeonId = luaL_optinteger(L, 1, 0);
         const lua_Integer index = luaL_optinteger(L, 2, 0);
@@ -1384,6 +1386,7 @@ void registerLfgLuaAPI(lua_State* L) {
         return 2;
     }},
     {"SearchLFGGetResults",        [](lua_State* L) -> int {
+        if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SearchLFGGetResults(index)");   // 0x00555fd0
         auto* gh = getGameHandler(L);
         const lua_Integer index = lua_isnumber(L, 1) ? lua_tointeger(L, 1) : 0;
         const game::LfgBrowserRow* pair = (gh && index > 0)
@@ -1490,6 +1493,8 @@ void registerLfgLuaAPI(lua_State* L) {
     // is bounded by encountersTotal, the count of this same walk, so lfrframe.lua
     // never reaches the nil name it would SetText.
     {"SearchLFGGetEncounterResults", [](lua_State* L) -> int {
+        if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2))
+            return luaL_error(L, "Usage: SearchLFGGetEncounterResults(index, encounterIndex)");   // 0x00553c30
         auto* gh = getGameHandler(L);
         if (!gh || !lua_isnumber(L, 1) || !lua_isnumber(L, 2)) return 0;
         const game::LfgDungeon* dungeon = browserDungeon(gh);

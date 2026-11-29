@@ -4607,6 +4607,7 @@ static int lua_GetBattlefieldPosition(lua_State* L) {
 /// is the carrier's own while it is in sight (0x0054dcc0 -> 0x005444f0),
 /// else the one the server's positions packet gave.
 static int lua_GetBattlefieldFlagPosition(lua_State* L) {
+    if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetBattlefieldFlagPosition(index)");   // 0x0054dcc0
     auto* gh = getGameHandler(L);
     auto* svc = getLuaServices(L);
     const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
@@ -11055,6 +11056,7 @@ void registerSystemLuaAPI(lua_State* L) {
                 // pick that took is re-run its whole map refresh (0x0050f490 ->
                 // 0x00546310), which is the update below.
                 {"SetDungeonMapLevel", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SetDungeonMapLevel(level)");   // 0x00547b80
             auto* svc = getLuaServices(L);
             const int level = static_cast<int>(luaL_optnumber(L, 1, 0));
             if (svc && svc->setMapDungeonLevel && svc->setMapDungeonLevel(level))

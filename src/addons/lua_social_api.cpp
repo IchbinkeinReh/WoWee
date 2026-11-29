@@ -2736,6 +2736,7 @@ void registerSocialLuaAPI(lua_State* L) {
                 // which is why the next GetSelectedMute reads 0 rather than
                 // keeping the row that was selected before.
                 {"SetSelectedMute", [](lua_State* L) -> int {
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SetSelectedMute(index)");   // 0x006b4950
             const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
             selectedMuteGuid() = 0;
             if (index >= 1 && index <= 50) {

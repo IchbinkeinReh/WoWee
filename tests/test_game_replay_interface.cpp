@@ -4152,6 +4152,45 @@ TEST_CASE("auction rows count down and searches wait (0x0059fd60, 0x0059bcf0)", 
     CHECK(ui.is("GetNumAuctionItems('owner') == 0"));
 }
 
+// T493: opening a mailbox asks for no list of itself (0x0056da60); the
+// interface's CheckInbox (0x0056e440) is the one request, and a second within
+// its 60 seconds sends nothing.
+TEST_CASE("a mailbox opened asks for its list once, through CheckInbox (T493)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    const auto lists = [&] { return s.sent().of(Opcode::CMSG_GET_MAIL_LIST).size(); };
+    const size_t before = lists();
+    wowee::network::Packet box(wowee::game::wireOpcode(Opcode::SMSG_SHOW_MAILBOX));
+    box.writeUInt64(0xF1100000000000ABull);
+    s.receive(box);
+    CHECK(lists() == before);
+    ui.run("CheckInbox()");
+    CHECK(lists() == before + 1);
+    ui.run("CheckInbox()");
+    CHECK(lists() == before + 1);
+}
+
+// T495: OpenCalendar (0x005bd7e0) asks for the calendar once a session
+// (0x00c207f1) and never for the pending count, which goes at the first world
+// entry (0x005bbbb0).
+TEST_CASE("the calendar is asked for once a session (T495)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    const auto asked = [&] { return s.sent().of(Opcode::CMSG_CALENDAR_GET_CALENDAR).size(); };
+    const size_t pending = s.sent().of(Opcode::CMSG_CALENDAR_GET_NUM_PENDING).size();
+    const size_t before = asked();
+    ui.run("OpenCalendar() OpenCalendar()");
+    CHECK(asked() <= before + 1);
+    ui.run("OpenCalendar()");
+    CHECK(asked() <= before + 1);
+    CHECK(asked() >= 1);
+    CHECK(s.sent().of(Opcode::CMSG_CALENDAR_GET_NUM_PENDING).size() == pending);
+}
+
 // FIXER S: SMSG_SEND_MAIL_RESULT (0x005717b0) asks for no new list - the inbox
 // is brought up to date by the answer itself.
 TEST_CASE("a mail answer asks for no list (0x005717b0)", "[replay][interface]") {
@@ -7810,6 +7849,17 @@ TEST_CASE("SendChatMessage and the usage lines as 12340's (T488, T490)", "[repla
     CHECK(err("ClickTradeButton()", "Usage: ClickTradeButton(index)"));
     CHECK(err("GetGuildBankTabPermissions()", "Usage: GetGuildBankTabPermissions(tab)"));
     CHECK(err("CanEditGuildTabInfo()", "Usage: CanEditGuildTabInfo(tab)"));
+    CHECK(err("GetUnitHealthModifier()", "Usage: GetUnitHealthModifier(\"unit\")"));
+    CHECK(err("GetUnitMaxHealthModifier()", "Usage: GetUnitMaxHealthModifier(\"unit\")"));
+    CHECK(err("GetUnitPowerModifier()", "Usage: GetUnitPowerModifier(\"unit\")"));
+    CHECK(err("UnitRangedAttackPower()", "Usage: UnitAttackPower(\"unit\")"));
+    CHECK(err("GetBattlefieldFlagPosition()", "Usage: GetBattlefieldFlagPosition(index)"));
+    CHECK(err("GetLFDLockInfo(1)", "Usage: GetLFDLockInfo(dungeonID, playerIndex)"));
+    CHECK(err("GetCompanionCooldown('MOUNT', 0)", "Usage: GetCompanionCooldown(type, index)"));
+    CHECK(err("SearchLFGGetResults()", "Usage: SearchLFGGetResults(index)"));
+    CHECK(err("SearchLFGGetEncounterResults(1)", "Usage: SearchLFGGetEncounterResults(index, encounterIndex)"));
+    CHECK(err("SetDungeonMapLevel()", "Usage: SetDungeonMapLevel(level)"));
+    CHECK(err("SetSelectedMute()", "Usage: SetSelectedMute(index)"));
 }
 
 // T488 rest (0x0050d170): the UTF-8 test before the language, the group's
