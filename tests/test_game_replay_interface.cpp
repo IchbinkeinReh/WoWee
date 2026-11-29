@@ -3937,6 +3937,9 @@ TEST_CASE("a refused letter keeps its money (0x005717b0)", "[replay][interface]"
     wowee::network::Packet box(wowee::game::wireOpcode(Opcode::SMSG_SHOW_MAILBOX));
     box.writeUInt64(0xF1100000000000AAull);
     s.receive(box);
+    // Opening empties the letter and says so (0x0056dbc0 -> 0x0056d4d0(1)).
+    CHECK(ui.is("seen[1] == 'SEND_MAIL_MONEY_CHANGED' and seen[2] == 'MAIL_SEND_SUCCESS'"));
+    ui.run("seen = {}");
     CHECK(ui.is("SetSendMailMoney(600) == nil and GetSendMailMoney() == 0"));
     CHECK(ui.is("SetSendMailMoney(100) == 1 and GetSendMailMoney() == 100"));
     CHECK(ui.is("seen[1] == 'SEND_MAIL_MONEY_CHANGED'"));
@@ -5351,6 +5354,72 @@ TEST_CASE("a raid list with no one else is a raid of one (T518)", "[replay][inte
     list(0x00);   // a party naming nobody: no group
     CHECK_FALSE(s.handler().isInGroup());
     CHECK(ui.is("GetNumRaidMembers() == 0"));
+}
+
+// SMSG review (FIXER BX), second batch: SMSG_SET_FORCED_REACTIONS 0x005d15d0
+// and SMSG_SET_FACTION_ATWAR 0x005d0850 (0x0071f8f0(0): UNIT_FACTION, the
+// quest givers asked again; UPDATE_FACTION for the at-war flag),
+// SMSG_UPDATE_INSTANCE_ENCOUNTER_UNIT 0x005eddd0 (sorted list, said only on a
+// change).
+TEST_CASE("SMSG handlers reviewed against 12340, second batch (BX)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    ui.run("bxF, bxU, bxE = 0, 0, 0 local f = CreateFrame('Frame') f:RegisterEvent('UNIT_FACTION') "
+           "f:RegisterEvent('UPDATE_FACTION') f:RegisterEvent('INSTANCE_ENCOUNTER_ENGAGE_UNIT') "
+           "f:SetScript('OnEvent', function(_, e, u) if e == 'UNIT_FACTION' and u == 'player' then bxF = bxF + 1 "
+           "elseif e == 'UPDATE_FACTION' then bxU = bxU + 1 elseif e == 'INSTANCE_ENCOUNTER_ENGAGE_UNIT' then bxE = bxE + 1 end end)");
+
+    wowee::network::Packet fr(wowee::game::wireOpcode(Opcode::SMSG_SET_FORCED_REACTIONS));
+    fr.writeUInt32(1);
+    fr.writeUInt32(72);
+    fr.writeUInt32(4);
+    s.receive(fr);
+    CHECK(ui.is("bxF == 1"));
+    CHECK(s.sent().of(Opcode::CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY).size() == 1);
+
+    wowee::network::Packet init(wowee::game::wireOpcode(Opcode::SMSG_INITIALIZE_FACTIONS));
+    init.writeUInt32(4);
+    for (int i = 0; i < 4; ++i) { init.writeUInt8(0x01); init.writeUInt32(0); }
+    s.receive(init);
+    ui.run("bxU, bxF = 0, 0");
+    const auto atWar = [&](uint8_t flags) {
+        wowee::network::Packet w(wowee::game::wireOpcode(Opcode::SMSG_SET_FACTION_ATWAR));
+        w.writeUInt32(2);
+        w.writeUInt8(flags);
+        s.receive(w);
+    };
+    atWar(0x03);   // visible and at war
+    CHECK(ui.is("bxU == 1 and bxF == 1"));
+    CHECK((s.handler().initialFactionsRef()[2].flags & wowee::game::GameHandler::FACTION_FLAG_AT_WAR) != 0);
+    atWar(0x01);   // the flags without at war: no longer at war
+    CHECK((s.handler().initialFactionsRef()[2].flags & wowee::game::GameHandler::FACTION_FLAG_AT_WAR) == 0);
+    CHECK(ui.is("bxU == 2"));
+
+    const auto encounter = [&](uint32_t type, uint64_t guid, uint8_t priority) {
+        wowee::network::Packet e(wowee::game::wireOpcode(Opcode::SMSG_UPDATE_INSTANCE_ENCOUNTER_UNIT));
+        e.writeUInt32(type);
+        if (type <= 2) {
+            e.writePackedGuid(guid);
+            e.writeUInt8(priority);
+        }
+        s.receive(e);
+    };
+    auto& gh = s.handler();
+    encounter(0, 0xF130000000000A01ull, 2);
+    encounter(0, 0xF130000000000A02ull, 1);
+    CHECK(ui.is("bxE == 2"));
+    CHECK(gh.getEncounterUnitGuid(0) == 0xF130000000000A02ull);   // the lower priority first
+    CHECK(gh.getEncounterUnitGuid(1) == 0xF130000000000A01ull);
+    encounter(0, 0xF130000000000A02ull, 0);   // already listed: nothing
+    encounter(1, 0xF130000000000A03ull, 0);   // never listed: nothing
+    CHECK(ui.is("bxE == 2"));
+    encounter(1, 0xF130000000000A02ull, 0);
+    CHECK(gh.getEncounterUnitGuid(0) == 0xF130000000000A01ull);
+    CHECK(gh.getEncounterUnitGuid(1) == 0);
+    encounter(7, 0, 0);
+    CHECK(ui.is("bxE == 4"));
 }
 
 // T511 follow-up: neither AcceptQuest (0x0058cd20) nor ConfirmAcceptQuest

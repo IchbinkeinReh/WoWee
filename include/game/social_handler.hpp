@@ -609,9 +609,13 @@ public:
     void setRaidTargetGuid(uint8_t icon, uint64_t guid) {
         if (icon < kRaidMarkCount) raidTargetGuids_[icon] = guid;
     }
-    void setEncounterUnitGuid(uint32_t slot, uint64_t guid) {
-        if (slot < kMaxEncounterSlots) encounterUnitGuids_[slot] = guid;
-    }
+    /// SMSG_UPDATE_INSTANCE_ENCOUNTER_UNIT's three unit types (0x005ed930):
+    /// each answers whether anything changed, which is when the client says
+    /// INSTANCE_ENCOUNTER_ENGAGE_UNIT.
+    bool engageEncounterUnit(uint64_t guid, uint8_t priority);
+    bool disengageEncounterUnit(uint64_t guid);
+    bool setEncounterUnitPriority(uint64_t guid, uint8_t priority);
+    void sortEncounterUnits();
 
     // The bind-or-leave question the server asks on entering an instance that
     // is already under way. It carries a countdown, and the answer is the
@@ -630,8 +634,16 @@ public:
     // Encounter unit tracking
     static constexpr uint32_t kMaxEncounterSlots = 5;
     [[nodiscard]] uint64_t getEncounterUnitGuid(uint32_t slot) const {
-        return (slot < kMaxEncounterSlots) ? encounterUnitGuids_[slot] : 0;
+        return (slot < kMaxEncounterSlots) ? encounterUnits_[slot].guid : 0;
     }
+    /// One row of the client's encounter list (0x00c24300, 16 bytes each):
+    /// the unit, its priority (+8) and its place (+9).
+    struct EncounterUnit {
+        uint64_t guid = 0;
+        uint8_t priority = 0;
+        uint8_t place = 0;
+    };
+    static constexpr uint32_t kEncounterRows = 16;
 
     // Raid target markers (0-7: Star, Circle, Diamond, Triangle, Moon, Square, Cross, Skull)
     static constexpr uint32_t kRaidMarkCount = game::kRaidMarkCount;
@@ -1142,7 +1154,7 @@ private:
     std::array<uint64_t, kRaidMarkCount> raidTargetGuids_ = {};
 
     // Encounter units
-    std::array<uint64_t, kMaxEncounterSlots> encounterUnitGuids_ = {};
+    std::array<EncounterUnit, kEncounterRows> encounterUnits_ = {};
     InstanceLockPrompt instanceLock_;
 
     // Arena

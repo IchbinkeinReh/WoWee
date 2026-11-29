@@ -6,6 +6,7 @@
 #include "core/local_time.hpp"
 #include "game/item_text.hpp"
 #include "game/social_handler.hpp"
+#include "game/reaction_refresh.hpp"
 #include "game/battleground_flag.hpp"
 #include "core/config_paths.hpp"
 #include <string_view>
@@ -7020,8 +7021,58 @@ void SocialHandler::applyRealGroupUpdate(uint8_t groupType, uint32_t count, uint
 
 void SocialHandler::resetTransferState() {
     instanceLock_ = InstanceLockPrompt{};
-    encounterUnitGuids_.fill(0);
+    encounterUnits_.fill(EncounterUnit{});
     raidTargetGuids_.fill(0);
+}
+
+// The encounter units (0x00c24300), sorted as 0x005ed750 sorts them with
+// 0x005ed5f0 / 0x005ed590: a unit before an empty row, a lower priority
+// first, then the earlier place; each unit then takes its row as its place.
+void SocialHandler::sortEncounterUnits() {
+    std::stable_sort(encounterUnits_.begin(), encounterUnits_.end(),
+                     [](const EncounterUnit& a, const EncounterUnit& b) {
+                         if (a.guid == 0) return false;
+                         if (b.guid == 0) return true;
+                         if (a.priority != b.priority) return a.priority < b.priority;
+                         return a.place < b.place;
+                     });
+    for (size_t i = 0; i < encounterUnits_.size(); ++i)
+        if (encounterUnits_[i].guid != 0) encounterUnits_[i].place = static_cast<uint8_t>(i);
+}
+
+bool SocialHandler::engageEncounterUnit(uint64_t guid, uint8_t priority) {
+    // 0x005ed7b0: one already listed is left as it is; else the first empty row.
+    for (const auto& u : encounterUnits_)
+        if (u.guid == guid) return false;
+    for (size_t i = 0; i < encounterUnits_.size(); ++i) {
+        if (encounterUnits_[i].guid != 0) continue;
+        encounterUnits_[i] = EncounterUnit{guid, priority, static_cast<uint8_t>(i)};
+        break;
+    }
+    sortEncounterUnits();
+    return true;
+}
+
+bool SocialHandler::disengageEncounterUnit(uint64_t guid) {
+    // 0x005ed870: only one listed.
+    for (auto& u : encounterUnits_) {
+        if (u.guid != guid) continue;
+        u = EncounterUnit{};
+        sortEncounterUnits();
+        return true;
+    }
+    return false;
+}
+
+bool SocialHandler::setEncounterUnitPriority(uint64_t guid, uint8_t priority) {
+    // 0x005ed930 type 2: only one listed.
+    for (auto& u : encounterUnits_) {
+        if (u.guid != guid) continue;
+        u.priority = priority;
+        sortEncounterUnits();
+        return true;
+    }
+    return false;
 }
 
 // ============================================================
@@ -7231,11 +7282,15 @@ void SocialHandler::handleSetFactionAtWar(network::Packet& packet) {
     uint32_t repListId = packet.readUInt32();
     uint8_t  setAtWar  = packet.readUInt8();
     if (repListId < owner_.initialFactionsRef().size()) {
-        if (setAtWar)
+        // 0x005d0850 tests the byte's bit 2 (the at-war flag), then says
+        // UPDATE_FACTION (0x16a) - the reputation frame's at-war box reads
+        // it - and re-judges the reactions (0x0071f8f0(0)).
+        if (setAtWar & 0x02)
             owner_.initialFactionsRef()[repListId].flags |=  GameHandler::FACTION_FLAG_AT_WAR;
         else
             owner_.initialFactionsRef()[repListId].flags &= ~GameHandler::FACTION_FLAG_AT_WAR;
-        owner_.refreshUnitHostility();
+        owner_.fireAddonEvent("UPDATE_FACTION", {});
+        reactionsChanged(owner_);
     }
 }
 

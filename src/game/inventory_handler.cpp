@@ -652,8 +652,42 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
     };
 
     table[Opcode::SMSG_LOOT_SLOT_CHANGED] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(1)) {
-            uint8_t slotIdx = packet.readUInt8();
+        // 0x006d58d0: the loot object's guid and the slot, then - only for the
+        // loot open now - the item, its display, suffix, property and count,
+        // which take the row of that slot or else the first empty one
+        // (0x00589a30). Read the slot first before, so the guid's low byte
+        // was taken for it and the item was never put in.
+        if (!packet.hasRemaining(9)) { packet.skipAll(); return; }
+        const uint64_t lootGuid = packet.readUInt64();
+        const uint8_t slotIdx = packet.readUInt8();
+        if (!lootWindowOpen_ || lootGuid != currentLoot_.lootGuid || !packet.hasRemaining(20)) {
+            packet.skipAll();
+            return;
+        }
+        LootItem changed;
+        changed.slotIndex = slotIdx;
+        changed.itemId = packet.readUInt32();
+        changed.displayInfoId = packet.readUInt32();
+        changed.randomSuffix = packet.readUInt32();
+        changed.randomPropertyId = packet.readUInt32();
+        changed.count = packet.readUInt32();
+        {
+            auto& items = currentLoot_.items;
+            auto row = std::find_if(items.begin(), items.end(), [&](const LootItem& it) {
+                return !it.looted && it.slotIndex == slotIdx;
+            });
+            if (row == items.end())
+                row = std::find_if(items.begin(), items.end(), [](const LootItem& it) { return it.looted; });
+            if (row == items.end()) {
+                if (items.size() >= 18) return;
+                items.push_back(LootItem{});
+                row = items.end() - 1;
+            }
+            changed.lootSlotType = row->lootSlotType;
+            *row = changed;
+            if (changed.itemId != 0) owner_.queryItemInfo(changed.itemId, 0);
+        }
+        {
             LOG_DEBUG("SMSG_LOOT_SLOT_CHANGED: slot=", (int)slotIdx);
             // The loot frame redraws the one row from this. It carries the
             // slot, and the slot is what the event carries - the interface
@@ -665,7 +699,7 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
             if (owner_.addonEventCallbackRef()) {
                 const auto& items = currentLoot_.items;
                 for (size_t i = 0; i < items.size(); ++i) {
-                    if (items[i].slotIndex != slotIdx) continue;
+                    if (items[i].looted || items[i].slotIndex != slotIdx) continue;
                     const int display = static_cast<int>(i) + 1 +
                                         (currentLoot_.hasCoinSlot() ? 1 : 0);
                     owner_.addonEventCallbackRef()("LOOT_SLOT_CHANGED",
@@ -4111,7 +4145,9 @@ void InventoryHandler::openMailbox(uint64_t guid) {
     // it): the envelope goes when the last unread letter is read.
     selectedMailIndex_ = -1;
     showMailCompose_ = false;
-    clearMailAttachments();
+    // 0x0056d4d0(1) before MAIL_SHOW: the letter emptied - items, money, COD -
+    // and SEND_MAIL_MONEY_CHANGED, SEND_MAIL_COD_CHANGED, MAIL_SEND_SUCCESS.
+    clearSendMail(true);
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_SHOW", {});
     selectDefaultStationery();
     // No list asked for here (T493): 0x0056da60 sends nothing, and the
@@ -4753,6 +4789,9 @@ void InventoryHandler::handleShowMailbox(network::Packet& packet) {
     mailboxGuid_ = guid;
     mailboxOpen_ = true;
     selectedMailIndex_ = -1;
+    // 0x0056dbc0, as 0x0056da60: the letter emptied and said (0x0056d4d0(1))
+    // before MAIL_SHOW.
+    clearSendMail(true);
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_SHOW", {});
     selectDefaultStationery();
     // No list asked for here (T493): 0x0056da60 sends nothing, and the

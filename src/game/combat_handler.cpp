@@ -1,4 +1,5 @@
 #include "game/combat_handler.hpp"
+#include "game/reaction_refresh.hpp"
 #include "game/spell_handler.hpp"
 #include "audio/ui_sound_manager.hpp"
 #include "addons/lua_api_registrations.hpp"
@@ -1103,8 +1104,9 @@ void CombatHandler::handleSetForcedReactions(network::Packet& packet) {
         forcedReactions_[factionId] = static_cast<uint8_t>(reaction);
     }
     LOG_INFO("SMSG_SET_FORCED_REACTIONS: ", forcedReactions_.size(), " faction overrides");
-    // 0x005d06a0 answers before the standings: units are judged again.
-    owner_.refreshUnitHostility();
+    // 0x005d06a0 answers before the standings: units are judged again, and
+    // with the player there 0x005d15d0 says so (0x0071f8f0(0)).
+    reactionsChanged(owner_);
 }
 
 // ============================================================

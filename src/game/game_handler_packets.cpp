@@ -986,15 +986,9 @@ void GameHandler::registerCoreOpcodes() {
     // Read as a movement packet and dropped: 0x00740d30's case 0xd9 returns
     // before anything is done with it.
     registerSkipHandler(Opcode::MSG_MOVE_TOGGLE_COLLISION_CHEAT);
-    dispatchTable_[Opcode::SMSG_FORCE_ANIM] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(1)) {
-            uint64_t animGuid = packet.readPackedGuid();
-            if (packet.hasRemaining(4)) {
-                uint32_t animId = packet.readUInt32();
-                if (emoteAnimCallback_) emoteAnimCallback_(animGuid, animId, /*isState=*/false);
-            }
-        }
-    };
+    // 0x00714b20 reads a guid and a string and does nothing with them; this
+    // played an animation off a packed guid and a number.
+    registerSkipHandler(Opcode::SMSG_FORCE_ANIM);
     // 0x00716940: the place of a unit that goes round and round.
     dispatchTable_[Opcode::SMSG_FLIGHT_SPLINE_SYNC] = [this](network::Packet& packet) {
         if (!packet.hasRemaining(5)) return;
@@ -1039,9 +1033,16 @@ void GameHandler::registerCoreOpcodes() {
     };
     // Game object reset state - return to READY(closed) state
     dispatchTable_[Opcode::SMSG_GAMEOBJECT_RESET_STATE] = [this](network::Packet& packet) {
+        // 0x007fd900 -> 0x0070f810: a game object in the world goes back to the
+        // state its GAMEOBJECT_BYTES_1 holds (byte 0), not to state 0 - which
+        // opened a closed door.
         if (!packet.hasRemaining(8)) return;
         uint64_t guid = packet.readUInt64();
-        if (gameObjectStateCallback_) gameObjectStateCallback_(guid, 0);
+        auto entity = entityController_->getEntityManager().getEntity(guid);
+        const uint16_t bytes1 = fieldIndex(UF::GAMEOBJECT_BYTES_1);
+        if (!entity || entity->getType() != ObjectType::GAMEOBJECT || bytes1 == 0xFFFF) return;
+        if (gameObjectStateCallback_)
+            gameObjectStateCallback_(guid, static_cast<uint8_t>(entity->getField(bytes1) & 0xFF));
     };
     dispatchTable_[Opcode::SMSG_FORCED_DEATH_UPDATE] = [this](network::Packet& packet) {
         playerDead_ = true;
@@ -2958,53 +2959,25 @@ void GameHandler::registerRemainingOpcodes() {
         const uint32_t type = packet.readUInt32();
         if (!socialHandler_) { packet.skipAll(); return; }
 
-        const uint32_t kSlots = game::SocialHandler::kMaxEncounterSlots;
-
+        // 0x005eddd0: the unit types keep the client's list of up to sixteen
+        // (0x005ed930), sorted by priority and then by arrival (0x005ed750);
+        // bossN is its Nth row. Only a change says so.
         switch (type) {
         case kEngage:
         case kDisengage:
         case kUpdatePriority: {
             if (!packet.hasRemaining(1)) { packet.skipAll(); return; }
             const uint64_t unit = packet.readPackedGuid();
-            // Non-zero means the encounter wants this unit in a particular
-            // frame - Halion's two bodies ask for one and two. Zero, which is
-            // the default and what most scripts send, means anywhere.
             const uint8_t priority = packet.hasRemaining(1) ? packet.readUInt8() : 0;
-            if (!unit) break;
-
-            uint32_t existing = kSlots;
-            uint32_t firstFree = kSlots;
-            for (uint32_t i = 0; i < kSlots; ++i) {
-                const uint64_t held = socialHandler_->getEncounterUnitGuid(i);
-                if (held == unit) existing = i;
-                else if (!held && firstFree == kSlots) firstFree = i;
-            }
-
-            if (type == kDisengage) {
-                if (existing < kSlots) socialHandler_->setEncounterUnitGuid(existing, 0);
-                break;
-            }
-
-            uint32_t slot = existing;
-            if (priority >= 1 && priority <= kSlots) {
-                slot = priority - 1u;
-            } else if (slot == kSlots) {
-                slot = firstFree;
-            }
-            if (slot >= kSlots) break;   // all five frames already taken
-            if (existing < kSlots && existing != slot) {
-                socialHandler_->setEncounterUnitGuid(existing, 0);
-            }
-            socialHandler_->setEncounterUnitGuid(slot, unit);
-            LOG_DEBUG("SMSG_UPDATE_INSTANCE_ENCOUNTER_UNIT: ",
-                      type == kEngage ? "engage" : "priority",
-                      " slot=", slot, " guid=0x", std::hex, unit, std::dec);
+            const bool changed = type == kEngage    ? socialHandler_->engageEncounterUnit(unit, priority)
+                               : type == kDisengage ? socialHandler_->disengageEncounterUnit(unit)
+                                                    : socialHandler_->setEncounterUnitPriority(unit, priority);
+            if (!changed) return;
             break;
         }
         case kRefreshFrames:
-            // Nothing changed; the frames are asked to draw themselves again
-            // after a unit was destroyed client-side, so the event below is
-            // the whole of it.
+            // Case 7: sorted again and said again.
+            socialHandler_->sortEncounterUnits();
             break;
         case kAddTimer:
         case kEnableObjective:
