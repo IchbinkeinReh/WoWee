@@ -231,8 +231,11 @@ void CombatHandler::registerOpcodes(DispatchTable& table) {
         if (owner_.getEntityManager().getEntity(unitGuid)) clearThreat(unitGuid);
     };
     table[Opcode::SMSG_THREAT_REMOVE] = [this](network::Packet& packet) {
+        // 0x00737b20 -> 0x00737750: only for a unit in the world (mask 8);
+        // for any other the rest is skipped.
         if (!packet.hasRemaining(1)) return;
         const uint64_t unitGuid = packet.readPackedGuid();
+        if (!owner_.getUnitByGuid(unitGuid)) { packet.skipAll(); return; }
         if (!packet.hasRemaining(1)) return;
         const uint64_t victimGuid = packet.readPackedGuid();
         const auto it = threatTables_.find(unitGuid);

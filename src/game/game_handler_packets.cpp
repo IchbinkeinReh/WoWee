@@ -1441,7 +1441,9 @@ void GameHandler::registerCoreOpcodes() {
     dispatchTable_[Opcode::SMSG_TIME_SYNC_REQ] = [this](network::Packet& packet) {
         if (!packet.hasRemaining(4)) return;
         uint32_t counter = packet.readUInt32();
-        if (socket) {
+        // 0x006dc010: answered (0x006ef370, a time-sync movement event) only
+        // with the active player's object there.
+        if (socket && entityController_->getEntityManager().getEntity(playerGuid)) {
             network::Packet resp(wireOpcode(Opcode::CMSG_TIME_SYNC_RESP));
             resp.writeUInt32(counter);
             resp.writeUInt32(nextMovementTimestampMs());
@@ -1950,19 +1952,41 @@ void GameHandler::registerCoreOpcodes() {
         } else {
             serverBarSlots = 144;
         }
+        // The mode (0x006d8750): 2 locks the bar while the talents change and
+        // carries no slots; 0 (login) is the whole bar, put on an empty one
+        // with the spells the player does not know left out (0x006e7f50 at the
+        // player object's creation, 0x007260e0); 1 (after a spec change)
+        // sets every slot, clearing the empty ones and unknown spells, and an
+        // equipment set that is not there (0x005ae4f0).
+        uint8_t mode = 0;
         if (hasModeByteExp) {
             if (rem < 1) return;
-            /*uint8_t mode =*/ packet.readUInt8();
+            mode = packet.readUInt8();
             rem--;
+            if (mode == 2) { packet.skipAll(); return; }
+            if (mode > 2) return;
+            if (mode == 0) actionBar = {};
         }
+        const auto known = [this](uint32_t spellId) { return getKnownSpells().count(spellId) != 0; };
+        const auto setExists = [this](uint32_t setId) {
+            for (const auto& set : getEquipmentSets())
+                if (set.setId == setId) return true;
+            return false;
+        };
         for (int i = 0; i < serverBarSlots; ++i) {
             if (rem < 4) return;
             uint32_t packed = packet.readUInt32();
             rem -= 4;
             if (i >= ACTION_BAR_SLOTS) continue;
-            if (packed == 0) {
-                // Empty slot - only clear if not already set to Attack/Hearthstone defaults
-                // so we don't wipe hardcoded fallbacks when the server sends zeros.
+            if (hasModeByteExp) {
+                const uint32_t kind = packed & 0xF0000000u;
+                const bool drop = (kind == 0 && !known(packed)) ||
+                                  (kind == 0x20000000u && !setExists(packed & 0x0FFFFFFFu));
+                if (drop) {
+                    if (mode == 1) actionBar[i] = ActionBarSlot{};
+                    continue;
+                }
+            } else if (packed == 0) {
                 continue;
             }
             uint8_t type = 0;
@@ -3549,6 +3573,10 @@ void GameHandler::registerRemainingOpcodes() {
             : std::nullopt;
         packet.skipAll();
         if (!look || look->guid == 0) return;
+        // 0x007324b0: a unit in the world (mask 8); 0x00730290 drops a look
+        // whose display id is not the unit's UNIT_FIELD_DISPLAYID now.
+        const Unit* mirrored = getUnitByGuid(look->guid);
+        if (!mirrored || mirrored->getDisplayId() != look->displayId) return;
         LOG_INFO("SMSG_MIRRORIMAGE_DATA: guid=0x", std::hex, look->guid, std::dec,
                  " display=", look->displayId, " race=", static_cast<int>(look->raceId),
                  " gender=", static_cast<int>(look->gender), " class=", static_cast<int>(look->classId),
@@ -3558,6 +3586,12 @@ void GameHandler::registerRemainingOpcodes() {
                  look->items[2], ",", look->items[3], ",", look->items[4], ",", look->items[5], ",", look->items[6], ",",
                  look->items[7], ",", look->items[8], ",", look->items[9], ",", look->items[10]);
         if (mirrorImageCallback_) mirrorImageCallback_(*look);
+        // Then its portrait and model are said to have changed (0x00618110
+        // with 3: events 0x91 UNIT_PORTRAIT_UPDATE, 0x92 UNIT_MODEL_CHANGED).
+        for (const auto& token : unitTokensForGuid(look->guid)) {
+            fireAddonEvent("UNIT_PORTRAIT_UPDATE", {token});
+            fireAddonEvent("UNIT_MODEL_CHANGED", {token});
+        }
     };
     // uint64 battlefieldGuid + uint32 zoneId + uint64 expireUnixTime (seconds)
     dispatchTable_[Opcode::SMSG_BATTLEFIELD_MGR_ENTRY_INVITE] = [this](network::Packet& packet) {

@@ -4210,6 +4210,10 @@ void SocialHandler::handleQueryTimeResponse(network::Packet& packet) {
     // knew how to ask for.
     dailyResetOffset_ = data.timeOffset;
     dailyResetReceivedAt_ = time(nullptr);
+    // 0x005e08a0 -> 0x005dff40: the clock and the reset are kept, then
+    // QUEST_LOG_UPDATE (event 0x125) - the daily quests' reset time is the
+    // quest log's to show.
+    owner_.fireAddonEvent("QUEST_LOG_UPDATE", {});
 
     // Only /time says it out loud. The login-time ask is for the reset figure
     // and would otherwise greet every player with the clock.

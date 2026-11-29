@@ -484,6 +484,15 @@ void ChatHandler::registerOpcodes(DispatchTable& table) {
         if (!packet.hasRemaining(12)) return;
         uint32_t emoteId    = packet.readUInt32();
         uint64_t sourceGuid = packet.readUInt64();
+        // 0x006cfe70: only a unit in the world (mask 8) that is not asleep
+        // (UNIT_FIELD_BYTES_1 stand state 3) and not swimming (movement flag
+        // 0x200000) plays it (0x0073ab90); anything else is dropped.
+        const Unit* emoter = owner_.getUnitByGuid(sourceGuid);
+        if (!emoter || emoter->getStandState() == 3) return;
+        const bool swimming = sourceGuid == owner_.getPlayerGuid()
+            ? owner_.isSwimming()
+            : (emoter->getReportedMoveFlags() & static_cast<uint32_t>(MovementFlags::SWIMMING)) != 0;
+        if (swimming) return;
         uint32_t animId = rendering::AnimationController::getEmoteAnimByEmotesId(emoteId);
         // Emotes.dbc EmoteSpecProc distinguishes persistent STATE_ emotes from
         // one-shots. Emote 0 (ONESHOT_NONE) cancels a one-shot but must not

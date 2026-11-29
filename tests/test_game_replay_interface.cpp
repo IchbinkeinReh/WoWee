@@ -5267,6 +5267,63 @@ TEST_CASE("BW's open items answer as 12340 (BX)", "[replay][interface]") {
     CHECK(s.sent().of(Opcode::CMSG_PARTY_UNSILENCE).empty());
 }
 
+// SMSG handler review (FIXER BX): SMSG_EMOTE 0x006cfe70 (a unit, not asleep,
+// not swimming), SMSG_QUERY_TIME_RESPONSE 0x005dff40 (QUEST_LOG_UPDATE),
+// SMSG_ACTION_BUTTONS 0x006d8750 (mode 0 on an empty bar without unknown
+// spells, mode 1 clears, mode 2 carries nothing).
+TEST_CASE("SMSG handlers reviewed against 12340 (BX)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+
+    std::vector<uint64_t> emoted;
+    s.handler().setEmoteAnimCallback([&](uint64_t guid, uint32_t, bool) { emoted.push_back(guid); });
+    const uint64_t kAwake = 0xF130000000000401ull, kAsleep = 0xF130000000000402ull;
+    s.receive(UpdateObject().create(kAwake, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10}}, false));
+    s.receive(UpdateObject().create(kAsleep, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10},
+                                     {UF::UNIT_FIELD_BYTES_1, 3}}, false));
+    for (uint64_t guid : {kAwake, kAsleep, 0xF130000000000403ull}) {
+        wowee::network::Packet e(wowee::game::wireOpcode(Opcode::SMSG_EMOTE));
+        e.writeUInt32(0);   // ONESHOT_NONE
+        e.writeUInt64(guid);
+        s.receive(e);
+    }
+    CHECK(emoted == std::vector<uint64_t>{kAwake});
+
+    ui.run("bxQ = 0 local f = CreateFrame('Frame') f:RegisterEvent('QUEST_LOG_UPDATE') "
+           "f:SetScript('OnEvent', function() bxQ = bxQ + 1 end)");
+    wowee::network::Packet t(wowee::game::wireOpcode(Opcode::SMSG_QUERY_TIME_RESPONSE));
+    t.writeUInt32(1700000000);
+    t.writeUInt32(3600);
+    s.receive(t);
+    CHECK(ui.is("bxQ == 1"));
+
+    const auto buttons = [&](uint8_t mode, const std::map<int, uint32_t>& slots) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_ACTION_BUTTONS));
+        p.writeUInt8(mode);
+        if (mode != 2)
+            for (int i = 0; i < 144; ++i) {
+                const auto it = slots.find(i);
+                p.writeUInt32(it == slots.end() ? 0 : it->second);
+            }
+        s.receive(p);
+    };
+    auto& gh = s.handler();
+    gh.setActionBarSlot(9, wowee::game::ActionBarSlot::MACRO, 1);
+    buttons(0, {{3, 0x40000001u}, {4, 133u}});   // a macro; a spell the player does not know
+    CHECK(gh.getActionBar()[3].type == wowee::game::ActionBarSlot::MACRO);
+    CHECK(gh.getActionBar()[4].isEmpty());
+    CHECK(gh.getActionBar()[9].isEmpty());   // the bar starts empty
+    CHECK(gh.getActionBar()[0].isEmpty());
+    buttons(2, {});
+    CHECK(gh.getActionBar()[3].type == wowee::game::ActionBarSlot::MACRO);
+    buttons(1, {{5, 0x40000002u}});
+    CHECK(gh.getActionBar()[3].isEmpty());   // empty in the new set: cleared
+    CHECK(gh.getActionBar()[5].type == wowee::game::ActionBarSlot::MACRO);
+}
 
 // T511 follow-up: neither AcceptQuest (0x0058cd20) nor ConfirmAcceptQuest
 // (0x0058c910) watches the quest; FrameXML's QuestLogFrame does on
