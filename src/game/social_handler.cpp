@@ -1784,7 +1784,7 @@ void SocialHandler::removeFriend(const std::string& playerName) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     // A name not on the list is ERR_FRIEND_NOT_FOUND, a system line, and the
     // removal itself goes out silently (0x006b6f00). These were English.
-    if (playerName.empty()) return;
+    // T508: '' is a name like any other - it matches no named row.
     const uint64_t guid = contactGuidByName(playerName, 0x1);
     if (guid == 0) {
         gameError(owner_, ErrTo::Chat, "ERR_FRIEND_NOT_FOUND", "Player not found.");
@@ -1824,6 +1824,7 @@ static bool sameMuteName(const std::string& a, const std::string& b);
 /// (0x0076ea40), the row's own name or the name cache's for its guid; the
 /// exact cache entry first. 0 for none.
 uint64_t SocialHandler::contactGuidByName(const std::string& playerName, uint32_t listMask) const {
+    if (playerName.empty()) return 0;   // no named row matches ''
     const auto& cache = listMask == 0x1 ? owner_.friendsCacheRef() : owner_.ignoreCacheRef();
     if (const auto it = cache.find(playerName); it != cache.end()) return it->second;
     for (const auto& c : owner_.contactsRef()) {
@@ -1844,7 +1845,6 @@ uint64_t SocialHandler::contactGuidByName(const std::string& playerName, uint32_
 // goes out as CMSG_ADD_IGNORE (0x6c), silent until SMSG_FRIEND_STATUS.
 void SocialHandler::addIgnore(const std::string& playerName) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    if (playerName.empty()) return;
     const auto already = [this](const std::string& name) {
         gameError(owner_, ErrTo::Chat, "ERR_IGNORE_ALREADY_S", "%s is already being ignored.", {name});
     };
@@ -1867,7 +1867,6 @@ void SocialHandler::removeIgnore(const std::string& playerName) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     // ERR_IGNORE_NOT_FOUND for a name not on the list (0x006b7040), and
     // nothing for the request going out. These were English.
-    if (playerName.empty()) return;
     const uint64_t guid = contactGuidByName(playerName, 0x2);
     if (guid == 0) {
         gameError(owner_, ErrTo::Chat, "ERR_IGNORE_NOT_FOUND", "Player not found.");
@@ -1901,7 +1900,6 @@ static bool sameMuteName(const std::string& a, const std::string& b) {
 // runs past all fifty rows sends, and it sends the NAME (0x3db).
 void SocialHandler::addVoiceIgnore(const std::string& playerName) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    if (playerName.empty()) return;
     for (const auto& c : owner_.contactsRef()) {
         if (!c.isMuted()) continue;
         if (!sameMuteName(c.name, playerName)) continue;
@@ -1922,7 +1920,6 @@ void SocialHandler::addVoiceIgnore(const std::string& playerName) {
 // when the next SMSG_CONTACT_LIST says it did.
 void SocialHandler::removeVoiceIgnore(const std::string& playerName) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    if (playerName.empty()) return;
     for (const auto& c : owner_.contactsRef()) {
         if (!c.isMuted() || !sameMuteName(c.name, playerName)) continue;
         auto packet = DelVoiceIgnorePacket::build(c.guid);
@@ -2123,7 +2120,8 @@ void SocialHandler::leaveGuild() {
 
 void SocialHandler::inviteToGuild(const std::string& playerName) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    if (playerName.empty()) return;
+    // T507: 0x00522a20 sends any string it was handed, '' included, as
+    // GuildPromote does (0x00522bc0); the realm answers.
     auto packet = GuildInvitePacket::build(playerName);
     owner_.getSocket()->send(packet);
 }

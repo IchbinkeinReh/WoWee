@@ -9229,3 +9229,41 @@ TEST_CASE("CalendarUpdateEvent sends the own invite id and refuses a passed even
     CHECK(ui.is("errs == 1"));
     CHECK_FALSE(ui.is("CalendarEventHaveSettingsChanged()"));
 }
+
+// T506: PetRename (0x005d5670) runs its pet checks before the name: with no
+// pet ERR_NO_PET for '' and nil alike, nothing sent; a name is held to the pet
+// rules (0x007e1f00: letters only, 2-12 characters, 8 in Hangul/CJK).
+// T507: GuildInvite('') sends CMSG_GUILD_INVITE (0x00522a20). T508: AddIgnore
+// and AddMute send '' (0x006b5f70, 0x006b62c0), DelIgnore, RemoveFriend and
+// DelMute say not found; nil is nothing for all of them.
+TEST_CASE("empty names reach the checks and the realm as in 12340 (T506-T508)", "[replay][interface]") {
+    namespace nr = wowee::game::name_rules;
+    CHECK(nr::checkPetName("Bob") == nr::kOk);
+    CHECK(nr::checkPetName("") == nr::kNoName);
+    CHECK(nr::checkPetName("B") == nr::kTooShort);
+    CHECK(nr::checkPetName("Abcdefghijkl") == nr::kOk);
+    CHECK(nr::checkPetName("Abcdefghijklm") == nr::kTooLong);
+    CHECK(nr::checkPetName("Bo b") == nr::kInvalidCharacter);
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    ui.run("errs = 0 says = 0 local f = CreateFrame('Frame') f:RegisterEvent('UI_ERROR_MESSAGE') "
+           "f:RegisterEvent('CHAT_MSG_SYSTEM') "
+           "f:SetScript('OnEvent', function(self, e) if e == 'UI_ERROR_MESSAGE' then errs = errs + 1 "
+           "else says = says + 1 end end)");
+    ui.run("PetRename('') PetRename()");
+    CHECK(ui.is("errs == 2"));
+    CHECK(s.sent().of(Opcode::CMSG_PET_RENAME).empty());
+    ui.run("GuildInvite('')");
+    CHECK(s.sent().of(Opcode::CMSG_GUILD_INVITE).size() == 1);
+    ui.run("AddIgnore() AddMute() DelIgnore() DelMute()");
+    CHECK(s.sent().of(Opcode::CMSG_ADD_IGNORE).empty());
+    CHECK(s.sent().of(Opcode::CMSG_ADD_VOICE_IGNORE).empty());
+    CHECK(ui.is("says == 0"));
+    ui.run("AddIgnore('') AddMute('')");
+    CHECK(s.sent().of(Opcode::CMSG_ADD_IGNORE).size() == 1);
+    CHECK(s.sent().of(Opcode::CMSG_ADD_VOICE_IGNORE).size() == 1);
+    ui.run("DelIgnore('') RemoveFriend('') DelMute('')");
+    CHECK(ui.is("says == 3"));
+}

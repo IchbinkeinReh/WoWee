@@ -89,8 +89,9 @@ inline uint16_t fold(uint16_t c) {
 
 /// The reason code, and in `length` how many characters the name has.
 inline uint32_t check(const std::string& name, const std::u16string& allowed, bool relaxed,
-                      size_t* length = nullptr) {
+                      size_t* length = nullptr, int* scriptOut = nullptr) {
     if (length) *length = 0;
+    if (scriptOut) *scriptOut = -1;
     // An empty text is not a missing one (only a null pointer answers 2 at
     // once); it ends the walk at once, and only the strict rules' length
     // test (len < 2 -> 2 or 3) refuses it.
@@ -108,6 +109,7 @@ inline uint32_t check(const std::string& name, const std::u16string& allowed, bo
             for (int k = 0; k < 5; ++k) {
                 if (detail::inScript(c, k)) { script = k; letter = true; break; }
             }
+            if (scriptOut) *scriptOut = script;
         } else {
             letter = detail::inScript(c, script);
         }
@@ -167,6 +169,17 @@ inline uint32_t checkGuildBankTabName(const std::string& name) {
     size_t length = 0;
     const uint32_t r = check(name, u" 1234567890", true, &length);
     if (r == kOk && length > 16) return kTooLong;
+    return r;
+}
+
+/// A pet's name as PetRename checks it (0x007e1f00 with 0x007e18c0's strict
+/// rules and no punctuation): no more than 12 characters, 8 in Hangul or CJK
+/// (scripts 3 and 4).
+inline uint32_t checkPetName(const std::string& name) {
+    size_t length = 0;
+    int script = -1;
+    const uint32_t r = check(name, u"", false, &length, &script);
+    if (r == kOk && length > ((script == 3 || script == 4) ? 8u : 12u)) return kTooLong;
     return r;
 }
 

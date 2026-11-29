@@ -1,3 +1,4 @@
+#include "game/name_rules.hpp"
 #include "game/spell_handler.hpp"
 #include "game/removed_spell.hpp"
 #include "game/combat_text_filter.hpp"
@@ -6862,7 +6863,16 @@ void SpellHandler::renamePet(const std::string& newName) {
         owner_.addUIError(interfaceString("ERR_PET_NOT_RENAMEABLE", "Your pet can't be renamed."));
         return;
     }
-    if (newName.empty() || newName.size() > 12) return;
+    // Then a name (0x005218c0: none is ERR_NAME_NO_NAME) that passes the
+    // pet name rules (0x007e1f00), else the rule's ERR_NAME_* line.
+    if (newName.empty()) {
+        owner_.showNameError(name_rules::kNoName);
+        return;
+    }
+    if (const uint32_t reason = name_rules::checkPetName(newName)) {
+        owner_.showNameError(reason);
+        return;
+    }
     auto packet = PetRenamePacket::build(owner_.petGuidRef(), newName, 0);
     owner_.getSocket()->send(packet);
     LOG_INFO("Sent CMSG_PET_RENAME: petGuid=0x", std::hex, owner_.petGuidRef(), std::dec, " name='", newName, "'");

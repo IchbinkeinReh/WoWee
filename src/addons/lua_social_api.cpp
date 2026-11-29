@@ -1380,9 +1380,12 @@ static int lua_SendSystemMessage(lua_State* L) {
 // getting it backwards would remove the friend the player was trying to add.
 static int lua_AddOrRemoveFriend(lua_State* L) {
     auto* gh = getGameHandler(L);
-    const std::string name = luaL_optstring(L, 1, "");
+    // T508: only a missing name is nothing (0x006b7b70); '' walks the list
+    // like any other and, matching no named row, is added.
+    const char* arg = lua_tostring(L, 1);
+    if (!gh || !arg) return 0;
+    const std::string name = arg;
     const std::string note = luaL_optstring(L, 2, "");
-    if (!gh || name.empty()) return 0;
     // 0x006b7b70 -> 0x006b6e10: a friend whose name matches without case
     // (0x0076ea40) is removed, else the name is added.
     std::string wanted = name;
@@ -1390,7 +1393,7 @@ static int lua_AddOrRemoveFriend(lua_State* L) {
     for (const auto& c : gh->getContacts()) {
         std::string have = c.name;
         toLowerInPlace(have);
-        if (c.isFriend() && have == wanted) { gh->removeFriend(c.name); return 0; }
+        if (c.isFriend() && !have.empty() && have == wanted) { gh->removeFriend(c.name); return 0; }
     }
     gh->addFriend(name, note);
     return 0;
@@ -1398,15 +1401,16 @@ static int lua_AddOrRemoveFriend(lua_State* L) {
 
 static int lua_AddOrDelIgnore(lua_State* L) {
     auto* gh = getGameHandler(L);
-    const std::string name = luaL_optstring(L, 1, "");
-    if (!gh || name.empty()) return 0;
+    const char* arg = lua_tostring(L, 1);   // T508: nil only is nothing (0x006b6ba0)
+    if (!gh || !arg) return 0;
+    const std::string name = arg;
     // 0x006b6ba0 -> 0x006b5de0: the same match without case (0x0076ea40).
     std::string wanted = name;
     toLowerInPlace(wanted);
     for (const auto& c : gh->getContacts()) {
         std::string have = c.name;
         toLowerInPlace(have);
-        if (c.isIgnored() && have == wanted) { gh->removeIgnore(c.name); return 0; }
+        if (c.isIgnored() && !have.empty() && have == wanted) { gh->removeIgnore(c.name); return 0; }
     }
     gh->addIgnore(name);
     return 0;
@@ -2569,7 +2573,7 @@ void registerSocialLuaAPI(lua_State* L) {
                 // answers and nothing here changes.
                 {"AddMute", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const char* name = luaL_optstring(L, 1, "");
+            const char* name = lua_tostring(L, 1);   // nil: nothing (0x006b6c30)
             if (gh && name) gh->addVoiceIgnore(name);
             return 0;
         }},
@@ -2766,7 +2770,7 @@ void registerSocialLuaAPI(lua_State* L) {
                 // row it found is the only place this client ever had one.
                 {"DelMute", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const char* name = luaL_optstring(L, 1, "");
+            const char* name = lua_tostring(L, 1);   // nil: nothing (0x006b7da0)
             if (gh && name) gh->removeVoiceIgnore(name);
             return 0;
         }},
@@ -3715,8 +3719,9 @@ void registerSocialLuaAPI(lua_State* L) {
                 // button sends the literal token out; that stays as it is.
                 {"AddOrDelMute", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const std::string name = luaL_optstring(L, 1, "");
-            if (!gh || name.empty()) return 0;
+            const char* arg = lua_tostring(L, 1);   // T508: nil only is nothing (0x006b6bd0)
+            if (!gh || !arg) return 0;
+            const std::string name = arg;
             for (const auto& c : gh->getContacts()) {
                 if (!muteRowNamed(c, name)) continue;
                 gh->removeVoiceIgnore(name);
@@ -4938,8 +4943,10 @@ void registerSocialLuaAPI(lua_State* L) {
                 // the whole time.
                 {"PetRename", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
+            // T506: 0x005d5670's pet checks come first, then a missing or
+            // empty name says ERR_NAME_NO_NAME (renamePet).
             const char* name = luaL_optstring(L, 1, "");
-            if (gh && name && *name) gh->renamePet(name);
+            if (gh) gh->renamePet(name ? name : "");
             return 0;
         }},
                 // Recruit-a-friend: whether this player may hand a level to that
