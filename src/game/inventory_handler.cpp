@@ -2202,14 +2202,10 @@ void InventoryHandler::sellItemBySlot(int backpackIndex) {
             sellPrice = info->sellPrice;
         }
     }
-    if (sellPrice == 0) {
-        // What the server answers for one - SELL_ERR_CANT_SELL_ITEM, which
-        // 0x006d1540 shows as ERR_VENDOR_NOT_INTERESTED; the real client
-        // asks rather than checking (0x006d2d40). This said "Cannot sell:
-        // this item has no vendor value." in English.
-        owner_.raiseUiError(uiText("ERR_VENDOR_NOT_INTERESTED", "The merchant doesn't want that item."));
-        return;
-    }
+    // No price is no reason not to ask: 12340's sell (right click 0x005d8650
+    // -> 0x006d2d40, CMSG_SELL_ITEM) has no price test, and the realm's
+    // SELL_ERR_CANT_SELL_ITEM is what 0x006d1540 shows as
+    // ERR_VENDOR_NOT_INTERESTED. Such a sale only gets no early buyback row.
 
     uint64_t itemGuid = slot.item.guid;
     if (itemGuid == 0) itemGuid = owner_.backpackSlotGuidsRef()[backpackIndex];
@@ -2220,15 +2216,17 @@ void InventoryHandler::sellItemBySlot(int backpackIndex) {
               " vendorGuid=0x", std::hex, currentVendorItems_.vendorGuid, std::dec);
     if (itemGuid != 0 && currentVendorItems_.vendorGuid != 0) {
         const uint32_t count = sellCountForStack(slot.item.stackCount);
-        BuybackItem sold;
-        sold.itemGuid = itemGuid;
-        sold.item = slot.item;
-        sold.count = count;
-        pendingSellToBuyback_[itemGuid] = sold;
-        buybackItems_.push_back(sold);
-        // Shown straight away rather than when the server's ring update lands:
-        // the row is what tells the player the sale went through.
-        notifyBuybackChanged();
+        if (sellPrice != 0) {
+            BuybackItem sold;
+            sold.itemGuid = itemGuid;
+            sold.item = slot.item;
+            sold.count = count;
+            pendingSellToBuyback_[itemGuid] = sold;
+            buybackItems_.push_back(sold);
+            // Shown straight away rather than when the server's ring update
+            // lands: the row is what tells the player the sale went through.
+            notifyBuybackChanged();
+        }
         sellItem(currentVendorItems_.vendorGuid, itemGuid, count);
     } else if (itemGuid == 0) {
         // This client's own bookkeeping failing, which the real one has no
@@ -2250,14 +2248,7 @@ void InventoryHandler::sellItemInBag(int bagIndex, int slotIndex) {
             sellPrice = info->sellPrice;
         }
     }
-    if (sellPrice == 0) {
-        // What the server answers for one - SELL_ERR_CANT_SELL_ITEM, which
-        // 0x006d1540 shows as ERR_VENDOR_NOT_INTERESTED; the real client
-        // asks rather than checking (0x006d2d40). This said "Cannot sell:
-        // this item has no vendor value." in English.
-        owner_.raiseUiError(uiText("ERR_VENDOR_NOT_INTERESTED", "The merchant doesn't want that item."));
-        return;
-    }
+    // No price test, as above (0x006d2d40 asks; the realm refuses).
 
     uint64_t itemGuid = slot.item.guid;
     uint64_t bagGuid = owner_.equipSlotGuidsRef()[Inventory::FIRST_BAG_EQUIP_SLOT + bagIndex];
@@ -2273,15 +2264,17 @@ void InventoryHandler::sellItemInBag(int bagIndex, int slotIndex) {
 
     if (itemGuid != 0 && currentVendorItems_.vendorGuid != 0) {
         const uint32_t count = sellCountForStack(slot.item.stackCount);
-        BuybackItem sold;
-        sold.itemGuid = itemGuid;
-        sold.item = slot.item;
-        sold.count = count;
-        pendingSellToBuyback_[itemGuid] = sold;
-        buybackItems_.push_back(sold);
-        // Shown straight away rather than when the server's ring update lands:
-        // the row is what tells the player the sale went through.
-        notifyBuybackChanged();
+        if (sellPrice != 0) {
+            BuybackItem sold;
+            sold.itemGuid = itemGuid;
+            sold.item = slot.item;
+            sold.count = count;
+            pendingSellToBuyback_[itemGuid] = sold;
+            buybackItems_.push_back(sold);
+            // Shown straight away rather than when the server's ring update
+            // lands: the row is what tells the player the sale went through.
+            notifyBuybackChanged();
+        }
         sellItem(currentVendorItems_.vendorGuid, itemGuid, count);
     } else if (itemGuid == 0) {
         // As above: nothing the real client could say.
