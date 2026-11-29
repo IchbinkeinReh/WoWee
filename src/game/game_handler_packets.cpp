@@ -2493,7 +2493,10 @@ void GameHandler::registerRemainingOpcodes() {
         const uint64_t inspGuid = packet.readUInt64();
         const uint8_t slot = packet.readUInt8();
         auto& ir = socialHandler_->mutableInspectResult();
-        if (inspGuid != ir.guid || slot >= ir.arenaTeams.size()) {
+        // Only for the inspect target (0x005e7b00 against 0x00c24220, as the
+        // honour answer 0x005e7a50): not for a last result whose inspect was
+        // let go (ClearInspectPlayer).
+        if (inspGuid == 0 || inspGuid != socialHandler_->inspectTargetGuid() || slot >= ir.arenaTeams.size()) {
             packet.skipAll();
             return;
         }

@@ -3726,6 +3726,19 @@ TEST_CASE("inspect answers count only for the inspect target (0x006ce0c0)", "[re
     CHECK(s.handler().getInspectResult()->unspentTalents == 5);
     honor(kAsked);
     CHECK(s.handler().getInspectResult()->hasHonorData);
+    // The arena teams likewise (0x005e7b00).
+    const auto arena = [&](uint64_t guid, uint32_t teamId) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::MSG_INSPECT_ARENA_TEAMS));
+        p.writeUInt64(guid);
+        p.writeUInt8(0);
+        p.writeUInt32(teamId);
+        for (int i = 0; i < 5; ++i) p.writeUInt32(1);
+        s.receive(p);
+    };
+    arena(kOther, 7);
+    CHECK(s.handler().getInspectResult()->arenaTeams[0].teamId == 0);
+    arena(kAsked, 8);
+    CHECK(s.handler().getInspectResult()->arenaTeams[0].teamId == 8);
 
     s.handler().clearInspectPlayer();
     CHECK(s.handler().inspectTargetGuid() == 0);
@@ -3733,6 +3746,8 @@ TEST_CASE("inspect answers count only for the inspect target (0x006ce0c0)", "[re
     CHECK_FALSE(s.handler().getInspectResult()->hasHonorData);
     talents(kAsked, 1);
     CHECK(s.handler().getInspectResult()->unspentTalents == 5);
+    arena(kAsked, 9);
+    CHECK(s.handler().getInspectResult()->arenaTeams[0].teamId != 9);
 }
 
 // 12340 sends CMSG_INSPECT only from NotifyInspect (0x005e76b0): another
