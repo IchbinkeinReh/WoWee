@@ -3333,3 +3333,30 @@ TEST_CASE("a rune spell's start says the runes (0x00806700)", "[replay][playtest
     start(0x200800u, 0x3E);
     CHECK(gh.getPlayerRunes().ready == 0x3Eu);
 }
+
+// 0x007300a0: an aura update for a unit not in sight is dropped.
+TEST_CASE("an aura update for a unit not in sight keeps nothing (0x007300a0)", "[replay][playtest]") {
+    constexpr uint64_t kAway = 0xF130000BEC001777ull;
+    Session s;
+    spawnPlayer(s);
+    auto& gh = s.handler();
+    const auto send = [&]() {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_AURA_UPDATE));
+        p.writePackedGuid(kAway);
+        p.writeUInt8(0);
+        p.writeUInt32(774);
+        p.writeUInt8(0x01 | 0x08 | 0x10);
+        p.writeUInt8(80);
+        p.writeUInt8(0);
+        s.receive(p);
+    };
+    send();
+    CHECK(gh.getUnitAuras(kAway) == nullptr);
+    s.receive(UpdateObject().create(kAway, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10}}));
+    send();
+    const auto* auras = gh.getUnitAuras(kAway);
+    REQUIRE(auras != nullptr);
+    REQUIRE_FALSE(auras->empty());
+    CHECK(auras->front().spellId == 774);
+}

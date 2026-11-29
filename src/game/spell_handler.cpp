@@ -6034,6 +6034,11 @@ void SpellHandler::noteTrackingAuras(const std::vector<uint32_t>& changed, const
 void SpellHandler::handleAuraUpdate(network::Packet& packet, bool isAll) {
     AuraUpdateData data;
     if (!owner_.getPacketParsers()->parseAuraUpdate(packet, data, isAll)) return;
+    // 0x007300a0: only a unit in sight takes it (0x004d4db0 mask 8); for any
+    // other the rest of the packet is skipped and nothing is kept.
+    if (isActiveExpansion("wotlk") && data.guid != owner_.getPlayerGuid() &&
+        !owner_.getEntityManager().hasEntity(data.guid))
+        return;
 
     std::vector<AuraSlot>* auraList = nullptr;
     if (data.guid == owner_.getPlayerGuid()) {
