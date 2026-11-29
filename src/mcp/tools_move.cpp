@@ -171,8 +171,20 @@ std::function<std::optional<glm::vec3>()> placeMeant(ToolContext& context, const
     };
 }
 
-void turn(ToolContext& context, const json& args, Script& script) {
+/// x, y (and z) as separate numbers, meaning the same as "to" (tester's wish).
+json withPlace(const json& argsIn) {
+    json args = argsIn;
+    if (!args.contains("to") && args.contains("x") && args.contains("y")) {
+        json to = json::array({args["x"], args["y"]});
+        if (args.contains("z")) to.push_back(args["z"]);
+        args["to"] = std::move(to);
+    }
+    return args;
+}
+
+void turn(ToolContext& context, const json& argsIn, Script& script) {
     const Aftermath after(context);
+    const json args = withPlace(argsIn);
     const std::string method = args.value("method", std::string("auto"));
     std::string bad;
     std::function<std::optional<glm::vec3>()> target;
@@ -209,13 +221,7 @@ void turn(ToolContext& context, const json& args, Script& script) {
 
 void walk(ToolContext& context, const json& argsIn, Script& script) {
     const Aftermath after(context);
-    // x, y (and z) as separate numbers mean the same as "to" (tester's wish).
-    json args = argsIn;
-    if (!args.contains("to") && args.contains("x") && args.contains("y")) {
-        json to = json::array({args["x"], args["y"]});
-        if (args.contains("z")) to.push_back(args["z"]);
-        args["to"] = std::move(to);
-    }
+    const json args = withPlace(argsIn);
     std::string bad;
     const auto goal = placeMeant(context, args, bad);
     script.then([bad](Script& s) { return bad.empty() ? Script::Step::Next : s.fail(bad); });
@@ -308,7 +314,8 @@ void addMoveTools(Toolbox& box) {
         "turn", "Turn the character: by degrees (clockwise), to a facing, or toward a place or an entity.",
         object({optional("degrees", number("clockwise; negative is left", -360, 360)),
                 optional("facing", number("radians, 0 north, as .go has it", -7, 7)), optional("to", place),
-                optional("guid", guid("0x...")), optional("name", text("the nearest with this in its name", 64)),
+                optional("x", number("instead of to: .gps x", -100000, 100000)),
+                optional("y", number(".gps y", -100000, 100000)), optional("guid", guid("0x...")), optional("name", text("the nearest with this in its name", 64)),
                 optional("unit", text("target, pet, ...", 16)),
                 optional("method", choice("the turn keys, a drag with the right button, or the one and then the "
                                           "other (auto, the default)",

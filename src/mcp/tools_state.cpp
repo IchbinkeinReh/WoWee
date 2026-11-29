@@ -307,6 +307,17 @@ json stateOf(ToolContext& context, const json& args) {
     out["world"] = std::move(world);
 
     out["player"] = tryQueryLua(context, kPlayerChunk);
+    // Its stand state as the server confirmed it, and what its own model
+    // plays by AnimationData.dbc id (tester's wish; entities has it for the
+    // others).
+    if (out["player"].is_object() && gh) {
+        out["player"]["stand"] = standStateName(gh->getStandState());
+        if (auto* cr = renderer ? renderer->getCharacterRenderer() : nullptr) {
+            if (const uint32_t instance = renderer->getCharacterInstanceId(); instance != 0) {
+                if (const int32_t playing = cr->unitPlaying(instance); playing >= 0) out["player"]["animation"] = playing;
+            }
+        }
+    }
 
     json errors = json::array();
     for (const auto& e : context.log.after(0, 5, [](const LogLine& l) {

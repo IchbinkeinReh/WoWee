@@ -136,6 +136,14 @@ json gmOnlyOf(const game::GameHandler& gh, const game::Unit& u) {
 
 }  // namespace
 
+std::string standStateName(uint8_t state) {
+    constexpr std::array<const char*, 10> kNames = {"stand",          "sit",           "sit_chair",
+                                                    "sleep",          "sit_low_chair", "sit_medium_chair",
+                                                    "sit_high_chair", "dead",          "kneel",
+                                                    "submerged"};
+    return state < kNames.size() ? std::string(kNames[state]) : std::to_string(state);
+}
+
 std::string guidText(uint64_t guid) {
     char buffer[24];
     std::snprintf(buffer, sizeof(buffer), "0x%llX", static_cast<unsigned long long>(guid));
@@ -408,6 +416,9 @@ json entityJson(ToolContext& context, const game::Entity& entity, bool detail) {
                               {"left", rounded(cast->timeRemaining, 1)}};
         }
         if (u.getMountDisplayId() != 0) out["mounted"] = true;
+        // Sitting, sleeping, kneeling... (tester's wish); standing is said
+        // by its absence.
+        if (const uint8_t stand = u.getStandState(); stand != 0) out["stand"] = standStateName(stand);
         if (!self) {
             if (json why = gmOnlyOf(*gh, u); !why.empty()) {
                 out["gm_only"] = true;

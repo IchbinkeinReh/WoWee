@@ -65,6 +65,11 @@ bool interfaceAt(ToolContext& context, const glm::vec2& pixel);
 /// A point of the window that picks this one and nothing else.
 std::optional<glm::vec2> clickPointOf(ToolContext& context, uint64_t guid, uint64_t* insteadPicked = nullptr);
 
+/// A unit's stand state (UNIT_FIELD_BYTES_1 byte 0) by name: "stand", "sit",
+/// "sit_chair", "sleep", "sit_low_chair", "sit_medium_chair",
+/// "sit_high_chair", "dead", "kneel", "submerged"; else its number.
+std::string standStateName(uint8_t state);
+
 /// What the entity is and where, short; `detail` has the rest.
 json entityJson(ToolContext& context, const game::Entity& entity, bool detail);
 std::string entityName(ToolContext& context, const game::Entity& entity);
