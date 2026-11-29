@@ -1403,12 +1403,10 @@ void QuestHandler::acceptQuest() {
     // Immediately add to local quest log using available details
     addQuestToLocalLogIfMissing(questId, currentQuestDetails_.title, currentQuestDetails_.objectives);
 
-    // Auto-track newly accepted quests so their objectives appear in the
-    // on-screen tracker right away (matches retail behavior). Only the
-    // player-driven accept path lands here - quests loaded on login/resync go
-    // through addQuestToLocalLogIfMissing without tracking, so the tracker's
-    // "show all when nothing tracked" fallback still applies to those.
-    owner_.setQuestTracked(questId, true);
+    // No watch of its own: AcceptQuest (0x0058cd20 -> 0x006d4ca0) only sends.
+    // The watch is FrameXML's - QuestLogFrame's QUEST_ACCEPTED handler calls
+    // AddQuestWatch when AUTO_QUEST_WATCH is "1" (announceQuestAdded raises
+    // the event once the quest is in the log).
 
     dismissQuestDetails();
 }
@@ -1701,13 +1699,12 @@ void QuestHandler::shareQuestWithParty(uint32_t questId) {
 // test of a pending share (T511).
 void QuestHandler::acceptSharedQuest() {
     if (!owner_.getSocket()) return;
-    const bool wasPending = pendingSharedQuest_;
     pendingSharedQuest_ = false;
     network::Packet pkt(wireOpcode(Opcode::CMSG_QUEST_CONFIRM_ACCEPT));
     pkt.writeUInt32(sharedQuestId_);
     owner_.getSocket()->send(pkt);
-    // Auto-track the accepted shared quest, same as a normal accept.
-    if (wasPending) owner_.setQuestTracked(sharedQuestId_, true);
+    // No watch of its own either (0x0058c910 only sends); FrameXML's
+    // QUEST_ACCEPTED handler watches it when it reaches the log.
     // No line: ConfirmAcceptQuest (0x0058c910) only sends. The quest's own
     // ERR_QUEST_ACCEPTED_S comes when it reaches the log.
 }

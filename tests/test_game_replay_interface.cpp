@@ -5111,6 +5111,65 @@ TEST_CASE("ConfirmAcceptQuest and RespondInstanceLock send unasked (T511, T512)"
     CHECK(s.sent().of(Opcode::CMSG_INSTANCE_LOCK_RESPONSE).size() == 2);
 }
 
+// T511 follow-up: neither AcceptQuest (0x0058cd20) nor ConfirmAcceptQuest
+// (0x0058c910) watches the quest; FrameXML's QuestLogFrame does on
+// QUEST_ACCEPTED (AddQuestWatch(arg1) with AUTO_QUEST_WATCH "1") - once.
+TEST_CASE("an accepted quest is watched by the interface alone, once (T511)", "[replay][interface]") {
+    constexpr uint64_t kGiver = 0xF130000BEC00150Eull;
+    constexpr uint32_t kQuest = 861, kShared = 4321;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::UNIT_FIELD_LEVEL, 9}});
+    Interface ui(s);
+    s.setConnected(true);
+    // QuestLogFrame_OnEvent's QUEST_ACCEPTED branch.
+    ui.run("accepted = 0 local f = CreateFrame('Frame') f:RegisterEvent('QUEST_ACCEPTED') "
+           "f:SetScript('OnEvent', function(self, e, index) accepted = accepted + 1 "
+           "if GetNumQuestWatches() < 25 then AddQuestWatch(index) end end)");
+    const auto known = [&](uint32_t questId, const char* title) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_QUEST_QUERY_RESPONSE));
+        for (int i = 0; i < 65; ++i) p.writeUInt32(i == 0 ? questId : i == 1 ? 2u : i == 2 ? 9u : 0u);
+        for (const char* text : {title, "Objectives.", "Details.", "", ""}) p.writeString(text);
+        for (int i = 0; i < 16 + 12; ++i) p.writeUInt32(0);
+        for (int i = 0; i < 4; ++i) p.writeString("");
+        s.receive(p);
+    };
+    known(kQuest, "The Hunter's Way");
+    known(kShared, "Geleitschutz");
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_QUEST_LOG_START, 0u}}));
+
+    wowee::network::Packet details(wowee::game::wireOpcode(Opcode::SMSG_QUESTGIVER_QUEST_DETAILS));
+    details.writeUInt64(kGiver);
+    details.writeUInt64(0);
+    details.writeUInt32(kQuest);
+    details.writeString("The Hunter's Way");
+    details.writeString("Details.");
+    details.writeString("Objectives.");
+    details.writeUInt8(0);
+    for (int i = 0; i < 2; ++i) details.writeUInt32(0);
+    details.writeUInt8(0);
+    for (int i = 0; i < 40; ++i) details.writeUInt32(0);
+    s.receive(details);
+    s.handler().acceptQuest();
+    REQUIRE(s.sent().of(Opcode::CMSG_QUESTGIVER_ACCEPT_QUEST).size() == 1);
+    CHECK_FALSE(s.handler().isQuestTracked(kQuest));
+    CHECK(ui.is("GetNumQuestWatches() == 0"));
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_QUEST_LOG_START, kQuest}}));
+    CHECK(ui.is("accepted == 1"));
+    CHECK(s.handler().isQuestTracked(kQuest));
+    CHECK(ui.is("GetNumQuestWatches() == 1"));
+
+    // A shared quest: the confirm sends and watches nothing.
+    wowee::network::Packet share(wowee::game::wireOpcode(Opcode::SMSG_QUEST_CONFIRM_ACCEPT));
+    share.writeUInt32(kShared);
+    share.writeString("Geleitschutz");
+    share.writeUInt64(0x777);
+    s.receive(share);
+    ui.run("ConfirmAcceptQuest()");
+    REQUIRE(s.sent().of(Opcode::CMSG_QUEST_CONFIRM_ACCEPT).size() == 1);
+    CHECK_FALSE(s.handler().isQuestTracked(kShared));
+    CHECK(ui.is("GetNumQuestWatches() == 1"));
+}
+
 // T513: PartyLFGStartBackfill (0x0055a0c0): no role -> the error; in a
 // dungeon-finder party of 1-3 others with an entry the record becomes that
 // entry and CMSG_LFG_JOIN goes, answered true.
