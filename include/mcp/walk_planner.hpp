@@ -41,6 +41,12 @@ struct WalkLimits {
     /// Places the character was stuck before: nothing near them is walked on.
     std::vector<glm::vec3> avoid;
     float avoidRadius = 1.0f;
+    /// Places a plan from which got no nearer (tester a5, V718 (d): the
+    /// Orgrimmar auction house, the part of the near look nearest a goal far
+    /// beyond it): a plan does not end within deadEndRadius of one, though it
+    /// may pass. From inside one, any place outside is better than none.
+    std::vector<glm::vec3> deadEnds;
+    float deadEndRadius = 15.0f;
 };
 
 /// Faces by where they lie, so that a question looks at a few of them.

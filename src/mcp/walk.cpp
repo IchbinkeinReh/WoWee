@@ -135,11 +135,25 @@ private:
             points_ = made.points;
             leg_ = me;
             reaches_ = made.reaches;
-            // Nothing to walk and no nearer to it: looked at wider first (a
-            // pocket the near look led into), then twice over, and it is
-            // given up.
+            // Nothing to walk and no nearer to it: a pocket the near look led
+            // into (tester a5, V718 (d): the Orgrimmar auction house, the
+            // near look's place nearest a goal far beyond it). Where it was
+            // planned from is kept as a dead end no plan ends at, and it is
+            // looked at again round it, not ahead; then wider; then twice
+            // over, and it is given up.
             if (points_.empty() && !reaches_) {
-                if (!planningWide_ && wides_ < kMostWideLooks) {
+                const WalkLimits plain;
+                bool inOne = false;
+                for (const auto& d : deadEnds_) {
+                    inOne = inOne || (std::fabs(d.z - plannedFrom_.z) < 6.0f &&
+                                      flat(d, plannedFrom_) < plain.deadEndRadius);
+                }
+                if (!planningEscape_ && !planningWide_ && !inOne && deadEnds_.size() < kMostDeadEnds &&
+                    flat(plannedFrom_, plannedGoal_) > plain.deadEndRadius + 5.0f) {
+                    deadEnds_.push_back(plannedFrom_);
+                    escape_ = true;
+                    replan_ = true;
+                } else if (!planningWide_ && wides_ < kMostWideLooks) {
                     wide_ = true;
                     replan_ = true;
                 } else if (++blank_ >= 2) {
@@ -156,13 +170,20 @@ private:
         lastPlan_ = s.now();
         replan_ = false;
         plannedGoal_ = goal;
+        plannedFrom_ = me;
         planningWide_ = wide_;
         if (wide_) ++wides_;
         wide_ = false;
-        auto facets = planningWide_ ? facetsForWalk(context_, me, goal, kWideWalkRadius, kWideWalkAhead)
-                                    : facetsForWalk(context_, me, goal);
+        planningEscape_ = escape_ && !planningWide_;
+        escape_ = false;
+        // Out of a dead end: the faces round the feet, not ahead, for the
+        // way out is most often the way in.
+        auto facets = planningWide_     ? facetsForWalk(context_, me, goal, kWideWalkRadius, kWideWalkAhead)
+                      : planningEscape_ ? facetsForWalk(context_, me, goal, 45.0f, 0.0f)
+                                        : facetsForWalk(context_, me, goal);
         WalkLimits limits = planningWide_ ? wideWalkLimits() : WalkLimits{};
         limits.avoid = avoid_;
+        limits.deadEnds = deadEnds_;
         if (auto* renderer = context_.app.getRenderer()) {
             if (const auto* cc = renderer->getCameraController()) {
                 limits.bodyHeight = std::max(limits.bodyHeight, cc->collisionHeight());
@@ -284,6 +305,11 @@ private:
         }
         if (jumps_ > 0) out["jumps"] = jumps_;
         if (wides_ > 0) out["wide_looks"] = wides_;
+        if (!deadEnds_.empty()) {
+            json at = json::array();
+            for (const auto& p : deadEnds_) at.push_back(vec3Json(p));
+            out["dead_ends"] = std::move(at);
+        }
         if (detours_ > 0) out["swim_detours"] = detours_;
         // What held the character's keys as it ended, where anything did (T402).
         if (!arrived && !context_.app.movementHolds().empty()) out["held_by"] = context_.app.movementHolds();
@@ -316,6 +342,13 @@ private:
     bool wide_ = false;
     bool planningWide_ = false;
     int wides_ = 0;
+    /// Where plans got no nearer (WalkLimits::deadEnds); the next plan is the
+    /// look out of the last, the one under way is.
+    static constexpr size_t kMostDeadEnds = 8;
+    std::vector<glm::vec3> deadEnds_;
+    bool escape_ = false;
+    bool planningEscape_ = false;
+    glm::vec3 plannedFrom_{0.0f};
     int plans_ = 0;
     int blank_ = 0;
     double lastPlan_ = -10.0;

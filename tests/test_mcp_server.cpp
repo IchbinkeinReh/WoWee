@@ -800,6 +800,50 @@ TEST_CASE("a wide look goes round what the near one cannot", "[mcp][walk]") {
     CHECK(round);
 }
 
+// Tester a5 (V718 (d)): the near look's place nearest a goal far beyond the
+// faces was the back of the Orgrimmar auction house, and from there no place
+// was nearer. Kept as a dead end, a plan from it ends outside it.
+TEST_CASE("a plan from a dead end ends out of it", "[mcp][walk]") {
+    // The ground known ends at x = -5 but for the floor of a house open to
+    // the west: its back wall at x = 5, its sides at y = +-10.
+    std::vector<Facet> world;
+    quad(world, {-50, -50, 0}, {-5, -50, 0}, {-5, 50, 0}, {-50, 50, 0}, Facet::Kind::Ground);
+    quad(world, {-5, -10, 0}, {5, -10, 0}, {5, 10, 0}, {-5, 10, 0}, Facet::Kind::Ground);
+    wall(world, -10, 10);
+    for (const float y : {-10.0f, 10.0f}) {
+        quad(world, {-5, y, 0}, {-5, y, 3}, {5, y, 3}, {5, y, 0}, Facet::Kind::Building);
+        quad(world, {-5, y, 0}, {5, y, 0}, {5, y, 3}, {-5, y, 3}, Facet::Kind::Building);
+    }
+    const FacetIndex index(world);
+    const glm::vec3 goal(400, 0, 0);
+    const WalkPlan in = planWalk(index, {-20, 0, 0}, goal);
+    REQUIRE_FALSE(in.points.empty());
+    const glm::vec3 back = in.points.back();
+    // Greedy: into the house, to its back wall.
+    CHECK(back.x > 2.0f);
+    CHECK(std::fabs(back.y) < 10.0f);
+    const WalkPlan stuck = planWalk(index, back, goal);
+    CHECK(stuck.points.empty());
+    WalkLimits limits;
+    limits.deadEnds.push_back(back);
+    const WalkPlan out = planWalk(index, back, goal, limits);
+    REQUIRE_FALSE(out.points.empty());
+    CHECK_FALSE(out.reaches);
+    CHECK(std::isfinite(out.left));
+    CHECK(glm::length(glm::vec2(out.points.back()) - glm::vec2(back)) >= limits.deadEndRadius);
+    // Out of the house, not by its back wall.
+    CHECK((out.points.back().x <= -5.0f || std::fabs(out.points.back().y) > 10.0f));
+    glm::vec3 at = back;
+    for (const auto& p : out.points) {
+        CHECK(index.clear(at, p, 0.3f, 2.0f));
+        at = p;
+    }
+    // From the start the plan no longer ends in the house either.
+    const WalkPlan again = planWalk(index, {-20, 0, 0}, goal, limits);
+    REQUIRE_FALSE(again.points.empty());
+    CHECK(glm::length(glm::vec2(again.points.back()) - glm::vec2(back)) >= limits.deadEndRadius);
+}
+
 // The path tool's account of a plan that got no further than where it began
 // (tester: walk_to out of the Warsong flag rooms looked at one place).
 TEST_CASE("a step the planner does not take says why", "[mcp][walk]") {

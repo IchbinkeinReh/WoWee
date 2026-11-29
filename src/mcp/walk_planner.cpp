@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <queue>
 
 namespace wowee::mcp {
@@ -285,8 +286,16 @@ WalkPlan planWalk(const FacetIndex& world, const glm::vec3& from, const glm::vec
     const NodeKey start{.x = 0, .y = 0, .floor = floorOf(from.z)};
     nodes[start].at = from;
     open.emplace(leftTo(from, to), start);
+    // Where a plan may end: not at a dead end known from before.
+    const auto deadEnd = [&](const glm::vec3& at) {
+        for (const auto& d : limits.deadEnds) {
+            if (std::fabs(d.z - at.z) < 6.0f && flat(d, at) < limits.deadEndRadius) return true;
+        }
+        return false;
+    };
     NodeKey best = start;
-    float bestLeft = plan.left;
+    // In one, the start is no end either: any place out of it is nearer.
+    float bestLeft = deadEnd(from) ? std::numeric_limits<float>::infinity() : plan.left;
     while (!open.empty() && plan.visited < limits.nodes) {
         const NodeKey k = open.top().second;
         open.pop();
@@ -297,7 +306,7 @@ WalkPlan planWalk(const FacetIndex& world, const glm::vec3& from, const glm::vec
         const glm::vec3 at = node.at;
         const float cost = node.cost;
         const float left = leftTo(at, to);
-        if (left < bestLeft) {
+        if (left < bestLeft && !deadEnd(at)) {
             bestLeft = left;
             best = k;
         }
@@ -335,7 +344,7 @@ WalkPlan planWalk(const FacetIndex& world, const glm::vec3& from, const glm::vec
         k = n.from;
     }
     std::reverse(points.begin(), points.end());
-    plan.left = plan.reaches ? 0.0f : bestLeft;
+    plan.left = plan.reaches ? 0.0f : (std::isinf(bestLeft) ? leftTo(from, to) : bestLeft);
     // Corners only: from each point on to the last that can be walked to
     // straight.
     size_t i = 0;
