@@ -918,6 +918,16 @@ private:
     bool waterCollision_ = true;
     smart_pivot::Pivot smartPivot_;
     smart_pivot::Standing pivotStanding_;
+    /// For WOWEE_CAMCOL_DIAG: what the last frame's swept box took - the
+    /// line's distance before it, the largest reach (negative: none), and
+    /// the triangle that gave it (0 building, 1 doodad, 2 liquid).
+    struct BoxDiag {
+        float lineDistance = 0.0f;
+        float reached = -1.0f;
+        int kind = 0;
+        std::array<glm::vec3, 3> tri{};
+    };
+    BoxDiag boxDiag_;
     smart_pivot::Limits pivotLimits_;
     bool viewTilted_ = false;   ///< the camera's rotation has the tilt in it
     /// The mouse's turn (0x006020b0), by its own way: the pitch, or the tilt.

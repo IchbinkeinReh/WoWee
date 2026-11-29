@@ -1146,22 +1146,39 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
                         camera_sweep::bounds(solid, lo, hi);
                         wmoRenderer->gatherCameraTriangles(lo, hi, buildingTris);
                     }
-                    for (const auto* tris : {&buildingTris, &doodadTris})
-                        for (size_t i = 0; i + 2 < tris->size(); i += 3)
-                            reached = std::max(reached, camera_sweep::reach(solid, (*tris)[i], (*tris)[i + 1],
-                                                                            (*tris)[i + 2]));
+                    int kind = 0;
+                    for (const auto* tris : {&buildingTris, &doodadTris}) {
+                        for (size_t i = 0; i + 2 < tris->size(); i += 3) {
+                            const float r =
+                                camera_sweep::reach(solid, (*tris)[i], (*tris)[i + 1], (*tris)[i + 2]);
+                            if (r > reached) {
+                                reached = r;
+                                boxDiag_.kind = kind;
+                                boxDiag_.tri = {(*tris)[i], (*tris)[i + 1], (*tris)[i + 2]};
+                            }
+                        }
+                        ++kind;
+                    }
                 }
                 if (!waterTris.empty()) {
                     const camera_sweep::Box own = camera_sweep::box(eye, pivot, nearClip, fov, aspect, 1.0f);
-                    for (size_t i = 0; i + 2 < waterTris.size(); i += 3)
-                        reached = std::max(reached, camera_sweep::reach(own, waterTris[i], waterTris[i + 1],
-                                                                        waterTris[i + 2]));
+                    for (size_t i = 0; i + 2 < waterTris.size(); i += 3) {
+                        const float r = camera_sweep::reach(own, waterTris[i], waterTris[i + 1], waterTris[i + 2]);
+                        if (r > reached) {
+                            reached = r;
+                            boxDiag_.kind = 2;
+                            boxDiag_.tri = {waterTris[i], waterTris[i + 1], waterTris[i + 2]};
+                        }
+                    }
                 }
+                boxDiag_.lineDistance = nearest;
+                boxDiag_.reached = reached;
                 nearest = camera_sweep::boxDistance(nearest, nearClip, reached);
             }
             return camera_sweep::sweptDistance(probeDistance, nearest, MIN_DISTANCE);
         };
 
+        boxDiag_ = {};
         float rawLimit = wmoLimitAlong(camDir);
         pivotStanding_.distanceHit = false;
         // Nothing in the way: the sweep answers as far as it looked, which is
@@ -1299,6 +1316,23 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
                         camera ? camera->getNearPlane() : -1.0f);
             if (wmoRenderer) LOG_WARNING("CAMCOL wmo ", wmoRenderer->describeRay(pivot, camDir, reach));
             if (m2Renderer) LOG_WARNING("CAMCOL m2 ", m2Renderer->describeRay(pivot, camDir, std::max(actualDist, 0.1f)));
+            // What the swept box (0x006059e0) took: the triangle reaching
+            // nearest the pivot, its share of the way, and how far it lies
+            // from the pivot and off the line (T533).
+            if (boxDiag_.reached >= 0.0f) {
+                static constexpr const char* kKinds[] = {"wmo", "doodad", "water"};
+                const auto& t = boxDiag_.tri;
+                const glm::vec3 c = (t[0] + t[1] + t[2]) / 3.0f;
+                const glm::vec3 r = c - pivot;
+                const float along = glm::dot(r, camDir);
+                const float off = glm::length(r - camDir * along);
+                LOG_WARNING("CAMCOL box line=", boxDiag_.lineDistance, " reach=", boxDiag_.reached, " by ",
+                            kKinds[boxDiag_.kind], " tri=(", t[0].x, ", ", t[0].y, ", ", t[0].z, ")(", t[1].x, ", ",
+                            t[1].y, ", ", t[1].z, ")(", t[2].x, ", ", t[2].y, ", ", t[2].z, ") centre along=", along,
+                            " off=", off);
+            } else {
+                LOG_WARNING("CAMCOL box none line=", boxDiag_.lineDistance);
+            }
             if (wmoRenderer) {
                 const glm::vec3 eye = pivot + camDir * actualDist;
                 if (auto fog = wmoRenderer->interiorFogAt(eye)) {
