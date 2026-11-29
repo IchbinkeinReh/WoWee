@@ -1715,6 +1715,9 @@ void GameHandler::registerCoreOpcodes() {
     dispatchTable_[Opcode::SMSG_NEW_TAXI_PATH] = [this](network::Packet& /*packet*/) {
         addUIInfoMessage(interfaceString("ERR_NEWTAXIPATH", "New flight path discovered!"));
         playGameErrorSound("ERR_NEWTAXIPATH");
+        // Then the gossip is let go (0x0058a550(0): GOSSIP_CLOSED where one
+        // is held) - the flight master's map comes next.
+        if (questHandler_) questHandler_->closeGossip();
     };
 
     // (MSG_TALENT_WIPE_CONFIRM → registered by SpellHandler, which owns the
@@ -3259,8 +3262,9 @@ void GameHandler::registerRemainingOpcodes() {
         if (impTargetGuid == playerGuid) {
             spawnPos = renderer->getCharacterPosition();
         } else {
+            // A unit in sight (0x004d4db0 mask 8), not a game object.
             auto entity = entityController_->getEntityManager().getEntity(impTargetGuid);
-            if (!entity) return;
+            if (!entity || !entity->isUnit()) return;
             glm::vec3 canonical(entity->getX(), entity->getY(), entity->getZ());
             spawnPos = core::coords::canonicalToRender(canonical);
         }
@@ -3331,6 +3335,17 @@ void GameHandler::registerRemainingOpcodes() {
         if (packet.hasRemaining(4)) {
             const GameErrorText err = petNameError(packet.readUInt32());
             addUIError(interfaceString(err.key, err.enUS));
+            // 0x006e2e90 case 0x178: then the name and a byte; with the byte
+            // set, its five declensions, and PET_FORCE_NAME_DECLENSION (0x252)
+            // with all six.
+            if (packet.hasData()) {
+                std::vector<std::string> names{packet.readString()};
+                if (packet.hasRemaining(1) && packet.readUInt8() != 0) {
+                    for (int i = 0; i < 5 && packet.hasData(); ++i) names.push_back(packet.readString());
+                    names.resize(6);
+                    fireAddonEvent("PET_FORCE_NAME_DECLENSION", names);
+                }
+            }
         }
         packet.skipAll();
     };
@@ -4062,7 +4077,8 @@ void GameHandler::registerRemainingOpcodes() {
     // a number, 1 or 0 (0x006cdf00 -> 0x00512520, "%d" of byte != 0).
     dispatchTable_[Opcode::SMSG_PLAYER_SKINNED] = [this](network::Packet& packet) {
         const bool freeRepop = packet.hasRemaining(1) && packet.readUInt8() != 0;
-        if (addonEventCallback_) addonEventCallback_("PLAYER_SKINNED", {freeRepop ? "1" : "0"});
+        // 0x006cdf00 -> 0x00512520: event 0x1ca with "%d", a number.
+        fireAddonEventValues("PLAYER_SKINNED", {combat_log::Arg::num(freeRepop ? 1 : 0)});
         packet.skipAll();
     };
     // These packets are not damage-shield events. Consume them without

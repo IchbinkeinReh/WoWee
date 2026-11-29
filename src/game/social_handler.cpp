@@ -991,8 +991,18 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
     table[Opcode::SMSG_REFER_A_FRIEND_EXPIRED] = [this](network::Packet& packet) {
         // The friend whose link ran out, and a friends-list refresh - nothing
         // said (0x00526530, which fires FRIENDLIST_UPDATE). This printed an
-        // English line.
+        // English line. The link's marks go first: MEMBER_STATUS_RAF 0x100 on
+        // the member's party and raid records (0x0052c080, 0x00572a90) and
+        // FRIEND_STATUS_RAF 0x08 on the friend row (0x006b3f90), which
+        // IsReferAFriendLinked reads.
+        const uint64_t guid = packet.hasRemaining(8) ? packet.readUInt64() : 0;
         packet.skipAll();
+        if (guid != 0) {
+            for (auto& m : partyData.members)
+                if (m.guid == guid) m.onlineStatus = static_cast<decltype(m.onlineStatus)>(m.onlineStatus & ~0x100u);
+            for (auto& c : owner_.contactsRef())
+                if (c.isFriend() && c.guid == guid) c.status = static_cast<decltype(c.status)>(c.status & ~0x08u);
+        }
         if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("FRIENDLIST_UPDATE", {});
     };
     table[Opcode::SMSG_REFER_A_FRIEND_FAILURE] = [this](network::Packet& packet) {

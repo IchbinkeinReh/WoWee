@@ -300,6 +300,11 @@ void CombatHandler::registerOpcodes(DispatchTable& table) {
         uint32_t dmg         = packet.readUInt32();
         uint32_t envAbs      = packet.readUInt32();
         uint32_t envRes      = packet.readUInt32();
+        // 0x00756800 case 0x1fc: nothing for a victim not a unit in sight.
+        if (const auto victim = owner_.getEntityManager().getEntity(victimGuid); !victim || !victim->isUnit()) {
+            packet.skipAll();
+            return;
+        }
         // 0x00755270 -> 0x00751150: the combat log has it for anyone.
         owner_.combatLogFeed().environmental(victimGuid, envType, static_cast<int32_t>(dmg),
                                              static_cast<int32_t>(envAbs), static_cast<int32_t>(envRes));
