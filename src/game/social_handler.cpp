@@ -2352,10 +2352,13 @@ void SocialHandler::respondToReadyCheck(bool ready) {
 // ============================================================
 
 void SocialHandler::acceptDuel() {
-    if (!pendingDuelRequest_ || owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     pendingDuelRequest_ = false;
     // AcceptDuel and CancelDuel send and say nothing; these printed "You
     // accept the duel." and "You have forfeited the duel."
+    // Both send whatever is under way, with the flag DUEL_REQUESTED kept
+    // (DAT_00c22b58, zero once DUEL_COMPLETE let it go): 0x005cfdb0 ->
+    // 0x005cfbd0 (0x16c) and 0x005cfdc0 -> 0x005cfc50 (0x16d) test nothing.
     auto pkt = DuelAcceptPacket::build(duelArbiterGuid_);
     owner_.getSocket()->send(pkt);
 }
@@ -2373,8 +2376,11 @@ void SocialHandler::proposeDuel(uint64_t targetGuid) {
     // no unit nothing at all; ERR_DUEL_REQUESTED comes back with the
     // server's SMSG_DUEL_REQUESTED. These were English lines.
     if (targetGuid == 0) return;
-    auto packet = DuelProposedPacket::build(targetGuid);
-    owner_.getSocket()->send(packet);
+    // The challenge is the player's duel spell (the learned one with effect
+    // 83, DAT_00be7d90 - 7266) cast through the ordinary cast, 0x0080da40:
+    // a mounted player gets down first by autoDismount (0x0080ac90), which
+    // building the cast packet here skipped (T543).
+    owner_.castSpell(7266, targetGuid);
     duelOpponentGuid_ = targetGuid;
 }
 

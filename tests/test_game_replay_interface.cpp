@@ -6658,6 +6658,27 @@ TEST_CASE("Dismount does nothing on a flight path (0x007412e0)", "[replay][inter
     CHECK(s.sent().of(Opcode::CMSG_CANCEL_MOUNT_AURA).size() == 1);
 }
 
+// StartDuel (0x005cf950) casts the duel spell through the ordinary cast
+// (0x0080da40), at the player it names; no one named, nothing.
+TEST_CASE("StartDuel casts the duel spell at the player (0x005cf950)", "[replay][interface]") {
+    constexpr uint64_t kOther = 0x0000000000000777ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    Interface ui(s);
+    s.receive(UpdateObject().create(kOther, wowee::game::ObjectType::PLAYER,
+                                    {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10}}));
+    ui.run("StartDuel('target')");
+    CHECK(s.sent().of(Opcode::CMSG_CAST_SPELL).empty());
+    s.handler().setTarget(kOther);
+    ui.run("StartDuel('target')");
+    const auto casts = s.sent().of(Opcode::CMSG_CAST_SPELL);
+    REQUIRE(casts.size() == 1);
+    auto p = casts.front();
+    p.setReadPos(1);
+    CHECK(p.readUInt32() == 7266);
+}
+
 // ClosePetitionVendor (0x005a24f0) shuts the arena registrar only, with
 // PETITION_VENDOR_CLOSED; CloseGuildRegistrar (0x00599f00) the guild one,
 // with GUILD_REGISTRAR_CLOSED. Neither closes the other's window.
