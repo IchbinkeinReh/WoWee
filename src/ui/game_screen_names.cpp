@@ -79,6 +79,8 @@ bool mayAttack(game::GameHandler& gh, const game::Unit& unit, bool isPlayer) {
 un::UnitFacts unitFacts(game::GameHandler& gh, const game::Entity& e, const game::Unit& unit) {
     un::UnitFacts f;
     f.isPlayer = e.getType() == game::ObjectType::PLAYER;
+    // 0x0071ffc0: the unit the client moves counts as the player (T519).
+    f.activeMover = e.getGuid() == gh.activeMover();
     f.notSelectable = (unit.getUnitFlags() & game::UNIT_FLAG_NOT_SELECTABLE) != 0;
     f.attackable = mayAttack(gh, unit, f.isPlayer);
     const uint16_t bytes1 = game::fieldIndex(game::UF::UNIT_FIELD_BYTES_1);

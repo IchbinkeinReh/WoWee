@@ -83,6 +83,22 @@ TEST_CASE("who is named over their head by default", "[unit_names]") {
     CHECK(un::ownNameShown(mask | un::kOwn));
 }
 
+TEST_CASE("the vehicle the player steers is named like the player (T519)", "[unit_names]") {
+    const uint32_t mask = defaultMask();
+    // A friendly vehicle the player drives: the active mover (0x0071ffc0).
+    un::UnitFacts seat = npc();
+    seat.ownerIsPlayer = true;
+    seat.charmedBy = true;
+    seat.friendlyGroup = true;
+    CHECK(un::nameShown(seat, mask, false, false));  // not steered: a friendly pet's row
+    seat.activeMover = true;
+    CHECK_FALSE(un::nameShown(seat, mask, false, false));
+    CHECK_FALSE(un::nameShown(seat, mask, true, false));  // even as the target
+    CHECK(un::nameShown(seat, mask | un::kOwn, false, false));
+    // Unselectable or plated stays unnamed as before.
+    CHECK_FALSE(un::nameShown(seat, mask | un::kOwn, false, true));
+}
+
 TEST_CASE("stealth hides enemies' names, and a player's pets and totems answer their rows",
           "[unit_names]") {
     const uint32_t mask = defaultMask() | un::kNpc;

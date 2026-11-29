@@ -94,6 +94,9 @@ inline constexpr uint32_t kCreatureTypeNonCombatPet = 12;
 /// What both questions read off a unit, other than the player.
 struct UnitFacts {
     bool isPlayer = false;
+    /// It is the unit the client moves (DAT_00ca1238, the CMSG_SET_ACTIVE_MOVER
+    /// guid): 0x0071ffc0 counts it as the player itself.
+    bool activeMover = false;
     /// The unit has UNIT_FLAG_NOT_SELECTABLE (0x0071a390: no name, no plate).
     bool notSelectable = false;
     /// The player may attack it (0x00729740).
@@ -130,8 +133,11 @@ constexpr bool isGuardian(const UnitFacts& u) {
 /// plate question goes first: a unit with a plate has its name on the plate
 /// (param_1[0x30e], +0xc38) and none over its head. Then the target is always
 /// named; the player answers to UnitNameOwn alone (see ownNameShown).
+/// The unit the player steers (0x0071ffc0: the active mover) answers to
+/// UnitNameOwn too, before the target rule.
 constexpr bool nameShown(const UnitFacts& u, uint32_t mask, bool isTarget, bool hasPlate) {
     if (u.notSelectable || hasPlate) return false;
+    if (u.activeMover) return (mask & kOwn) != 0;
     if (isTarget) return true;
     if (u.isPlayer) {
         if (u.friendlyGroup) return (mask & kFriendlyPlayer) != 0;
