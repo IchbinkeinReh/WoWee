@@ -985,6 +985,24 @@ TEST_CASE("who wrapped a gift is known", "[replay][playtest]") {
     CHECK(s.handler().getItemGiftCreatorByGuid(kGift) == 0x42);
 }
 
+// 0x00716af0 -> 0x007169a0(data, 0): SMSG_MULTIPLE_MOVES leads with a word, then
+// size-byte / u16-opcode sub-packets, each through the whole message table.
+TEST_CASE("a batch of moves is a word and then whatever packets it holds (0x007169a0)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback(
+        [&](const std::string& name, const std::vector<std::string>&) { events.push_back(name); });
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_MULTIPLE_MOVES));
+    p.writeUInt32(0x0102);   // not a sub-packet's size
+    for (int i = 0; i < 2; ++i) {
+        p.writeUInt8(2);
+        p.writeUInt16(wowee::game::wireOpcode(Opcode::SMSG_LOGOUT_CANCEL_ACK));
+    }
+    s.receive(p);
+    CHECK(std::count(events.begin(), events.end(), "LOGOUT_CANCEL") == 2);
+}
+
 // A petition's answer is told by its number (0x005cea60); the guid in it is its owner's.
 // Taken for the charter's, it was nobody's and the window did not open.
 TEST_CASE("a charter's window opens with its petition", "[replay][playtest]") {

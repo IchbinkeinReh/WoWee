@@ -3447,10 +3447,25 @@ void GameHandler::registerRemainingOpcodes() {
             }
         }
     };
-    // Same wire format as SMSG_COMPRESSED_MOVES: uint8 size + uint16 opcode + payload[]
+    // 0x00716af0 -> 0x007169a0(data, 0): a word first (the inflated size of the
+    // compressed form, read and not used here), then to the end sub-packets of a
+    // size byte (the opcode's two bytes included), a u16 opcode and the rest -
+    // each through the whole message table (0x00631fe0), not only the moves.
+    // The word was taken for the first sub-packet's size byte.
     dispatchTable_[Opcode::SMSG_MULTIPLE_MOVES] = [this](network::Packet& packet) {
-        // Same wire format as SMSG_COMPRESSED_MOVES: uint8 size + uint16 opcode + payload[]
-        if (movementHandler_) movementHandler_->handleCompressedMoves(packet);
+        const std::span<const uint8_t> data = packet.getData();
+        size_t pos = packet.getReadPos() + 4;
+        std::vector<network::Packet> subPackets;
+        while (pos < data.size()) {
+            const size_t size = data[pos];
+            if (size < 2 || pos + 1 + size > data.size()) break;
+            const uint16_t opcode = static_cast<uint16_t>(data[pos + 1] | (data[pos + 2] << 8));
+            const auto payload = data.subspan(pos + 3, size - 2);
+            subPackets.emplace_back(opcode, std::vector<uint8_t>(payload.begin(), payload.end()));
+            pos += 1 + size;
+        }
+        for (auto& subPacket : std::views::reverse(subPackets)) enqueueIncomingPacketFront(std::move(subPacket));
+        packet.skipAll();
     };
     // Each sub-packet uses the standard WotLK server wire format:
     //   uint16_be subSize  (includes the 2-byte opcode; payload = subSize - 2)
