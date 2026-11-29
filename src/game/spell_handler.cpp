@@ -108,6 +108,18 @@ std::string formatSkillRankUp(const std::string& format, const std::string& skil
 namespace {
 constexpr uint8_t kSpellFailedNotReady = 67;
 
+/// 0x006db1c0: the talent master a unit in sight (type mask 8), no further
+/// from the player than its combat reach (+0xf0) plus 4 yards, in 3D.
+bool talentMasterBeside(const EntityManager& em, uint64_t masterGuid, uint64_t playerGuid) {
+    const auto master = masterGuid != 0 ? em.getEntity(masterGuid) : nullptr;
+    const auto me = em.getEntity(playerGuid);
+    if (!master || !master->isUnit() || !me) return false;
+    const float reach = static_cast<const Unit&>(*master).getCombatReach() + 4.0f;
+    const float dx = master->getX() - me->getX(), dy = master->getY() - me->getY(),
+                dz = master->getZ() - me->getZ();
+    return dx * dx + dy * dy + dz * dz <= reach * reach;
+}
+
 /// A spell's name as the learn and unlearn lines give it: "Name (Rank)", or
 /// the name alone where Spell.dbc has no rank (0x00542030, 0x006e71d0).
 std::string spellNameWithRank(const GameHandler& owner, uint32_t spellId) {
@@ -964,6 +976,12 @@ void SpellHandler::registerOpcodes(DispatchTable& table) {
             owner_.playGameErrorSound("ERR_TALENT_WIPE_ERROR");
             owner_.addUIError(interfaceString("ERR_TALENT_WIPE_ERROR",
                                               "There was an error removing your talents."));
+            return;
+        }
+        // Then nothing at all unless that trainer stands beside the player
+        // (0x006db1c0).
+        if (!talentMasterBeside(owner_.getEntityManager(), npcGuid, owner_.getPlayerGuid())) {
+            LOG_INFO("MSG_TALENT_WIPE_CONFIRM: npc=0x", std::hex, npcGuid, std::dec, " not beside the player");
             return;
         }
         talentWipeNpcGuid_ = npcGuid;
@@ -4638,19 +4656,24 @@ void SpellHandler::switchTalentSpec(uint8_t newSpec) {
 }
 
 void SpellHandler::confirmTalentWipe() {
-    if (!talentWipePending_) return;
+    // ConfirmTalentWipe (0x0051bf50 -> 0x006db1c0 with no guid): the trainer
+    // the last MSG_TALENT_WIPE_CONFIRM named (0x00c9eb18, kept), beside the
+    // player, else nothing; too little money is ERR_NOT_ENOUGH_MONEY (0x28)
+    // and nothing sent; else the confirm alone, no line.
     talentWipePending_ = false;
-
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    if (!talentMasterBeside(owner_.getEntityManager(), talentWipeNpcGuid_, owner_.getPlayerGuid())) return;
+    if (owner_.getMoneyCopper() < talentWipeCost_) {
+        owner_.playGameErrorSound("ERR_NOT_ENOUGH_MONEY");
+        owner_.addUIError(interfaceString("ERR_NOT_ENOUGH_MONEY", "You don't have enough money."));
+        return;
+    }
 
     network::Packet pkt(wireOpcode(Opcode::MSG_TALENT_WIPE_CONFIRM));
     pkt.writeUInt64(talentWipeNpcGuid_);
     owner_.getSocket()->send(pkt);
 
     LOG_INFO("confirmTalentWipe: sent confirm for npc=0x", std::hex, talentWipeNpcGuid_, std::dec);
-    // No line: ConfirmTalentWipe (0x0051bf50) only sends.
-    talentWipeNpcGuid_ = 0;
-    talentWipeCost_ = 0;
 }
 
 void SpellHandler::confirmPetUnlearn() {

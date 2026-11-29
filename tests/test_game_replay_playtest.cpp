@@ -3782,3 +3782,46 @@ TEST_CASE("a forced death update asks the player's health (0x00520f70)", "[repla
     CHECK(s.handler().isPlayerDead());
     s.handler().setAddonEventCallback({});
 }
+
+// 0x006db1c0: the talent wipe is asked, and confirmed (ConfirmTalentWipe
+// 0x0051bf50), only beside the trainer - its combat reach plus 4 yards -
+// and confirmed only with the money for it (ERR_NOT_ENOUGH_MONEY).
+TEST_CASE("a talent wipe is asked and confirmed only beside its trainer (0x006db1c0)", "[replay][playtest]") {
+    constexpr uint64_t kTrainer = 0xF130000CED000078ull;
+    Session s;
+    s.setConnected(true);
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::PLAYER_FIELD_COINAGE, 5000}});
+    s.receive(UpdateObject().create(kTrainer, wowee::game::ObjectType::UNIT, {{UF::UNIT_FIELD_HEALTH, 100}}));
+    const auto trainer = s.handler().getEntityManager().getEntity(kTrainer);
+    const auto me = s.handler().getEntityManager().getEntity(Session::kPlayerGuid);
+    REQUIRE(trainer);
+    REQUIRE(me);
+    int asked = 0;
+    s.handler().setAddonEventCallback([&](const std::string& event, const std::vector<std::string>&) {
+        if (event == "CONFIRM_TALENT_WIPE") ++asked;
+    });
+    const auto offer = [&](uint32_t cost) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::MSG_TALENT_WIPE_CONFIRM));
+        p.writeUInt64(kTrainer);
+        p.writeUInt32(cost);
+        s.receive(p);
+    };
+    trainer->setPosition(me->getX() + 5.0f, me->getY(), me->getZ(), 0.0f);
+    offer(1000);
+    CHECK(asked == 0);
+    trainer->setPosition(me->getX() + 3.0f, me->getY(), me->getZ(), 0.0f);
+    offer(1000);
+    CHECK(asked == 1);
+    // Walked away: the confirm sends nothing; back beside it, it does.
+    trainer->setPosition(me->getX() + 5.0f, me->getY(), me->getZ(), 0.0f);
+    s.handler().confirmTalentWipe();
+    CHECK(s.sent().of(Opcode::MSG_TALENT_WIPE_CONFIRM).empty());
+    trainer->setPosition(me->getX() + 3.0f, me->getY(), me->getZ(), 0.0f);
+    s.handler().confirmTalentWipe();
+    CHECK(s.sent().of(Opcode::MSG_TALENT_WIPE_CONFIRM).size() == 1);
+    // Too dear: nothing sent.
+    offer(10000);
+    s.handler().confirmTalentWipe();
+    CHECK(s.sent().of(Opcode::MSG_TALENT_WIPE_CONFIRM).size() == 1);
+    s.handler().setAddonEventCallback({});
+}
