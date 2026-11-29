@@ -6857,8 +6857,13 @@ void buildTooltipItemInstance(lua_State* L, game::GameHandler* gh, const game::I
         }
         lua_setfield(L, -2, "charter");
     }
-    // Bought with honour or tokens: how long it can be handed back.
-    if (const uint32_t left = gh->itemRefundLeft(instance.guid); left > 0) {
+    // Bought with honour or tokens: how long it can be handed back - not once
+    // an enchant or a gem is on it (0x006277f0 tests 0x00708ac0 before the
+    // line, as GetSocketItemRefundable does).
+    const auto refundSockets = gh->getItemSocketEnchantIds(instance.guid);
+    const bool refundModified = gh->getItemEnchantIds(instance.guid).first != 0 ||
+                                refundSockets[0] != 0 || refundSockets[1] != 0 || refundSockets[2] != 0;
+    if (const uint32_t left = refundModified ? 0u : gh->itemRefundLeft(instance.guid); left > 0) {
         lua_pushnumber(L, left);
         lua_setfield(L, -2, "refundLeft");
     }
@@ -16348,7 +16353,8 @@ void LuaEngine::registerCoreAPI() {
         // one appended under a recipe; else the tooltip's OnTooltipAddMoney
         // with the money - for a held item its price less its repair cost,
         // times the stack - which FrameXML draws through SetTooltipMoney.
-        "    if append or __WoweeTooltipMerchantIndex or __WoweeTooltipNoPrice then\n"
+        // None under a refund line either (0x006277f0's bVar27: it was drawn).
+        "    if append or __WoweeTooltipMerchantIndex or __WoweeTooltipNoPrice or (inst and inst.refundLeft) then\n"
         "    elseif sellPrice and sellPrice > 0 then\n"
         "        local money = (inst and inst.price and inst.price > 0) and inst.price\n"
         "            or sellPrice * math.max(1, tonumber(__WoweeTooltipItemCount) or 1)\n"
@@ -16356,8 +16362,11 @@ void LuaEngine::registerCoreAPI() {
         // the most it makes, priced, as the script's maxcost.
         "        local most = tonumber(__WoweeTooltipItemMaxCount)\n"
         "        local maxMoney = (not inst and most and most > (tonumber(__WoweeTooltipItemCount) or 1)) and sellPrice * most or nil\n"
-        // Without the script there is none (0x0061a0d0): the comparison's and
-        // the socketing window's tooltips have none.
+        // Without the script there is none (0x0061a0d0). The socketing
+        // window's pane (0x006301a0, socketing argument 1) is not exempt: the
+        // price test at 0x006277f0's end looks only at the refund line, the
+        // merchant/no-price argument and the game state, and the pane
+        // inherits GameTooltipTemplate's OnTooltipAddMoney - so it shows one.
         "        local onMoney = self.GetScript and self:GetScript('OnTooltipAddMoney')\n"
         "        if onMoney then onMoney(self, money, maxMoney) end\n"
         "    elseif inst and inst.unsellable then\n"

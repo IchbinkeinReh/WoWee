@@ -525,6 +525,45 @@ TEST_CASE("what an item rolled is before its price", "[replay][interface]") {
     CHECK(text().find("Strength") == std::string::npos);
 }
 
+// T525: 0x006277f0 prices an item unless its refund line was drawn (bVar27), whichever setter
+// asked - the socketing pane (0x006301a0) included.
+TEST_CASE("an item that can be handed back shows no price", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    answerItem(s, 24021, "Light-Touched Breastplate", 163793);
+    wowee::game::ItemDef item;
+    item.guid = 0x4000000000000778ull;
+    item.itemId = 24021;
+    item.name = "Light-Touched Breastplate";
+    item.stackCount = 1;
+    s.handler().getInventory().setBackpackSlot(3, item);
+    s.handler().onlineItemsRef()[item.guid].entry = 24021;
+    ui.run("REFUND_TIME_REMAINING = 'Refund within %s' tip = CreateFrame('GameTooltip', 'PlayRefundTip', UIParent) "
+           "tip:SetScript('OnTooltipAddMoney', function(self, m) money = m end) ");
+    const auto* w = ui.engine.widgets().findByName("PlayRefundTip");
+    REQUIRE(w);
+    const auto text = [&] {
+        std::string all;
+        for (const auto& line : w->tooltipLines) all += line.left + "|";
+        return all;
+    };
+    ui.run("money = nil tip:SetOwner(UIParent, 'ANCHOR_NONE') tip:SetBagItem(0, 4)");
+    CHECK(ui.is("money == 163793"));
+    CHECK(text().find("Refund within") == std::string::npos);
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_ITEM_REFUND_INFO_RESPONSE));
+    p.writeUInt64(item.guid);
+    for (int i = 0; i < 3 + 10; ++i) p.writeUInt32(0);
+    p.writeUInt32(0);
+    p.writeUInt32(100);
+    s.receive(p);
+    REQUIRE(s.handler().itemRefundLeft(item.guid) > 0);
+    ui.run("money = nil tip:SetOwner(UIParent, 'ANCHOR_NONE') tip:SetBagItem(0, 4)");
+    INFO(text());
+    CHECK(text().find("Refund within") != std::string::npos);
+    CHECK(ui.is("money == nil"));
+}
+
 // 0x0062f420 / 0x0062e050 hand on what 0x006277f0 answers - 1 for a line that counts down
 // (a lock, a duration, an enchant's time, a cooldown) - and each has its own shapes;
 // 0x0062dae0 and 0x006304a0 answer nothing.
