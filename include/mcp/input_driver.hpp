@@ -23,8 +23,10 @@ class Origin;
 
 /// A key by the name the key bindings give it ("W", "SPACE", "F1", "NUMPAD3",
 /// "ESCAPE"); SDL_SCANCODE_UNKNOWN for none. By what is printed on the key,
-/// whatever the layout.
-SDL_Scancode scancodeNamed(std::string_view wowName);
+/// whatever the layout: a character first by the key that types it without
+/// modifiers (as the bindings name keys), else by the key and the modifiers
+/// that type it - '=' on a German board is Shift and 0 - put in `needs`.
+SDL_Scancode scancodeNamed(std::string_view wowName, SDL_Keymod* needs = nullptr);
 /// "CTRL-SHIFT-F1" to its key and modifiers. False for what is none.
 bool parseChord(std::string_view chord, SDL_Scancode& key, SDL_Keymod& mods);
 

@@ -45,7 +45,8 @@ constexpr std::array<Named, 37> kNamed = {{
 
 }  // namespace
 
-SDL_Scancode scancodeNamed(std::string_view wowName) {
+SDL_Scancode scancodeNamed(std::string_view wowName, SDL_Keymod* needs) {
+    if (needs) *needs = SDL_KMOD_NONE;
     std::string name(wowName);
     for (char& c : name) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     for (const auto& n : kNamed) {
@@ -57,9 +58,18 @@ SDL_Scancode scancodeNamed(std::string_view wowName) {
         if (f >= 1 && f <= 12) return static_cast<SDL_Scancode>(SDL_SCANCODE_F1 + f - 1);
     }
     if (name.size() == 1) {
-        // By the character on the key, which the layout places.
+        // By the character on the key, which the layout places: the key that
+        // types it as it is, else the key and the modifiers that do (asked
+        // without them, '=' on a German board was the 0 key alone).
         const SDL_Keycode code = static_cast<SDL_Keycode>(std::tolower(static_cast<unsigned char>(name[0])));
-        return SDL_GetScancodeFromKey(code, nullptr);
+        for (int sc = 0; sc < SDL_SCANCODE_COUNT; ++sc) {
+            if (SDL_GetKeyFromScancode(static_cast<SDL_Scancode>(sc), SDL_KMOD_NONE, false) == code)
+                return static_cast<SDL_Scancode>(sc);
+        }
+        SDL_Keymod mods = SDL_KMOD_NONE;
+        const SDL_Scancode key = SDL_GetScancodeFromKey(code, &mods);
+        if (needs) *needs = mods;
+        return key;
     }
     return SDL_SCANCODE_UNKNOWN;
 }
@@ -82,7 +92,13 @@ bool parseChord(std::string_view chord, SDL_Scancode& key, SDL_Keymod& mods) {
             break;
         }
     }
-    key = scancodeNamed(rest);
+    SDL_Keymod needs = SDL_KMOD_NONE;
+    key = scancodeNamed(rest, &needs);
+    // The modifiers the character needs, held as the left-hand ones.
+    if (needs & SDL_KMOD_SHIFT) mods |= SDL_KMOD_LSHIFT;
+    if (needs & SDL_KMOD_CTRL) mods |= SDL_KMOD_LCTRL;
+    if (needs & SDL_KMOD_ALT) mods |= SDL_KMOD_LALT;
+    if (needs & SDL_KMOD_MODE) mods |= SDL_KMOD_MODE;
     return key != SDL_SCANCODE_UNKNOWN;
 }
 
