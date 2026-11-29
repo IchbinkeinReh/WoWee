@@ -1078,6 +1078,13 @@ void CombatLogFeed::castGo(const SpellGoData& go) {
             create(cl::Event::SpellCastSuccess, go.casterUnit, go.targetGuid, &*rec);
             commit();
         }
+    } else if (rec && (rec->attrEx6 & 0x40u) != 0 && go.casterGuid != 0 &&
+               go.casterGuid == owner_.combatTextUnit()) {
+        // 0x0074d700 (0x0080ea26): a cast that took time, of the unit the
+        // combat text follows (the packet's first guid), says itself in it
+        // when AttributesEx6 0x40 is set - COMBAT_TEXT_UPDATE("SPELL_CAST",
+        // name) under "%s%s", with no log entry.
+        owner_.fireAddonEventValues("COMBAT_TEXT_UPDATE", {cl::Arg::str("SPELL_CAST"), cl::Arg::str(rec->name)});
     }
     if (go.missTargets.empty()) return;
     // The misses' source: the first guid where it is a unit or a game object,
