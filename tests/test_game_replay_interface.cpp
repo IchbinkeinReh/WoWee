@@ -5806,6 +5806,63 @@ TEST_CASE("a battleground announcement names its target for $n (0x00509dd0)", "[
     CHECK(ui.is("bgLine == 'Locki hat die Flagge der Allianz aufgenommen!'"));
 }
 
+// 0x0050be70: the foreign whisper (0x08) is tested on the ignore list alone and
+// dropped without a report; a whisper tagged 0x8 from someone neither a friend
+// nor whispered lately (DAT_00bceb60, filled by WHISPER_INFORM) is refused with
+// CMSG_CHAT_IGNORED(guid, 1).
+TEST_CASE("whispers the client refuses itself (0x0050be70)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    wowee::game::GameHandlerTestAccess::setCharacter(s.handler(), "A", "Locki", Session::kPlayerGuid);
+    Interface ui(s);
+    ui.run("told = 0 local f = CreateFrame('Frame') f:RegisterEvent('CHAT_MSG_WHISPER') "
+           "f:SetScript('OnEvent', function() told = told + 1 end)");
+    constexpr uint64_t kIgnored = 0x0000000000000777ull;
+    constexpr uint64_t kStranger = 0x0000000000000888ull;
+    s.handler().ignoreListGuidsRef().insert(kIgnored);
+    const auto chat = [&](uint8_t type, uint64_t from, uint8_t tag) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_MESSAGECHAT));
+        p.writeUInt8(type);
+        p.writeUInt32(1);
+        p.writeUInt64(from);
+        p.writeUInt32(0);
+        if (type == 0x08) {
+            p.writeUInt32(5);
+            p.writeString("Hugo");
+        }
+        p.writeUInt64(Session::kPlayerGuid);
+        const std::string text = "hallo";
+        p.writeUInt32(static_cast<uint32_t>(text.size() + 1));
+        p.writeString(text);
+        p.writeUInt8(tag);
+        s.receive(p);
+    };
+    chat(0x08, kIgnored, 0);
+    CHECK(s.sent().of(Opcode::CMSG_CHAT_IGNORED).empty());
+    CHECK(ui.is("told == 0"));
+    chat(0x07, kIgnored, 0);
+    REQUIRE(s.sent().of(Opcode::CMSG_CHAT_IGNORED).size() == 1);
+    {
+        auto report = s.sent().of(Opcode::CMSG_CHAT_IGNORED).back();
+        CHECK(report.readUInt64() == kIgnored);
+        CHECK(report.readUInt8() == 0);
+    }
+    CHECK(ui.is("told == 0"));
+    chat(0x07, kStranger, 0x8);
+    REQUIRE(s.sent().of(Opcode::CMSG_CHAT_IGNORED).size() == 2);
+    {
+        auto report = s.sent().of(Opcode::CMSG_CHAT_IGNORED).back();
+        CHECK(report.readUInt64() == kStranger);
+        CHECK(report.readUInt8() == 1);
+    }
+    CHECK(ui.is("told == 0"));
+    // Whispered first, the stranger is not refused (the line itself waits for
+    // the sender's name, which this session never answers).
+    chat(0x09, kStranger, 0);
+    chat(0x07, kStranger, 0x8);
+    CHECK(s.sent().of(Opcode::CMSG_CHAT_IGNORED).size() == 2);
+}
+
 // T398: an incoming quest link is recoloured for the reader (0x00509dd0 with
 // 0x0061e540): a level-3 quest is grey at 80, -1 is the reader's own level,
 // an escaped '||Hquest:' is text.

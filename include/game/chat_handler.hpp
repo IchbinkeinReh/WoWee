@@ -300,6 +300,10 @@ private:
     GameHandler& owner_;
 
     // --- State ---
+    /// The last 128 players whispered (DAT_00bceb60, newest first), filled from
+    /// WHISPER_INFORM by 0x004fb820: a whisper tagged 0x8 from anyone else who
+    /// is no friend is refused with CMSG_CHAT_IGNORED(guid, 1).
+    std::deque<uint64_t> whisperedTo_;
     std::deque<MessageChatData> chatHistory_;
     /// What has just been said, for the spam filter. Short on purpose: this
     /// is looking for a line pasted again a moment later, not keeping a record

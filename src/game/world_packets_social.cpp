@@ -205,6 +205,7 @@ bool MessageChatParser::parse(network::Packet& packet, MessageChatData& data, bo
             if (!packet.readSizedString(data.senderName)) return false;
             data.receiverGuid = packet.readUInt64();
             data.type = ChatType::WHISPER;
+            data.foreignWhisper = true;
             break;
 
         default:

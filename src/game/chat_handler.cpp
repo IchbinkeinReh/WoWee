@@ -400,6 +400,43 @@ bool ChatHandler::dropAsIgnored(const MessageChatData& data) {
     // someone ignored.
     const IgnoreSide side = ignoreSideFor(data.type);
     if (side == IgnoreSide::none) return false;
+
+    // The foreign whisper's own branch: the ignore list on the header's
+    // sender and nothing else - dropped with no CMSG_CHAT_IGNORED and no
+    // whisper list kept; from there it is shown as a whisper.
+    if (data.foreignWhisper)
+        return data.senderGuid != 0 && owner_.ignoreListGuidsRef().count(data.senderGuid) != 0;
+
+    // The general branch keeps the last 128 players whispered (0x004fb820,
+    // from WHISPER_INFORM's sender, newest first, each once).
+    if (data.type == ChatType::WHISPER_INFORM && data.senderGuid != 0) {
+        whisperedTo_.erase(std::remove(whisperedTo_.begin(), whisperedTo_.end(), data.senderGuid),
+                           whisperedTo_.end());
+        whisperedTo_.push_front(data.senderGuid);
+        if (whisperedTo_.size() > 128) whisperedTo_.pop_back();
+    }
+
+    // A whisper tagged 0x8, not a GM's, in a language (not an addon's), from
+    // somebody who is not the player, not a friend (0x006b3920) and not one
+    // of those whispered lately (0x004fb7e0): refused with
+    // CMSG_CHAT_IGNORED(guid, 1) and dropped, before the ignore list is asked.
+    if (data.type == ChatType::WHISPER && (data.chatTag & 0x8u) != 0 && (data.chatTag & 0x4u) == 0 &&
+        data.language != ChatLanguage::ADDON && data.senderGuid != 0 &&
+        data.senderGuid != owner_.getPlayerGuid()) {
+        bool known = std::find(whisperedTo_.begin(), whisperedTo_.end(), data.senderGuid) != whisperedTo_.end();
+        for (const auto& c : owner_.contactsRef()) known = known || (c.isFriend() && c.guid == data.senderGuid);
+        if (!known) {
+            owner_.lastWhisperSenderGuidRef() = data.senderGuid;   // 0x004fb710 came first
+            if (owner_.getSocket() && wireOpcode(Opcode::CMSG_CHAT_IGNORED) != 0xFFFF) {
+                network::Packet pkt(wireOpcode(Opcode::CMSG_CHAT_IGNORED));
+                pkt.writeUInt64(data.senderGuid);
+                pkt.writeUInt8(1);
+                owner_.getSocket()->send(pkt);
+            }
+            return true;
+        }
+    }
+
     const uint64_t guid = side == IgnoreSide::body ? data.receiverGuid : data.senderGuid;
     // A line with nobody on that side is not on the list (0x006b52e0 answers no
     // for a zero guid before it looks).
@@ -427,10 +464,8 @@ bool ChatHandler::dropAsIgnored(const MessageChatData& data) {
     // The whisper is reported to the realm first (0x00500180, 0x225): the
     // sender's guid in the same two words the chat packet carried it in, then a
     // byte this branch passes as 0. The reader skips the report only when the
-    // language word is -1, which is the value an addon line carries here; and
-    // the foreign whisper (0x08), which the reader tests on the sender and then
-    // makes an ordinary whisper, is merged with these by the parser's own
-    // rewrite, so it rides the whisper's report rather than going without one.
+    // language word is -1, which is the value an addon line carries here. The
+    // foreign whisper (0x08) never gets here: its own branch is above.
     if (data.type == ChatType::WHISPER && data.language != ChatLanguage::ADDON &&
         owner_.getSocket() && wireOpcode(Opcode::CMSG_CHAT_IGNORED) != 0xFFFF) {
         network::Packet pkt(wireOpcode(Opcode::CMSG_CHAT_IGNORED));
