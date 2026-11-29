@@ -4332,7 +4332,14 @@ public:
     /// 0x00589e90 for SMSG_READ_ITEM_OK / _FAILED: only the item being read
     /// (DAT_00bfc948), only while this client holds it, and only with its
     /// page here - then the page is drawn again (ITEM_TEXT_READY, 0x116).
-    void refreshReadItemPage(uint64_t itemGuid);
+    /// `withSkill` is 0x00589e90's second argument: READ_ITEM_FAILED's
+    /// translation case draws the page at no skill in its language.
+    void refreshReadItemPage(uint64_t itemGuid, bool withSkill = true);
+    /// The open book's page as 0x00589e90 draws it (ItemTextGetText): an
+    /// item's pages in its LanguageID (proto +0x184) through 0x00505930 until
+    /// ITEM_FIELD_FLAGS 0x2 says it is read; a letter or a game object's as
+    /// they are.
+    std::string bookPageShown();
     /// 0x00707060: ITEM_FIELD_FLAGS 0x2 (read) on an item this client holds;
     /// false for one it does not.
     bool markItemRead(uint64_t itemGuid) {
@@ -4341,7 +4348,13 @@ public:
         it->second.flags |= 0x2u;
         return true;
     }
-    void clearBook() { book_.close(); bookTitle_.clear(); bookMaterial_ = 0; bookObjectGuid_ = 0; }
+    void clearBook() {
+        book_.close();
+        bookTitle_.clear();
+        bookMaterial_ = 0;
+        bookObjectGuid_ = 0;
+        bookPageWithSkill_ = true;
+    }
     /// The object a book being read is from - a game object or an item - which
     /// the reading window opens with (0x0058a1a0 -> 0x0051fce0).
     void setBookObject(uint64_t guid) { bookObjectGuid_ = guid; setInteractionObject(guid, go_interaction::Window::Book); }
@@ -8159,6 +8172,7 @@ private:
     std::vector<TempEnchantTimer> tempEnchantTimers_;
     ItemBook book_;                              // what is read in the item text window
     uint64_t bookObjectGuid_ = 0;                // what they are read from, 0 for none
+    bool bookPageWithSkill_ = true;              // 0x00589e90's second argument at the last draw
     std::string bookTitle_;                      // name of the object or item those pages belong to
     uint32_t bookMaterial_ = 0;                  // PageTextMaterial.dbc id, 0 for unknown
     /// PageTextMaterial.dbc is seven rows and is read once on the first ask,

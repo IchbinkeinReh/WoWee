@@ -215,6 +215,11 @@ public:
     /// (0x005072b0).
     void closeChatLog();
 
+    /// A book page in `language` as 0x00589e90 draws it: 0x00505930 with
+    /// tags and separators kept, at the player's skill in it (0x006e0640)
+    /// when `withSkill`, else at none. Language 0 is the text as it is.
+    std::string pageInLanguage(uint32_t language, const std::string& text, bool withSkill);
+
 private:
     /// A chat line waiting for a name: its sender's, or that of the player an
     /// NPC's line is written for. See deliverChatMessage.
@@ -366,6 +371,9 @@ private:
     /// 0x00505930): the words of a language the character does not know come
     /// out as LanguageWords.dbc words. See chat_language.hpp.
     std::string hearInLanguage(uint32_t language, const std::string& text);
+    /// 0x00505930 itself, past its language-0 and skill tests.
+    std::string inLanguage(uint32_t language, const std::string& text, uint32_t comprehension, bool keepTags,
+                           bool keepSeparators);
     /// 0x006e0640: the language's skill - by the spell that teaches it
     /// (SPELL_EFFECT_LANGUAGE 39) and that spell's skill line - or 300 under
     /// an aura that comprehends it (244); 0 otherwise.

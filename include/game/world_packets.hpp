@@ -2215,6 +2215,9 @@ struct ItemQueryResponseData {
     /// the same four post-description words as pageTextId and thrown away
     /// until 2026-08-06, so every letter and book opened on parchment.
     uint32_t pageMaterial = 0;
+    /// The language its pages are written in (item proto +0x184, 0x00589e90
+    /// garbles them by it until the item is read), 0 for none.
+    uint32_t languageId = 0;
     // Generic stat pairs for non-primary stats (hit, crit, haste, AP, SP, etc.)
     struct ExtraStat { uint32_t statType = 0; int32_t statValue = 0; };
     std::vector<ExtraStat> extraStats;

@@ -877,6 +877,19 @@ std::string ChatHandler::hearInLanguage(uint32_t language, const std::string& te
     }
     const uint32_t comprehension = languageComprehension(language);
     if (comprehension > 299) return text;
+    return inLanguage(language, text, comprehension, false, false);
+}
+
+std::string ChatHandler::pageInLanguage(uint32_t language, const std::string& text, bool withSkill) {
+    // 0x00505930: language 0, or no player object, is the text as it is.
+    if (language == 0 || !owner_.getEntityManager().getEntity(owner_.getPlayerGuid())) return text;
+    const uint32_t comprehension = withSkill ? languageComprehension(language) : 0u;
+    if (comprehension > 299) return text;
+    return inLanguage(language, text, comprehension, true, true);
+}
+
+std::string ChatHandler::inLanguage(uint32_t language, const std::string& text, uint32_t comprehension,
+                                    bool keepTags, bool keepSeparators) {
     if (!languageWordsLoaded_) {
         auto* am = owner_.services().assetManager;
         if (!am || !am->isInitialized()) return text;
@@ -902,7 +915,7 @@ std::string ChatHandler::hearInLanguage(uint32_t language, const std::string& te
             auto it = languageWords_.find((language << 8) | len);
             return it == languageWords_.end() ? nullptr : &it->second;
         },
-        locale);
+        locale, keepTags, keepSeparators);
 }
 
 /// arg3 of a chat line (0x004fdbc0): its language by name; what everyone understands is no row of

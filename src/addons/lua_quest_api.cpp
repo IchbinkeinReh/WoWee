@@ -5027,7 +5027,7 @@ void registerQuestLuaAPI(lua_State* L) {
             // pages are asked for as they are turned to. A book wins while one
             // is open, because a letter cannot be open at the same time.
             if (gh->book().isOpen()) {
-                lua_pushstring(L, gh->book().text().c_str());
+                lua_pushstring(L, gh->bookPageShown().c_str());
                 return 1;
             }
             lua_pushstring(L, gh->getItemText().c_str());

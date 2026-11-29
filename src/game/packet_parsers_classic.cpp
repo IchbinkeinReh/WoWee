@@ -1603,7 +1603,7 @@ bool parseItemQueryPreWotlk(network::Packet& packet, ItemQueryResponseData& data
     // Post-description: PageText, LanguageID, PageMaterial, StartQuest
     if (packet.hasRemaining(16)) {
         data.pageTextId = packet.readUInt32(); // PageText
-        packet.readUInt32(); // LanguageID
+        data.languageId = packet.readUInt32(); // LanguageID
         data.pageMaterial = packet.readUInt32(); // PageMaterial
         data.startQuestId = packet.readUInt32(); // StartQuest
     }

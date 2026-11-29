@@ -41,6 +41,10 @@ using WordsOfLength = std::function<const std::vector<std::string>*(uint32_t len
 /// 1 koKR, 4 zhCN, 5 zhTW...): zhCN and zhTW cut a long word into pieces of
 /// 2, 3, 4, 5, 2... characters, each heard as a word of its own, and koKR,
 /// zhCN and zhTW copy the case byte by byte (0x004fb410).
-std::string garble(std::string_view text, uint32_t comprehension, const WordsOfLength& words, int locale = 0);
+/// `keepTags` (its sixth argument) copies a <...> met between words as it is,
+/// '>' and all; `keepSeparators` (its seventh) copies what is between words
+/// instead of one space. A book's page asks for both (0x00589e90).
+std::string garble(std::string_view text, uint32_t comprehension, const WordsOfLength& words, int locale = 0,
+                   bool keepTags = false, bool keepSeparators = false);
 
 }  // namespace wowee::game::chat_language

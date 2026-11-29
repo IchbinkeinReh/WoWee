@@ -179,7 +179,8 @@ std::string stripEscapes(std::string_view in) {
     return out;
 }
 
-std::string garble(std::string_view text, uint32_t comprehension, const WordsOfLength& words, int locale) {
+std::string garble(std::string_view text, uint32_t comprehension, const WordsOfLength& words, int locale,
+                   bool keepTags, bool keepSeparators) {
     if (comprehension > 299) return std::string(text);
     const std::string s = stripEscapes(text);
     std::string out;
@@ -193,7 +194,17 @@ std::string garble(std::string_view text, uint32_t comprehension, const WordsOfL
         size_t len = 0;
         uint32_t cp;
         while ((cp = decode(s, p, len)) != kEnd && !isWordChar(cp)) {
-            if (!spaced) { out.push_back(' '); spaced = true; }
+            if (cp == '<' && keepTags) {
+                // To the '>' as it is, or to the end.
+                while ((cp = decode(s, p, len)) != kEnd) {
+                    out.append(s, p, len);
+                    p += len;
+                    if (cp == '>') break;
+                }
+                continue;
+            }
+            if (keepSeparators) out.append(s, p, len);
+            else if (!spaced) { out.push_back(' '); spaced = true; }
             p += len;
         }
         if (cp == kEnd) return out;

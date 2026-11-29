@@ -1473,6 +1473,7 @@ const std::string& GameHandler::getItemText() const {
 }
 void GameHandler::openBook(uint32_t firstPage, uint64_t object) {
     if (object != 0) setBookObject(object);
+    bookPageWithSkill_ = true;
     book_.open(firstPage);
     if (const uint32_t page = book_.wanted()) {
         if (socket && state == WorldState::IN_WORLD)
@@ -1485,6 +1486,7 @@ void GameHandler::openBook(uint32_t firstPage, uint64_t object) {
 
 void GameHandler::turnBookPage(bool on) {
     if (!(on ? book_.turnOn() : book_.turnBack())) return;
+    bookPageWithSkill_ = true;
     if (const uint32_t page = book_.wanted()) {
         if (socket && state == WorldState::IN_WORLD)
             socket->send(PageTextQueryPacket::build(page, bookObjectGuid_ != 0 ? bookObjectGuid_ : playerGuid));
@@ -1493,12 +1495,25 @@ void GameHandler::turnBookPage(bool on) {
     fireAddonEvent("ITEM_TEXT_READY", {});
 }
 
-void GameHandler::refreshReadItemPage(uint64_t itemGuid) {
+void GameHandler::refreshReadItemPage(uint64_t itemGuid, bool withSkill) {
     if (itemGuid == 0 || itemGuid != bookObjectGuid_) return;
     if (onlineItems_.find(itemGuid) == onlineItems_.end()) return;
     // A page still asked for is drawn when it comes (0x0067e3e0's callback).
     if (!book_.isOpen() || book_.wanted() != 0) return;
+    bookPageWithSkill_ = withSkill;
     fireAddonEvent("ITEM_TEXT_READY", {});
+}
+
+std::string GameHandler::bookPageShown() {
+    const std::string& text = book_.text();
+    // 0x00589e90: an item (OBJECT_FIELD_TYPE 0x2) not yet read (ITEM_FIELD_FLAGS
+    // 0x2) goes through 0x00505930 in its proto's language. A game object's
+    // (type bit 0x20, 0x007102c0's GO data language) is not reproduced.
+    const auto item = onlineItems_.find(bookObjectGuid_);
+    if (item == onlineItems_.end() || (item->second.flags & 0x2u) != 0 || !chatHandler_) return text;
+    const ItemQueryResponseData* proto = getItemInfo(item->second.entry);
+    if (!proto || proto->languageId == 0) return text;
+    return chatHandler_->pageInLanguage(proto->languageId, text, bookPageWithSkill_);
 }
 
 void GameHandler::closeItemText() {

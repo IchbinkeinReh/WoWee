@@ -89,3 +89,16 @@ TEST_CASE("koKR copies the case byte by byte", "[chat_language]") {
     // one leaves it as it is (no lower-casing, unlike enUS).
     CHECK(garble("XyZ", 0, look, 1) == "AbC");
 }
+
+// 0x00589e90 asks 0x00505930 for a book page with its sixth and seventh
+// arguments set: <...> copied as it is, and what is between words kept.
+TEST_CASE("A book page keeps its tags and its spacing", "[chat_language]") {
+    const std::string out = garble("<P>Hey,  you</P>", 0, lookup, 0, true, true);
+    REQUIRE(out.size() == std::string("<P>Hey,  you</P>").size());
+    CHECK(out.substr(0, 3) == "<P>");
+    CHECK(out.substr(6, 3) == ",  ");
+    CHECK(out.substr(12) == "</P>");
+    CHECK(out.substr(9, 3) == lookup(3)->at(stringHash("you") % 3));
+    // Without them the tag's letters are words and the run is one space.
+    CHECK(garble("<P>Hey,  you</P>", 0, lookup).find('<') == std::string::npos);
+}

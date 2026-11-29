@@ -536,8 +536,8 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
                 owner_.refreshReadItemPage(itemGuid);
                 break;
             case server_notice::ReadItemFailure::Translate: {
-                // The page drawn as it is first (0x00589e90 with 0).
-                owner_.refreshReadItemPage(itemGuid);
+                // The page drawn at no skill in its language first (0x00589e90 with 0).
+                owner_.refreshReadItemPage(itemGuid, false);
                 if (!packet.hasRemaining(4)) return;
                 char seconds[32];
                 std::snprintf(seconds, sizeof(seconds), "%f",
