@@ -222,3 +222,27 @@ TEST_CASE("a vehicle's actions are said slot by slot each time they come", "[rep
     s.receive(petSpells(kVehicle));
     CHECK(heard.count("ACTIONBAR_SLOT_CHANGED 121") == 0);
 }
+
+// 0x005d4c30 only says what the pet learned or unlearned (0x005eeb70 is
+// empty): its list and bar are SMSG_PET_SPELLS' alone.
+TEST_CASE("a pet's learned or unlearned spell leaves its list alone (0x005d4c30)", "[replay][pet]") {
+    Heard heard;
+    Session s;
+    heard.listen(s);
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.receive(UpdateObject().create(kImp, ObjectType::UNIT, {{UF::UNIT_FIELD_HEALTH, 100}}));
+    s.receive(petSpells(kImp));
+    s.handler().petSpellListRef() = {3110};
+    s.handler().petAutocastSpellsRef().insert(3110);
+    heard.events.clear();
+    const auto say = [&](Opcode op, uint32_t spell) {
+        wowee::network::Packet p(wowee::game::wireOpcode(op));
+        p.writeUInt32(spell);
+        s.receive(p);
+    };
+    say(Opcode::SMSG_PET_LEARNED_SPELL, 7799);
+    say(Opcode::SMSG_PET_UNLEARNED_SPELL, 3110);
+    CHECK(s.handler().getPetSpells() == std::vector<uint32_t>{3110});
+    CHECK(s.handler().petAutocastSpellsRef().count(3110) == 1);
+    CHECK(heard.count("PET_BAR_UPDATE") == 0);
+}

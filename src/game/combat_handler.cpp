@@ -1649,10 +1649,11 @@ void CombatHandler::handlePetBroken(network::Packet& packet) {
 void CombatHandler::handlePetLearnedSpell(network::Packet& packet) {
     if (packet.hasRemaining(4)) {
         uint32_t spellId = packet.readUInt32();
-        owner_.petSpellListRef().push_back(spellId);
         // ERR_PET_LEARN_ABILITY_S (Attributes 0x10) or ERR_PET_LEARN_SPELL_S
         // with "Name (Rank)", in chat (0x005d4c30); nothing for a spell not
-        // in Spell.dbc. This was English.
+        // in Spell.dbc. This was English. That is all: the pet's list and
+        // bar stay as SMSG_PET_SPELLS set them (0x005eeb70 is empty; the
+        // realm sends a new list after it, Pet::learnSpell).
         if (const auto attrs = owner_.getSpellAttributes(spellId);
             attrs && !owner_.getSpellName(spellId).empty()) {
             const bool ability = (*attrs & 0x10u) != 0;
@@ -1662,7 +1663,6 @@ void CombatHandler::handlePetLearnedSpell(network::Packet& packet) {
                 {petSpellNameWithRank(owner_, spellId)}));
         }
         LOG_DEBUG("SMSG_PET_LEARNED_SPELL: spellId=", spellId);
-        owner_.fireAddonEvent("PET_BAR_UPDATE", {});
     }
     packet.skipAll();
 }
@@ -1670,12 +1670,9 @@ void CombatHandler::handlePetLearnedSpell(network::Packet& packet) {
 void CombatHandler::handlePetUnlearnedSpell(network::Packet& packet) {
     if (packet.hasRemaining(4)) {
         uint32_t spellId = packet.readUInt32();
-        owner_.petSpellListRef().erase(
-            std::remove(owner_.petSpellListRef().begin(), owner_.petSpellListRef().end(), spellId),
-            owner_.petSpellListRef().end());
-        owner_.petAutocastSpellsRef().erase(spellId);
-        owner_.petAutocastableSpellsRef().erase(spellId);
-        // ERR_PET_SPELL_UNLEARNED_S in chat (0x005d4c30), which was missing.
+        // ERR_PET_SPELL_UNLEARNED_S in chat (0x005d4c30), which was missing -
+        // and only that: the list, its autocasts and the bar wait for the
+        // next SMSG_PET_SPELLS (0x005eeb70 is empty).
         if (owner_.getSpellAttributes(spellId) && !owner_.getSpellName(spellId).empty()) {
             owner_.addSystemChatMessage(interfaceFormat("ERR_PET_SPELL_UNLEARNED_S",
                 "Your pet has unlearned %s.", {petSpellNameWithRank(owner_, spellId)}));
