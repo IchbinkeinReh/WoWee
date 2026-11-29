@@ -3897,3 +3897,23 @@ TEST_CASE("a cleared target is let go as ClearTarget lets it go (0x005241b0)", "
     CHECK(s.sent().of(Opcode::CMSG_SET_SELECTION).size() == before + 1);
     s.handler().setAddonEventCallback({});
 }
+
+// 0x0054b750: the battle id and a byte, raised as "%d%b".
+TEST_CASE("a battlefield ejection warning carries its flag (0x0054b750)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    std::vector<std::vector<std::string>> heard;
+    s.handler().setAddonEventCallback([&](const std::string& event, const std::vector<std::string>& args) {
+        if (event == "BATTLEFIELD_MGR_EJECT_PENDING") heard.push_back(args);
+    });
+    for (uint8_t flag : {uint8_t{1}, uint8_t{0}}) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_BATTLEFIELD_MGR_EJECT_PENDING));
+        p.writeUInt32(1);
+        p.writeUInt8(flag);
+        s.receive(p);
+    }
+    REQUIRE(heard.size() == 2);
+    CHECK(heard[0] == std::vector<std::string>{"1", "1"});
+    CHECK(heard[1] == std::vector<std::string>{"1", wowee::game::kEventNil});
+    s.handler().setAddonEventCallback({});
+}

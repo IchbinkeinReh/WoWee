@@ -3796,16 +3796,17 @@ void GameHandler::registerRemainingOpcodes() {
         // one, and the frame that answers it is live.
         if (!packet.hasRemaining(4)) { packet.skipAll(); return; }
         const uint32_t battleId = packet.readUInt32();
+        // Then a byte: 0x0054b750 reads it and passes it on as the event's
+        // second argument ("%d%b" at 0x00a0c3d0), which picks the dialog;
+        // this always passed nil.
+        const bool flag = packet.hasRemaining(1) && packet.readUInt8() != 0;
         packet.skipAll();
 
         // The event alone (0x0054b750); this also printed English "You will
         // be removed from the battlefield shortly."
-        LOG_INFO("SMSG_BATTLEFIELD_MGR_EJECT_PENDING: battle ", battleId);
-        // The second argument picks between two dialogs and nothing here knows
-        // which; nil is the local one, which is what a player being ejected
-        // from the battlefield they are standing in should see.
+        LOG_INFO("SMSG_BATTLEFIELD_MGR_EJECT_PENDING: battle ", battleId, " flag ", flag ? 1 : 0);
         fireAddonEvent("BATTLEFIELD_MGR_EJECT_PENDING",
-                       {std::to_string(battleId), kEventNil});
+                       {std::to_string(battleId), eventBool(flag)});
     };
     // uint64 battlefieldGuid + uint32 reason + uint32 battleStatus + uint8 relocated
     dispatchTable_[Opcode::SMSG_BATTLEFIELD_MGR_EJECTED] = [this](network::Packet& packet) {
