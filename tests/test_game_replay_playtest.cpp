@@ -3464,3 +3464,16 @@ TEST_CASE("an enchant's run-out time is the item's own (0x007070e0)", "[replay][
     CHECK(s.handler().itemEnchantTimeLeft(kStick, 1) == 0);
     CHECK(s.handler().itemEnchantTimeLeft(kStick, 5) > 50000);
 }
+
+TEST_CASE("a home bound plays the bind sound (0x006e2e90 case 0x158)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    std::vector<uint32_t> played;
+    s.handler().setPlaySoundCallback([&](uint32_t id) { played.push_back(id); });
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_PLAYERBOUND));
+    p.writeUInt64(0xF130000000001234ull);
+    p.writeUInt32(0x7fffff);  // no such area: no line, the sound all the same
+    s.receive(p);
+    REQUIRE(played.size() == 1);
+    CHECK(played[0] == 1141u);
+}

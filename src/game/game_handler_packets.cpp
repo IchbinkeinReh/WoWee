@@ -842,6 +842,10 @@ void GameHandler::registerCoreOpcodes() {
         /*uint64_t binderGuid =*/ packet.readUInt64();
         const uint32_t areaId = packet.readUInt32();
         homeBindZoneId_ = areaId;
+        // The bind's own sound first, SoundEntries 1141 (0x004c6a40(0x475)),
+        // whatever the area; none was played.
+        constexpr uint32_t kBindSound = 0x475;
+        if (playSoundCallback_) playSoundCallback_(kBindSound);
         const std::string areaName = getAreaName(areaId);
         if (!areaName.empty())
             addSystemChatMessage(interfaceFormat("ERR_DEATHBIND_SUCCESS_S", "%s is now your home.", {areaName}));

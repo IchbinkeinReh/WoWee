@@ -365,6 +365,7 @@ public:
         handler_.setBloodSpurtCallback({});
         handler_.setUnitDrawnCallback({});
         handler_.setSoundAtUnitCallback({});
+        handler_.setPlaySoundCallback({});
         handler_.setLogoutCompleteCallback({});
         handler_.setCreatureMoveCallback({});
         handler_.setEmoteAnimCallback({});
