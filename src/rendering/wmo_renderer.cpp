@@ -5395,6 +5395,9 @@ void WMORenderer::gatherCameraTriangles(const glm::vec3& boxMin, const glm::vec3
                 }
             }
             const auto& group = model.groups[gi];
+            // 0x007aef00 passes over a group flagged 0x80 (its +0x30), as the
+            // floor walk does (kFloorGroupSkip, 0x007c25d0).
+            if (group.groupFlags & 0x80u) continue;
             const auto& verts = group.collisionVertices;
             const auto& indices = group.collisionIndices;
             group.getTrianglesInRange(lo.x, lo.y, hi.x, hi.y, tl_triScratch);
