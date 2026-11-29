@@ -2004,13 +2004,18 @@ TEST_CASE("a death is over where the player's new object lives", "[replay][playt
         CHECK(events == std::vector<std::string>{"PLAYER_ALIVE"});
     }
     SECTION("a ghost") {
+        // T537 (FIXER CL): the corpse released onto another map - its
+        // health back as a ghost's is PLAYER_ALIVE, as on one map.
         born(1, 0x10);
         CHECK(gh.isPlayerDead());
         CHECK(gh.isPlayerGhost());
-        CHECK(events.empty());
+        CHECK(events == std::vector<std::string>{"PLAYER_ALIVE"});
+        // A ghost's new object again (another map change): nothing more.
+        born(1, 0x10);
+        CHECK(events.size() == 1);
         born(50, 0);
         CHECK_FALSE(gh.isPlayerGhost());
-        CHECK(events == std::vector<std::string>{"PLAYER_UNGHOST"});
+        CHECK(events == std::vector<std::string>{"PLAYER_ALIVE", "PLAYER_UNGHOST"});
     }
     SECTION("still dead") {
         born(0, 0);

@@ -2767,9 +2767,16 @@ void EntityController::onCreatePlayer(const UpdateBlock& block, std::shared_ptr<
         constexpr uint32_t PLAYER_FLAGS_GHOST = 0x00000010;
         auto pfIt = block.fields.find(fieldIndex(UF::PLAYER_FLAGS));
         if (pfIt != block.fields.end() && (pfIt->second & PLAYER_FLAGS_GHOST) != 0) {
+            // T537: a corpse released onto another map (a dungeon's) comes
+            // back as a ghost in a new object. Its health is back, which is
+            // 0x0073f3xx -> 0x0073d530(0) -> PLAYER_ALIVE as on one map (the
+            // health watcher above); UIParent hides DEATH on it.
+            const bool releasedHere = owner_.playerDeadRef() && !owner_.releasedSpiritRef() &&
+                                      unit->getHealth() > 0;
             owner_.releasedSpiritRef() = true;
             owner_.playerDeadRef() = true;
             LOG_INFO("Player logged in as ghost (PLAYER_FLAGS)");
+            if (releasedHere) pendingEvents_.emit("PLAYER_ALIVE", {});
         } else if (unit->getHealth() > 0 && (owner_.playerDeadRef() || owner_.releasedSpiritRef()) &&
                    ((unit->getDynamicFlags() & UNIT_DYNFLAG_DEAD) == 0 || playerFeigningDeath_)) {
             // A death is over where the player's new object has health and is
