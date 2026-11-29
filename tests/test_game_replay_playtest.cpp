@@ -3319,6 +3319,42 @@ TEST_CASE("bank bag slots change by the player's field, not by the purchase answ
     s.handler().setAddonEventCallback({});
 }
 
+// 0x00526530 case 0x4fa: TALENTS_INVOLUNTARILY_RESET with the byte, nothing
+// more - a pet's reset leaves the player's talents as SMSG_TALENTS_INFO left
+// them. 0x006e2e90 case 0x21b: UPDATE_GM_STATUS with the number ("%d").
+TEST_CASE("an involuntary talent reset only says so; the GM status is its number", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    std::vector<std::pair<std::string, std::vector<std::string>>> events;
+    s.handler().setAddonEventCallback([&](const std::string& e, const std::vector<std::string>& a) {
+        if (e == "TALENTS_INVOLUNTARILY_RESET" || e == "UPDATE_GM_STATUS") events.emplace_back(e, a);
+    });
+    wowee::network::Packet info(wowee::game::wireOpcode(Opcode::SMSG_TALENTS_INFO));
+    info.writeUInt8(0);       // the player's
+    info.writeUInt32(3);      // unspent
+    info.writeUInt8(1);       // groups
+    info.writeUInt8(0);       // active
+    info.writeUInt8(1);       // talents
+    info.writeUInt32(1234);
+    info.writeUInt8(0);       // rank 1
+    info.writeUInt8(0);       // glyphs
+    s.receive(info);
+    REQUIRE(s.handler().getLearnedTalents().size() == 1);
+    wowee::network::Packet reset(wowee::game::wireOpcode(Opcode::SMSG_TALENTS_INVOLUNTARILY_RESET));
+    reset.writeUInt8(1);      // the pet's
+    s.receive(reset);
+    CHECK(s.handler().getLearnedTalents().size() == 1);
+    CHECK(s.handler().getUnspentTalentPoints() == 3);
+    wowee::network::Packet gm(wowee::game::wireOpcode(Opcode::SMSG_GMTICKET_SYSTEMSTATUS));
+    gm.writeUInt32(2);
+    s.receive(gm);
+    REQUIRE(events.size() == 2);
+    CHECK(events[0].first == "TALENTS_INVOLUNTARILY_RESET");
+    CHECK(events[1].first == "UPDATE_GM_STATUS");
+    CHECK(events[1].second == std::vector<std::string>{"2"});
+    s.handler().setAddonEventCallback({});
+}
+
 // 0x005cfa90: SMSG_DUEL_COMPLETE does something only for a duel the client
 // was told of (the flag DUEL_REQUESTED named).
 TEST_CASE("a duel's end without a duel says nothing", "[replay][playtest]") {

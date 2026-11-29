@@ -2546,12 +2546,11 @@ void GameHandler::registerRemainingOpcodes() {
         }
     };
     // SMSG_GUILD_DECLINE - moved to SocialHandler::registerOpcodes
-    // Clear cached talent data so the talent screen reflects the reset.
     dispatchTable_[Opcode::SMSG_TALENTS_INVOLUNTARILY_RESET] = [this](network::Packet& packet) {
-        // Clear cached talent data so the talent screen reflects the reset.
-        if (spellHandler_) spellHandler_->resetTalentState();
-        // The talent frame rebuilds from this; the cached state was cleared
-        // above and nothing told it to redraw, so it kept the old trees.
+        // The talents themselves are left alone: the realm's SMSG_TALENTS_INFO
+        // brings the reset trees. This cleared both specs and the glyphs here,
+        // so a pet's reset (whose TALENTS_INFO is the pet's) left the player
+        // with no talents until the next one.
         // 0x00526530 case 0x4fa raises it with the packet's one byte ("%b",
         // the pet's talents) and says nothing itself: UIParent shows the
         // TALENTS_INVOLUNTARILY_RESET[_PET] popup from it. This also wrote
@@ -2911,8 +2910,9 @@ void GameHandler::registerRemainingOpcodes() {
             // The help frame disables its "open a ticket" button on anything
             // but GMTICKET_QUEUE_STATUS_ENABLED, which is the number 1 - and
             // gets it from here. Parsed and stored and never said, so a closed
-            // queue looked open until the ticket was refused.
-            fireAddonEvent("UPDATE_GM_STATUS", {gmSupportAvailable_ ? "1" : "0"});
+            // queue looked open until the ticket was refused. The number as
+            // it came ("%d"), not 1 for any other than zero.
+            fireAddonEvent("UPDATE_GM_STATUS", {std::to_string(static_cast<int32_t>(sysStatus))});
         }
         packet.skipAll();
     };
