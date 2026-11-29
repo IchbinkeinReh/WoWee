@@ -87,4 +87,19 @@ inline bool clientReadsKey(std::string_view command, std::string_view key) {
     return false;
 }
 
+/// The key OPENCHATSLASH's "/" names (WTF\DefaultBindings.wtf: "bind /
+/// OPENCHATSLASH"): the first key whose character without modifiers is '/', or
+/// -1 for a layout with none. 12340 names a key by that character alone
+/// (0x00868e30: MapVirtualKeyA(vk, MAPVK_VK_TO_CHAR)) and puts the held
+/// modifiers in front (0x0055d990); WorldFrame's OnChar (0x0048fb10) runs no
+/// binding. So a '/' typed with Shift - German Shift-7 - is "SHIFT-7", looked
+/// up as SHIFT-7 then 7 (0x005622e0), and opens no chat; the US slash position
+/// of a German board is "-".
+template <class UnshiftedKey>
+int keyNamedSlash(int keyCount, UnshiftedKey unshifted) {
+    for (int key = 0; key < keyCount; ++key)
+        if (unshifted(key) == '/') return key;
+    return -1;
+}
+
 }  // namespace wowee::addons

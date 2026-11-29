@@ -21,6 +21,7 @@
 #include "core/appearance_composer.hpp"
 #include "addons/addon_manager.hpp"
 #include "addons/lua_api_helpers.hpp"   // RunningMacroScope - what a macro run records
+#include "addons/binding_lookup.hpp"    // keyNamedSlash
 #include "ui/link_hit.hpp"
 #include "core/coordinates.hpp"
 #include "game/transport_manager.hpp"
@@ -1329,15 +1330,16 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
     // and a poll never went through that loop to be stopped by it. So typing
     // did walk the character and did fire bindings, and the one question both
     // paths now ask is interfaceTakingTypedInput.
-    // The key named '/' (OPENCHATSLASH's): the one the layout puts '/' on
-    // without a modifier, as the binding names keys by their character. Not
-    // the US slash position - a German board has '-' there, bound to
-    // ACTIONBUTTON11, and one press ran both (T521). A layout with no
-    // unshifted '/' has no such key.
-    SDL_Keymod slashMods = SDL_KMOD_NONE;
-    const SDL_Scancode slashKey = SDL_GetScancodeFromKey(SDLK_SLASH, &slashMods);
-    if (!io.WantTextInput && !interfaceTakingTypedInput() && slashKey != SDL_SCANCODE_UNKNOWN &&
-        slashMods == SDL_KMOD_NONE && input.isKeyJustPressed(slashKey)) {
+    // The key named '/' (OPENCHATSLASH's): the one whose character without
+    // modifiers is '/', as 12340 names keys (addons::keyNamedSlash). Not the
+    // US slash position - a German board has '-' there, bound to
+    // ACTIONBUTTON11, and one press ran both (T521) - and not a '/' typed with
+    // Shift: German Shift-7 is SHIFT-7, and 12340 opens no chat from it.
+    const int slashKey = addons::keyNamedSlash(SDL_SCANCODE_COUNT, [](int key) {
+        return SDL_GetKeyFromScancode(static_cast<SDL_Scancode>(key), SDL_KMOD_NONE, false);
+    });
+    if (!io.WantTextInput && !interfaceTakingTypedInput() && slashKey > 0 &&
+        input.isKeyJustPressed(static_cast<SDL_Scancode>(slashKey))) {
         gameHandler.runInterfaceCommand("ChatFrame_OpenChat(\"/\")");
         // The box now holds the slash; the keypress that put it there is still
         // on its way as a text event.

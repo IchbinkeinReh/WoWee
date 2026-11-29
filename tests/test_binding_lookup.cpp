@@ -5,6 +5,8 @@
 #include "addons/account_bindings.hpp"
 #include "addons/binding_lookup.hpp"
 
+#include <map>
+
 using namespace wowee::addons;
 using Keys = std::vector<std::string>;
 
@@ -58,4 +60,48 @@ TEST_CASE("the client reads its own keys, and a command's script the others", "[
     CHECK_FALSE(clientReadsKey("TARGETNEARESTENEMY", "TAB"));
     CHECK(clientReadsKey("FRIENDNAMEPLATES", "SHIFT-V"));
     CHECK_FALSE(clientReadsKey("NAMEPLATES", "SHIFT-V"));
+}
+
+namespace {
+// Keys by their character without modifiers, as a layout gives them; the
+// positions are SDL's scancodes (36 = the 7 key, 45 = US '-', 56 = US '/').
+using Layout = std::map<int, char32_t>;
+const Layout kUs{{36, '7'}, {45, '-'}, {56, '/'}, {84, 0x40000054}};
+// German: '-' where US has '/', its sharp s where US has '-', '/' only with Shift-7.
+const Layout kGerman{{36, '7'}, {45, 0xDF}, {56, '-'}, {84, 0x40000054}};
+
+int slashKeyOf(const Layout& layout) {
+    return keyNamedSlash(512, [&](int key) {
+        const auto it = layout.find(key);
+        return it == layout.end() ? char32_t{0} : it->second;
+    });
+}
+
+std::string runs(const BindingKeyMap& keys, const std::string& pressed) {
+    for (const std::string& key : bindingLookups(pressed))
+        for (const auto& [command, slots] : keys)
+            if (slots[0] == key || slots[1] == key) return command;
+    return {};
+}
+}  // namespace
+
+TEST_CASE("the slash chat key is the key whose own character is '/'", "[bindings]") {
+    // 0x00868e30 names a key by MapVirtualKey's unshifted character.
+    CHECK(slashKeyOf(kUs) == 56);
+    // No German key has '/' without Shift; the keypad's divide is its own.
+    CHECK(slashKeyOf(kGerman) == -1);
+}
+
+TEST_CASE("German Shift-7 and '-' run their default bindings, as 12340's", "[bindings]") {
+    const BindingKeyMap keys = bindingsFromCacheText({}, "bind / OPENCHATSLASH\r\n"
+                                                         "bind 7 ACTIONBUTTON7\r\n"
+                                                         "bind - ACTIONBUTTON11\r\n"
+                                                         "bind SHIFT-1 ACTIONPAGE1\r\n");
+    // US: the '/' key, with or without Shift, is OPENCHATSLASH's.
+    CHECK(runs(keys, "/") == "OPENCHATSLASH");
+    CHECK(runs(keys, "SHIFT-/") == "OPENCHATSLASH");
+    // German: typing '/' is SHIFT-7, which nothing binds, so 7's runs.
+    CHECK(runs(keys, "SHIFT-7") == "ACTIONBUTTON7");
+    // German: the key at US '/' is '-'.
+    CHECK(runs(keys, "-") == "ACTIONBUTTON11");
 }
