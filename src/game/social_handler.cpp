@@ -581,6 +581,7 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
         const bool wasRaid = groupIsRaid(partyData.groupType);
         partyData.members.clear();
         partyData.memberCount = 0;
+        partyData.groupType = 0;   // a raid of one is a group too (isEmpty)
         partyData.leaderGuid = 0;
         if (wasInGroup)
             gameError(owner_, ErrTo::Chat, "ERR_GROUP_DISBANDED", "Your group has been disbanded.");

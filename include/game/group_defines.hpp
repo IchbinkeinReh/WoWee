@@ -167,7 +167,10 @@ struct GroupListData {
     bool lfgRestricted = false;
 
     [[nodiscard]] bool isValid() const { return true; }
-    [[nodiscard]] bool isEmpty() const { return memberCount == 0; }
+    /// No group: no other member, unless it is a raid - 0x006d8870 always puts
+    /// the player itself on a raid's roster (0x00574f10 with the others + 1),
+    /// so a raid list naming nobody else is a raid of one (T518).
+    [[nodiscard]] bool isEmpty() const { return memberCount == 0 && (groupType & 0x02) == 0; }
 };
 
 /// Whether a worldport forgets the party's finder dungeon (0x0052cc30, from
@@ -191,7 +194,7 @@ struct GroupListData {
 /// what DoReadyCheck and the assignment setters ask. A party has no officers,
 /// so there it is the leader alone; no group, nobody.
 inline bool leadsOrAssists(const GroupListData& group, uint64_t playerGuid) {
-    if (group.members.empty() && group.memberCount == 0) return false;
+    if (group.isEmpty()) return false;
     if (group.leaderGuid != 0 && group.leaderGuid == playerGuid) return true;
     if (!groupIsRaid(group.groupType)) return false;
     for (const auto& m : group.members)

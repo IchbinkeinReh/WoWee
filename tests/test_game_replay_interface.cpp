@@ -5325,6 +5325,34 @@ TEST_CASE("SMSG handlers reviewed against 12340 (BX)", "[replay][interface]") {
     CHECK(gh.getActionBar()[5].type == wowee::game::ActionBarSlot::MACRO);
 }
 
+// T518: a raid's SMSG_GROUP_LIST naming nobody else is a raid of one
+// (0x006d8870 appends the player to the roster, 0x00574f10 with count + 1).
+TEST_CASE("a raid list with no one else is a raid of one (T518)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    const auto list = [&](uint8_t type) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+        p.writeUInt8(type);
+        for (int i = 0; i < 3; ++i) p.writeUInt8(0);
+        p.writeUInt64(0x1234);
+        p.writeUInt32(1);
+        p.writeUInt32(0);        // nobody else
+        p.writeUInt64(0x5555);   // a leader elsewhere
+        s.receive(p);
+    };
+    list(0x03);   // a battleground raid, as Wintergrasp's
+    CHECK(s.handler().isInGroup());
+    CHECK(ui.is("GetNumRaidMembers() == 1"));
+    CHECK(ui.is("UnitInRaid('player') ~= nil"));
+    CHECK(ui.is("UnitIsUnit('raid1', 'player')"));
+    CHECK(ui.is("GetNumPartyMembers() == 0"));
+    list(0x00);   // a party naming nobody: no group
+    CHECK_FALSE(s.handler().isInGroup());
+    CHECK(ui.is("GetNumRaidMembers() == 0"));
+}
+
 // T511 follow-up: neither AcceptQuest (0x0058cd20) nor ConfirmAcceptQuest
 // (0x0058c910) watches the quest; FrameXML's QuestLogFrame does on
 // QUEST_ACCEPTED (AddQuestWatch(arg1) with AUTO_QUEST_WATCH "1") - once.

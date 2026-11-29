@@ -844,7 +844,7 @@ bool maySetPartyAssignment(game::GameHandler* gh) {
 bool inAGroup(game::GameHandler* gh) {
     if (!gh) return false;
     const auto& pd = gh->getPartyData();
-    return !pd.members.empty() || pd.memberCount != 0;
+    return !pd.members.empty() || !pd.isEmpty();
 }
 
 /// Which arena team a one-based index names, or zero for none.
