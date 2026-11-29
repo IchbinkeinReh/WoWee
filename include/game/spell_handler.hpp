@@ -335,6 +335,12 @@ public:
     /// Without them the panel could be complete and still never appear.
     void openCraftingWindow(uint32_t skillLine, uint32_t spellId);
     void closeCraftingWindow();
+    /// 0x005dd5a0(0): the recipes again, after the spells, the skills or
+    /// the bags changed. With the window open TRADE_SKILL_UPDATE rebuilds
+    /// them; with it closed the rows are let go and nothing is said - this
+    /// counts those, for the list to drop its rows.
+    void tradeSkillsChanged();
+    [[nodiscard]] uint32_t closedTradeSkillRebuilds() const { return closedTradeSkillRebuilds_; }
     // Returns the skill line id if spellId is a tradeskill-window opener
     // (e.g. Cooking → 185) with at least one known recipe, else 0.
     uint32_t tradeskillOpenerSkillLine(uint32_t spellId);
@@ -1305,6 +1311,7 @@ private:
 
     // Crafting window
     bool craftingWindowOpen_ = false;
+    uint32_t closedTradeSkillRebuilds_ = 0;
     uint32_t craftingSkillLine_ = 0;
     uint32_t craftingSpellId_ = 0;
     std::optional<CraftingLink> craftingLink_;

@@ -4566,6 +4566,16 @@ void SpellHandler::closeCraftingWindow() {
     owner_.fireAddonEvent("TRADE_SKILL_CLOSE", {});
 }
 
+void SpellHandler::tradeSkillsChanged() {
+    // 0x005dd5a0(0) empties its rows (0x00c235b0) first and builds them only
+    // for an open skill line, raising TRADE_SKILL_UPDATE (0x12c) there.
+    if (craftingWindowOpen_) {
+        owner_.fireAddonEvent("TRADE_SKILL_UPDATE", {});
+        return;
+    }
+    ++closedTradeSkillRebuilds_;
+}
+
 void SpellHandler::switchTalentSpec(uint8_t newSpec) {
     if (newSpec > 1) {
         LOG_WARNING("Invalid talent spec: ", (int)newSpec);
@@ -5008,7 +5018,7 @@ void SpellHandler::handleInitialSpells(network::Packet& packet) {
         }
         // A crafting window's recipes are the spells that just changed, and
         // it refreshes on its own event rather than on that one.
-        if (craftingWindowOpen_) owner_.addonEventCallbackRef()("TRADE_SKILL_UPDATE", {});
+        tradeSkillsChanged();
     }
 }
 
@@ -6369,7 +6379,7 @@ void SpellHandler::handleLearnedSpell(network::Packet& packet) {
         }
         // A crafting window's recipes are the spells that just changed, and
         // it refreshes on its own event rather than on that one.
-        if (craftingWindowOpen_) owner_.addonEventCallbackRef()("TRADE_SKILL_UPDATE", {});
+        tradeSkillsChanged();
     }
 
     // The learn line in chat for every SMSG_LEARNED_SPELL, as 0x006e7d60 ->
@@ -6411,7 +6421,7 @@ void SpellHandler::handleRemovedSpell(network::Packet& packet) {
             owner_.addonEventCallbackRef()(event, {});
         // A crafting window's recipes are the spells that just changed, and
         // it refreshes on its own event rather than on that one.
-        if (craftingWindowOpen_) owner_.addonEventCallbackRef()("TRADE_SKILL_UPDATE", {});
+        tradeSkillsChanged();
     }
 
     // Learning a new talent rank legitimately removes/replaces its internal
@@ -8702,7 +8712,7 @@ void SpellHandler::extractSkillFields(const FlatFieldMap& fields) {
     owner_.playerSkillsRef() = std::move(newSkills);
     if (skillsChanged)
         owner_.fireAddonEvent("SKILL_LINES_CHANGED", {});
-    if (fieldsMoved && !firstRead && craftingWindowOpen_) owner_.fireAddonEvent("TRADE_SKILL_UPDATE", {});
+    if (fieldsMoved && !firstRead) tradeSkillsChanged();
 }
 
 void SpellHandler::extractExploredZoneFields(const FlatFieldMap& fields) {

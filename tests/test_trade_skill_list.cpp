@@ -169,6 +169,22 @@ TEST_CASE("the list's subclasses and headings", "[trade_skill]") {
     CHECK(order(list).size() == 13);
 }
 
+// T534 (FIXER CJ): 0x005dd5a0 after the window closed (no skill line) lets
+// the rows go (0x00c235b0 = 0) and builds none; GetNumTradeSkills's count
+// (0x00c235b8) is only set by 0x005dcc40 and stays.
+TEST_CASE("a closed window's rebuild lets the rows go and keeps the count", "[trade_skill]") {
+    List list;
+    list.build(sample(), nameOf, {});
+    const size_t shown = list.visibleCount();
+    REQUIRE(shown > 0);
+    REQUIRE(list.row(1) != nullptr);
+    list.dropRows();
+    CHECK(list.visibleCount() == shown);
+    CHECK(list.row(1) == nullptr);
+    CHECK(list.firstRecipe() == 0);
+    CHECK(list.indexOf(11) == 0);
+}
+
 // 0x005de300, 0x005de120, 0x005db060
 TEST_CASE("a profession's link", "[trade_skill]") {
     Link link;

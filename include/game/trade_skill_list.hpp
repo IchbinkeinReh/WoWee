@@ -156,6 +156,11 @@ public:
         }
         arrange(filters);
     }
+    /// 0x005dd5a0 with the window closed (no skill line, 0x00c235a4 = 0):
+    /// the rows go (0x00c235b0 = 0) and none are built, so no row answers
+    /// GetTradeSkillInfo or DoTradeSkill; the count GetNumTradeSkills gives
+    /// (0x00c235b8, set only by 0x005dcc40) stays what it was.
+    void dropRows() { rows_.clear(); }
 
     [[nodiscard]] const std::vector<Row>& rows() const { return rows_; }
     [[nodiscard]] const std::vector<Group>& groups() const { return groups_; }
@@ -172,7 +177,7 @@ public:
     }
     /// The first row with a recipe of those that show, 0 for none (0x005dab70).
     [[nodiscard]] int firstRecipe() const {
-        for (size_t i = 0; i < visible_; ++i)
+        for (size_t i = 0; i < visible_ && i < rows_.size(); ++i)
             if (!rows_[i].header()) return static_cast<int>(i) + 1;
         return 0;
     }

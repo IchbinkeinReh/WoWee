@@ -3153,6 +3153,10 @@ struct TradeSkillWindow {
     std::set<uint32_t> waiting;                 ///< items asked for (0x00c235ac)
     std::set<uint32_t> unknown;                 ///< those there are none of
     uint64_t generation = 1, built = 0;
+    /// The closed window's rebuilds (SpellHandler::closedTradeSkillRebuilds)
+    /// the rows were last let go for, and whose.
+    uint32_t dropped = 0;
+    const void* droppedFor = nullptr;
 };
 static TradeSkillWindow& tradeSkillWindow() {
     static TradeSkillWindow window;
@@ -3316,7 +3320,19 @@ static game::trade_skill::List::Filters tradeSkillFilters(game::GameHandler* gh)
 static game::trade_skill::List& tradeSkillList(game::GameHandler* gh) {
     auto& window = tradeSkillWindow();
     const uint32_t line = gh ? gh->getCraftingSkillLine() : 0;
-    if (line == 0 || window.built == window.generation) return window.list;
+    const auto* spells = gh ? gh->getSpellHandler() : nullptr;
+    if (line == 0) {
+        // Closed: a rebuild since lets the rows go and builds none
+        // (0x005dd5a0 with 0x00c235a4 = 0); the count stays.
+        if (spells && window.droppedFor == spells && window.dropped != spells->closedTradeSkillRebuilds()) {
+            window.list.dropRows();
+            window.dropped = spells->closedTradeSkillRebuilds();
+        }
+        return window.list;
+    }
+    window.droppedFor = spells;
+    window.dropped = spells ? spells->closedTradeSkillRebuilds() : 0;
+    if (window.built == window.generation) return window.list;
     window.built = window.generation;
     if (line != window.line || gh->getPlayerGuid() != window.who) {
         // 0x005de120

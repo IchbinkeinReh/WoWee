@@ -3651,7 +3651,9 @@ void InventoryHandler::announceInventoryChange(const InventoryChange& change) {
     //
     // It also releases the row list, whose canMake comes from the same bag
     // counts and is otherwise held between redraws.
+    // Closed, the rows are let go all the same (0x005dd5a0 with no line).
     if (owner_.isCraftingWindowOpen()) fire("TRADE_SKILL_UPDATE", {});
+    else if (auto* spells = owner_.getSpellHandler()) spells->tradeSkillsChanged();
 }
 
 /// Read and write a model slot by the wire's numbering.
