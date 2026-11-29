@@ -3270,3 +3270,34 @@ TEST_CASE("a cast begun at the player takes its caster for the target (0x0080670
     start(kCaster, 0x2u, Session::kPlayerGuid);
     CHECK(gh.getTargetGuid() == kGiver);
 }
+
+// 0x0067b840 / 0x0067cbd0: a not-found answer (id with the high bit) drops
+// the record the cache already held (0x00565030).
+TEST_CASE("a not-found query answer drops the cached record (0x0067b840)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    auto& gh = s.handler();
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_CREATURE_QUERY_RESPONSE));
+    p.writeUInt32(416);
+    p.writeString("Wichtel");
+    for (int i = 0; i < 5; ++i) p.writeString("");
+    for (uint32_t v : {0u, 3u, 23u, 0u}) p.writeUInt32(v);
+    for (uint32_t v : {0u, 0u, 4449u, 0u, 0u, 0u}) p.writeUInt32(v);
+    p.writeFloat(1.0f);
+    p.writeFloat(1.0f);
+    p.writeUInt8(0);
+    for (int i = 0; i < 7; ++i) p.writeUInt32(0);
+    s.receive(p);
+    REQUIRE(gh.getCreatureInfoCache().count(416) == 1);
+    wowee::network::Packet gone(wowee::game::wireOpcode(Opcode::SMSG_CREATURE_QUERY_RESPONSE));
+    gone.writeUInt32(416u | 0x80000000u);
+    s.receive(gone);
+    CHECK(gh.getCreatureInfoCache().count(416) == 0);
+
+    gh.itemInfoCacheRef()[2161].entry = 2161;
+    gh.itemInfoCacheRef()[2161].valid = true;
+    wowee::network::Packet noItem(wowee::game::wireOpcode(Opcode::SMSG_ITEM_QUERY_SINGLE_RESPONSE));
+    noItem.writeUInt32(2161u | 0x80000000u);
+    s.receive(noItem);
+    CHECK(gh.getItemInfo(2161) == nullptr);
+}

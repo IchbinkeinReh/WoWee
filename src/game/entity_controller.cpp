@@ -4910,6 +4910,9 @@ void EntityController::handleCreatureQueryResponse(network::Packet& packet) {
             owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
         }
     } else {
+        // 0x0067b840: the not-found answer (id with the high bit) unlinks and
+        // frees the record the cache holds, cached or pending (0x00565030).
+        creatureInfoCache.erase(data.entry);
         owner_.combatLogFeed().creatureAnswered(data.entry, data.name, false);
     }
     // The caches' waits, found or not (the mail inbox's sender, 0x0056d460).
@@ -4924,6 +4927,8 @@ void EntityController::handleGameObjectQueryResponse(network::Packet& packet) {
 
     pendingGameObjectQueries_.erase(data.entry);
     owner_.combatLogFeed().gameObjectAnswered(data.entry, data.name, data.isValid());
+    // 0x0067bee0: a not-found answer drops a record already held.
+    if (!data.isValid()) gameObjectInfoCache_.erase(data.entry);
 
     if (data.isValid()) {
         gameObjectInfoCache_[data.entry] = data;

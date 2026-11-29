@@ -7318,6 +7318,8 @@ void InventoryHandler::handleItemQueryResponse(network::Packet& packet) {
             // mask it off so we can still clear the pending query by entry ID.
             uint32_t rawEntry = packet.readUInt32() & ~0x80000000u;
             owner_.pendingItemQueriesRef().erase(rawEntry);
+            // 0x0067cbd0: a not-found answer drops a record already held.
+            owner_.itemInfoCacheRef().erase(rawEntry);
             owner_.combatLogFeed().itemAnswered(rawEntry, {}, false);
             owner_.onItemAnsweredForWaits(rawEntry, false);
             merchantItemAnswered(rawEntry);
@@ -7342,6 +7344,10 @@ void InventoryHandler::handleItemQueryResponse(network::Packet& packet) {
               "' displayInfoId=", data.displayInfoId,
               " class=", data.itemClass, " subClass=", data.subClass,
               " invType=", data.inventoryType, " valid=", data.valid);
+
+    // 0x0067cbd0: an id with the high bit (not found) unlinks and frees the
+    // record the cache holds for it (0x00565030), cached or pending alike.
+    if (!data.valid) owner_.itemInfoCacheRef().erase(data.entry);
 
     if (data.valid) {
         owner_.itemInfoCacheRef()[data.entry] = data;
