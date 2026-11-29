@@ -9954,10 +9954,12 @@ void SpellHandler::handleResumeCastBar(network::Packet& packet) {
     uint32_t totalMs   = packet.readUInt32();
     // 0x008020c0: a spell Spell.dbc does not have is ignored; one with
     // AttributesEx 0x4 resumes as a channel (UNIT_SPELLCAST_CHANNEL_START),
-    // anything else as a cast (UNIT_SPELLCAST_START).
+    // anything else as a cast (UNIT_SPELLCAST_START) - and only for a caster
+    // the client has in sight as a unit (0x004d4db0 type mask 8).
     loadSpellNameCache();
     const auto entry = owner_.spellNameCacheRef().find(spellId);
     if (entry == owner_.spellNameCacheRef().end()) return;
+    if (!owner_.getUnitByGuid(caster)) return;
     const bool channel = (entry->second.attrEx & 0x4u) != 0;
     if (totalMs > 0) {
         // 0x0072ac50 / 0x0072ae00: the count stays what the unit has (+0xa5c).
