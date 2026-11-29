@@ -102,3 +102,15 @@ TEST_CASE("A book page keeps its tags and its spacing", "[chat_language]") {
     // Without them the tag's letters are words and the run is one space.
     CHECK(garble("<P>Hey,  you</P>", 0, lookup).find('<') == std::string::npos);
 }
+
+// 0x007102c0: a game object's page language is the template data field its
+// type maps property 0x10 to (0x00746190): TEXT data1, GOOBER data8.
+TEST_CASE("A game object's pages are in its type's language field", "[chat_language]") {
+    uint32_t data[24] = {};
+    data[1] = 7;
+    data[8] = 35;
+    CHECK(gameObjectPageLanguage(9, data) == 7);
+    CHECK(gameObjectPageLanguage(10, data) == 35);
+    CHECK(gameObjectPageLanguage(3, data) == 0);
+    CHECK(gameObjectPageLanguage(2, data) == 0);
+}

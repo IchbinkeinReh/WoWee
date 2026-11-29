@@ -28,6 +28,7 @@
 #include "game/inventory_slots.hpp"
 #include "game/game_utils.hpp"
 #include "game/chat_handler.hpp"
+#include "game/chat_language.hpp"
 #include "game/movement_handler.hpp"
 #include "game/combat_handler.hpp"
 #include "game/spell_handler.hpp"
@@ -1507,10 +1508,23 @@ void GameHandler::refreshReadItemPage(uint64_t itemGuid, bool withSkill) {
 std::string GameHandler::bookPageShown() {
     const std::string& text = book_.text();
     // 0x00589e90: an item (OBJECT_FIELD_TYPE 0x2) not yet read (ITEM_FIELD_FLAGS
-    // 0x2) goes through 0x00505930 in its proto's language. A game object's
-    // (type bit 0x20, 0x007102c0's GO data language) is not reproduced.
+    // 0x2) goes through 0x00505930 in its proto's language. A game object
+    // (type bit 0x20) goes through it in the language its template data
+    // holds for its type (0x007102c0, the type byte of GAMEOBJECT_BYTES_1).
+    if (!chatHandler_) return text;
+    if (const auto e = bookObjectGuid_ != 0 ? getEntityManager().getEntity(bookObjectGuid_) : nullptr;
+        e && e->getType() == ObjectType::GAMEOBJECT) {
+        const auto* go = static_cast<const GameObject*>(e.get());
+        const auto* info = getCachedGameObjectInfo(go->getEntry());
+        if (!info || !info->hasData) return text;
+        const uint16_t bytes1 = fieldIndex(UF::GAMEOBJECT_BYTES_1);
+        const uint32_t type = bytes1 != 0xFFFF ? ((go->getField(bytes1) >> 8) & 0xFFu) : info->type;
+        const uint32_t language = chat_language::gameObjectPageLanguage(type, info->data);
+        if (language == 0) return text;
+        return chatHandler_->pageInLanguage(language, text, bookPageWithSkill_);
+    }
     const auto item = onlineItems_.find(bookObjectGuid_);
-    if (item == onlineItems_.end() || (item->second.flags & 0x2u) != 0 || !chatHandler_) return text;
+    if (item == onlineItems_.end() || (item->second.flags & 0x2u) != 0) return text;
     const ItemQueryResponseData* proto = getItemInfo(item->second.entry);
     if (!proto || proto->languageId == 0) return text;
     return chatHandler_->pageInLanguage(proto->languageId, text, bookPageWithSkill_);

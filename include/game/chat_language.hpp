@@ -47,4 +47,14 @@ using WordsOfLength = std::function<const std::vector<std::string>*(uint32_t len
 std::string garble(std::string_view text, uint32_t comprehension, const WordsOfLength& words, int locale = 0,
                    bool keepTags = false, bool keepSeparators = false);
 
+/// The language a game object's pages are written in (0x007102c0): the
+/// template data field its type gives property 0x10 (0x00746190 over the
+/// table at 0x00a36f34) - data1 of a TEXT (9), data8 of a GOOBER (10); 0 for
+/// any other type.
+inline uint32_t gameObjectPageLanguage(uint32_t goType, const uint32_t (&data)[24]) {
+    if (goType == 9) return data[1];
+    if (goType == 10) return data[8];
+    return 0;
+}
+
 }  // namespace wowee::game::chat_language
