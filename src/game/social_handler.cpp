@@ -7460,21 +7460,15 @@ void SocialHandler::respondBfMgrQueueInvite(uint32_t battleId, bool accept) {
              accept ? " accepted" : " declined");
 }
 
-void SocialHandler::silenceGroupMember(const std::string& name, bool silence) {
+// SilenceMember / UnSilenceMember (0x0052d9c0 / 0x0052daf0) and the group
+// branch of ChannelSilenceVoice / ChannelUnSilenceVoice (0x00500d80): in a
+// group only; `target` is what 0x00520190 (mask 0x10, prefix match) made of
+// `name` - a unit token first, then the party's or the raid's list - and none
+// is ERR_TARGET_NOT_IN_GROUP_S (0x51) with the name.
+void SocialHandler::silenceGroupMember(const std::string& name, uint64_t target, bool silence) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    if (!owner_.isInGroup() || name.empty()) return;
+    if (!owner_.isInGroup()) return;
     const auto& party = owner_.getPartyData();
-    auto same = [](const std::string& a, const std::string& b) {
-        return a.size() == b.size() &&
-               std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
-                   return std::tolower(static_cast<unsigned char>(x)) ==
-                          std::tolower(static_cast<unsigned char>(y));
-               });
-    };
-    uint64_t target = 0;
-    for (const auto& m : party.members) {
-        if (same(m.name, name)) { target = m.guid; break; }
-    }
     if (target == 0) {
         gameError(owner_, ErrTo::Chat, "ERR_TARGET_NOT_IN_GROUP_S", "%s is not in your party.", {name});
         return;

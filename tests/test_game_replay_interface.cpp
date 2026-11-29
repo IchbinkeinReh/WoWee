@@ -5111,6 +5111,42 @@ TEST_CASE("ConfirmAcceptQuest and RespondInstanceLock send unasked (T511, T512)"
     CHECK(s.sent().of(Opcode::CMSG_INSTANCE_LOCK_RESPONSE).size() == 2);
 }
 
+// ChannelSilenceVoice / ChannelUnSilenceVoice (0x00501140 / 0x005012f0): a
+// channel named Party, Raid or Battleground (any case) silences the group
+// member through SilenceMember's body (0x00500d80); no channel does nothing.
+TEST_CASE("the group's voice channel silences through the group (0x00500d80)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+    p.writeUInt8(0);   // a party
+    for (int i = 0; i < 3; ++i) p.writeUInt8(0);
+    p.writeUInt64(0x1234);
+    p.writeUInt32(1);
+    p.writeUInt32(1);
+    p.writeString("Nahbert");
+    p.writeUInt64(0x1001);
+    for (int i = 0; i < 4; ++i) p.writeUInt8(i == 0 ? 1 : 0);
+    p.writeUInt64(Session::kPlayerGuid);   // the player leads
+    for (int i = 0; i < 12; ++i) p.writeUInt8(0);
+    s.receive(p);
+    REQUIRE(s.handler().isInGroup());
+    ui.run("ChannelUnSilenceVoice('Party', 'Nahbert')");
+    CHECK(s.sent().of(Opcode::CMSG_PARTY_UNSILENCE).size() == 1);
+    ui.run("ChannelSilenceVoice('pArTy', 'nah')");   // a prefix, as 0x00520190 takes it
+    CHECK(s.sent().of(Opcode::CMSG_PARTY_SILENCE).size() == 1);
+    ui.run("ChannelUnSilenceVoice('Raid', 'Niemand')");
+    CHECK(s.sent().of(Opcode::CMSG_PARTY_UNSILENCE).size() == 1);
+    CHECK(s.sent().of(Opcode::CMSG_CHANNEL_UNSILENCE_VOICE).empty());
+    // No channel: nothing, not the usage line (0x004fe160 answers none first).
+    CHECK(ui.is("pcall(ChannelUnSilenceVoice) == true"));
+    CHECK(ui.is("pcall(ChannelSilenceVoice, '7', 'Nahbert') == true"));
+    CHECK(s.sent().of(Opcode::CMSG_CHANNEL_SILENCE_VOICE).empty());
+    ui.run("ChannelUnSilenceVoice('Handel', 'Nahbert')");
+    CHECK(s.sent().of(Opcode::CMSG_CHANNEL_UNSILENCE_VOICE).size() == 1);
+}
+
 // T511 follow-up: neither AcceptQuest (0x0058cd20) nor ConfirmAcceptQuest
 // (0x0058c910) watches the quest; FrameXML's QuestLogFrame does on
 // QUEST_ACCEPTED (AddQuestWatch(arg1) with AUTO_QUEST_WATCH "1") - once.

@@ -595,17 +595,17 @@ static int lua_UnitIsTappedByAllThreatList(lua_State* L) {
 // answer is 1.0 or nothing, never false, and the interface hides the
 // "summon my friend" and "grant that one a level" menu entries on it
 // (unitpopup.lua:787,791) before CanSummonFriend and CanGrantLevel grey them
-// out. The client's predicate (0x006d7590) tries three places: the guid's own
-// object when it names a player - the one a unit token can reach, and the one
-// that answers with a unit field - and then two lists no unit token names, a
-// four-slot table of records found by guid pair (0x0052bee0, stride 0xc4) and
-// the guild's member records (0x005727b0, which hands one back at +0x10), both
-// tested at the word 8 bytes into what they return and there at bit 0x100,
-// with a Battle.net record behind a logged-in test last.
+// out. Only with the player's own object there; the token's guid
+// (0x0060c1c0) then goes to 0x006d7590 (GameHandler::referAFriendLinked): the
+// guid's player object's UNIT_DYNAMIC_FLAGS 0x40; with no object, the party
+// slot's or raid's stats record (0x0052bee0 / 0x005727b0) status 0x100; then
+// the friend row's (0x006b3510) status 0x08.
 static int lua_IsReferAFriendLinked(lua_State* L) {
-    auto* unit = resolveUnit(L, luaL_optstring(L, 1, ""));
-    if (unit && dynamic_cast<game::Player*>(unit) &&
-        (unit->getDynamicFlags() & game::UNIT_DYNFLAG_REFER_A_FRIEND) != 0)
+    auto* gh = getGameHandler(L);
+    std::string token = luaL_optstring(L, 1, "");
+    toLowerInPlace(token);
+    if (gh && gh->getEntityManager().getEntity(gh->getPlayerGuid()) &&
+        gh->referAFriendLinked(resolveUnitGuid(gh, token)))
         lua_pushnumber(L, 1.0);
     else
         lua_pushnil(L);

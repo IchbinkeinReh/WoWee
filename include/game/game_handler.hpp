@@ -1098,7 +1098,7 @@ public:
     void respondBfMgrQueueInvite(uint32_t battleId, bool accept);
     void requestBfMgrExit(uint32_t battleId);
     void requestBfMgrQueue(uint32_t battleId);
-    void silenceGroupMember(const std::string& name, bool silence);
+    void silenceGroupMember(const std::string& name, uint64_t target, bool silence);
 
     // WotLK Calendar
     /// CalendarGetNumPendingInvites (0x005bec70): invitations from anyone
@@ -5725,10 +5725,21 @@ public:
     /// Recruit-a-friend. 0x006de9e0: whether the player may grant that unit a
     /// level, 0 or the SMSG_REFER_A_FRIEND_FAILURE reason (8, 4, 1, 5, 7, 2, 6, 3).
     int referAFriendGrantCheck(uint64_t guid) const;
-    /// 0x006d7630: whether the player may summon that unit (8, 1, 9, 10, 11).
+    /// 0x006d7590: the recruit-a-friend link - the player object's
+    /// UNIT_DYNAMIC_FLAGS 0x40, else the party/raid stats record's status
+    /// 0x100, else the friend row's status 0x08.
+    bool referAFriendLinked(uint64_t guid) const;
+    /// 0x006d7630: whether the player may summon that unit (8, 1, 9, 13, 10, 11).
     int referAFriendSummonCheck(uint64_t guid) const;
     /// 0x005219e0: a reason said as its ERR_ line (9 with the name).
     void sayReferAFriendError(int reason, const std::string& name);
+    /// SummonFriend (0x00523260): a refusal said - 9 and 13 with the name
+    /// from the cache, or once it arrives (0x0067d770 / 0x00523210) - or
+    /// CMSG_SET_SELECTION to the friend (0x00518dc0, the target itself
+    /// untouched), the summon spell cast at them and the selection back.
+    void summonFriend(uint64_t guid);
+    /// A name query answered: SummonFriend refusals waiting for it are said.
+    void onReferAFriendNameKnown(uint64_t guid, const std::string& name);
     /// GrantLevel's send (0x00523160): CMSG_GRANT_LEVEL with the packed guid.
     void grantLevel(uint64_t guid);
     /// The learned spell with effect 152 (SUMMON_RAF_FRIEND, 0x00542030 case
@@ -6818,6 +6829,8 @@ public:
     }
 
 private:
+    /// SummonFriend refusals (guid, reason 9 or 13) said once the name comes.
+    std::vector<std::pair<uint64_t, int>> rafRefusalsAwaitingName_;
     /// setUnitClock, until an update takes it, and the last one taken.
     std::function<void()> cursorDropCallback_;
     std::optional<std::chrono::steady_clock::time_point> unitClockNow_;

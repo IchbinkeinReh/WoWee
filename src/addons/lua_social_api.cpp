@@ -60,11 +60,39 @@ static int channelCommand(lua_State* L, game::Opcode opcode, const char* label) 
     return 0;
 }
 
-static int channelSilenceVoice(lua_State* L, game::Opcode opcode, const char* label) {
-    if (lua_isstring(L, 1)) {
-        std::string ch = lua_tostring(L, 1);
-        for (auto& c : ch) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        if (ch == "PARTY" || ch == "RAID" || ch == "BATTLEGROUND" || ch == "BATTLEFIELDS") return 0;
+namespace { uint64_t resolveGroupMember(game::GameHandler* gh, const std::string& text, bool exact); }
+
+/// ChannelSilenceVoice / ChannelUnSilenceVoice (0x00501140 / 0x005012f0):
+/// the channel first (0x004fe160 - none, or a number naming no joined
+/// channel, does nothing at all); one called "Party", "Raid",
+/// "Battleground" or the interface's PARTY, RAID or BATTLEFIELDS text (any
+/// case, 0x0076e780) is the group's voice channel, and its member is
+/// silenced through 0x00500d80 - SilenceMember's body (0x0052d9c0) without
+/// its string test; any other channel goes through 0x004fe330.
+static int channelSilenceVoice(lua_State* L, game::Opcode opcode, bool silence, const char* label) {
+    auto* gh = getGameHandler(L);
+    auto* chat = gh ? gh->getChatHandler() : nullptr;
+    const char* ch = lua_tostring(L, 1);
+    if (!chat || !ch) return 0;
+    const std::string channel = chat->resolveChannelArg(ch);
+    if (channel.empty()) return 0;
+    const auto same = [&channel](const std::string& name) {
+        return channel.size() == name.size() &&
+               std::equal(channel.begin(), channel.end(), name.begin(), [](char a, char b) {
+                   return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+               });
+    };
+    const auto globalText = [L](const char* key) {
+        lua_getglobal(L, key);
+        std::string text = lua_isstring(L, -1) ? lua_tostring(L, -1) : key;
+        lua_pop(L, 1);
+        return text;
+    };
+    if (same("Party") || same("Raid") || same("Battleground") || same(globalText("PARTY")) ||
+        same(globalText("RAID")) || same(globalText("BATTLEFIELDS"))) {
+        const std::string who = lua_tostring(L, 2) ? lua_tostring(L, 2) : "";
+        gh->silenceGroupMember(who, resolveGroupMember(gh, who, false), silence);
+        return 0;
     }
     return channelCommand(L, opcode, label);
 }
@@ -2684,10 +2712,11 @@ void registerSocialLuaAPI(lua_State* L) {
                 // answers 0 and nothing at all otherwise - never false.
                 // 0x006d7630 answers in this order: no guid (8); the linked test
                 // behind IsReferAFriendLinked failing (1); a guid in neither the
-                // party (0x0052c680) nor the guild roster (0x005726f0) (9); then
-                // off whatever record the guid has - a friend row (0x0052bee0) or
-                // a guild row (0x005727b0), or the unit's own fields when it is a
-                // player - offline (row +0x8 bit 0 clear; 13), level 61 or over
+                // party (0x0052c680) nor the raid roster (0x005726f0) (9); then
+                // off whatever record the guid has - a party slot's stats record
+                // (0x0052bee0) or a raid one (0x005727b0), or the unit's own
+                // fields when it is a player in sight - offline (record +0x8
+                // bit 0 clear; 13, records only), level 61 or over
                 // (row +0x18 as a word, UNIT_FIELD_LEVEL at blob +0xc0 for a
                 // player; 10), and a summon cooldown still running (11). The leg
                 // that answers here is the second, and it is one bit:
@@ -2725,10 +2754,11 @@ void registerSocialLuaAPI(lua_State* L) {
                 // (0x00809000, store 0), so all three names hang off one spell the
                 // realm would have to supply - see lua_system_api.cpp.
                 //
-                // T514: both now ask GameHandler::referAFriendSummonCheck. Not
-                // kept here: 0x006d7590's friend/guild record and Battle.net legs
-                // for a guid with no object (answered 1, not linked), so the
-                // offline (13) and record-level paths are not reached.
+                // T514: both ask GameHandler::referAFriendSummonCheck, whose
+                // link test is the whole of 0x006d7590 (object flag, party/raid
+                // stats record status 0x100, friend row status 0x08) and whose
+                // records are the party slots' and the raid's (0x0052bee0,
+                // 0x005727b0 - not the guild's): offline 13, record level 10.
                 {"CanSummonFriend", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             const char* unit = luaL_optstring(L, 1, "");
@@ -2740,29 +2770,17 @@ void registerSocialLuaAPI(lua_State* L) {
                 lua_pushnil(L);
             return 1;
         }},
-                // SummonFriend (0x00523260): a refusal said (9 and 13 with the
-                // name, once known); a clean one makes the friend the target if
-                // it is not, casts the summon spell (0x0080da40 - none taught:
-                // nothing sent) and puts the target back.
+                // SummonFriend (0x00523260) - GameHandler::summonFriend: a
+                // refusal said (9 and 13 with the name, once known); a clean one
+                // sends CMSG_SET_SELECTION for the friend when it is not the
+                // target (0x00518dc0 - the target itself stays), casts the
+                // summon spell (0x0080da40 - none taught: nothing) and sends the
+                // selection back.
                 {"SummonFriend", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!gh) return 0;
             const char* unit = luaL_optstring(L, 1, "");
-            const uint64_t guid = resolveUnitGuid(gh, lowered(unit));
-            const int reason = gh->referAFriendSummonCheck(guid);
-            if (reason != 0 || !gh->getEntityManager().getEntity(gh->getPlayerGuid())) {
-                if (reason == 9 || reason == 13) {
-                    const std::string name = gh->lookupName(guid);
-                    if (!name.empty()) gh->sayReferAFriendError(reason, name);
-                } else {
-                    gh->sayReferAFriendError(reason, "");
-                }
-                return 0;
-            }
-            const uint64_t before = gh->getTargetGuid();
-            if (before != guid) gh->setTarget(guid);
-            if (const uint32_t spell = gh->summonFriendSpell()) gh->castSpell(spell, guid);
-            if (before != guid) gh->setTarget(before);
+            gh->summonFriend(resolveUnitGuid(gh, lowered(unit)));
             return 0;
         }},
                 // The voice mute list, which is the third list SMSG_CONTACT_LIST
@@ -3777,12 +3795,12 @@ void registerSocialLuaAPI(lua_State* L) {
             return 0;
         }},
                 // ChannelSilenceVoice / ChannelUnSilenceVoice("channel", "name")
-                // (0x00501140 and its twin): a chat channel's member silenced
+                // (0x00501140 and its twin 0x005012f0): a chat channel's member
                 // through the shared channel command; the group's own voice
-                // channels - Party, Raid, Battleground - are the client's local
-                // voice chat, which this client does not have.
+                // channels - Party, Raid, Battleground - through SilenceMember's
+                // body (0x00500d80), see channelSilenceVoice.
                 {"ChannelSilenceVoice", [](lua_State* L) -> int {
-            return channelSilenceVoice(L, game::Opcode::CMSG_CHANNEL_SILENCE_VOICE, "ChannelSilenceVoice");
+            return channelSilenceVoice(L, game::Opcode::CMSG_CHANNEL_SILENCE_VOICE, true, "ChannelSilenceVoice");
         }},
                 // ChannelSilenceAll / ChannelUnSilenceAll("channel", "name")
                 // (0x00501250, 0x00501400) - see ChatHandler::channelSilenceAll.
@@ -3819,17 +3837,21 @@ void registerSocialLuaAPI(lua_State* L) {
                 // SilenceMember / UnSilenceMember("name") (0x0052d9c0,
                 // 0x0052daf0) - see SocialHandler::silenceGroupMember.
                 {"SilenceMember", [](lua_State* L) -> int {
-            if (auto* gh = getGameHandler(L); gh && lua_isstring(L, 1))
-                gh->silenceGroupMember(lua_tostring(L, 1), true);
+            if (auto* gh = getGameHandler(L); gh && lua_isstring(L, 1)) {
+                const std::string who = lua_tostring(L, 1);
+                gh->silenceGroupMember(who, resolveGroupMember(gh, who, false), true);
+            }
             return 0;
         }},
                 {"UnSilenceMember", [](lua_State* L) -> int {
-            if (auto* gh = getGameHandler(L); gh && lua_isstring(L, 1))
-                gh->silenceGroupMember(lua_tostring(L, 1), false);
+            if (auto* gh = getGameHandler(L); gh && lua_isstring(L, 1)) {
+                const std::string who = lua_tostring(L, 1);
+                gh->silenceGroupMember(who, resolveGroupMember(gh, who, false), false);
+            }
             return 0;
         }},
                 {"ChannelUnSilenceVoice", [](lua_State* L) -> int {
-            return channelSilenceVoice(L, game::Opcode::CMSG_CHANNEL_UNSILENCE_VOICE, "ChannelUnSilenceVoice");
+            return channelSilenceVoice(L, game::Opcode::CMSG_CHANNEL_UNSILENCE_VOICE, false, "ChannelUnSilenceVoice");
         }},
                 // Vehicles are not modelled in the raid frames.
                 // UnitTargetsVehicleInRaidUI(unit) (0x00613780): the unit's

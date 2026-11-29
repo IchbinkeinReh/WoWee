@@ -6756,20 +6756,92 @@ uint32_t GameHandler::summonFriendSpell() const {
     return 0;
 }
 
+namespace {
+
+// 0x0052bee0 (the four party slots' stats records, 0xbd0d08) or 0x005727b0
+// (the raid roster's records, 0xbeb568 + 0x10): the member's record.
+const GroupMember* groupStatsRecord(const GroupListData& pd, uint64_t playerGuid, uint64_t guid) {
+    if (guid == 0) return nullptr;
+    bool listed = groupIsRaid(pd.groupType);
+    for (int slot = 1; slot <= 4 && !listed; ++slot) listed = partySlotGuid(pd, playerGuid, slot) == guid;
+    if (!listed) return nullptr;
+    for (const auto& m : pd.members)
+        if (m.guid == guid) return &m;
+    return nullptr;
+}
+
+}  // namespace
+
+bool GameHandler::referAFriendLinked(uint64_t guid) const {
+    // The player object there: its UNIT_DYNAMIC_FLAGS (descriptor +0x124) 0x40.
+    if (const auto target = std::dynamic_pointer_cast<Player>(getEntityManager().getEntity(guid)))
+        return (target->getDynamicFlags() & UNIT_DYNFLAG_REFER_A_FRIEND) != 0;
+    // A group record's status word (+8) MEMBER_STATUS_RAF 0x100.
+    if (const auto* m = groupStatsRecord(getPartyData(), playerGuid, guid); m && (m->onlineStatus & 0x100) != 0)
+        return true;
+    // The friend row (0x006b3510): status byte (+1) FRIEND_STATUS_RAF 0x08.
+    if (guid == 0) return false;
+    for (const auto& c : getContacts())
+        if (c.isFriend() && c.guid == guid) return (c.status & 0x08) != 0;
+    return false;
+}
+
 int GameHandler::referAFriendSummonCheck(uint64_t guid) const {
     if (guid == 0) return 8;
-    // 0x006d7590: with the object there its dynamic flag; the friend/guild
-    // record and Battle.net legs are not kept here, so no object is unlinked.
-    const auto target = std::dynamic_pointer_cast<Player>(getEntityManager().getEntity(guid));
-    if (!target || (target->getDynamicFlags() & UNIT_DYNFLAG_REFER_A_FRIEND) == 0) return 1;
-    // In the group (0x0052c680) or the guild roster (0x005726f0).
-    bool known = false;
-    for (const auto& m : getPartyData().members) known = known || m.guid == guid;
-    for (const auto& m : getGuildRoster().members) known = known || m.guid == guid;
-    if (!known) return 9;
-    if (target->getLevel() >= 61) return 10;
+    if (!referAFriendLinked(guid)) return 1;   // 0x006d7590
+    // In the party (0x0052c680, the player too) or the raid (0x005726f0).
+    const auto& pd = getPartyData();
+    bool member = guid == playerGuid;
+    for (int slot = 1; slot <= 4 && !member; ++slot) member = partySlotGuid(pd, playerGuid, slot) == guid;
+    if (!member && groupIsRaid(pd.groupType))
+        for (const auto& m : pd.members) member = member || m.guid == guid;
+    if (!member) return 9;
+    uint32_t level = 0;
+    if (const auto target = std::dynamic_pointer_cast<Player>(getEntityManager().getEntity(guid))) {
+        level = target->getLevel();   // UNIT_FIELD_LEVEL (+0xc0)
+    } else {
+        const auto* m = groupStatsRecord(pd, playerGuid, guid);
+        if (!m) return 9;
+        if ((m->onlineStatus & 0x1) == 0) return 13;   // offline
+        level = m->level;                               // record +0x18
+    }
+    if (level >= 61) return 10;
     // 0x00809000 on the summon spell (store 0).
     return playerSpellCooldown(summonFriendSpell()).running ? 11 : 0;
+}
+
+void GameHandler::summonFriend(uint64_t guid) {
+    const int reason = referAFriendSummonCheck(guid);
+    if (reason != 0 || !getEntityManager().getEntity(playerGuid)) {
+        if (reason != 9 && reason != 13) {
+            sayReferAFriendError(reason, "");
+            return;
+        }
+        // 0x0067d770 with 0x00523210 to call back: said now when the name is
+        // cached, else once the name query answers.
+        const std::string name = lookupName(guid);
+        if (!name.empty()) {
+            sayReferAFriendError(reason, name);
+            return;
+        }
+        rafRefusalsAwaitingName_.emplace_back(guid, reason);
+        queryPlayerName(guid);
+        return;
+    }
+    // 0x00518dc0 only sends the selection; the client's own target stays.
+    const uint64_t before = getTargetGuid();
+    const bool swap = guid != before;
+    if (swap && socket) socket->send(SetSelectionPacket::build(guid));
+    if (const uint32_t spell = summonFriendSpell()) castSpell(spell, guid);
+    if (swap && socket) socket->send(SetSelectionPacket::build(before));
+}
+
+void GameHandler::onReferAFriendNameKnown(uint64_t guid, const std::string& name) {
+    for (auto it = rafRefusalsAwaitingName_.begin(); it != rafRefusalsAwaitingName_.end();) {
+        if (it->first != guid) { ++it; continue; }
+        sayReferAFriendError(it->second, name);
+        it = rafRefusalsAwaitingName_.erase(it);
+    }
 }
 
 void GameHandler::sayReferAFriendError(int reason, const std::string& name) {
