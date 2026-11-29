@@ -22,6 +22,7 @@
 #include "rendering/vk_context.hpp"
 #include "core/window.hpp"
 #include "game/game_handler.hpp"
+#include "game/interface_text.hpp"
 #include "game/auction_filters.hpp"
 #include "game/packed_time.hpp"
 #include "pipeline/asset_manager.hpp"
@@ -317,9 +318,23 @@ void WindowManager::barberResetSelections(game::GameHandler& gameHandler) {
     barberPreview(gameHandler);
 }
 
+// ApplyBarberShopStyle (0x0052eef0 -> 0x0052eda0): only in the chair, only
+// when a selector differs from the character (skin only where the shop has
+// skins), and with too little money ERR_NOT_ENOUGH_MONEY (0x28) and nothing
+// sent (0x0051a2b0 against 0x0052eba0).
 void WindowManager::barberApplySelection(game::GameHandler& gameHandler) {
     ensureBarberState(gameHandler);
+    if (!gameHandler.isBarberShopOpen()) return;
     const BarberSelection sel = barberSelection(gameHandler);
+    const bool changed = sel.hairStyle != barberOrigHairStyle_ || sel.hairColor != barberOrigHairColor_ ||
+                         sel.facialHair != barberOrigFacialHair_ ||
+                         (barberSkinStyles_.size() > 1 && sel.skin != barberOrigSkinColor_);
+    if (!changed) return;
+    if (gameHandler.getMoneyCopper() < barberTotalCostCopper(gameHandler)) {
+        gameHandler.addUIError(game::interfaceString("ERR_NOT_ENOUGH_MONEY", "You don't have enough money."));
+        gameHandler.playGameErrorSound("ERR_NOT_ENOUGH_MONEY");
+        return;
+    }
     // The server is sent BarberShopStyle.dbc entry ids, not the appearance
     // numbers the preview uses - the two are different numbering spaces and
     // only the entry id means anything on the wire.
