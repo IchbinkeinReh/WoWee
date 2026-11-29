@@ -459,31 +459,8 @@ bool CombatHandler::startAutoAttack(uint64_t targetGuid) {
         }
     }
 
-    // Assist Attack: swinging at a friendly unit attacks whatever they are
-    // fighting instead. The panel offers this and nothing read it, so an
-    // attack on an ally was simply sent and refused by the server - a tank
-    // pressing attack with a healer selected got nothing and no reason for it.
-    //
-    // Only when the friend has a target of their own, and only when that
-    // target is hostile: assisting somebody who is fighting nothing, or who
-    // has a friendly unit selected, would turn one refusal into another.
-    if (addons::storedCVarValue("assistAttack", "0") != "0") {
-        auto entity = owner_.getEntityManager().getEntity(targetGuid);
-        if (dynamic_cast<Unit*>(entity.get())) {
-            // 0x00729740 with the player attacking.
-            const uint64_t me = owner_.getPlayerGuid();
-            if (!owner_.unitMayAttack(me, targetGuid)) {
-                const uint64_t theirTarget = unitTargetGuid(entity);
-                auto their = owner_.getEntityManager().getEntity(theirTarget);
-                auto* theirUnit = dynamic_cast<Unit*>(their.get());
-                if (theirUnit && owner_.unitMayAttack(me, theirTarget)) {
-                    targetGuid = theirTarget;
-                } else {
-                    return false;   // nothing of theirs worth swinging at
-                }
-            }
-        }
-    }
+    // assistAttack is read only by AssistUnit (0x00525eb0); 0x006e4950 has no
+    // assist redirection of its own (T503).
 
     // 0x006e4950 from a mount: out of the swing's reach it is refused, and the
     // player stays mounted; in it, down they get. On foot it is asked for at

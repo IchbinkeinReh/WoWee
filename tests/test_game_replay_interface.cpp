@@ -8920,3 +8920,58 @@ TEST_CASE("ready check, release and uninvite send only where 12340 does (T498, T
     CHECK(s.sent().of(Opcode::CMSG_GROUP_UNINVITE_GUID).at(0).readUInt64() == Session::kPlayerGuid);
     CHECK(s.sent().of(Opcode::CMSG_GROUP_UNINVITE).empty());
 }
+
+// T502: SetTradeMoney (0x00586870 -> 0x007043c0) has no trade-state test; it
+// sends what is at most the player's coinage, the amount rounded and taken as
+// 32 bits unsigned (so -1 is too much).
+TEST_CASE("SetTradeMoney sends without a trade, up to the player's money (T502)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::PLAYER_FIELD_COINAGE, 500}});
+    s.setConnected(true);
+    Interface ui(s);
+    ui.run("SetTradeMoney(501) SetTradeMoney(-1)");
+    CHECK(s.sent().of(Opcode::CMSG_SET_TRADE_GOLD).empty());
+    ui.run("SetTradeMoney(499.6)");
+    REQUIRE(s.sent().of(Opcode::CMSG_SET_TRADE_GOLD).size() == 1);
+    CHECK(s.sent().of(Opcode::CMSG_SET_TRADE_GOLD).at(0).readUInt32() == 500);
+    CHECK(ui.is("GetPlayerTradeMoney() == 500"));
+}
+
+// T503: AssistUnit (0x00525eb0) names its refusals - ERR_GENERIC_NO_TARGET for
+// none or 'target', ERR_UNIT_NOT_FOUND for any other name - and with
+// assistAttack set starts the attack on what it targeted; an attack on a
+// friendly unit is not turned toward its target any more.
+TEST_CASE("AssistUnit says why it cannot and attacks with assistAttack (T503)", "[replay][interface]") {
+    Session s;
+    // UNIT_FLAG_PLAYER_CONTROLLED and faction 14, so the foe may be attacked.
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::UNIT_FIELD_LEVEL, 80},
+                   {UF::UNIT_FIELD_FLAGS, 0x8}});
+    s.setConnected(true);
+    constexpr uint64_t kFriend = 0xF130000299000002ull, kFoe = 0xF130000299000003ull;
+    s.receive(UpdateObject().create(kFoe, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 5}, {UF::UNIT_FIELD_MAXHEALTH, 5},
+                                     {UF::UNIT_FIELD_FACTIONTEMPLATE, 14}}));
+    REQUIRE(s.handler().unitMayAttack(Session::kPlayerGuid, kFoe));
+    s.receive(UpdateObject().create(kFriend, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 5}, {UF::UNIT_FIELD_MAXHEALTH, 5},
+                                     {UF::UNIT_FIELD_TARGET_LO, static_cast<uint32_t>(kFoe)},
+                                     {UF::UNIT_FIELD_TARGET_HI, static_cast<uint32_t>(kFoe >> 32)}}));
+    Interface ui(s);
+    ui.run("errs = {} local g = CreateFrame('Frame') g:RegisterEvent('UI_ERROR_MESSAGE') "
+           "g:SetScript('OnEvent', function(_, _, m) errs[#errs + 1] = m end)");
+    ui.run("AssistUnit() AssistUnit('target') AssistUnit('u4nobody')");
+    // ERR_UNIT_NOT_FOUND has no English fallback text, so without the
+    // client's GlobalStrings only the two no-target lines show here.
+    REQUIRE(ui.is("#errs == 2"));
+    CHECK(ui.is("errs[1] == (ERR_GENERIC_NO_TARGET or 'You have no target.')"));
+    CHECK(ui.is("errs[2] == errs[1]"));
+    s.handler().setTarget(kFriend);
+    ui.run("SetCVar('assistAttack', '0') AssistUnit()");
+    CHECK(s.handler().getTargetGuid() == kFoe);
+    CHECK(s.sent().of(Opcode::CMSG_ATTACKSWING).empty());
+    s.handler().setTarget(kFriend);
+    ui.run("SetCVar('assistAttack', '1') AssistUnit()");
+    CHECK(s.handler().getTargetGuid() == kFoe);
+    CHECK(s.sent().of(Opcode::CMSG_ATTACKSWING).size() == 1);
+    ui.run("SetCVar('assistAttack', '0')");
+}

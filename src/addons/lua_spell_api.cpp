@@ -16,6 +16,8 @@
 #include "game/spell_handler.hpp"
 #include "game/interface_text.hpp"
 #include "addons/lua_taint.hpp"
+#include "addons/lua_api_registrations.hpp"
+#include "game/server_notices.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "game/item_text.hpp"
 #include "addons/lua_engine.hpp"
@@ -1399,16 +1401,35 @@ static int lua_ClearFocus(lua_State* L) {
 
 // AssistUnit(unitId) - target whatever the given unit is targeting
 static int lua_AssistUnit(lua_State* L) {
+    // 0x00525eb0: the unit by the name resolver (0x00520190, mask 8, the
+    // exact flag from argument 2; none or "" is the target). Nobody there:
+    // ERR_UNIT_NOT_FOUND for a name other than "target", ERR_GENERIC_NO_TARGET
+    // for none, "" or "target". Found with a target of its own (UNIT_FIELD_TARGET):
+    // target that (0x005259e0 -> 0x00524bf0, refused to insecure code), then,
+    // with assistAttack set, start the attack on it (0x006e4950, its own taint
+    // check). A found unit with no target: silence.
     auto* gh = getGameHandler(L);
     if (!gh) return 0;
-    const char* uid = luaL_optstring(L, 1, "target");
-    std::string uidStr(uid);
-    toLowerInPlace(uidStr);
-    uint64_t guid = resolveUnitGuid(gh, uidStr);
-    if (guid == 0) return 0;
-    uint64_t theirTarget = getEntityTargetGuid(gh, guid);
-    // 0x00525eb0 -> 0x005259e0 -> 0x00524bf0, refused to insecure code.
-    if (theirTarget != 0 && taint::allowedSecureOnly(L)) gh->targetUnit(theirTarget);
+    const char* raw = lua_tostring(L, 1);
+    std::string who(raw ? raw : "");
+    toLowerInPlace(who);
+    const bool exact = luaClientSwitchArg(L, 2, false);
+    const std::string token = who.empty() ? std::string("target") : who;
+    uint64_t guid = resolveUnitGuid(gh, token);
+    if (!guid && !who.empty()) guid = resolveNamedUnit(gh, who, exact, false);
+    if (guid != 0 && !gh->getEntityManager().getEntity(guid)) guid = 0;
+    if (guid == 0) {
+        const auto& error = (!who.empty() && who != "target") ? game::server_notice::kUnitNotFound
+                                                               : game::server_notice::kNoTarget;
+        gh->sayGameError(error);
+        gh->playGameErrorSound(error.key);
+        return 0;
+    }
+    const uint64_t theirTarget = getEntityTargetGuid(gh, guid);
+    if (theirTarget == 0) return 0;
+    if (taint::allowedSecureOnly(L)) gh->targetUnit(theirTarget);
+    if (storedCVarValue("assistAttack", "0") != "0" && taint::allowed(L, 1))
+        gh->startAutoAttack(theirTarget);
     return 0;
 }
 

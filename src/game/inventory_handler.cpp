@@ -6361,10 +6361,14 @@ void InventoryHandler::clearTradeItem(uint8_t tradeSlot) {
 }
 
 void InventoryHandler::setTradeGold(uint64_t amount) {
-    if (tradeStatus_ != TradeStatus::Open) return;
+    // 0x007043c0: no trade-state test - the realm judges.  With the player
+    // object in hand, the amount goes out only when it is at most the
+    // player's coinage, and becomes the own trade gold at once (0x00ca0b74).
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    if (amount > owner_.getMoneyCopper()) return;
     auto packet = SetTradeGoldPacket::build(static_cast<uint32_t>(amount));
     owner_.getSocket()->send(packet);
+    myTradeGold_ = amount;
 }
 
 void InventoryHandler::resetTradeState() {

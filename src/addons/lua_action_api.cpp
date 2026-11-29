@@ -3805,8 +3805,12 @@ static int lua_ClickTargetTradeButton(lua_State* L) {
 
 static int lua_SetTradeMoney(lua_State* L) {
     if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SetTradeMoney(amount)");   // 0x00586870
-    auto* gh = getGameHandler(L);
-    if (gh) gh->setTradeGold(static_cast<uint64_t>(luaL_optnumber(L, 1, 0)));
+    // ROUND (fistp, nearest) and the low 32 bits as unsigned: -1 is 0xffffffff,
+    // more than any coinage, so 0x007043c0 sends nothing for it.
+    const double d = lua_tonumber(L, 1);
+    const uint32_t amount = (d > -9.2e18 && d < 9.2e18)
+        ? static_cast<uint32_t>(static_cast<uint64_t>(std::llrint(d))) : 0u;
+    if (auto* gh = getGameHandler(L)) gh->setTradeGold(amount);
     return 0;
 }
 
