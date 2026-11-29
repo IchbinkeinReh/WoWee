@@ -211,8 +211,6 @@ void putCVarId(const char* cvar, uint32_t id, bool in) {
     setStoredCVar(cvar, cvarWithId(storedCVarValue(cvar, ""), id, in));
 }
 
-int luaReturnNothing(lua_State* L) { (void)L; return 0; }
-
 /// The roles the player has offered.
 uint8_t offeredRoles(game::GameHandler* gh) {
     return gh ? gh->getLfgOfferedRoles() : 0;
@@ -1261,18 +1259,28 @@ void registerLfgLuaAPI(lua_State* L) {
                             : static_cast<double>(entry >> 24));
         return 3;
     }},
-    // PartyLFGStartBackfill (0x0055a0c0) is this notice's own button, and stays
-    // a no-op. What the client does with it is a guard, three calls and a packet:
-    // outside an LFG state it says nothing but error 0x2bd (the state object's
-    // +0x30 reading nought), and otherwise 0x00559340 empties the party's pending
-    // list, 0x00559b70 walks that list off the entry's type byte, and 0x005572d0
-    // sends opcode 0x35c - a mode, three flags, the whole entry list as dwords,
-    // the three role needs and a fixed string. That is the reference's own queue
-    // bookkeeping, which WoWee keeps in a different shape, over an opcode its
-    // wotlk table has no name for. Guessing at a live realm is worse than
-    // the dead button, which the realm's own offer dialog has always had anyway
-    // (staticpopup.lua:2809).
-    {"PartyLFGStartBackfill",    luaReturnNothing},
+    // PartyLFGStartBackfill (0x0055a0c0), LFG_OFFER_CONTINUE's accept
+    // (staticpopup.lua:2809): no roles in lfgSelectedRoles (0x00bd0a28 +0x30,
+    // leader bit aside) -> ERR_LFG_NO_ROLES_SELECTED (0x2bd); else in a party
+    // of 1-3 others with a dungeon entry and the LFG state's bit 2 clear (the
+    // entry GetPartyLFGBackfillInfo shows) the local record is emptied, the
+    // entry put in and CMSG_LFG_JOIN sent (0x00559340, 0x00559b70,
+    // 0x005572d0) - answered true; otherwise nothing (T513).
+    {"PartyLFGStartBackfill", [](lua_State* L) -> int {
+        auto* gh = getGameHandler(L);
+        if (!gh) return 0;
+        const uint8_t roles = offeredRoles(gh);
+        if ((roles & 0xfeu) == 0) {
+            gh->playGameErrorSound("ERR_LFG_NO_ROLES_SELECTED");
+            gh->addUIError(game::interfaceString("ERR_LFG_NO_ROLES_SELECTED", "You must select at least one role."));
+            return 0;
+        }
+        const uint32_t entry = partyBackfillEntry(gh);
+        if (entry == 0) return 0;
+        gh->lfgStartBackfill(entry, roles);
+        lua_pushboolean(L, 1);
+        return 1;
+    }},
     // A note shown beside the queue. Nothing carries it.
     // SetLFGComment([text]) (0x00553f50 -> 0x005539a0): kept for the next
     // join, and sent at once while joined.

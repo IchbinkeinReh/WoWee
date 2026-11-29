@@ -981,9 +981,10 @@ static int lua_GetQuestLogPushable(lua_State* L) {
 // and 0x005e48f0 to the money, and what 0x0054e5b0 sends the realm as "no more XP".
 // A layout that names no such field keeps the ungated answer.
 //
-// Not reproduced, and pinned no further than "it exists": 0x005e49b0's five-slot
-// loop that can triple the number below level 60, and the aura multiplier
-// 0x007246a0 folds in. Those read low; see game/quest_rewards.hpp.
+// Then 0x005e49b0's party loop (recruit-a-friend partners within 100 yards
+// triple it below level 60) and 0x007246a0's quest-experience aura factor
+// (aura 291, e.g. the heirloom shoulders' and chests'); game::questLogXpShaped
+// (T509).
 static int lua_GetQuestLogRewardXP(lua_State* L) {
     auto* gh = getGameHandler(L);
     const auto* q = gh ? selectedQuest(gh) : nullptr;
@@ -995,7 +996,31 @@ static int lua_GetQuestLogRewardXP(lua_State* L) {
     const uint32_t level = gh->getPlayerLevel();
     const int32_t rowLevel = game::questXpRowLevel(q->level, level);
     const uint32_t base = qh->getQuestRewardXP(rowLevel, q->rewardXPId);
-    lua_pushnumber(L, game::questRewardXp(base, rowLevel, level, gh->getPlayerMaxLevel()));
+    const uint32_t xp = game::questRewardXp(base, rowLevel, level, gh->getPlayerMaxLevel());
+    std::vector<game::QuestXpPartner> partners;
+    auto& em = gh->getEntityManager();
+    const auto me = em.getEntity(gh->getPlayerGuid());
+    for (int slot = 1; slot <= 4 && me; ++slot) {
+        const uint64_t guid = game::partySlotGuid(gh->getPartyData(), gh->getPlayerGuid(), slot);
+        const auto other = guid ? std::dynamic_pointer_cast<game::Player>(em.getEntity(guid)) : nullptr;
+        if (!other) continue;
+        const float dx = other->getX() - me->getX(), dy = other->getY() - me->getY(),
+                    dz = other->getZ() - me->getZ();
+        game::QuestXpPartner p;
+        p.level = other->getLevel();
+        p.linkedInReach = (other->getDynamicFlags() & game::UNIT_DYNFLAG_REFER_A_FRIEND) != 0 &&
+                          dx * dx + dy * dy + dz * dz < 10000.0f;
+        partners.push_back(p);
+    }
+    std::vector<int32_t> auraPoints;
+    for (const auto& aura : gh->getPlayerAuras()) {
+        if (aura.spellId == 0) continue;
+        const int32_t* points = gh->getSpellEffectBasePoints(aura.spellId);
+        for (int k = 0; k < 3 && points; ++k)
+            if (gh->spellEffectAuraType(aura.spellId, k) == 291) auraPoints.push_back(points[k]);
+    }
+    lua_pushnumber(L, game::questLogXpShaped(xp, q->level, q->minLevel, level, partners,
+                                             game::questXpAuraFactor(auraPoints)));
     return 1;
 }
 

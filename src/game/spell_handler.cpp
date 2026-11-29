@@ -10114,9 +10114,10 @@ std::optional<uint32_t> SpellHandler::stableSlotPrice(uint32_t slot) const {
 // Abandoning is not dismissing. Dismiss puts a hunter's pet away and it can be
 // called back; abandon gives it up for good, which is why the interface asks
 // first and why this is its own message rather than another pet action.
+// PetAbandon (0x005d4900) sends it whether there is a pet or not: the pet
+// bar's guid, or 0 without one (0x00c234fc/0x00c23500).
 void SpellHandler::abandonPet() {
-    if (owner_.petGuidRef() == 0 || owner_.getState() != WorldState::IN_WORLD ||
-        !owner_.getSocket()) return;
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     network::Packet pkt(wireOpcode(Opcode::CMSG_PET_ABANDON));
     pkt.writeUInt64(owner_.petGuidRef());
     owner_.getSocket()->send(pkt);

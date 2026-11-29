@@ -1002,23 +1002,7 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
             const uint32_t reason = packet.readUInt32();
             std::string name;
             if (reason == 9 && packet.getReadPos() < packet.getSize()) name = packet.readString();
-            const std::string maxLevel = "60";  // 0x3c, a constant in the original
-            switch (reason) {
-                case 1: gameError(owner_, ErrTo::Error, "ERR_REFER_A_FRIEND_NOT_REFERRED_BY", "You were not referred by that player."); break;
-                case 2: gameError(owner_, ErrTo::Error, "ERR_REFER_A_FRIEND_TARGET_TOO_HIGH", "That player's level is too high."); break;
-                case 3: gameError(owner_, ErrTo::Error, "ERR_REFER_A_FRIEND_INSUFFICIENT_GRANTABLE_LEVELS", "You have not earned enough levels to grant any more."); break;
-                case 4: gameError(owner_, ErrTo::Error, "ERR_REFER_A_FRIEND_TOO_FAR", "That player is too far away."); break;
-                case 5: gameError(owner_, ErrTo::Error, "ERR_REFER_A_FRIEND_DIFFERENT_FACTION", "You cannot grant a level to a character of the opposing faction."); break;
-                case 6: gameError(owner_, ErrTo::Error, "ERR_REFER_A_FRIEND_NOT_NOW", "You cannot grant a level to that player right now."); break;
-                case 7: gameError(owner_, ErrTo::Error, "ERR_REFER_A_FRIEND_GRANT_LEVEL_MAX_I", "You cannot grant levels to players level %d or higher.", {maxLevel}); break;
-                case 8: gameError(owner_, ErrTo::Error, "ERR_GENERIC_NO_TARGET", "You have no target."); break;
-                case 9: gameError(owner_, ErrTo::Chat, "ERR_TARGET_NOT_IN_GROUP_S", "%s is not in your party.", {name}); break;
-                case 10: gameError(owner_, ErrTo::Error, "ERR_REFER_A_FRIEND_SUMMON_LEVEL_MAX_I", "You can only summon players of level %d or lower.", {maxLevel}); break;
-                case 11: gameError(owner_, ErrTo::Error, "ERR_REFER_A_FRIEND_SUMMON_COOLDOWN", "You can only summon your friend once per hour."); break;
-                case 12: gameError(owner_, ErrTo::Error, "ERR_REFER_A_FRIEND_INSUF_EXPAN_LVL", "Your friend's account does not have the expansion required."); break;
-                case 13: gameError(owner_, ErrTo::Error, "ERR_REFER_A_FRIEND_SUMMON_OFFLINE_S", "%s is offline and cannot be summoned.", {name}); break;
-                default: break;
-            }
+            sayReferAFriendError(reason, name);
         }
         packet.skipAll();
     };
@@ -5182,16 +5166,22 @@ void SocialHandler::declineBattlefield(uint32_t queueSlot) {
         owner_.fireAddonEvent("BATTLEFIELDS_CLOSED", {});
 }
 
-// RequestBattlefieldScoreData 0x0054dcb0 -> 0x0054cf60: MSG_PVP_LOG_DATA only
-// while a battle runs (0x00acd16c set and its slot's type word non-zero) and
-// at most once in 5000 ms (0x00bea5b4 = now + 5000). The scoreboard calls it
-// from OnUpdate, every frame; this sent each call, ~20 a second (T390).
+// RequestBattlefieldScoreData (Lua 0x0054dca0 -> 0x0054ce30): MSG_PVP_LOG_DATA
+// at most once in 5000 ms (0x00bea584 = now + 5000). The first call after a
+// world entry (0x0054ca50 zeroes 0x00bea584) always sends; later ones only
+// while the last log named no winner (0x00bea588, 0x0054d280) and the running
+// battle's map is not an arena (0x00bea570, Map.dbc InstanceType 4). Not tied
+// to being in a battle: 0x0054cf60, which this was taken for, is the
+// MSG_BATTLEGROUND_PLAYER_POSITIONS request. The scoreboard calls it from
+// OnUpdate, every frame (T390: the throttle).
 void SocialHandler::requestPvpLog() {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    const int32_t at = battlefieldInstanceSlot_;
-    if (at < 0 || static_cast<size_t>(at) >= bgQueues_.size() || bgQueues_[at].bgTypeId == 0) return;
     const auto now = core::steadyNow();
-    if (pvpLogNextAllowed_ != std::chrono::steady_clock::time_point{} && now < pvpLogNextAllowed_) return;
+    if (pvpLogNextAllowed_ != std::chrono::steady_clock::time_point{}) {
+        if (bgScoreboard_.hasWinner) return;
+        if (battlefieldMapId_ != 0 && owner_.mapInstanceType(battlefieldMapId_) == 4) return;
+        if (now < pvpLogNextAllowed_) return;
+    }
     network::Packet pkt(wireOpcode(Opcode::MSG_PVP_LOG_DATA));
     owner_.getSocket()->send(pkt);
     pvpLogNextAllowed_ = now + std::chrono::milliseconds(5000);
@@ -6238,13 +6228,25 @@ void SocialHandler::lfgJoinLocal(uint8_t roles) {
         gameError(owner_, ErrTo::Error, "ERR_LFG_NO_ROLES_SELECTED", "You must select at least one role.");
         return;
     }
+    lfgSendJoin(roles);
+}
+
+void SocialHandler::lfgSendJoin(uint8_t roles) {
     if (lfgLocalJoin_.joined && !lfgLocalJoin_.dirty) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     if (wireOpcode(Opcode::CMSG_LFG_JOIN) == 0xFFFF) return;
     if (!lfgThrottlePasses(lfgJoinSends_, lfgJoinWindowStart_, 10.0)) return;
+    roles &= lfgClassRoles(owner_.getPlayerClass());  // 0x00553b50
+    if ((roles & 0xfeu) == 0) return;
     owner_.getSocket()->send(LfgJoinPacket::build(lfgLocalJoin_.slots, roles, lfgLocalJoin_.comment));
     lfgLocalJoin_.joined = true;
     lfgLocalJoin_.dirty = false;
+}
+
+void SocialHandler::lfgStartBackfill(uint32_t entry, uint8_t roles) {
+    lfgClearSlots();
+    lfgLocalJoin_.slots.push_back(entry);
+    lfgSendJoin(roles);
 }
 
 void SocialHandler::lfgLeaveLocal() {
@@ -6896,23 +6898,46 @@ void SocialHandler::updateLogoutCountdown(float deltaTime) {
 
 void SocialHandler::respondInstanceLock(bool accept) {
     // Accepting saves the player to the instance; declining sends them to the
-    // graveyard. The server acts on whichever arrives and clears the pending
-    // bind, so sending twice is worse than not sending at all.
-    if (!instanceLock_.active || !owner_.getSocket()) return;
-    instanceLock_.active = false;
-
+    // graveyard. RespondInstanceLock (0x00613ed0) sends the byte whether a
+    // warning runs or not (T512); the realm ignores an answer it did not ask
+    // for. A running warning is ended here as before.
+    if (!owner_.getSocket()) return;
     network::Packet resp(wireOpcode(Opcode::CMSG_INSTANCE_LOCK_RESPONSE));
     resp.writeUInt8(accept ? 1 : 0);
     owner_.getSocket()->send(resp);
 
     LOG_INFO("CMSG_INSTANCE_LOCK_RESPONSE: ", accept ? "accepted" : "declined");
+    if (!instanceLock_.active) return;
+    instanceLock_.active = false;
     owner_.fireAddonEvent("INSTANCE_LOCK_STOP", {});
+}
+
+// 0x005219e0: the reason as its line, the name for 9 and 13.
+void SocialHandler::sayReferAFriendError(uint32_t reason, const std::string& name) {
+    const std::string maxLevel = "60";  // 0x3c, a constant in the original
+    switch (reason) {
+        case 1: gameError(owner_, ErrTo::Error, "ERR_REFER_A_FRIEND_NOT_REFERRED_BY", "You were not referred by that player."); break;
+        case 2: gameError(owner_, ErrTo::Error, "ERR_REFER_A_FRIEND_TARGET_TOO_HIGH", "That player's level is too high."); break;
+        case 3: gameError(owner_, ErrTo::Error, "ERR_REFER_A_FRIEND_INSUFFICIENT_GRANTABLE_LEVELS", "You have not earned enough levels to grant any more."); break;
+        case 4: gameError(owner_, ErrTo::Error, "ERR_REFER_A_FRIEND_TOO_FAR", "That player is too far away."); break;
+        case 5: gameError(owner_, ErrTo::Error, "ERR_REFER_A_FRIEND_DIFFERENT_FACTION", "You cannot grant a level to a character of the opposing faction."); break;
+        case 6: gameError(owner_, ErrTo::Error, "ERR_REFER_A_FRIEND_NOT_NOW", "You cannot grant a level to that player right now."); break;
+        case 7: gameError(owner_, ErrTo::Error, "ERR_REFER_A_FRIEND_GRANT_LEVEL_MAX_I", "You cannot grant levels to players level %d or higher.", {maxLevel}); break;
+        case 8: gameError(owner_, ErrTo::Error, "ERR_GENERIC_NO_TARGET", "You have no target."); break;
+        case 9: gameError(owner_, ErrTo::Chat, "ERR_TARGET_NOT_IN_GROUP_S", "%s is not in your party.", {name}); break;
+        case 10: gameError(owner_, ErrTo::Error, "ERR_REFER_A_FRIEND_SUMMON_LEVEL_MAX_I", "You can only summon players of level %d or lower.", {maxLevel}); break;
+        case 11: gameError(owner_, ErrTo::Error, "ERR_REFER_A_FRIEND_SUMMON_COOLDOWN", "You can only summon your friend once per hour."); break;
+        case 12: gameError(owner_, ErrTo::Error, "ERR_REFER_A_FRIEND_INSUF_EXPAN_LVL", "Your friend's account does not have the expansion required."); break;
+        case 13: gameError(owner_, ErrTo::Error, "ERR_REFER_A_FRIEND_SUMMON_OFFLINE_S", "%s is offline and cannot be summoned.", {name}); break;
+        default: break;
+    }
 }
 
 void SocialHandler::clearBattlefieldScore() {
     LOG_INFO("Battlefield list and score cleared with the world (0x0054ca50): type was ",
              lastBattlefieldList_.bgTypeId);
     bgScoreboard_ = BgScoreboardData{};
+    pvpLogNextAllowed_ = {};   // 0x00bea584: the next score request goes at once
     ++bgScoreGeneration_;   // a name answer for the old board changes nothing
     bgScorePending_ = 0;
     bgScoreFaction_ = -1;
@@ -7366,9 +7391,11 @@ void SocialHandler::handleSummonRequest(network::Packet& packet) {
 ///
 /// The guid is the one SMSG_SUMMON_REQUEST arrived with, which is already kept
 /// so the message can name whoever cast it.
+//
+/// Neither answer forgets the summon (0x0051b050 / 0x0051b110 write nothing):
+/// its time left runs on until it ends or SMSG_SUMMON_CANCEL.
 void SocialHandler::sendSummonResponse(bool accept) {
     if (!owner_.getSocket()) return;
-    owner_.pendingSummonRequestRef() = false;
     network::Packet pkt(wireOpcode(Opcode::CMSG_SUMMON_RESPONSE));
     pkt.writeUInt64(owner_.summonerGuidRef());
     pkt.writeUInt8(accept ? 1 : 0);
@@ -7376,7 +7403,16 @@ void SocialHandler::sendSummonResponse(bool accept) {
 }
 
 void SocialHandler::acceptSummon() {
-    if (!owner_.pendingSummonRequestRef()) return;
+    // ConfirmSummon (0x0051b050) asks nothing of a pending summon - it answers
+    // the stored summoner, whoever that is - but never while the player is
+    // dead or a ghost (vtable +0x128) or UNIT_FIELD_FLAGS holds STUNNED
+    // 0x40000, FLEEING 0x800000, CONFUSED 0x400000 or IN_COMBAT 0x80000.
+    if (owner_.isPlayerDead() || owner_.isPlayerGhost()) return;
+    if (const auto me = owner_.getEntityManager().getEntity(owner_.getPlayerGuid())) {
+        const uint16_t flags = fieldIndex(UF::UNIT_FIELD_FLAGS);
+        if (flags != 0xFFFF && (me->getField(flags) & (0x40000u | 0x800000u | 0x400000u | 0x80000u)) != 0)
+            return;
+    }
     // ConfirmSummon and CancelSummon answer and say nothing (0x0051b050,
     // 0x0051b110); these printed "Accepting summon..." and "Summon declined."
     sendSummonResponse(true);

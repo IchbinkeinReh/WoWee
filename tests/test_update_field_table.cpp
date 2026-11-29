@@ -540,3 +540,29 @@ TEST_CASE("A quest's honor is the addition plus multiplier times the level's row
     CHECK(questRewardHonor(-5, 0.0f, 1241.143f) == 0);
     CHECK(questRewardHonor(-5, 1.0f, 1241.143f) == 119);
 }
+
+// T509: 0x005e49b0 after 0x005e0420 - a recruit-a-friend partner in reach
+// triples the quest log's XP below level 60, the quest-experience auras
+// (291, 0x007246a0) multiply it by 1 + (base points + 1) / 100, rounded.
+TEST_CASE("quest log XP: recruit-a-friend triple and the quest XP aura (T509)", "[quest_rewards]") {
+    using wowee::game::QuestXpPartner;
+    using wowee::game::questLogXpShaped;
+    using wowee::game::questXpAuraFactor;
+    CHECK(questXpAuraFactor({}) == 1.0f);
+    // Heirloom shoulders: base points 9 -> +10 %.
+    CHECK(questLogXpShaped(1250, 30, 25, 28, {}, questXpAuraFactor({9})) == 1375);
+    CHECK(questLogXpShaped(1250, 30, 25, 28, {}, questXpAuraFactor({9, 9})) == 1500);
+    // A linked partner in reach, both inside the window: x3; an unlinked one: no.
+    CHECK(questLogXpShaped(1000, 30, 25, 28, {{29, true}}, 1.0f) == 3000);
+    CHECK(questLogXpShaped(1000, 30, 25, 28, {{29, false}}, 1.0f) == 1000);
+    // Two partners triple twice.
+    CHECK(questLogXpShaped(100, 30, 25, 28, {{29, true}, {27, true}}, 1.0f) == 900);
+    // The partner under the quest's minimum level, or too far above its level.
+    CHECK(questLogXpShaped(1000, 30, 25, 28, {{24, true}}, 1.0f) == 1000);
+    CHECK(questLogXpShaped(1000, 30, 25, 28, {{40, true}}, 1.0f) == 1000);
+    // A scaling quest counts any partner; level 60 and up never triples.
+    CHECK(questLogXpShaped(1000, -1, 0, 59, {{80, true}}, 1.0f) == 3000);
+    CHECK(questLogXpShaped(1000, 62, 58, 60, {{60, true}}, 1.0f) == 1000);
+    // Nothing stays nothing.
+    CHECK(questLogXpShaped(0, 30, 25, 28, {{29, true}}, 1.1f) == 0);
+}

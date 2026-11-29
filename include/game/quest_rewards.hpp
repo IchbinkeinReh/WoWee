@@ -3,6 +3,9 @@
 #include <cfenv>
 #include <cmath>
 #include <cstdint>
+#include <vector>
+
+#include "game/grey_triviality.hpp"
 
 // The reward-panel numbers the client works out for itself rather than simply
 // being sent: experience, money and honour - each below in the order the panel
@@ -34,11 +37,10 @@
 // happen to agree with each other at the three boundary values, so reading those
 // constants as 100/500/1000 costs nothing; they are transcribed here as written.)
 //
-// What is left out on purpose: 0x005e49b0 also walks five quest-log slots whose
-// predicate multiplies the answer by three below level 60, and multiplies it by
-// whatever 0x007246a0 reads off the player's auras. Both are pinned only as far as
-// "they exist"; neither is reproduced here, so a boosted or group-scaled quest can
-// still read low. Related: the reward panel itself zeroes the XP line at the level
+// Then 0x005e49b0 shapes it twice more (questLogXpShaped): each of the four party
+// slots (0x0052bc50) holding a recruit-a-friend partner in reach triples it below
+// level 60, and the quest-experience auras multiply it (0x007246a0), rounded.
+// Related: the reward panel itself zeroes the XP line at the level
 // cap (0x0058dd50 writes its XP global as zero unless the level is below
 // PLAYER_FIELD_MAX_LEVEL), which is the same gate as the first rule below.
 //
@@ -112,6 +114,51 @@ inline uint32_t questRewardXp(uint32_t base, int32_t rowLevel,
                               uint32_t playerLevel, uint32_t maxLevel) {
     if (atLevelCap(playerLevel, maxLevel)) return 0;
     return questXpRound(base * static_cast<uint32_t>(questXpDampFactor(rowLevel, playerLevel)) / 10u);
+}
+
+/// A party slot as 0x005e49b0 looks at it: the member's object is there, its
+/// UNIT_DYNAMIC_FLAGS hold the recruit-a-friend bit 0x40 (0x006d7590) and it is
+/// within 100 yards (squared distance under 10000.0f, 0x00ad1238).
+struct QuestXpPartner {
+    uint32_t level = 0;
+    bool linkedInReach = false;
+};
+
+/// The quest-experience aura factor (0x007246a0): 1 plus, for every effect of
+/// every aura the player has that applies aura 291 (SPELL_AURA_MOD_XP_QUEST_PCT),
+/// that effect's Spell.dbc EffectBasePoints + 1 hundredths, summed as a float.
+/// `basePoints` lists one entry per such effect.
+inline float questXpAuraFactor(const std::vector<int32_t>& basePoints) {
+    float factor = 1.0f;
+    for (int32_t b : basePoints) factor = static_cast<float>(b + 1) * 0.01f + factor;
+    return factor;
+}
+
+/// 0x005e49b0 after 0x005e0420: `xp` is questRewardXp's answer (0 at the cap -
+/// then the answer stays 0). Each partner triples it when the player is below
+/// level 60 and the quest scales (-1), or both levels are within the grey gap
+/// above the quest's level (0x0058aab0 of each one's own level) and neither is
+/// below the quest's minimum level (+0xc). Then times the aura factor, held as a
+/// float and rounded to nearest (FISTP).
+inline uint32_t questLogXpShaped(uint32_t xp, int32_t questLevel, int32_t questMinLevel,
+                                 uint32_t playerLevel, const std::vector<QuestXpPartner>& partners,
+                                 float auraFactor) {
+    if (xp == 0) return 0;
+    int32_t shaped = static_cast<int32_t>(xp);
+    const int32_t me = static_cast<int32_t>(playerLevel);
+    for (const auto& p : partners) {
+        if (!p.linkedInReach) continue;
+        const int32_t them = static_cast<int32_t>(p.level);
+        bool counts = questLevel == -1;
+        if (!counts) {
+            counts = me <= triviality::greyGap(playerLevel) + questLevel &&
+                     them <= triviality::greyGap(p.level) + questLevel &&
+                     questMinLevel <= me && questMinLevel <= them;
+        }
+        if (counts && me < 60) shaped *= 3;
+    }
+    const float scaled = static_cast<float>(static_cast<long double>(auraFactor) * shaped);
+    return static_cast<uint32_t>(std::nearbyint(scaled));
 }
 
 /// The money line: the quest's reward amount, or nothing when that field is a

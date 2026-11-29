@@ -82,6 +82,13 @@ static int channelNameCommand(lua_State* L, game::Opcode opcode, const char* lab
 // The game-error rows below are named bare, as they are inside game/.
 namespace server_notice = game::server_notice;
 
+/// A unit token as 0x0060c1c0 reads it: any case.
+static std::string lowered(const char* unit) {
+    std::string s(unit ? unit : "");
+    toLowerInPlace(s);
+    return s;
+}
+
 // The languages a character can speak: their racial one, plus the faction
 // tongue every member of that faction is taught. Human and Orc are the two
 // where those are the same, so they know exactly one.
@@ -2717,8 +2724,47 @@ void registerSocialLuaAPI(lua_State* L) {
                 // id out of the same store the gate's cooldown leg asks
                 // (0x00809000, store 0), so all three names hang off one spell the
                 // realm would have to supply - see lua_system_api.cpp.
-                {"CanSummonFriend", [](lua_State* L) -> int { lua_pushnil(L); return 1; }},
-                {"SummonFriend",    [](lua_State* L) -> int { (void)L; return 0; }},
+                //
+                // T514: both now ask GameHandler::referAFriendSummonCheck. Not
+                // kept here: 0x006d7590's friend/guild record and Battle.net legs
+                // for a guid with no object (answered 1, not linked), so the
+                // offline (13) and record-level paths are not reached.
+                {"CanSummonFriend", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            const char* unit = luaL_optstring(L, 1, "");
+            const uint64_t guid = gh ? resolveUnitGuid(gh, lowered(unit)) : 0;
+            if (gh && gh->getEntityManager().getEntity(gh->getPlayerGuid()) &&
+                gh->referAFriendSummonCheck(guid) == 0)
+                lua_pushnumber(L, 1.0);
+            else
+                lua_pushnil(L);
+            return 1;
+        }},
+                // SummonFriend (0x00523260): a refusal said (9 and 13 with the
+                // name, once known); a clean one makes the friend the target if
+                // it is not, casts the summon spell (0x0080da40 - none taught:
+                // nothing sent) and puts the target back.
+                {"SummonFriend", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            if (!gh) return 0;
+            const char* unit = luaL_optstring(L, 1, "");
+            const uint64_t guid = resolveUnitGuid(gh, lowered(unit));
+            const int reason = gh->referAFriendSummonCheck(guid);
+            if (reason != 0 || !gh->getEntityManager().getEntity(gh->getPlayerGuid())) {
+                if (reason == 9 || reason == 13) {
+                    const std::string name = gh->lookupName(guid);
+                    if (!name.empty()) gh->sayReferAFriendError(reason, name);
+                } else {
+                    gh->sayReferAFriendError(reason, "");
+                }
+                return 0;
+            }
+            const uint64_t before = gh->getTargetGuid();
+            if (before != guid) gh->setTarget(guid);
+            if (const uint32_t spell = gh->summonFriendSpell()) gh->castSpell(spell, guid);
+            if (before != guid) gh->setTarget(before);
+            return 0;
+        }},
                 // The voice mute list, which is the third list SMSG_CONTACT_LIST
                 // fills (mask bit 0x4) and which the friends panel's mute tab
                 // reads exactly like the ignore tab.
@@ -4951,35 +4997,22 @@ void registerSocialLuaAPI(lua_State* L) {
         }},
                 // Recruit-a-friend: whether this player may hand a level to that
                 // one (0x0051d230, one unit token, answering 1.0 or nothing -
-                // never false). Its check (0x006de9e0) walks the reasons in
-                // order - no guid at all (8), a guid that names no player (4),
-                // not recruit-a-friend linked (1, the predicate beside
-                // IsReferAFriendLinked), a different faction: both units'
-                // UNIT_FIELD_FACTIONTEMPLATE records resolved and compared at
-                // their own +0xc (5), the target already level 60 or over
-                // (7 - the 60 is pushed into the message as a literal), the
-                // local player's UNIT_FIELD_LEVEL not above the target's (2),
-                // and a target the group code will not act on (6, 0x007293d0,
-                // which tests bits of each unit's UNIT_FIELD_FLAGS at blob
-                // +0xd4) - and the reason numbers are the
-                // very ones the realm reports in SMSG_REFER_A_FRIEND_FAILURE,
-                // which 0x005219e0 turns into the ERR_ line
-                // SocialHandler::registerOpcodes already reproduces.
-                //
-                // What is left is a byte at offset +0x1065 of the block the
-                // local player reaches through +0x1008 - the "no grantable
-                // levels left" counter (3) - and nothing fills it: one
-                // instruction in the whole binary carries that displacement, the
-                // read in the check itself, and this client has no
-                // CMSG_SET_GRANTABLE_LEVELS send of its own either. So the
-                // answer here is nothing, and nothing else, in the reference too
-                // - which is also why the entry the question gates (unitpopup's
-                // RAF_GRANT_LEVEL, greyed out at unitpopup.lua:1141) is greyed
-                // out permanently for every player that client can reach. Only
-                // the pushed value's shape was off: nil, not false. The name
-                // that decides whether that entry is in the menu at all is
-                // IsReferAFriendLinked, one level up (unitpopup.lua:791).
-                {"CanGrantLevel",             [](lua_State* L) -> int { lua_pushnil(L); return 1; }},
+                // never false): the player there and 0x006de9e0 answering 0
+                // (GameHandler::referAFriendGrantCheck - reasons 8, 4, 1, 5, 7,
+                // 2, 6 and 3, the last the levels left to grant, PLAYER_FIELD_BYTES
+                // byte 1: the descriptor block at +0x1008 starts at UNIT_END, so
+                // +0x1065 is that byte, which the realm fills) (T514).
+                {"CanGrantLevel", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            const char* unit = luaL_optstring(L, 1, "");
+            const uint64_t guid = gh ? resolveUnitGuid(gh, lowered(unit)) : 0;
+            if (gh && gh->getEntityManager().getEntity(gh->getPlayerGuid()) &&
+                gh->referAFriendGrantCheck(guid) == 0)
+                lua_pushnumber(L, 1.0);
+            else
+                lua_pushnil(L);
+            return 1;
+        }},
                 // Whether that line can be reported: it has to be one this
                 // client still remembers the sender of, and not one of the
                 // player's own. CanComplainChat(lineID), (name) or (name, text)
@@ -5082,17 +5115,23 @@ void registerSocialLuaAPI(lua_State* L) {
             setGroupAssistantByName(L, false);
             return 0;
         }},
-                // The click on that greyed entry (0x00523160): one unit token,
-                // 0x006de9e0 asked again, and only a clean answer reaches the
-                // wire - CMSG_GRANT_LEVEL with the grantee's guid in the same
-                // packed guid record the accept half writes (0x00521b00), whose
-                // trailing zero belongs to that record and not to the payload.
-                // A refusal is printed on the spot (0x005219e0 with the reason
-                // and no name) and sends nothing, so with the counter above
-                // forever zero this verb says "You have not earned enough levels
-                // to grant any more." and stops. Nothing here is missing: the
-                // entry that calls it is never clickable.
-                {"GrantLevel",                [](lua_State* L) -> int { (void)L; return 0; }},
+                // GrantLevel (0x00523160): one unit token, 0x006de9e0 asked
+                // again; a clean answer with the player there sends
+                // CMSG_GRANT_LEVEL with the packed guid, any other is said on
+                // the spot (0x005219e0, no name) and nothing goes (T514).
+                {"GrantLevel", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            if (!gh) return 0;
+            const char* unit = luaL_optstring(L, 1, "");
+            const uint64_t guid = resolveUnitGuid(gh, lowered(unit));
+            const int reason = gh->referAFriendGrantCheck(guid);
+            if (reason == 0 && gh->getEntityManager().getEntity(gh->getPlayerGuid())) {
+                gh->grantLevel(guid);
+                return 0;
+            }
+            gh->sayReferAFriendError(reason, "");
+            return 0;
+        }},
                 // Whether the player passes on every loot roll. The setter
                 // accepted and forgot, and the getter beside it answered a
                 // flat false - so the unit menu's "Opt out of loot" entry

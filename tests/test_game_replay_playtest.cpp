@@ -2224,6 +2224,83 @@ TEST_CASE("the socketing window hears of the gems that went in", "[replay][field
     s.handler().setAddonEventCallback({});
 }
 
+// AcceptSockets (0x005c4ff0) only sends; a placed gem leaves its socket when
+// its object goes (0x005c4f40), the item's end closes the window.
+TEST_CASE("AcceptSockets only sends; the gems go with their objects (0x005c4f40)", "[replay][fieldevents]") {
+    constexpr uint64_t kHelm = 0x4000000000000777ull;
+    constexpr uint64_t kGem = 0x4000000000000778ull;
+    Session s;
+    spawnPlayer(s);
+    s.receive(UpdateObject().create(kHelm, wowee::game::ObjectType::ITEM,
+                                    {{UF::OBJECT_FIELD_ENTRY, 39496}, {UF::ITEM_FIELD_STACK_COUNT, 1}}));
+    s.receive(UpdateObject().create(kGem, wowee::game::ObjectType::ITEM,
+                                    {{UF::OBJECT_FIELD_ENTRY, 40111}, {UF::ITEM_FIELD_STACK_COUNT, 1}}));
+    auto& gh = s.handler();
+    gh.openSocketing(kHelm);
+    REQUIRE(gh.setSocketGem(0, kGem, 40111));
+    std::vector<std::string> events;
+    gh.setAddonEventCallback([&](const std::string& name, const std::vector<std::string>&) {
+        if (name.rfind("SOCKET_INFO", 0) == 0) events.push_back(name);
+    });
+    gh.acceptSockets();
+    CHECK(s.sent().of(Opcode::CMSG_SOCKET_GEMS).size() == 1);
+    CHECK(events.empty());
+    CHECK(gh.getSocketPendingGemGuid(0) == kGem);
+    const auto destroy = [&](uint64_t guid) {
+        wowee::network::Packet gone(wowee::game::wireOpcode(Opcode::SMSG_DESTROY_OBJECT));
+        gone.writeUInt64(guid);
+        gone.writeUInt8(0);
+        s.receive(gone);
+    };
+    destroy(kGem);
+    CHECK(gh.getSocketPendingGemGuid(0) == 0);
+    CHECK(events == std::vector<std::string>{"SOCKET_INFO_UPDATE"});
+    // Nothing placed: no packet.
+    gh.acceptSockets();
+    CHECK(s.sent().of(Opcode::CMSG_SOCKET_GEMS).size() == 1);
+    destroy(kHelm);
+    CHECK(events.back() == "SOCKET_INFO_CLOSE");
+    CHECK_FALSE(gh.isSocketingOpen());
+    gh.setAddonEventCallback({});
+}
+
+// T514: GrantLevel (0x00523160) asks 0x006de9e0 and says its refusal; a
+// linked, lower, friendly player with levels left to grant gets CMSG_GRANT_LEVEL.
+TEST_CASE("GrantLevel refuses or grants as 0x006de9e0 answers (T514)", "[replay][playtest]") {
+    constexpr uint64_t kFriend = 0x0000000000000777ull;
+    Session s;
+    s.setConnected(true);
+    s.handler().setFactionTemplates({{35u, {.id = 35, .faction = 31, .factionGroup = 1, .friendGroup = 1}}});
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100},
+                   {UF::UNIT_FIELD_MAXHEALTH, 100},
+                   {UF::UNIT_FIELD_LEVEL, 30},
+                   {UF::UNIT_FIELD_FACTIONTEMPLATE, 35}});
+    auto& gh = s.handler();
+    std::vector<std::string> errors;
+    gh.setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name == "UI_ERROR_MESSAGE" && !args.empty()) errors.push_back(args.back());
+    });
+    CHECK(gh.referAFriendGrantCheck(0) == 8);
+    CHECK(gh.referAFriendGrantCheck(kFriend) == 4);
+    s.receive(replay::UpdateObject().create(kFriend, wowee::game::ObjectType::PLAYER,
+                                            {{UF::UNIT_FIELD_HEALTH, 100},
+                                             {UF::UNIT_FIELD_LEVEL, 20},
+                                             {UF::UNIT_FIELD_FACTIONTEMPLATE, 35}}));
+    CHECK(gh.referAFriendGrantCheck(kFriend) == 1);
+    s.receive(replay::UpdateObject().values(kFriend, {{UF::UNIT_DYNAMIC_FLAGS, 0x40u}}));
+    CHECK(gh.referAFriendGrantCheck(kFriend) == 3);   // no levels to grant
+    s.receive(replay::UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_FIELD_BYTES, 0x0200u}}));
+    CHECK(gh.referAFriendGrantCheck(kFriend) == 0);
+    s.receive(replay::UpdateObject().values(kFriend, {{UF::UNIT_FIELD_LEVEL, 30}}));
+    CHECK(gh.referAFriendGrantCheck(kFriend) == 2);
+    s.receive(replay::UpdateObject().values(kFriend, {{UF::UNIT_FIELD_LEVEL, 60}}));
+    CHECK(gh.referAFriendGrantCheck(kFriend) == 7);
+    s.receive(replay::UpdateObject().values(kFriend, {{UF::UNIT_FIELD_LEVEL, 20}}));
+    gh.grantLevel(kFriend);
+    CHECK(s.sent().of(Opcode::CMSG_GRANT_LEVEL).size() == 1);
+    gh.setAddonEventCallback({});
+}
+
 // 0x006334f0: all that is there, each frame - and behind a new world, once it has been read in.
 TEST_CASE("a frame handles every packet there is", "[replay][playtest]") {
     using Access = wowee::game::GameHandlerTestAccess;

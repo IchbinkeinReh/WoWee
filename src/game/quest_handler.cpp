@@ -1045,6 +1045,12 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
             if (questLevel < -1 || questLevel > 255) questLevel = 0; // sanity: wrong layout
         }
 
+        // MinLevel, WotLK only: the dword after questLevel (0x005e49b0 reads it
+        // at the cache record's +0xc).
+        int32_t questMinLevel = 0;
+        if (questLogStride >= 5 && packet.getData().size() >= 16)
+            questMinLevel = static_cast<int32_t>(network::wire::loadLE32(packet.getData(), 12));
+
         // ZoneOrSort follows questLevel: offset 12 in Classic/TBC, 16 in WotLK
         // (which inserted MinLevel before it). >0 = AreaTable zone id, <0 =
         // QuestSort.dbc category. Used to group the quest log by zone.
@@ -1075,6 +1081,7 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
         questNextInChain()[questId] = nextQuestInChain;
         const auto put = [&](QuestLogEntry& q) {
             if (questLevel != 0) q.level = questLevel;
+            q.minLevel = questMinLevel;
             if (zoneOrSort != 0) q.zoneOrSort = zoneOrSort;
             applyQuestQueryTexts(q, texts);
             if (objs.valid) {
@@ -1689,14 +1696,18 @@ void QuestHandler::shareQuestWithParty(uint32_t questId) {
     owner_.getSocket()->send(pkt);
 }
 
+// ConfirmAcceptQuest (0x0058c910): CMSG_QUEST_CONFIRM_ACCEPT with the quest id
+// the last SMSG_QUEST_CONFIRM_ACCEPT stored (0x00c0d6a8, 0 before any) - no
+// test of a pending share (T511).
 void QuestHandler::acceptSharedQuest() {
-    if (!pendingSharedQuest_ || !owner_.getSocket()) return;
+    if (!owner_.getSocket()) return;
+    const bool wasPending = pendingSharedQuest_;
     pendingSharedQuest_ = false;
     network::Packet pkt(wireOpcode(Opcode::CMSG_QUEST_CONFIRM_ACCEPT));
     pkt.writeUInt32(sharedQuestId_);
     owner_.getSocket()->send(pkt);
     // Auto-track the accepted shared quest, same as a normal accept.
-    owner_.setQuestTracked(sharedQuestId_, true);
+    if (wasPending) owner_.setQuestTracked(sharedQuestId_, true);
     // No line: ConfirmAcceptQuest (0x0058c910) only sends. The quest's own
     // ERR_QUEST_ACCEPTED_S comes when it reaches the log.
 }

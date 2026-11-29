@@ -5526,7 +5526,7 @@ void registerActionLuaAPI(lua_State* L) {
                 // which is what the dialog in front of it is for.
                 {"PetAbandon", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            if (gh && gh->hasPet()) gh->abandonPet();
+            if (gh) gh->abandonPet();   // 0x005d4900: no pet test
             return 0;
         }},
                 // CONFIRM_BUY_STABLE_SLOT's accept, from the stable panel.

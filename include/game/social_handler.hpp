@@ -672,6 +672,15 @@ public:
     /// (0x005572d0) when nothing has gone out yet or it changed - three a
     /// ten seconds.
     void lfgJoinLocal(uint8_t roles);
+    /// 0x005572d0: CMSG_LFG_JOIN with the local record when nothing has gone
+    /// out yet or it changed, three a ten seconds, with the class's roles.
+    void lfgSendJoin(uint8_t roles);
+    /// 0x005219e0: a recruit-a-friend reason as its ERR_ line.
+    void sayReferAFriendError(uint32_t reason, const std::string& name);
+    /// PartyLFGStartBackfill (0x0055a0c0) past its role test: the record
+    /// emptied (0x00559340), the party's dungeon entered (0x00559b70) and the
+    /// join sent (0x005572d0).
+    void lfgStartBackfill(uint32_t entry, uint8_t roles);
     /// LeaveLFG (0x00553ab0): CMSG_LFG_LEAVE while joined or queued.
     void lfgLeaveLocal();
     /// SetLFGComment (0x005539a0): the comment kept, and sent at once

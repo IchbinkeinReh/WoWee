@@ -5020,17 +5020,17 @@ TEST_CASE("AcceptBattlefieldPort(i, 0) declines (0x0054da10)", "[replay][interfa
     CHECK(s.sent().of(Opcode::CMSG_BATTLEFIELD_PORT).size() == 3);
 }
 
-// T390: RequestBattlefieldScoreData (0x0054dcb0 -> 0x0054cf60) asks only in a
-// running battle and at most once in 5 s; the scoreboard calls it each frame.
-TEST_CASE("RequestBattlefieldScoreData asks once in 5 s and only in a battle (0x0054cf60)",
+// T390: RequestBattlefieldScoreData (0x0054dca0 -> 0x0054ce30) asks at most
+// once in 5 s; the scoreboard calls it each frame. Not gated on a battle; after
+// the first request a log with a winner, or an arena's running status, stops it.
+TEST_CASE("RequestBattlefieldScoreData asks once in 5 s, until a winner or in an arena (0x0054ce30)",
           "[replay][interface]") {
     Session s;
     s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
     Interface ui(s);
+    auto& gh = s.handler();
+    // Outside any battle: the first call sends, then once in 5 s.
     ui.run("for i = 1, 3 do RequestBattlefieldScoreData() end");
-    CHECK(s.sent().of(Opcode::MSG_PVP_LOG_DATA).empty());
-    s.receive(bgStatus(0, kWarsongRecord, 3, 489));
-    ui.run("for i = 1, 10 do RequestBattlefieldScoreData() end");
     CHECK(s.sent().of(Opcode::MSG_PVP_LOG_DATA).size() == 1);
     wowee::core::advanceTestClock(4.9);
     ui.run("RequestBattlefieldScoreData()");
@@ -5038,6 +5038,128 @@ TEST_CASE("RequestBattlefieldScoreData asks once in 5 s and only in a battle (0x
     wowee::core::advanceTestClock(0.2);
     ui.run("RequestBattlefieldScoreData() RequestBattlefieldScoreData()");
     CHECK(s.sent().of(Opcode::MSG_PVP_LOG_DATA).size() == 2);
+    // A battleground's log with a winner: no more requests, however long.
+    wowee::network::Packet log(wowee::game::wireOpcode(Opcode::MSG_PVP_LOG_DATA));
+    log.writeUInt8(0);    // a battleground
+    log.writeUInt8(1);    // ended
+    log.writeUInt8(1);    // winner
+    log.writeUInt32(0);   // no rows
+    s.receive(log);
+    wowee::core::advanceTestClock(6.0);
+    ui.run("RequestBattlefieldScoreData()");
+    CHECK(s.sent().of(Opcode::MSG_PVP_LOG_DATA).size() == 2);
+    // The world entry's reset (0x0054ca50) lets the next one go at once.
+    gh.clearBattlefieldScore();
+    ui.run("RequestBattlefieldScoreData()");
+    CHECK(s.sent().of(Opcode::MSG_PVP_LOG_DATA).size() == 3);
+    // A running arena (Nagrand Arena, InstanceType 4): no repeat.
+    gh.mapInstanceTypeCacheRef()[559] = 4;
+    s.receive(bgStatus(0, kWarsongRecord, 3, 559));
+    wowee::core::advanceTestClock(6.0);
+    ui.run("RequestBattlefieldScoreData()");
+    CHECK(s.sent().of(Opcode::MSG_PVP_LOG_DATA).size() == 3);
+    // A battleground's running status repeats every 5 s.
+    gh.mapInstanceTypeCacheRef()[489] = 3;
+    s.receive(bgStatus(0, kWarsongRecord, 3, 489));
+    ui.run("RequestBattlefieldScoreData()");
+    CHECK(s.sent().of(Opcode::MSG_PVP_LOG_DATA).size() == 4);
+}
+
+// PetAbandon (0x005d4900) sends CMSG_PET_ABANDON with the pet bar's guid, 0
+// without a pet - no pet test.
+TEST_CASE("PetAbandon sends with no pet as well (0x005d4900)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("PetAbandon()");
+    const auto sent = s.sent().of(Opcode::CMSG_PET_ABANDON);
+    REQUIRE(sent.size() == 1);
+    CHECK(firstQword(sent[0]) == 0);
+}
+
+// T510: ConfirmSummon (0x0051b050) answers the stored summoner with nothing
+// pending, but never in combat, stunned, confused, fleeing or dead.
+TEST_CASE("ConfirmSummon gates on the player, not on a pending summon (T510)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("ConfirmSummon()");
+    REQUIRE(s.sent().of(Opcode::CMSG_SUMMON_RESPONSE).size() == 1);
+    for (uint32_t flag : {0x80000u, 0x40000u, 0x400000u, 0x800000u}) {
+        s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_FLAGS, flag}}));
+        ui.run("ConfirmSummon()");
+        CHECK(s.sent().of(Opcode::CMSG_SUMMON_RESPONSE).size() == 1);
+    }
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_FLAGS, 0u}}));
+    ui.run("CancelSummon() ConfirmSummon()");
+    CHECK(s.sent().of(Opcode::CMSG_SUMMON_RESPONSE).size() == 3);
+}
+
+// T511, T512: ConfirmAcceptQuest (0x0058c910) and RespondInstanceLock
+// (0x00613ed0) send with nothing pending.
+TEST_CASE("ConfirmAcceptQuest and RespondInstanceLock send unasked (T511, T512)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("ConfirmAcceptQuest()");
+    const auto confirm = s.sent().of(Opcode::CMSG_QUEST_CONFIRM_ACCEPT);
+    REQUIRE(confirm.size() == 1);
+    auto first = confirm[0];
+    first.setReadPos(0);
+    CHECK(first.readUInt32() == 0);   // the id before any share
+    ui.run("RespondInstanceLock(1) RespondInstanceLock(0)");
+    CHECK(s.sent().of(Opcode::CMSG_INSTANCE_LOCK_RESPONSE).size() == 2);
+}
+
+// T513: PartyLFGStartBackfill (0x0055a0c0): no role -> the error; in a
+// dungeon-finder party of 1-3 others with an entry the record becomes that
+// entry and CMSG_LFG_JOIN goes, answered true.
+TEST_CASE("PartyLFGStartBackfill re-joins the party's dungeon (T513)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    wowee::game::Character self;
+    self.guid = Session::kPlayerGuid;
+    self.characterClass = wowee::game::Class::WARRIOR;
+    s.handler().charactersRef().push_back(self);
+    s.handler().setActiveCharacterGuid(self.guid);
+    ui.run("SetLFGRoles(false, false, false, false)");
+    CHECK(ui.is("PartyLFGStartBackfill() == nil"));
+    CHECK(s.sent().of(Opcode::CMSG_LFG_JOIN).empty());
+    ui.run("SetLFGRoles(false, false, false, true)");
+    // No dungeon-finder party: nothing.
+    CHECK(ui.is("PartyLFGStartBackfill() == nil"));
+    CHECK(s.sent().of(Opcode::CMSG_LFG_JOIN).empty());
+    constexpr uint32_t kEntry = (1u << 24) | 43u;
+    wowee::network::Packet g(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+    g.writeUInt8(0x08);   // a party with the finder's fields
+    g.writeUInt8(0);
+    g.writeUInt8(0);
+    g.writeUInt8(0x08);   // own roles: damage
+    g.writeUInt8(0);      // finder state
+    g.writeUInt32(kEntry);
+    g.writeUInt64(0x1234);
+    g.writeUInt32(1);
+    g.writeUInt32(1);
+    g.writeString("Achiles");
+    g.writeUInt64(0x1001);
+    g.writeUInt8(1);
+    g.writeUInt8(0);
+    g.writeUInt8(0);
+    g.writeUInt8(0x02);
+    g.writeUInt64(Session::kPlayerGuid);
+    for (int i = 0; i < 12; ++i) g.writeUInt8(0);
+    s.receive(g);
+    REQUIRE(s.handler().getPartyData().lfgDungeonEntry == kEntry);
+    CHECK(ui.is("PartyLFGStartBackfill() == true"));
+    const auto joins = s.sent().of(Opcode::CMSG_LFG_JOIN);
+    REQUIRE(joins.size() == 1);
+    auto join = joins[0];
+    join.setReadPos(0);
+    join.readUInt32();   // roles
+    join.readUInt8(); join.readUInt8();
+    REQUIRE(join.readUInt8() == 1);   // one slot
+    CHECK(join.readUInt32() == kEntry);
 }
 
 // T391: the scoreboard's columns are WorldStateUI.dbc's (0x0054ae40 at a

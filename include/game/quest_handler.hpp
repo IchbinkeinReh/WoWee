@@ -196,6 +196,7 @@ public:
         /// RewardReputationMask: bit i keeps factionRewards[i] from spilling over.
         uint32_t reputationMask = 0;
         int32_t level = 0;   // quest level from query response; 0 = unknown, -1 = player-scaling
+        int32_t minLevel = 0;   // MinLevel, the WotLK query's fourth dword (cache record +0xc)
         // ZoneOrSort from query response: >0 = AreaTable zone id, <0 = QuestSort.dbc
         // category (negated), 0 = unknown
         int32_t zoneOrSort = 0;

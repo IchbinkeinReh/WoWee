@@ -4063,6 +4063,12 @@ bool InventoryHandler::setSocketGem(int index, uint64_t gemGuid, uint32_t gemIte
     return true;
 }
 
+// AcceptSockets (0x005c5460 -> 0x005c4ff0): CMSG_SOCKET_GEMS with the item
+// and the three placed gems when one is placed, and nothing else. The placed
+// gems stay until their objects go (0x005c4f40, socketObjectGone) - the realm
+// destroys the gems it took; the item's new enchantment fields redraw the
+// window (0x005c4ef0). Clearing them here at once showed a refused socketing
+// as an empty socket.
 void InventoryHandler::acceptSockets() {
     if (!socketSession_.open || socketSession_.itemGuid == 0) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
@@ -4073,14 +4079,21 @@ void InventoryHandler::acceptSockets() {
 
     auto packet = SocketGemsPacket::build(socketSession_.itemGuid, socketSession_.newGemGuid);
     owner_.getSocket()->send(packet);
+}
 
-    // The gems are gone from this client's hands the moment the request leaves.
-    // What comes back is the item's new enchantment fields, which is where the
-    // panel reads a socketed gem from - so clear the pending set and let the
-    // update redraw it as an existing gem rather than a waiting one.
-    socketSession_.newGemGuid = {};
-    socketSession_.newGemItemId = {};
-    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("SOCKET_INFO_UPDATE", {});
+void InventoryHandler::socketObjectGone(uint64_t guid) {
+    if (!socketSession_.open || guid == 0) return;
+    if (guid == socketSession_.itemGuid) {
+        closeSocketing();   // 0x005c4680(0,0): SOCKET_INFO_CLOSE
+        return;
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        if (socketSession_.newGemGuid[i] != guid) continue;
+        socketSession_.newGemGuid[i] = 0;
+        socketSession_.newGemItemId[i] = 0;
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("SOCKET_INFO_UPDATE", {});
+        break;
+    }
 }
 
 // ============================================================

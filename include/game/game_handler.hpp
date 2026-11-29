@@ -3213,6 +3213,7 @@ public:
     void lfgRemoveSlot(uint32_t slot);
     void lfgClearSlots();
     void lfgJoinLocal(uint8_t roles);
+    void lfgStartBackfill(uint32_t entry, uint8_t roles);
     int lfgCompleteRoleCheck(bool accept);
     void lfgLeaveLocal();
     void lfgSetComment(const std::string& comment);
@@ -5717,6 +5718,22 @@ public:
     uint32_t playerAuraVision() const;
     /// Whether any of a spell's effects applies the given aura (0x007fde50).
     bool spellAppliesAura(uint32_t spellId, uint32_t auraType) const;
+    /// Spell.dbc EffectApplyAuraName of effect k (0-2), 0 for none.
+    uint32_t spellEffectAuraType(uint32_t spellId, int k) const;
+    /// Spell.dbc Effect of effect k (0-2), 0 for none.
+    uint32_t spellEffectType(uint32_t spellId, int k) const;
+    /// Recruit-a-friend. 0x006de9e0: whether the player may grant that unit a
+    /// level, 0 or the SMSG_REFER_A_FRIEND_FAILURE reason (8, 4, 1, 5, 7, 2, 6, 3).
+    int referAFriendGrantCheck(uint64_t guid) const;
+    /// 0x006d7630: whether the player may summon that unit (8, 1, 9, 10, 11).
+    int referAFriendSummonCheck(uint64_t guid) const;
+    /// 0x005219e0: a reason said as its ERR_ line (9 with the name).
+    void sayReferAFriendError(int reason, const std::string& name);
+    /// GrantLevel's send (0x00523160): CMSG_GRANT_LEVEL with the packed guid.
+    void grantLevel(uint64_t guid);
+    /// The learned spell with effect 152 (SUMMON_RAF_FRIEND, 0x00542030 case
+    /// 0x98 keeps it at 0x00be7d88), 0 for none.
+    uint32_t summonFriendSpell() const;
     /// Returns the school bitmask for the spell from Spell.dbc
     /// (0x01=Physical, 0x02=Holy, 0x04=Fire, 0x08=Nature, 0x10=Frost, 0x20=Shadow, 0x40=Arcane).
     /// Returns 0 if unknown.

@@ -4633,6 +4633,8 @@ void EntityController::handleDestroyObject(network::Packet& packet) {
     }
     if (owner_.getCombatHandler()) owner_.getCombatHandler()->removeHostileAttacker(data.guid);
 
+    // An item's end tells the socketing window (0x005c4f40).
+    if (auto* inv = owner_.getInventoryHandler()) inv->socketObjectGone(data.guid);
     // Remove online item/container tracking
     owner_.containerContentsRef().erase(data.guid);
     if (owner_.onlineItemsRef().erase(data.guid)) {

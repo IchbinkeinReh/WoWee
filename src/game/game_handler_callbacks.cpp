@@ -2962,6 +2962,10 @@ void GameHandler::lfgJoinLocal(uint8_t roles) {
     if (socialHandler_) socialHandler_->lfgJoinLocal(roles);
 }
 
+void GameHandler::lfgStartBackfill(uint32_t entry, uint8_t roles) {
+    if (socialHandler_) socialHandler_->lfgStartBackfill(entry, roles);
+}
+
 int GameHandler::lfgCompleteRoleCheck(bool accept) {
     return socialHandler_ ? socialHandler_->lfgCompleteRoleCheck(accept) : -1;
 }
@@ -6712,6 +6716,78 @@ uint32_t GameHandler::playerAuraVision() const {
     auto player = getEntityManager().getEntity(getPlayerGuid());
     if (i == 0xFFFF || !player) return 0;
     return (player->getField(i) >> 24) & 0xFFu;
+}
+
+uint32_t GameHandler::spellEffectType(uint32_t spellId, int k) const {
+    if (spellId == 0 || k < 0 || k > 2) return 0;
+    loadSpellNameCache();
+    auto it = spellNameCache_.find(spellId);
+    return it != spellNameCache_.end() ? it->second.effectIds[k] : 0u;
+}
+
+int GameHandler::referAFriendGrantCheck(uint64_t guid) const {
+    if (guid == 0) return 8;
+    const auto target = std::dynamic_pointer_cast<Player>(getEntityManager().getEntity(guid));
+    if (!target) return 4;
+    if ((target->getDynamicFlags() & UNIT_DYNFLAG_REFER_A_FRIEND) == 0) return 1;   // 0x006d7590
+    const auto me = std::dynamic_pointer_cast<Unit>(getEntityManager().getEntity(playerGuid));
+    if (!me) return 4;
+    // Both FactionTemplate rows' FactionGroup (+0xc) - only when both have one.
+    const auto group = [this](const Unit& u) -> int64_t {
+        const auto it = factionTemplates_.find(u.getFactionTemplate());
+        return it != factionTemplates_.end() ? static_cast<int64_t>(it->second.factionGroup) : -1;
+    };
+    const int64_t mine = group(*me), theirs = group(*target);
+    if (mine >= 0 && theirs >= 0 && mine != theirs) return 5;
+    if (target->getLevel() > 59) return 7;
+    if (me->getLevel() <= target->getLevel()) return 2;
+    if (!unitMayAssist(playerGuid, guid)) return 6;   // 0x007293d0(target, 0)
+    // PLAYER_FIELD_BYTES byte 1: the levels the player may still grant
+    // (descriptor +0x1008 is UNIT_END, +0x1065 that byte).
+    const uint16_t bytes = fieldIndex(UF::PLAYER_FIELD_BYTES);
+    const uint32_t grantable = bytes != 0xFFFF ? (me->getField(bytes) >> 8) & 0xffu : 0u;
+    return grantable == 0 ? 3 : 0;
+}
+
+uint32_t GameHandler::summonFriendSpell() const {
+    for (const uint32_t spellId : getKnownSpells())
+        for (int k = 0; k < 3; ++k)
+            if (spellEffectType(spellId, k) == 152) return spellId;
+    return 0;
+}
+
+int GameHandler::referAFriendSummonCheck(uint64_t guid) const {
+    if (guid == 0) return 8;
+    // 0x006d7590: with the object there its dynamic flag; the friend/guild
+    // record and Battle.net legs are not kept here, so no object is unlinked.
+    const auto target = std::dynamic_pointer_cast<Player>(getEntityManager().getEntity(guid));
+    if (!target || (target->getDynamicFlags() & UNIT_DYNFLAG_REFER_A_FRIEND) == 0) return 1;
+    // In the group (0x0052c680) or the guild roster (0x005726f0).
+    bool known = false;
+    for (const auto& m : getPartyData().members) known = known || m.guid == guid;
+    for (const auto& m : getGuildRoster().members) known = known || m.guid == guid;
+    if (!known) return 9;
+    if (target->getLevel() >= 61) return 10;
+    // 0x00809000 on the summon spell (store 0).
+    return playerSpellCooldown(summonFriendSpell()).running ? 11 : 0;
+}
+
+void GameHandler::sayReferAFriendError(int reason, const std::string& name) {
+    if (socialHandler_) socialHandler_->sayReferAFriendError(static_cast<uint32_t>(reason), name);
+}
+
+void GameHandler::grantLevel(uint64_t guid) {
+    if (!socket || wireOpcode(Opcode::CMSG_GRANT_LEVEL) == 0xFFFF) return;
+    network::Packet packet(wireOpcode(Opcode::CMSG_GRANT_LEVEL));
+    packet.writePackedGuid(guid);
+    socket->send(packet);
+}
+
+uint32_t GameHandler::spellEffectAuraType(uint32_t spellId, int k) const {
+    if (spellId == 0 || k < 0 || k > 2) return 0;
+    loadSpellNameCache();
+    auto it = spellNameCache_.find(spellId);
+    return it != spellNameCache_.end() ? it->second.effectAuraIds[k] : 0u;
 }
 
 bool GameHandler::spellAppliesAura(uint32_t spellId, uint32_t auraType) const {

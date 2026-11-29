@@ -709,6 +709,9 @@ public:
     bool setSocketGem(int index, uint64_t gemGuid, uint32_t gemItemId);
     /// Commits every pending gem. Nothing is sent when none are pending.
     void acceptSockets();
+    /// An item object gone (0x005c4f40, from the item's destructor): the
+    /// socketed item closes the window, a placed gem leaves its socket.
+    void socketObjectGone(uint64_t guid);
 
     // ---- Bank ----
     void openBank(uint64_t guid);
