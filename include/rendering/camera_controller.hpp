@@ -300,7 +300,10 @@ public:
     /// reported, twice, as there being no preview.
     ///
     /// The player's own view is put back when the chair is left.
-    void setBarberShopView(bool on);
+    ///
+    /// The view is the client's camera view 7 as 0x00603900(dist, pi, 0)
+    /// sets it: `distance` away, level, from the front.
+    void setBarberShopView(bool on, float distance = 2.4f);
     [[nodiscard]] bool isBarberShopView() const { return barberView_; }
     /// Sits where X would: one of five idle minutes (0x0052af40).
     void sitDown() { sitDownAsked_ = true; }

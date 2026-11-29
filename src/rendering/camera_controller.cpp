@@ -3796,7 +3796,7 @@ void CameraController::newMover() {
     portPlacedFall_ = fell || placed;
 }
 
-void CameraController::setBarberShopView(bool on) {
+void CameraController::setBarberShopView(bool on, float distance) {
     if (on == barberView_) return;
     barberView_ = on;
     // Whatever the collision sweep had taken off the zoom goes with it.
@@ -3810,13 +3810,14 @@ void CameraController::setBarberShopView(bool on) {
         savedBarberPitch_ = pitch;
         savedBarberDistance_ = userTargetDistance;
         savedBarberPivot_ = pivotHeight_;
-        // Round to the front: the camera yaw is the character's facing, so
-        // half a turn from it is looking back at them.
+        // Camera view 7 as ENABLE_BARBER_SHOP sets it (0x0052f9b0 ->
+        // 0x00603900(dist, pi, 0)): the view's rows are {distance, pitch,
+        // yaw} at +0xc4 + 0xc x view, so view 7 is `distance` away, pitch 0
+        // (level), yaw pi - half a turn from the character's facing, looking
+        // back at them.
         yaw = facingYaw + 180.0f;
-        // Slightly above level, so the face is in view rather than the top
-        // of the head, and close enough for hair to be worth choosing.
-        pitch = 8.0f;
-        userTargetDistance = 2.4f;
+        pitch = 0.0f;
+        userTargetDistance = distance;
         pivotHeight_ = 1.7f;
     } else {
         yaw = savedBarberYaw_;

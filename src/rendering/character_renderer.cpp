@@ -6250,6 +6250,17 @@ bool CharacterRenderer::getAnimationState(uint32_t instanceId, uint32_t& animati
     return true;
 }
 
+std::optional<float> CharacterRenderer::currentSequenceBoundRadius(uint32_t instanceId) const {
+    const auto it = instances.find(instanceId);
+    if (it == instances.end()) return std::nullopt;
+    const auto modelIt = models.find(it->second.modelId);
+    if (modelIt == models.end()) return std::nullopt;
+    const auto& sequences = modelIt->second.data.sequences;
+    const int index = it->second.currentSequenceIndex;
+    if (index < 0 || index >= static_cast<int>(sequences.size())) return std::nullopt;
+    return sequences[index].boundRadius;
+}
+
 std::optional<CharacterRenderer::AnimationSlot> CharacterRenderer::animationSlot(uint32_t instanceId,
                                                                                int arm) const {
     auto it = instances.find(instanceId);

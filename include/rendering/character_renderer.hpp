@@ -416,6 +416,9 @@ public:
                                float frameDirectScale = 1.0f);
     void removeInstance(uint32_t instanceId);
     bool getAnimationState(uint32_t instanceId, uint32_t& animationId, float& animationTimeMs, float& animationDurationMs) const;
+    /// The bounding-sphere radius of the sequence the instance is playing
+    /// (M2Sequence boundRadius, what 0x0082ced0 hands back), none without one.
+    [[nodiscard]] std::optional<float> currentSequenceBoundRadius(uint32_t instanceId) const;
     /// What a model plays on a slot, as 0x008266b0 reads it: the shown
     /// sequence's AnimationData id and variation index. `arm` -1 is the body,
     /// 0 / 1 an arm on its own sequence. None for an arm following the body,

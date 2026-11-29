@@ -5509,8 +5509,18 @@ void Application::applyServerMovementState(float deltaTime) {
         // sent together - and a view set from whichever came first would have
         // been set on half the story.
         if (auto* cam = renderer->getCameraController()) {
+            // 0x0052f9b0: twice the bound radius of the animation the
+            // character plays as the shop opens (0x00717260 -> 0x0082ced0),
+            // three times for a gnome (race 7).
+            float barberDistance = 2.4f;
+            if (auto* cr = renderer->getCharacterRenderer()) {
+                if (const auto radius = cr->currentSequenceBoundRadius(renderer->getCharacterInstanceId());
+                    radius && *radius > 0.0f) {
+                    barberDistance = *radius * (gameHandler && gameHandler->getPlayerRace() == 7 ? 3.0f : 2.0f);
+                }
+            }
             cam->setBarberShopView(gameHandler && gameHandler->isBarberShopOpen() &&
-                                   cam->isSeatedInChair());
+                                   cam->isSeatedInChair(), barberDistance);
             if (gameHandler && gameHandler->isInWorld()) {
                 const auto idle = game::idleSteps({.idleMs = Input::getInstance().idleMs(),
                                                    .standing = gameHandler->getStandState() == 0,
