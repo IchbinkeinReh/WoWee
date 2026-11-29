@@ -1536,6 +1536,9 @@ TEST_CASE("a quest's places are kept over a change of map", "[replay][playtest]"
     point.writeString("The bank");
     s.receive(point);
     REQUIRE(s.handler().gossipPoint());
+    // FIXER CL: one gossip point, the next takes its place (0x007f4870 slot 1).
+    s.receive(point);
+    CHECK(places() == 3);
     answer();
     CHECK(places() == 3);
     CHECK(s.handler().gossipPoint());

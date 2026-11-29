@@ -445,6 +445,8 @@ void GameScreen::feedWorldMap(game::GameHandler& gameHandler,
             if (poi.questObjectiveIndex != -2 && !questsInLog.count(poi.data)) {
                 continue;
             }
+            // The gossip point only while it holds (480 s, not dropped).
+            if (poi.questObjectiveIndex == -2 && gameHandler.gossipPoint() != &poi) continue;
             if (poi.questObjectiveIndex >= 0) ++objectivePois;
             bool duplicatesQuestGiver = false;
             for (const auto& existing : qpois) {

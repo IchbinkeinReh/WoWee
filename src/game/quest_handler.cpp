@@ -487,6 +487,9 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
         poi.flags = read.flags;
         poi.receivedMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
+        // One gossip point (0x0058a870 -> 0x007f4870 with slot 1): a new one
+        // takes the place of the last, for 480 s.
+        std::erase_if(gossipPois_, [](const GossipPoi& p) { return p.questObjectiveIndex == -2; });
         if (gossipPois_.size() >= 200) gossipPois_.erase(gossipPois_.begin());
         gossipPois_.push_back(std::move(poi));
         LOG_DEBUG("SMSG_GOSSIP_POI: x=", poiX, " y=", poiY, " icon=", icon);
