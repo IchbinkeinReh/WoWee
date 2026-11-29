@@ -8869,3 +8869,28 @@ TEST_CASE("BattlefieldMgrExitRequest sends the number it is given", "[replay][in
         CHECK(p.readUInt32() == want[i]);
     }
 }
+
+// T500: alone, SetRaidTarget (0x00574ab0) with the icon the unit already wears
+// takes it off; another icon moves it. Nothing is sent.
+TEST_CASE("alone, the same raid icon again takes it off (T500)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("SetRaidTarget('player', 3)");
+    CHECK(ui.is("GetRaidTargetIndex('player') == 3"));
+    ui.run("SetRaidTarget('player', 5)");
+    CHECK(ui.is("GetRaidTargetIndex('player') == 5"));
+    ui.run("SetRaidTarget('player', 5)");
+    CHECK(ui.is("GetRaidTargetIndex('player') == nil"));
+    CHECK(s.sent().of(Opcode::MSG_RAID_TARGET_UPDATE).empty());
+}
+
+// T501: AddFriend (0x006b6af0) sends whatever string it is given, an empty
+// one too; nothing only without one.
+TEST_CASE("AddFriend sends an empty name too (T501)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("AddFriend() AddFriend('')");
+    CHECK(s.sent().of(Opcode::CMSG_ADD_FRIEND).size() == 1);
+}

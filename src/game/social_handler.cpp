@@ -1772,10 +1772,10 @@ std::string SocialHandler::getWhoClassName(uint32_t classId) const {
 void SocialHandler::addFriend(const std::string& playerName, const std::string& note) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     // The request goes out without a word (0x006b6e10); the server's answer,
-    // SMSG_FRIEND_STATUS, is what is said. This printed "Sending friend
-    // request to X..." and refused an empty name in English.
-    if (playerName.empty()) return;
-    auto packet = AddFriendPacket::build(playerName, note);
+    // SMSG_FRIEND_STATUS, is what is said. An empty name goes too (T501):
+    // 0x006b6af0 sends whatever string it is given, and 0x006b5400 copies
+    // the name to 0x130 and the note to 0x1ff bytes (0x0076ed20).
+    auto packet = AddFriendPacket::build(playerName.substr(0, 0x130), note.substr(0, 0x1ff));
     owner_.getSocket()->send(packet);
     LOG_INFO("Sent friend request to: ", playerName);
 }
@@ -2799,7 +2799,10 @@ void SocialHandler::setRaidMark(uint64_t guid, uint8_t icon) {
     // 0x00574ab0: no raid and no party, so the slot is written here and
     // RAID_TARGET_UPDATE fired, with nothing sent). Joining a group later is
     // safe: the server's full list replaces these marks wholesale.
+    // The icon the unit already wears is taken off rather than put on again
+    // (0x005728c0 == the new slot: only 0x00572ed0(old, 0), T500).
     if (!isInGroup()) {
+        if (icon < kRaidMarkCount && raidTargetGuids_[icon] == guid) icon = 0xFF;
         setRaidMarkLocally(guid, icon);
         return;
     }
