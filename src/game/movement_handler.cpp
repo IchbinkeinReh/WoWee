@@ -753,7 +753,8 @@ void MovementHandler::sendMovement(Opcode opcode, std::optional<uint32_t> traile
         if (!serverMovementAllowed_) heldReason = "the server has not given control of the character";
         else if (onTaxiFlight_) heldReason = "a taxi flight is in progress";
         else if (taxiMountActive_) heldReason = "a taxi mount is on";
-        else if (owner_.resurrectPendingRef()) heldReason = "a resurrection is pending";
+        // No hold for a resurrection on its way: 0x0071ef20 holds only for a
+        // spline, and the player moves and is heard at once (T539).
     }
     if (heldReason) {
         if (heldReason != movementHeldReason_) {
