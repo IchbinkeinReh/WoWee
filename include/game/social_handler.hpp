@@ -368,7 +368,8 @@ public:
     /// icon, icon colour, border, border colour.
     void turnInArenaPetition(uint64_t petitionGuid, const std::array<uint32_t, 5>& design);
     /// Offer the charter to another player so they can sign it.
-    void offerPetition(uint64_t petitionGuid, uint64_t targetGuid);
+    /// leadWord: 0x005cf220 writes minSignatures + 1 for an arena charter, else 0.
+    void offerPetition(uint64_t petitionGuid, uint64_t targetGuid, uint32_t leadWord = 0);
 
     // Guild name lookup
     /// A guild's rank name from its query answer, empty when not known.

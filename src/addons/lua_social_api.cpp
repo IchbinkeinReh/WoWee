@@ -1889,13 +1889,13 @@ static int lua_GetPetitionInfo(lua_State* L) {
     if (!gh || !info) return 0;
     const bool isOwner = info->ownerGuid == gh->getPlayerGuid();
     const std::string& owner = gh->lookupName(info->ownerGuid);
-    // The heading and both confirmations branch on this, so a charter called
-    // a guild charter when it is an arena one is wrong twice over. The query
-    // reply says which; until it lands, guild is the commoner answer.
-    lua_pushstring(L, info->isArena ? "arena" : "guild");
+    // The record's type word (+0x13bc): 0 guild, 1 arena, any other "other"
+    // (0x005cece0); then name, body, maxSignatures (+0x1114), owner, whether
+    // it is ours and minSignatures (+0x1110).
+    lua_pushstring(L, info->charterType == 0 ? "guild" : info->charterType == 1 ? "arena" : "other");
     lua_pushstring(L, info->guildName.c_str());
-    lua_pushstring(L, "");                                   // body text: not sent
-    lua_pushnumber(L, info->signaturesRequired);
+    lua_pushstring(L, info->bodyText.c_str());
+    lua_pushnumber(L, info->signaturesMax);
     // The owner's name, nil while not known (0x005cece0).
     if (owner.empty()) lua_pushnil(L);
     else lua_pushstring(L, owner.c_str());
@@ -1910,13 +1910,19 @@ static int lua_GetPetitionInfo(lua_State* L) {
 static int lua_CanSignPetition(lua_State* L) {
     auto* gh = getGameHandler(L);
     const auto* info = shownPetition(L);
-    if (!gh || !info) { luaPushOneOrNil(L, 0); return 1; }
+    // No charter record: no check stops it and no signer is listed - 1.
+    if (!gh || !info) { luaPushOneOrNil(L, 1); return 1; }
     const uint64_t me = gh->getPlayerGuid();
-    if (info->ownerGuid == me || (!info->isArena && gh->isInGuild())) { luaPushOneOrNil(L, 0); return 1; }
+    // 0x005cf040: only a guild (0) or arena (1) charter is refused for a guild
+    // charter while in a guild, or once it holds maxSignatures (+0x1114).
+    const bool full = (info->charterType == 0 || info->charterType == 1) &&
+                      ((info->charterType == 0 && gh->isInGuild()) ||
+                       static_cast<int32_t>(info->signaturesMax) <= static_cast<int32_t>(info->signatureCount));
+    if (info->ownerGuid == me || full) { luaPushOneOrNil(L, 0); return 1; }
     for (const auto& sig : info->signatures) {
         if (sig.playerGuid == me) { luaPushOneOrNil(L, 0); return 1; }
     }
-    luaPushOneOrNil(L, info->signatureCount < info->signaturesRequired ? 1 : 0);
+    luaPushOneOrNil(L, 1);
     return 1;
 }
 
@@ -1984,9 +1990,24 @@ static bool petitionOfferAllowed(game::GameHandler* gh, const game::PetitionInfo
         return false;
     }
     const std::string name = gh->lookupName(target);
-    if (!info.isArena && gh->getEntityGuildId(target) != 0) {
+    if (info.charterType == 0 && gh->getEntityGuildId(target) != 0) {
         gh->playGameErrorSound("ERR_ALREADY_IN_GUILD_S");
         gh->addSystemChatMessage(game::interfaceFormat("ERR_ALREADY_IN_GUILD_S", "%s is already in a guild.", {name}));
+        return false;
+    }
+    // The record's level bounds (+0x1130 / +0x1134), each only when above 0.
+    const auto unit = std::dynamic_pointer_cast<game::Unit>(entity);
+    const int32_t level = unit ? static_cast<int32_t>(unit->getLevel()) : 0;
+    if (info.minLevel > 0 && level < info.minLevel) {
+        gh->playGameErrorSound("ERR_ARENA_TEAM_TARGET_TOO_LOW_S");
+        gh->addSystemChatMessage(game::interfaceFormat("ERR_ARENA_TEAM_TARGET_TOO_LOW_S",
+                                                       "%s is not high enough level to join your team", {name}));
+        return false;
+    }
+    if (info.maxLevel > 0 && info.maxLevel < level) {
+        gh->playGameErrorSound("ERR_ARENA_TEAM_TARGET_TOO_HIGH_S");
+        gh->addSystemChatMessage(game::interfaceFormat("ERR_ARENA_TEAM_TARGET_TOO_HIGH_S",
+                                                       "%s is too high level to join your team", {name}));
         return false;
     }
     return true;
@@ -1997,7 +2018,8 @@ static int lua_OfferPetition(lua_State* L) {
     const auto* info = shownPetition(L);
     const uint64_t target = gh ? gh->getTargetGuid() : 0;
     if (info && target != 0 && petitionOfferAllowed(gh, *info, target)) {
-        gh->offerPetition(info->petitionGuid, target);
+        gh->offerPetition(info->petitionGuid, target,
+                          info->charterType == 1 ? info->signaturesRequired + 1 : 0);
         gh->playGameErrorSound("ERR_PETITION_OFFERED_S");
         gh->addSystemChatMessage(game::interfaceFormat("ERR_PETITION_OFFERED_S", "You have requested %s's signature.",
                                                        {gh->lookupName(target)}));

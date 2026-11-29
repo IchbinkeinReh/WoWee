@@ -4255,8 +4255,8 @@ void GameHandler::turnInPetition(uint64_t petitionGuid, bool blankDesign) {
     if (socialHandler_) socialHandler_->turnInPetition(petitionGuid, blankDesign);
 }
 
-void GameHandler::offerPetition(uint64_t petitionGuid, uint64_t targetGuid) {
-    if (socialHandler_) socialHandler_->offerPetition(petitionGuid, targetGuid);
+void GameHandler::offerPetition(uint64_t petitionGuid, uint64_t targetGuid, uint32_t leadWord) {
+    if (socialHandler_) socialHandler_->offerPetition(petitionGuid, targetGuid, leadWord);
 }
 
 // ============================================================

@@ -2101,6 +2101,31 @@ TEST_CASE("a macro's mounted is true on water too", "[replay][interface]") {
     CHECK(ui.is("SecureCmdOptionParse('[mounted] a; b') == 'a'"));
 }
 
+// The petition record after its name, as AzerothCore sends it and 0x0098d090
+// reads it: body, minSignatures (+0x1110), maxSignatures (+0x1114), five words,
+// a u16, the level bounds (+0x1130 / +0x1134), a count, ten strings, a word and
+// the type (+0x13bc).
+struct CharterRest {
+    const char* body = "";
+    uint32_t minSignatures = 9, maxSignatures = 9;
+    int32_t minLevel = 0, maxLevel = 0;
+    uint32_t type = 0;
+};
+static void writeCharterRest(wowee::network::Packet& p, const CharterRest& r) {
+    p.writeString(r.body);
+    p.writeUInt32(r.minSignatures);
+    p.writeUInt32(r.maxSignatures);
+    // AzerothCore's fifth word: 0 for a guild, the team size for an arena charter.
+    for (uint32_t v : {r.type == 1 ? 2u : 0u, 0u, 0u, 0u, 0u}) p.writeUInt32(v);
+    p.writeUInt16(0);
+    p.writeUInt32(static_cast<uint32_t>(r.minLevel));
+    p.writeUInt32(static_cast<uint32_t>(r.maxLevel));
+    p.writeUInt32(0);
+    for (int i = 0; i < 10; ++i) p.writeUInt8(0);
+    p.writeUInt32(0);
+    p.writeUInt32(r.type);
+}
+
 // 0x005cf040: a guild's charter is not for one in a guild.
 TEST_CASE("a guild's charter is signed by those without a guild", "[replay][interface]") {
     constexpr uint64_t kOwner = 0x1001, kCharter = 0x4000000000000444ull;
@@ -2125,10 +2150,89 @@ TEST_CASE("a guild's charter is signed by those without a guild", "[replay][inte
             p.writeUInt32(77);
             p.writeUInt64(kOwner);
             p.writeString("The Seven");
-            p.writeUInt8(0);
-            for (uint32_t v : {9u, 9u, arena ? 2u : 0u}) p.writeUInt32(v);
+            writeCharterRest(p, {.type = arena ? 1u : 0u});
             s.receive(p);
             CHECK(ui.is("CanSignPetition() == 1") == (arena || !guilded));
+        }
+    }
+}
+
+// 0x00635390 -> 0x0098d090: the whole record is kept. GetPetitionInfo
+// (0x005cece0) answers the type word (+0x13bc: guild / arena / other), the
+// body, maxSignatures (+0x1114) and minSignatures (+0x1110); CanSignPetition
+// (0x005cf040) stops at maxSignatures, and only for a guild or arena one;
+// OfferPetition (0x005cf220) holds to the level bounds and leads with
+// minSignatures + 1 for an arena charter.
+TEST_CASE("a charter is what its whole record says (0x00635390)", "[replay][interface]") {
+    constexpr uint64_t kOther = 0x1001, kCharter = 0x4000000000000444ull;
+    const auto setUp = [&](Session& s, const CharterRest& rest, uint32_t signers) {
+        s.setConnected(true);
+        s.handler().setFactionTemplates({{35u, {.id = 35, .faction = 31, .factionGroup = 1, .friendGroup = 1}}});
+        s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100},
+                       {UF::UNIT_FIELD_FACTIONTEMPLATE, 35}});
+        s.receive(UpdateObject().create(kOther, wowee::game::ObjectType::PLAYER,
+                                        {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10},
+                                         {UF::UNIT_FIELD_LEVEL, 30}, {UF::UNIT_FIELD_FACTIONTEMPLATE, 35}}));
+        wowee::network::Packet list(wowee::game::wireOpcode(Opcode::SMSG_PETITION_SHOW_SIGNATURES));
+        list.writeUInt64(kCharter);
+        list.writeUInt64(kOther);   // not ours, so CanSignPetition's owner check does not stop it
+        list.writeUInt32(77);
+        list.writeUInt8(static_cast<uint8_t>(signers));
+        for (uint32_t i = 0; i < signers; ++i) {
+            list.writeUInt64(0x2000 + i);
+            list.writeUInt32(0);
+        }
+        s.receive(list);
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_PETITION_QUERY_RESPONSE));
+        p.writeUInt32(77);
+        p.writeUInt64(kOther);
+        p.writeString("The Seven");
+        writeCharterRest(p, rest);
+        s.receive(p);
+    };
+    SECTION("GetPetitionInfo") {
+        using Row = std::pair<uint32_t, const char*>;
+        for (const auto& [type, name] : {Row{0u, "guild"}, Row{1u, "arena"}, Row{4u, "other"}}) {
+            Session s;
+            Interface ui(s);
+            setUp(s, {.body = "Join us", .minSignatures = 2, .maxSignatures = 5, .type = type}, 0);
+            ui.run("a, b, c, d, e, f, g = GetPetitionInfo()");
+            INFO(type);
+            CHECK(ui.is(std::string("a == '") + name + "' and b == 'The Seven' and c == 'Join us' and d == 5 and g == 2"));
+        }
+    }
+    SECTION("CanSignPetition stops at maxSignatures") {
+        for (const uint32_t type : {0u, 4u}) {
+            for (const uint32_t signers : {4u, 5u}) {
+                Session s;
+                Interface ui(s);
+                setUp(s, {.minSignatures = 2, .maxSignatures = 5, .type = type}, signers);
+                INFO(type << " " << signers);
+                CHECK(ui.is("CanSignPetition() == 1") == (type == 4 || signers < 5));
+            }
+        }
+    }
+    SECTION("OfferPetition") {
+        using Row = std::tuple<int32_t, int32_t, bool>;
+        for (const auto& [minLevel, maxLevel, offered] :
+             {Row{0, 0, true}, Row{31, 0, false}, Row{30, 30, true}, Row{0, 29, false}}) {
+            for (const uint32_t type : {0u, 1u}) {
+                Session s;
+                Interface ui(s);
+                setUp(s, {.minSignatures = 2, .minLevel = minLevel, .maxLevel = maxLevel, .type = type}, 0);
+                s.handler().setTarget(kOther);
+                ui.run("OfferPetition()");
+                const auto offers = s.sent().of(Opcode::CMSG_OFFER_PETITION);
+                INFO(minLevel << " " << maxLevel << " " << type);
+                REQUIRE(offers.size() == (offered ? 1u : 0u));
+                if (offered) {
+                    auto offer = offers[0];
+                    offer.setReadPos(0);
+                    CHECK(offer.readUInt32() == (type == 1 ? 3u : 0u));
+                    CHECK(offer.readUInt64() == kCharter);
+                    CHECK(offer.readUInt64() == kOther);
+                }
+            }
         }
     }
 }
@@ -6783,8 +6887,7 @@ TEST_CASE("ClosePetition declines an unsigned charter (0x005ceef0)", "[replay][i
         p.writeUInt32(77);
         p.writeUInt64(owner);
         p.writeString("The Seven");
-        p.writeUInt8(0);
-        for (uint32_t v : {9u, 9u, 0u}) p.writeUInt32(v);
+        writeCharterRest(p, {});
         s.receive(p);
     };
     const auto declines = [&] { return s.sent().of(Opcode::MSG_PETITION_DECLINE); };

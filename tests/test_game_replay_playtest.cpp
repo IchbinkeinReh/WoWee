@@ -1011,7 +1011,12 @@ TEST_CASE("a charter's window opens with its petition", "[replay][playtest]") {
         p.writeUInt8(0);
         p.writeUInt32(9);
         p.writeUInt32(9);
-        p.writeUInt32(arena);
+        for (uint32_t v : {arena, 0u, 0u, 0u, 0u}) p.writeUInt32(v);
+        p.writeUInt16(0);
+        for (int i = 0; i < 3; ++i) p.writeUInt32(0);
+        for (int i = 0; i < 10; ++i) p.writeUInt8(0);
+        p.writeUInt32(0);
+        p.writeUInt32(arena != 0 ? 1 : 0);   // +0x13bc, the type
         s.receive(p);
     };
     answer(78, "Another", 0);

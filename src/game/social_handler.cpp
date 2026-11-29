@@ -2320,14 +2320,13 @@ void SocialHandler::turnInArenaPetition(uint64_t petitionGuid, const std::array<
     owner_.getSocket()->send(pkt);
 }
 
-void SocialHandler::offerPetition(uint64_t petitionGuid, uint64_t targetGuid) {
+void SocialHandler::offerPetition(uint64_t petitionGuid, uint64_t targetGuid, uint32_t leadWord) {
     if (!owner_.getSocket() || owner_.getState() != WorldState::IN_WORLD) return;
     if (petitionGuid == 0 || targetGuid == 0) return;
     network::Packet pkt(wireOpcode(Opcode::CMSG_OFFER_PETITION));
-    // The leading dword is not the petition type despite where it sits - the
-    // server reads it and throws it away. Every expansion this client speaks
-    // has it, so it is written unconditionally rather than gated.
-    pkt.writeUInt32(0);
+    // The leading dword: an arena charter's minSignatures + 1, else 0
+    // (0x005cf220); AzerothCore reads it and throws it away.
+    pkt.writeUInt32(leadWord);
     pkt.writeUInt64(petitionGuid);
     pkt.writeUInt64(targetGuid);
     owner_.getSocket()->send(pkt);
@@ -4114,41 +4113,53 @@ void SocialHandler::closePetitionVendor() {
 
 void SocialHandler::handlePetitionQueryResponse(network::Packet& packet) {
     auto rem = [&]() { return packet.getRemainingSize(); };
-    if (rem() < 12) return;
+    if (rem() < 4) return;
     const uint32_t id = packet.readUInt32();
+    // A number of zero or below is "not found" (0x00635390 -> 0x0067a9b0(-id)): the
+    // waiters are told so and the record dropped, so the next look asks again.
+    if (static_cast<int32_t>(id) <= 0) {
+        petitionsAsked_.erase(static_cast<uint32_t>(-static_cast<int64_t>(static_cast<int32_t>(id))));
+        packet.skipAll();
+        return;
+    }
+    if (rem() < 8) return;
     const uint64_t ownerGuid = packet.readUInt64();
     std::string guildName = packet.readString();
-    /*std::string body =*/ packet.readString();
+    std::string body = packet.readString();
 
-    // Three words the reply carries that used to be skipped along with the
-    // rest of it. The first is how many signatures the charter needs - nothing
-    // else on the wire says, so signaturesRequired sat at its default of nine
-    // for every charter, and the counter under the signature list read "x / 9"
-    // whatever the realm was configured for. CanSignPetition compares against
-    // the same number, so the Sign button stayed live past the real
-    // requirement.
-    //
-    // The third tells a guild charter from an arena one: AzerothCore writes
-    // zero for a guild and the team size otherwise. GetPetitionInfo answered
-    // "guild" for everything, which is the wrong heading and the wrong
-    // confirmation on all three arena charters.
-    uint32_t needed = 0, arenaType = 0;
-    if (rem() >= 12) {
-        needed = packet.readUInt32();
-        /*uint32_t neededAgain =*/ packet.readUInt32();
-        arenaType = packet.readUInt32();
-    }
+    // The rest of the record as 0x0098d090 reads it: +0x1110 the signatures
+    // needed (minSignatures), +0x1114 the most it takes (maxSignatures), five
+    // words, a u16, +0x1130 / +0x1134 the signer's level bounds, a count, ten
+    // strings, a word and last +0x13bc the type - 0 guild, 1 arena, else
+    // "other" (0x005cece0). The type was taken from the fifth word, which
+    // AzerothCore happens to fill with the team size.
+    auto u32 = [&]() -> uint32_t { return rem() >= 4 ? packet.readUInt32() : 0; };
+    const uint32_t minSignatures = u32();
+    const uint32_t maxSignatures = u32();
+    for (int i = 0; i < 5; ++i) u32();
+    if (rem() >= 2) packet.readUInt16();
+    const int32_t minLevel = static_cast<int32_t>(u32());
+    const int32_t maxLevel = static_cast<int32_t>(u32());
+    u32();
+    for (int i = 0; i < 10 && rem() > 0; ++i) packet.readString();
+    u32();
+    const uint32_t charterType = u32();
     packet.skipAll();
 
-    petitions_[id] = {.ownerGuid = ownerGuid, .name = guildName, .isArena = arenaType != 0};
+    petitions_[id] = {.ownerGuid = ownerGuid, .name = guildName, .isArena = charterType == 1};
     petitionsAsked_.erase(id);
 
     // The one shown, by its number (0x005cea60): the guid is its owner's. It was taken for the
     // charter's, so the window never opened.
     if (petitionInfo_.petitionGuid == 0 || petitionInfo_.petitionId != id) return;
     petitionInfo_.guildName = guildName;
-    if (needed > 0) petitionInfo_.signaturesRequired = needed;
-    petitionInfo_.isArena = arenaType != 0;
+    petitionInfo_.bodyText = std::move(body);
+    petitionInfo_.signaturesRequired = minSignatures;
+    petitionInfo_.signaturesMax = maxSignatures;
+    petitionInfo_.minLevel = minLevel;
+    petitionInfo_.maxLevel = maxLevel;
+    petitionInfo_.charterType = charterType;
+    petitionInfo_.isArena = charterType == 1;
     petitionInfo_.queried = true;
 
     // The frame opens on this answer when the signers are already named:

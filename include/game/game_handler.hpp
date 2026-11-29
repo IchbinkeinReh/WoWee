@@ -1409,7 +1409,7 @@ public:
     /// at -1, as TurnInPetition sends them (0x005a2600).
     void turnInPetition(uint64_t petitionGuid, bool blankDesign = false);
     void turnInArenaPetition(uint64_t petitionGuid, const std::array<uint32_t, 5>& design);
-    void offerPetition(uint64_t petitionGuid, uint64_t targetGuid);
+    void offerPetition(uint64_t petitionGuid, uint64_t targetGuid, uint32_t leadWord = 0);
 
     // Guild name lookup for other players' nameplates
     // Returns the guild name for a given guildId, or empty if unknown.

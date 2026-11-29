@@ -356,6 +356,18 @@ struct PetitionInfo {
     /// different heading and a different confirmation for each, and calling
     /// every charter a guild charter mislabels all three arena ones.
     bool isArena = false;
+    /// The record's last word (+0x13bc): 0 guild, 1 arena, anything else
+    /// "other" (0x005cece0); CanSignPetition and OfferPetition test it too.
+    uint32_t charterType = 0;
+    /// The record's second word (+0x1114): GetPetitionInfo's maxSignatures,
+    /// and the count CanSignPetition stops at (0x005cf040).
+    uint32_t signaturesMax = 9;
+    /// The record's body text (+0x110), GetPetitionInfo's third answer.
+    std::string bodyText;
+    /// The record's level bounds (+0x1130 / +0x1134): OfferPetition refuses a
+    /// target below / above them when they are set (0x005cf220).
+    int32_t minLevel = 0;
+    int32_t maxLevel = 0;
     std::vector<PetitionSignature> signatures;
     bool showUI = false;
     /// SMSG_PETITION_QUERY_RESPONSE has answered for this charter. The client
