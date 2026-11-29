@@ -1938,9 +1938,12 @@ void GameHandler::registerCoreOpcodes() {
         // place, or any value. The battleground score and capture bars draw
         // from it; told nothing on arrival, they kept the last place's
         // figures until the first single update.
+        //
+        // Each pair is set as a single update sets it (0x00549440); what the
+        // packet leaves out keeps its value. 12340 never empties its table
+        // of held values (0x00be8f58: written only by 0x00549440, freed only
+        // at exit), so a state from an earlier place stays as it was.
         const auto before = worldStates_;
-        worldStates_.clear();
-        worldStates_.reserve(count);
         for (uint16_t i = 0; i < count; ++i) {
             uint32_t key = packet.readUInt32();
             uint32_t val = packet.readUInt32();

@@ -3288,7 +3288,8 @@ void MovementHandler::handleNewWorld(network::Packet& packet) {
     owner_.clearCombatText();
     owner_.getEntityManager().clear();
     owner_.clearHostileAttackers();
-    owner_.worldStatesRef().clear();
+    // The world states stay: 12340 keeps every value it was told until the
+    // realm sets another (0x00549440; nothing empties 0x00be8f58).
     owner_.clearGossipPois();
     owner_.worldStateMapIdRef() = mapId;
     owner_.worldStateZoneIdRef() = 0;
