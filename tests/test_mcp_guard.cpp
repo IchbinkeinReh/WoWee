@@ -407,6 +407,29 @@ TEST_CASE("items come with a count after the own name", "[mcp][gm]") {
         INFO(command);
         CHECK_FALSE(gives(command, c));
     }
+    // Taken back: no more than this server's own commands gave.
+    c.itemsAdded[6948] = 5;
+    CHECK(gives(".additem Locki 6948 -5", c));
+    CHECK(gives(".additem locki 6948 -2", c));
+    for (const char* command : {".additem Locki 6948 -6", ".additem Locki 6949 -1", ".additem 6948 -1",
+                                ".additem Other 6948 -1", ".additem Locki 6948 -0", ".additem Locki 6948 -1.5",
+                                ".additem Locki 6948 -", ".additem Locki -6948 -1"}) {
+        INFO(command);
+        CHECK_FALSE(gives(command, c));
+    }
+}
+
+TEST_CASE("an .additem names its item and count", "[mcp][gm]") {
+    using P = std::pair<uint32_t, int64_t>;
+    CHECK(wowee::mcp::additemOf(".additem 6948") == P(6948, 1));
+    CHECK(wowee::mcp::additemOf(".additem Locki 6948 5") == P(6948, 5));
+    CHECK(wowee::mcp::additemOf(".additem Locki 6948 -3") == P(6948, -3));
+    CHECK(wowee::mcp::additemOf(".additem |cffffffff|Hitem:2161:0:0:0:0:0:0:0:80|h[Buch von Svens Hof]|h|r") ==
+          P(2161, 1));
+    CHECK_FALSE(wowee::mcp::additemOf(".additem [Buch]").has_value());
+    CHECK_FALSE(wowee::mcp::additemOf(".additemset 1").has_value());
+    CHECK_FALSE(wowee::mcp::additemOf(".learn 6603").has_value());
+    CHECK_FALSE(wowee::mcp::additemOf(".additem Locki x 5").has_value());
 }
 
 TEST_CASE("an arena team is made for the character itself", "[mcp][gm]") {

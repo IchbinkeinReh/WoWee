@@ -15,10 +15,12 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "mcp/social.hpp"
@@ -55,7 +57,17 @@ struct GuardContext {
     uint64_t summonedPetGuid = 0;
     /// Whether a guid is another player's pet, totem or guardian.
     std::function<bool(uint64_t)> belongsToOtherPlayer;
+    /// What this server's own `.additem`s gave the character, by item id and
+    /// not yet taken back: as many as `.additem OWNNAME ID -N` may take away
+    /// (tester's wish).
+    std::map<uint32_t, uint32_t> itemsAdded;
 };
+
+/// The item and the count an `.additem` command names (a negative count
+/// takes items away): `.additem ID`, `.additem [link]` (one each) or
+/// `.additem OWNNAME ID COUNT`. Nothing for another command, or one whose
+/// item is not a number or an item link.
+std::optional<std::pair<uint32_t, int64_t>> additemOf(std::string_view text);
 
 struct Verdict {
     enum class Kind { Allowed, Social, Never };

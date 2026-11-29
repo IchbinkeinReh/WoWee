@@ -319,6 +319,7 @@ bool Server::sendAllowed(uint16_t wireOpcode, std::span<const uint8_t> payload) 
         if (gh->getPlayerClass() != kHunter) guard.summonedPetGuid = gh->getPetGuid();
         if (const auto* c = gh->getActiveCharacter()) guard.ownName = c->name;
         guard.ownGuildName = gh->getGuildName();
+        guard.itemsAdded = context_.itemsAdded;
         guard.belongsToOtherPlayer = [gh](uint64_t guid) {
             const auto e = gh->getEntityManager().getEntity(guid);
             if (!e) return false;

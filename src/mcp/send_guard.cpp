@@ -402,7 +402,8 @@ std::string asWords(std::string_view s) {
     return out;
 }
 
-bool gmWordsAllowed(const std::vector<std::string>& w, const std::string& ownName, const std::string& ownGuild) {
+bool gmWordsAllowed(const std::vector<std::string>& w, const std::string& ownName, const std::string& ownGuild,
+                    const std::map<uint32_t, uint32_t>& itemsAdded) {
     const std::string& verb = w[0];
     const std::string sub = w.size() > 1 ? w[1] : std::string();
     const size_t args = w.size() - 1;
@@ -444,6 +445,15 @@ bool gmWordsAllowed(const std::vector<std::string>& w, const std::string& ownNam
         if (args == 3 && sameName(sub, ownName) && isNumberOrLink(w[2]) && isNumber(w[3]) && w[3][0] != '-' &&
             w[3] != "0" && w[3].find('.') == std::string::npos)
             return true;
+        // Taken back: no more of an item, by its number, than this server's
+        // own commands gave (tester's wish) - never what the character had.
+        if (args == 3 && sameName(sub, ownName) && isNumber(w[2]) && w[2][0] != '-' &&
+            w[2].find('.') == std::string::npos && w[3].size() > 1 && w[3].size() <= 7 && w[3][0] == '-' &&
+            isNumber(w[3]) && w[3].find('.') == std::string::npos && w[2].size() <= 9) {
+            const auto given = itemsAdded.find(static_cast<uint32_t>(std::stoul(w[2])));
+            const unsigned long taken = std::stoul(w[3].substr(1));
+            return taken > 0 && given != itemsAdded.end() && taken <= given->second;
+        }
         return args >= 1 && isNumberOrLink(sub) && (args == 1 || !isNumber(sub));
     }
     if (verb == "morph") return args == 1 && isNumber(sub);
@@ -501,6 +511,48 @@ bool gmCommandOnlyTells(std::string_view text) {
     return false;
 }
 
+std::optional<std::pair<uint32_t, int64_t>> additemOf(std::string_view text) {
+    const std::vector<std::string> w = gmWords(text);
+    if (w.size() < 2 || w[0] != "additem") return std::nullopt;
+    const auto idOf = [](const std::string& word) -> std::optional<uint32_t> {
+        std::string digits;
+        if (const size_t at = word.find("hitem:"); word[0] == '|' && at != std::string::npos) {
+            for (size_t i = at + 6; i < word.size() && word[i] >= '0' && word[i] <= '9'; ++i) digits += word[i];
+        } else if (std::all_of(word.begin(), word.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+            digits = word;
+        }
+        if (digits.empty() || digits.size() > 9) return std::nullopt;
+        return static_cast<uint32_t>(std::stoul(digits));
+    };
+    const auto plainCount = [](const std::string& word) {
+        return !word.empty() && word.size() <= 9 &&
+               std::all_of(word.begin(), word.end(), [](char c) { return c >= '0' && c <= '9'; });
+    };
+    // A link, whose name may have spaces, and a count after it or not.
+    if (w[1][0] == '|') {
+        const auto id = idOf(w[1]);
+        if (!id) return std::nullopt;
+        const bool counted = w.size() > 2 && w.back().find("|r") == std::string::npos && plainCount(w.back());
+        return std::pair<uint32_t, int64_t>(*id, counted ? std::stoll(w.back()) : 1);
+    }
+    if (w.size() == 2) {
+        if (const auto id = idOf(w[1])) return std::pair<uint32_t, int64_t>(*id, 1);
+        return std::nullopt;
+    }
+    if (w.size() == 4) {
+        const auto id = idOf(w[2]);
+        const std::string& count = w[3];
+        const bool negative = !count.empty() && count[0] == '-';
+        const std::string digits = negative ? count.substr(1) : count;
+        if (!id || digits.empty() || digits.size() > 9 ||
+            !std::all_of(digits.begin(), digits.end(), [](char c) { return c >= '0' && c <= '9'; }))
+            return std::nullopt;
+        const int64_t n = std::stoll(digits);
+        return std::pair<uint32_t, int64_t>(*id, negative ? -n : n);
+    }
+    return std::nullopt;
+}
+
 std::string popupPressRefusal(const std::string& name, const std::string& popup, const std::string& which,
                               const std::string& expected) {
     if (popup.empty()) return {};
@@ -544,7 +596,7 @@ Verdict judgeGmCommand(std::string_view text, const GuardContext& context) {
             }
         }
     }
-    if (!gmWordsAllowed(words, context.ownName, context.ownGuildName)) {
+    if (!gmWordsAllowed(words, context.ownName, context.ownGuildName, context.itemsAdded)) {
         return never("the command ." + words[0] + (words.size() > 1 ? " " + words[1] : std::string()) +
                      " is not one the MCP server gives like that (docs/MCP_SERVER.md lists them)");
     }

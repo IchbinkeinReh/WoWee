@@ -44,6 +44,7 @@ GuardContext guardOf(ToolContext& context) {
     g.targetGuid = gh->getTargetGuid();
     g.selectedOnRealm = context.selectedOnRealm;
     g.allow = context.options.allow;
+    g.itemsAdded = context.itemsAdded;
     return g;
 }
 
@@ -263,6 +264,16 @@ void gm(ToolContext& context, const json& args, Script& script) {
             queryLua(context, "SendChatMessage(" + luaQuote(command) + ", 'WHISPER', nil, " + luaQuote(guard.ownName) + ")");
         } catch (const ToolError& e) {
             return s.fail(e.what());
+        }
+        // What it gave or took back, once it went: the only items a later
+        // `.additem OWNNAME ID -N` may take (GuardContext::itemsAdded). As
+        // asked, not as the realm answered: an add the realm refused (bags
+        // full) still counts, so a caller takes back only what it saw arrive.
+        if (const auto change = additemOf(command)) {
+            auto& held = context.itemsAdded[change->first];
+            const int64_t now = static_cast<int64_t>(held) + change->second;
+            held = static_cast<uint32_t>(std::clamp<int64_t>(now, 0, 0xFFFFFFFFll));
+            if (held == 0) context.itemsAdded.erase(change->first);
         }
         return Script::Step::Next;
     });

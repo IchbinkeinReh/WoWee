@@ -108,6 +108,9 @@ struct ToolContext {
     SettingsLedger settings;
     /// The last CMSG_SET_SELECTION let out (GuardContext::selectedOnRealm).
     std::atomic<uint64_t> selectedOnRealm{0};
+    /// What the gm tool's `.additem`s gave, by item id, less what it took
+    /// back (GuardContext::itemsAdded). The game's thread's only.
+    std::map<uint32_t, uint32_t> itemsAdded;
     FrameGrab grab;
     /// Seconds since the server started, as the lines above have it.
     double now = 0.0;
