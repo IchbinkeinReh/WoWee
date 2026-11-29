@@ -23,6 +23,7 @@
 #include "game/handler_types.hpp"
 #include "network/packet.hpp"
 #include <glm/glm.hpp>
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <functional>
@@ -660,6 +661,10 @@ public:
     [[nodiscard]] uint32_t getPetUnlearnCost() const { return petUnlearnCost_; }
     void confirmPetUnlearn();
     void cancelPetUnlearn() { petUnlearnPending_ = false; }
+    /// 0x0053be30: whether SMSG_SEND_UNLEARN_SPELLS named the spell.
+    [[nodiscard]] bool inUnlearnList(uint32_t spellId) const {
+        return std::find(unlearnSpells_.begin(), unlearnSpells_.end(), spellId) != unlearnSpells_.end();
+    }
 
     // Item use
 

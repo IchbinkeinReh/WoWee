@@ -3517,7 +3517,9 @@ static uint8_t clientServiceState(game::GameHandler* gh, const game::TrainerSpel
         for (const uint32_t req : {sp.chainNode1, sp.chainNode2, sp.chainNode3}) {
             if (req != 0 && !knows(req)) { haveRequired = false; break; }
         }
-        if (spells && spells->hasKnownSpell(sp.spellId)) {
+        // Used where SMSG_SEND_UNLEARN_SPELLS named the spell (0x0053be30);
+        // a spell merely known is not asked here - the effects above are.
+        if (spells && spells->inUnlearnList(sp.spellId)) {
             state = 2;
         } else if (!haveRequired) {
             state = 1;

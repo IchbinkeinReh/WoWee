@@ -4544,6 +4544,49 @@ TEST_CASE("the trainer's count, type and greeting outlive the window (0x00593d10
     CHECK(ui.is("GetNumTrainerServices() == shownOpen"));
 }
 
+// 0x00596b00: a service the client works out again (here on a money change)
+// is used (2) where SMSG_SEND_UNLEARN_SPELLS named its spell (0x0053be30),
+// else available while its requirements are met.
+TEST_CASE("a trainer service named by the unlearn list is used (0x0053be30)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::UNIT_FIELD_LEVEL, 10},
+                   {UF::PLAYER_FIELD_COINAGE, 5000}});
+    Interface ui(s);
+    s.setConnected(true);
+    constexpr uint32_t kSpell = 990001;
+    auto& entry = s.handler().spellNameCacheRef()[kSpell];
+    entry.name = "Lehrstueck";
+    entry.effectIds[0] = 36;   // LEARN_SPELL, at the caster
+    entry.effectTriggerSpell[0] = 990002;
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_TRAINER_LIST));
+    p.writeUInt64(0xF130001FC0003EECull);
+    p.writeUInt32(2);  // a tradeskill trainer
+    p.writeUInt32(1);
+    p.writeUInt32(kSpell);
+    p.writeUInt8(0);
+    for (uint32_t v : {10u, 0u, 0u}) p.writeUInt32(v);
+    p.writeUInt8(1);
+    for (uint32_t v : {0u, 0u, 0u, 0u, 0u}) p.writeUInt32(v);
+    p.writeString("Hallo");
+    s.receive(p);
+    ui.run("SetTrainerServiceTypeFilter('available', 1) SetTrainerServiceTypeFilter('unavailable', 1) "
+           "SetTrainerServiceTypeFilter('used', 1) "
+           "function typeOf() for i = 1, GetNumTrainerServices() do local n, _, t = GetTrainerServiceInfo(i) "
+           "if n == 'Lehrstueck' then return t end end end");
+    REQUIRE(ui.is("typeOf() == 'available'"));
+    const auto money = [&](uint32_t copper) {
+        s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_FIELD_COINAGE, copper}}));
+    };
+    money(4000);
+    CHECK(ui.is("typeOf() == 'available'"));
+    wowee::network::Packet unlearn(wowee::game::wireOpcode(Opcode::SMSG_SEND_UNLEARN_SPELLS));
+    unlearn.writeUInt32(1);
+    unlearn.writeUInt32(kSpell);
+    s.receive(unlearn);
+    money(3000);
+    CHECK(ui.is("typeOf() == 'used'"));
+}
+
 // T472: CanSendAuctionQuery (0x0059c740) asks the throttle alone - no open
 // auction house (0xc0f3e8) - so it answers 1 before any house was opened.
 TEST_CASE("CanSendAuctionQuery asks only the throttle (0x0059c740)", "[replay][interface]") {
