@@ -921,47 +921,71 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
         // 0x006e2e90 reads them in that order.
         uint32_t arg = 0;
         uint8_t bagSlot = 0xFF;
+        uint64_t item = 0;
+        uint64_t other = 0;
         if (packet.hasRemaining(17)) {
-            // Both items named are let go (0x006e2e90 -> 0x00513770 twice).
-            std::erase(awaitingRealm_, packet.readUInt64());
-            std::erase(awaitingRealm_, packet.readUInt64());
+            item = packet.readUInt64();
+            other = packet.readUInt64();
             bagSlot = packet.readUInt8();
             if ((error == 1 || error == 87 || error == 84 || error == 85 || error == 89) &&
                 packet.hasRemaining(4))
                 arg = packet.readUInt32();
         }
+        // Code 81 (EQUIP_ERR_EVENT_AUTOEQUIP_BIND_CONFIRM) would go on with a
+        // container guid, a slot and a second container guid and park that
+        // swap behind AUTOEQUIP_BIND_CONFIRM (0x006e1a70); a realm of this
+        // client writes nothing after the bag byte for it, so it stays
+        // silent here (it says no error line in 12340 either).
 
         // The game error 0x00753bb0 picks for the code, on screen only and in
         // the interface's words. This had its own English for each code -
         // "Cannot loot item: Inventory is full.", "Inventory error (N)." -
         // and wrote every one to the chat log as well.
-        const GameErrorText err = inventoryChangeError(error);
-        if (!err.key) return;
-        std::string msg;
-        const char* shownKey = err.key;
-        if (error == 1 || error == 87) {
-            msg = interfaceFormat(err.key, err.enUS, {std::to_string(arg)});
-        } else if (error == 84 || error == 85 || error == 89) {
-            // The category's quantity and name, in that order. The real
-            // client cannot be without the row (0x006e2e90 stops the game
-            // there); without it here there is nothing to say.
-            const auto [name, quantity] = itemLimitCategory(owner_, arg);
-            if (name.empty()) return;
-            msg = interfaceFormat(err.key, err.enUS, {std::to_string(quantity), name});
-        } else if (const std::string family = error == 16 ? wrongBagFamilyName(bagSlot) : std::string();
-                   !family.empty()) {
-            // 0x006d6720: the bag the item was put in names what it holds -
-            // ItemBagFamily round(log2(its BagFamily)) + 1, in its own words.
-            msg = interfaceFormat("ERR_WRONG_BAG_TYPE_SUBCLASS", "Only %s can be placed in that bag.", {family});
-            shownKey = "ERR_WRONG_BAG_TYPE_SUBCLASS";
-        } else {
-            msg = uiText(err.key, err.enUS);
+        [&] {
+            const GameErrorText err = inventoryChangeError(error);
+            if (!err.key) return;
+            std::string msg;
+            const char* shownKey = err.key;
+            if (error == 1 || error == 87) {
+                msg = interfaceFormat(err.key, err.enUS, {std::to_string(arg)});
+            } else if (error == 84 || error == 85 || error == 89) {
+                // The category's quantity and name, in that order. The real
+                // client cannot be without the row (0x006e2e90 stops the game
+                // there); without it here there is nothing to say.
+                const auto [name, quantity] = itemLimitCategory(owner_, arg);
+                if (name.empty()) return;
+                msg = interfaceFormat(err.key, err.enUS, {std::to_string(quantity), name});
+            } else if (const std::string family = error == 16 ? wrongBagFamilyName(bagSlot) : std::string();
+                       !family.empty()) {
+                // 0x006d6720: the bag the item was put in names what it holds -
+                // ItemBagFamily round(log2(its BagFamily)) + 1, in its own words.
+                msg = interfaceFormat("ERR_WRONG_BAG_TYPE_SUBCLASS", "Only %s can be placed in that bag.", {family});
+                shownKey = "ERR_WRONG_BAG_TYPE_SUBCLASS";
+            } else {
+                msg = uiText(err.key, err.enUS);
+            }
+            owner_.addUIError(msg);
+            // And the line the game error speaks, where the client's table
+            // gives it one (0x005216f0): a full bag's for every code that ends
+            // in ERR_BAG_FULL, a missing proficiency's own, none for a full bank.
+            owner_.playGameErrorSound(shownKey);
+        }();
+
+        const bool player = owner_.getPlayerGuid() != 0;
+        if (item != 0 && player) {
+            // The item the player asked to loot (+0x18e0 - an opened item)
+            // refused: the open loot is let go (0x00523640(1, 0, 0)).
+            if (item == pendingLootGuid_ && lootWindowOpen_) closeLoot();
+            // And each cast the item began is cancelled (0x00806390).
+            if (auto* spells = owner_.getSpellHandler()) spells->cancelCastsOfItem(item);
         }
-        owner_.addUIError(msg);
-        // And the line the game error speaks, where the client's table
-        // gives it one (0x005216f0): a full bag's for every code that ends
-        // in ERR_BAG_FULL, a missing proficiency's own, none for a full bank.
-        owner_.playGameErrorSound(shownKey);
+        // Both items named are let go (0x006e2e90 -> 0x00513770 twice).
+        if (item != 0) std::erase(awaitingRealm_, item);
+        if (other != 0) std::erase(awaitingRealm_, other);
+        // A loot still waiting to be taken at once (+0x18e8 - its items not
+        // all known yet) is shown instead: event 0xf9 with 1.
+        if (lootWindowOpen_ && autoLoot_ && player && owner_.addonEventCallbackRef())
+            owner_.addonEventCallbackRef()("LOOT_OPENED", {"1"});
     };
 
     table[Opcode::SMSG_BUY_FAILED] = [this](network::Packet& packet) {

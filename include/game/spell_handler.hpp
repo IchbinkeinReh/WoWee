@@ -955,6 +955,10 @@ private:
 public:
     /// The cast count of the running cast (UnitCastingInfo's castID).
     [[nodiscard]] uint8_t runningCastCount() const { return runningCastCount_; }
+    /// 0x00806390: each of the player's pending casts begun by this item
+    /// (the cast's item guid, Spell_C +0x8) is cancelled (0x00806200 with
+    /// 0x1b) - an inventory refusal naming the item, the item gone.
+    void cancelCastsOfItem(uint64_t itemGuid);
     /// 0x00806480 / 0x00806550: the player's pending casts whose Spell
     /// Attributes meet `attributeMask` are cancelled (0x00806200 with error
     /// 0x1b): CMSG_CANCEL_CAST for one with a cast time or on the next swing.

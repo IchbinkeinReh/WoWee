@@ -4280,6 +4280,14 @@ void SpellHandler::setPendingSwing(const PendingSwing& swing) {
     }
 }
 
+void SpellHandler::cancelCastsOfItem(uint64_t itemGuid) {
+    // 0x00806390: the pending casts whose item (+0x8) is this one go through
+    // 0x00806200(cast, 1, 1, 0x1b). The running cast is the one WoWee knows
+    // the item of (SPELL_START's caster guid); a channel is not in the list.
+    if (itemGuid == 0 || !casting_ || castIsChannel_ || castItemGuid_ != itemGuid) return;
+    cancelCast(kCancelDontReport);
+}
+
 void SpellHandler::cancelPendingCasts(uint32_t attributeMask) {
     // 0x00806480 / 0x00806550: each pending cast whose Spell Attributes meet
     // the mask goes through 0x00806200(cast, 0, 1, 0x1b), which sends

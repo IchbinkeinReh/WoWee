@@ -8334,6 +8334,65 @@ TEST_CASE("a moved item stays locked until the realm answers (0x006df890)", "[re
     CHECK_FALSE(s.handler().getInventoryHandler()->itemAwaitsRealm(kLinen));
 }
 
+// FIXER CJ: SMSG_INVENTORY_CHANGE_FAILURE naming the loot the player asked
+// for (+0x18e0) lets the open loot go (0x006e2e90 -> 0x00523640(1, 0, 0):
+// CMSG_LOOT_RELEASE, LOOT_CLOSED); a loot still waiting to be taken at once
+// (+0x18e8) is shown instead (event 0xf9 with 1).
+TEST_CASE("an inventory refusal of the looted item closes the loot (0x006e2e90)", "[replay][interface]") {
+    constexpr uint64_t kCorpse = 0xF130000BEC00160Aull;
+    const auto failure = [](uint8_t code, uint64_t item) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_INVENTORY_CHANGE_FAILURE));
+        p.writeUInt8(code);
+        p.writeUInt64(item);
+        p.writeUInt64(0);
+        p.writeUInt8(0);
+        return p;
+    };
+    const auto lootAnswer = [](uint32_t itemId) {
+        wowee::network::Packet loot(wowee::game::wireOpcode(Opcode::SMSG_LOOT_RESPONSE));
+        loot.writeUInt64(kCorpse);
+        loot.writeUInt8(1);
+        loot.writeUInt32(0);
+        loot.writeUInt8(1);
+        loot.writeUInt8(0);
+        for (uint32_t v : {itemId, 1u, 0u, 0u, 0u}) loot.writeUInt32(v);
+        loot.writeUInt8(0);
+        return loot;
+    };
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    s.receive(UpdateObject().create(kCorpse, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 0}, {UF::UNIT_FIELD_MAXHEALTH, 100}}, false));
+    ui.run("seen = {} local f = CreateFrame('Frame') "
+           "for _, e in ipairs({'LOOT_OPENED', 'LOOT_CLOSED'}) do f:RegisterEvent(e) end "
+           "f:SetScript('OnEvent', function(self, e, a) seen[#seen + 1] = e .. ' ' .. tostring(a) end)");
+    s.handler().lootTarget(kCorpse);
+    s.receive(lootAnswer(12047));
+    REQUIRE(s.handler().getInventoryHandler()->isLootWindowOpen());
+    // A refusal of another item leaves it open.
+    s.receive(failure(50, 0x4000000000000C01ull));
+    CHECK(s.handler().getInventoryHandler()->isLootWindowOpen());
+    CHECK(s.sent().of(Opcode::CMSG_LOOT_RELEASE).empty());
+    // One of the looted object lets it go.
+    ui.run("seen = {}");
+    s.receive(failure(50, kCorpse));
+    CHECK_FALSE(s.handler().getInventoryHandler()->isLootWindowOpen());
+    CHECK(s.sent().of(Opcode::CMSG_LOOT_RELEASE).size() == 1);
+    CHECK(ui.is("seen[1] == 'LOOT_CLOSED nil' and #seen == 1"));
+
+    // Auto looted, its item not known yet: a refusal shows the loot.
+    ui.run("seen = {}");
+    s.handler().lootTarget(kCorpse);
+    s.handler().setAutoLoot(true);
+    s.receive(lootAnswer(990001));
+    REQUIRE(s.handler().getInventoryHandler()->isLootWindowOpen());
+    CHECK(ui.is("#seen == 0"));
+    s.receive(failure(50, 0));
+    CHECK(ui.is("seen[1] == 'LOOT_OPENED 1'"));
+}
+
 // T423 (FIXER AD): an item's use goes out through the cast routine
 // (0x0080ac90: CMSG_USE_ITEM, then the tail CMSG_CAST_SPELL shares), which
 // fires UNIT_SPELLCAST_SENT with the spell's name and rank; WoWee raised it
