@@ -53,6 +53,7 @@
 #include <set>
 #include <cstdlib>
 // The clipboard, for paste and copy in an edit box.
+extern "C" int luaStr_decimalcomma;   // lstrlib.c (0x00d413b8)
 #include <SDL3/SDL.h>
 #include "addons/lua_api_helpers.hpp"
 #include "addons/object_type.hpp"
@@ -1780,33 +1781,133 @@ int lua_Frame_SetMaxResize(lua_State* L) {
 int lua_FontString_SetText(lua_State* L);
 static void raiseWithoutFont(lua_State* L, const char* method);
 
-/// SetFormattedText(fmt, ...) on a region.
-///
-/// It was defined on the frame metatable only, and a label is not a frame - so
-/// every FontString in FrameXML still answered with the no-op and kept whatever
-/// placeholder its XML carried. The character sheet went on reading "Level level
-/// race class" for exactly that reason.
+/// 0x00818070: the client's own formatter, the one SetFormattedText fills a
+/// FontString (0x0048d800) and a Button (0x009779b0) with - not
+/// string.format. The format is the value at fmtIndex as lua_tolstring reads
+/// it (nothing for nil); its arguments follow it. Each item reads its value
+/// with lua_tonumber or lua_tolstring, so a missing or nil one is 0 or the
+/// CRT's "(null)" rather than an error; "%N$" (one digit) names an argument,
+/// and the items after it count on from there. d/i/c truncate (__ftol2,
+/// 0x0088b9c0), o/u/x/X round. F prints as f with the decimal comma where
+/// that is on (0x0084f030). An unknown conversion and a spec over 0x7d
+/// characters are Lua errors. At most cap - 1 characters come out, and a
+/// %c of 0 ends the text.
+static std::string clientFormat(lua_State* L, int fmtIndex, size_t cap) {
+    size_t len = 0;
+    const char* p = lua_tolstring(L, fmtIndex, &len);
+    std::string out;
+    if (!p || cap < 2) return out;
+    const char* const end = p + len;
+    const int top = lua_gettop(L);
+    size_t left = cap;
+    int arg = fmtIndex;
+    const auto number = [&](int i) -> double {
+        return i >= 1 && i <= top ? lua_tonumber(L, i) : 0.0;
+    };
+    // A double to an integer as the x87 does it: out of range is 0x8000...
+    const auto toInt = [](double v, bool round) -> int64_t {
+        if (round) v = std::nearbyint(v);
+        if (!(v > -9.2e18 && v < 9.2e18)) return INT64_MIN;
+        return static_cast<int64_t>(v);
+    };
+    const auto put = [&](const char* text, int n) {
+        if (n <= 0) return;
+        const size_t take = std::min(static_cast<size_t>(n), left - 1);
+        out.append(text, take);
+        left -= take;
+    };
+    char piece[0x1000];
+    while (p < end && left >= 2) {
+        if (*p != '%') {
+            out += *p++;
+            --left;
+            continue;
+        }
+        const char* s = p + 1;
+        if (*s == '%') {
+            out += '%';
+            --left;
+            p = s + 1;
+            continue;
+        }
+        if (*s >= '0' && *s <= '9' && s[1] == '$') {
+            arg = (*s - '1') + fmtIndex;
+            s += 2;
+        }
+        ++arg;
+        const char* q = s;
+        while (*q == '-' || *q == '+' || *q == ' ' || *q == '#' || *q == '0') ++q;
+        while (*q >= '0' && *q <= '9') ++q;
+        if (*q == '.') ++q;
+        if (*q == '-') ++q;
+        while (*q >= '0' && *q <= '9') ++q;
+        const size_t specLen = static_cast<size_t>(q - s);
+        if (specLen > 0x7d) luaL_error(L, "invalid format (width or precision too long)");
+        std::string spec = "%";
+        spec.append(s, specLen);
+        const char conv = *q;
+        spec += conv;
+        p = q + 1;
+        switch (conv) {
+        case 'e': case 'E': case 'f': case 'g': case 'G':
+            put(piece, std::snprintf(piece, sizeof(piece), spec.c_str(), number(arg)));
+            break;
+        case 'F': {
+            for (char& c : spec) if (c == 'F') c = 'f';
+            int n = std::snprintf(piece, sizeof(piece), spec.c_str(), number(arg));
+            if (luaStr_decimalcomma && n > 0) {
+                char* point = std::strchr(piece, '.');
+                if (point && std::isdigit(static_cast<unsigned char>(point[1]))) *point = ',';
+            }
+            put(piece, n);
+            break;
+        }
+        case 'X': case 'o': case 'u': case 'x': {
+            const auto v = static_cast<uint32_t>(toInt(number(arg), true));
+            put(piece, std::snprintf(piece, sizeof(piece), spec.c_str(), v));
+            break;
+        }
+        case 'c':
+            out += static_cast<char>(toInt(number(arg), false));
+            --left;
+            break;
+        case 'd': case 'i': {
+            const auto v = static_cast<int32_t>(static_cast<uint32_t>(toInt(number(arg), false)));
+            put(piece, std::snprintf(piece, sizeof(piece), spec.c_str(), v));
+            break;
+        }
+        case 's': {
+            const char* text = arg >= 1 && arg <= top ? lua_tolstring(L, arg, nullptr) : nullptr;
+            put(piece, std::snprintf(piece, sizeof(piece), spec.c_str(), text ? text : "(null)"));
+            break;
+        }
+        default:
+            luaL_error(L, "invalid option in `format'");
+        }
+    }
+    // What SetText is handed is a C string: a %c of 0 ends it there.
+    if (const size_t nul = out.find('\0'); nul != std::string::npos) out.resize(nul);
+    return out;
+}
+
+/// SetFormattedText(fmt, ...) on a font string (0x0048d800): the font
+/// checked, then the text made by the client's formatter (0x00818070, up to
+/// 0x1000 bytes) and set. Not string.format: a nil argument is 0 or "(null)"
+/// there, not an error that left the format itself on the label.
 int lua_FontString_SetFormattedText(lua_State* L) {
     raiseWithoutFont(L, "SetFormattedText");
-    const int n = lua_gettop(L);
-    if (n < 2 || !lua_isstring(L, 2)) return 0;
-
-    // Through Lua's own string.format, so the format specifiers behave the way
-    // the interface expects them to.
-    lua_getglobal(L, "string");
-    lua_getfield(L, -1, "format");
-    lua_remove(L, -2);
-    for (int i = 2; i <= n; ++i) lua_pushvalue(L, i);
-    if (lua_pcall(L, n - 1, 1, 0) != 0) {
-        // A format string and its arguments disagreeing is an error in Lua, and
-        // losing the file that asked for a label is worse than an unformatted
-        // one.
-        lua_pop(L, 1);
-        lua_pushvalue(L, 2);
-    }
-    lua_replace(L, 2);
-    lua_settop(L, 2);
+    const std::string text = clientFormat(L, 2, 0x1000);
+    lua_settop(L, 1);
+    lua_pushstring(L, text.c_str());
     return lua_FontString_SetText(L);
+}
+
+/// The same formatter for the frames' SetFormattedText written in Lua - a
+/// Button's (0x009779b0 -> 0x0096f860): the format first, then its values.
+static int lua_WoweeClientFormat(lua_State* L) {
+    const std::string text = clientFormat(L, 1, 0x1000);
+    lua_pushstring(L, text.c_str());
+    return 1;
 }
 
 int lua_Region_GetName(lua_State* L) {
@@ -14382,9 +14483,7 @@ void LuaEngine::registerCoreAPI() {
         // Lua error, and taking down the file that asked for a label is worse
         // than showing the unformatted string.
         "function mt:SetFormattedText(fmt, ...)\n"
-        "    if type(fmt) ~= 'string' then return end\n"
-        "    local ok, out = pcall(string.format, fmt, ...)\n"
-        "    self:SetText(ok and out or fmt)\n"
+        "    self:SetText(__WoweeClientFormat(fmt, ...))\n"
         "end\n"
         // A scroll frame's content frame.
         // Nothing to scroll until the tree has been laid out, and zero is the
@@ -14783,6 +14882,9 @@ void LuaEngine::registerCoreAPI() {
     // could put it there - see mt:SetText.
     lua_pushcfunction(L_, lua_FontString_SetText);
     lua_setglobal(L_, "__WoweeSetWidgetText");
+    // SetFormattedText's formatter (0x00818070), for the Lua frames'.
+    lua_pushcfunction(L_, lua_WoweeClientFormat);
+    lua_setglobal(L_, "__WoweeClientFormat");
     lua_pushcfunction(L_, lua_Tooltip_SetText);
     lua_setglobal(L_, "__WoweeTooltipSetText");
     lua_pushcfunction(L_, lua_EditBox_GetText);

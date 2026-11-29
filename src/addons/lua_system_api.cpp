@@ -222,6 +222,14 @@ static wowee::game::CalendarEventDraft& calendarDraft() {
     return draft;
 }
 
+/// 0x005bb210 / 0x005bb280 / 0x005bb2f0 / 0x005bb380: an event open
+/// (0x00c207ec) that the player may change (GameHandler::
+/// calendarCanEditOpenEvent).
+static bool calendarMayChangeOpenEvent(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    return gh && gh->calendarCanEditOpenEvent();
+}
+
 /// CalendarEventSetLocked and its three siblings: the open event's flag,
 /// where the player may (GameHandler::calendarSetOpenEventFlag), and the
 /// draft's to match, which is what an edit sends.
@@ -12604,9 +12612,14 @@ void registerSystemLuaAPI(lua_State* L) {
         }},
                 // CalendarEventSetTitle(title) (0x005bb210 -> 0x005f1130): a
                 // string, else nothing changes; taken as 0x007e1830 takes it -
-                // 32 characters, 128 bytes, one line, no '|'.
+                // 32 characters, 128 bytes, one line, no '|'. Only to an open
+                // event the player may change: a guild event's with the
+                // rank's right to make one (0x005cbca0, 0x100000), any
+                // other's where they keep an invite id or made it
+                // (0x005f1b30) - the gate all four setters share.
                 {"CalendarEventSetTitle", [](lua_State* L) -> int {
             if (!lua_isstring(L, 1)) return 0;
+            if (!calendarMayChangeOpenEvent(L)) return 0;
             calendarDraft().title = wowee::game::clientTextCopy(lua_tostring(L, 1), 0x20, 0x80, true);
             return 0;
         }},
@@ -12614,6 +12627,7 @@ void registerSystemLuaAPI(lua_State* L) {
                 // 256 characters, 1024 bytes, line breaks kept.
                 {"CalendarEventSetDescription", [](lua_State* L) -> int {
             if (!lua_isstring(L, 1)) return 0;
+            if (!calendarMayChangeOpenEvent(L)) return 0;
             calendarDraft().description = wowee::game::clientTextCopy(lua_tostring(L, 1), 0x100, 0x400, false);
             return 0;
         }},
@@ -12627,6 +12641,7 @@ void registerSystemLuaAPI(lua_State* L) {
                 // is the number less one when that is under 5.
                 {"CalendarEventSetType", [](lua_State* L) -> int {
             if (!lua_isnumber(L, 1)) return 0;
+            if (!calendarMayChangeOpenEvent(L)) return 0;
             const int type = luaToClientInt(L, 1) - 1;
             if (type < 5) calendarDraft().type = static_cast<uint8_t>(type);
             return 0;
@@ -12664,6 +12679,7 @@ void registerSystemLuaAPI(lua_State* L) {
                 // 0x005bb380 -> 0x005f1200: the same, under 4.
                 {"CalendarEventSetRepeatOption", [](lua_State* L) -> int {
             if (!lua_isnumber(L, 1)) return 0;
+            if (!calendarMayChangeOpenEvent(L)) return 0;
             const int option = luaToClientInt(L, 1) - 1;
             if (option < 4) calendarDraft().repeatOption = static_cast<uint8_t>(option);
             return 0;

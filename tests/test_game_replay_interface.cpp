@@ -8792,3 +8792,63 @@ TEST_CASE("a model's fog colour reads back in the client's bytes", "[replay][int
     CHECK(ui.is("math.abs(fg - 128 * 0.00392156) < 1e-6 and math.abs(fb - 51 * 0.00392156) < 1e-6"));
     CHECK(ui.is("fr < 1"));
 }
+
+// SetFormattedText fills a font string (0x0048d800) and a button (0x009779b0)
+// through the client's formatter 0x00818070, not string.format: values read
+// with lua_tonumber / lua_tolstring (a nil one 0 or "(null)"), "%N$" names one
+// and the next counts on from it, %d truncates, an unknown conversion raises.
+TEST_CASE("SetFormattedText goes through the client's formatter (0x00818070)", "[replay][interface]") {
+    Session s;
+    Interface ui(s);
+    ui.run("w = UIParent:CreateFontString() w:SetFont('Fonts\\\\FRIZQT__.TTF', 12)");
+    ui.run("w:SetFormattedText('Level %d %s', nil, nil)");
+    CHECK(ui.is("w:GetText() == 'Level 0 (null)'"));
+    ui.run("w:SetFormattedText('%2$s-%1$s-%s', 'a', 'b', 'c')");
+    CHECK(ui.is("w:GetText() == 'b-a-b'"));
+    ui.run("w:SetFormattedText('%d|%5.1f|%x|%%', 7.9, 2.25, 255.6)");
+    CHECK(ui.is("w:GetText() == '7|  2.2|100|%' or w:GetText() == '7|  2.3|100|%'"));
+    ui.run("w:SetFormattedText('%02d.%d', '3', -1.7)");
+    CHECK(ui.is("w:GetText() == '03.-1'"));
+    ui.run("w:SetFormattedText(nil)");
+    CHECK(ui.is("(w:GetText() or '') == ''"));
+    ui.run("ok, why = pcall(w.SetFormattedText, w, 'x %q', 1)");
+    CHECK(ui.is("not ok and why:find(\"invalid option in `format'\", 1, true) ~= nil"));
+    ui.run("b = CreateFrame('Button') b:SetFormattedText('%s/%d', 'x', nil)");
+    CHECK(ui.is("b:GetText() == 'x/0'"));
+}
+
+// The calendar's setters write only to an open event the player may change
+// (0x005bb210 / 0x005bb280 / 0x005bb2f0 / 0x005bb380: 0x00c207ec, then
+// 0x005cbca0 or 0x005f1b30); with none open nothing is kept.
+TEST_CASE("the calendar's setters need an event the player may change", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    wowee::game::GameHandlerTestAccess::setCharacter(s.handler(), "A", "Locki", Session::kPlayerGuid);
+    Interface ui(s);
+    // Nothing open: nothing kept, and nothing raised.
+    ui.run("CalendarEventSetTitle('Nobody') CalendarEventSetType(3) CalendarEventSetRepeatOption(2) "
+           "CalendarEventSetDescription('none')");
+    ui.run("CalendarNewEvent() ev = {CalendarGetEventInfo()}");
+    CHECK(ui.is("ev[1] == '' and ev[2] == ''"));
+    ui.run("CalendarEventSetTitle('Mine') ev = {CalendarGetEventInfo()}");
+    CHECK(ui.is("ev[1] == 'Mine'"));
+}
+
+// SendChatMessage takes the player out of away (0x006d52d0(0), autoClearAFK)
+// before its dead test (0x0050d170), so a line refused to the dead clears it.
+TEST_CASE("SendChatMessage clears away before the dead test", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::PLAYER_FLAGS, 0}});
+    s.setConnected(true);
+    Interface ui(s);
+    auto& gh = s.handler();
+    gh.toggleAfk();
+    REQUIRE(gh.isAfk());
+    gh.playerDeadRef() = true;
+    const auto said = [&] { return s.sent().of(Opcode::CMSG_MESSAGECHAT).size(); };
+    const size_t before = said();
+    ui.run("SendChatMessage('hello', 'SAY')");
+    CHECK_FALSE(gh.isAfk());
+    // The empty away line only; the dead one's SAY not sent.
+    CHECK(said() == before + 1);
+}

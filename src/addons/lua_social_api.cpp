@@ -26,6 +26,7 @@
 #include "addons/lua_api_helpers.hpp"
 #include "addons/chat_color_table.hpp"
 #include "addons/lua_taint.hpp"
+#include "addons/lua_api_registrations.hpp"
 #include "game/chat_handler.hpp"
 #include "game/chat_outgoing.hpp"
 #include "game/group_defines.hpp"
@@ -428,6 +429,10 @@ static int lua_SendChatMessage(lua_State* L) {
         gh->sendChatMessage(ct, msg, targetStr, languageId);
         return 0;
     }
+    // Away, any other line takes the player out of it first where
+    // autoClearAFK says so (0x006d52d0(0): CLEARED_AFK and the empty AFK
+    // line) - before the dead test, so a refused line clears it too.
+    if (gh->isAfk() && addons::storedCVarValue("autoClearAFK", "1") != "0") gh->toggleAfk("");
     // The dead may still whisper and talk to their party, raid, guild,
     // officers, channels and battleground, and set a DND reply; anything
     // said aloud (say, yell, emote) is refused with ERR_CHAT_WHILE_DEAD
