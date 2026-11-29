@@ -4846,6 +4846,10 @@ void Application::unloadInterface() {
         addonManager_->setCharacterName("");
     }
     addonsLoaded_ = false;
+    // No interface any more (T523): the next world entry's list 0x00528010
+    // waits for the one loaded for it, as at the session's first login - in
+    // 12340 FrameXML is always there before the world entry runs the list.
+    if (gameHandler) gameHandler->setInterfaceLoaded(false);
 }
 
 void Application::performLeaveWorld(LeaveTo to) {

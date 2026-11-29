@@ -3073,6 +3073,15 @@ TEST_CASE("the world-entry list runs at every world entry (T497)", "[replay][pla
     std::vector<Opcode> again = list;
     again.erase(std::find(again.begin(), again.end(), Opcode::CMSG_CALENDAR_GET_NUM_PENDING));
     CHECK(order(afterTransfer) == again);
+    // T523: the interface torn down (logout) - the next entry's list waits
+    // for the new interface, then runs once.
+    s.handler().setInterfaceLoaded(false);
+    s.receive(world);
+    const size_t afterRelog = s.sent().all().size();
+    spawnPlayer(s);
+    CHECK(order(afterRelog).empty());
+    s.handler().setInterfaceLoaded(true);
+    CHECK(order(afterRelog) == again);
     s.handler().setWorldEntryCallback({});
 }
 
