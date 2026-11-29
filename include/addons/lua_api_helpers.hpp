@@ -199,7 +199,13 @@ inline bool luaClientSwitchArg(lua_State* L, int idx, bool fallback) {
     switch (lua_type(L, idx)) {
     case LUA_TNIL:     return false;
     case LUA_TBOOLEAN: return lua_toboolean(L, idx) != 0;
-    case LUA_TNUMBER:  return static_cast<long long>(lua_tonumber(L, idx)) != 0;
+    case LUA_TNUMBER: {
+        // _ftol2's low 32 bits only (`neg eax; sbb eax,eax`): 2^32, NaN and
+        // anything past the 64-bit range are off.
+        const double d = lua_tonumber(L, idx);
+        if (!(d > -9223372036854775808.0 && d < 9223372036854775808.0)) return false;
+        return static_cast<uint32_t>(static_cast<uint64_t>(static_cast<int64_t>(d))) != 0;
+    }
     case LUA_TSTRING: {
         std::string v = lua_tostring(L, idx);
         if (v.empty()) return fallback;

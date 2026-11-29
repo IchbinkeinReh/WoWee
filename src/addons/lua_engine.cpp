@@ -2086,10 +2086,25 @@ double fontStringTextHeight(const wowee::ui::Widget& w) {
     return wowee::ui::textHeight(static_cast<size_t>(lines), line, w.lineSpacing);
 }
 
+float ownHeight(const wowee::ui::WidgetTree& tree, const wowee::ui::Widget& w);
 int lua_Region_GetTextHeight(lua_State* L) {
+    // Button:GetTextHeight (0x00978150): 0 with no font string (+0x2ac),
+    // else that font string's layout height (0x00484080: its set height or
+    // its text's, at least 1).
+    if (const auto* self = widgetOf(L, 1); self && self->kind != wowee::ui::WidgetKind::FontString) {
+        const auto* fs = textWidgetOf(L, 1);
+        auto* tree = wowee::addons::getWidgetTree(L);
+        if (!fs || fs == self || !tree) { lua_pushnumber(L, 0.0); return 1; }
+        tree->resolveWidget(fs->id);
+        lua_pushnumber(L, std::max(1.0f, ownHeight(*tree, *fs)));
+        return 1;
+    }
     const auto* w = textWidgetOf(L, 1);
     if (!w) { lua_pushnumber(L, 0.0); return 1; }
     if (auto* tree = wowee::addons::getWidgetTree(L)) tree->resolveWidget(w->id);
+    // 0x0048df00: the cached height (+0x104) is zeroed by every text, font or
+    // size change and measured again only for shown text - none is 0.
+    if (fontStringShown(*w).empty()) { lua_pushnumber(L, 0.0); return 1; }
     lua_pushnumber(L, fontStringTextHeight(*w));
     return 1;
 }
@@ -7947,9 +7962,13 @@ int lua_Minimap_GetPingPosition(lua_State* L) {
 /// end of their range. Fired only on a real change, since the interface
 /// disables what is already disabled on every update.
 int lua_Button_Enable(lua_State* L) {
-    if (!protectedFrameAllows(L)) return 0;
     auto* w = widgetOf(L, 1);
-    if (!w || !w->setEnabled(true)) return 0;
+    // Slider:Enable (0x009720e0): no protection test, and
+    // OnEnable runs whether or not the state changed.
+    const bool slider = w && w->objectType == "Slider";
+    if (!slider && !protectedFrameAllows(L)) return 0;
+    if (!w) return 0;
+    if (!w->setEnabled(true) && !slider) return 0;
     refreshButtonFont(L, w->id);
     taint::Quiet quiet;   // see callScriptOnTable
     lua_getfield(L, 1, "__scripts");
@@ -7966,9 +7985,13 @@ int lua_Button_Enable(lua_State* L) {
     return 0;
 }
 int lua_Button_Disable(lua_State* L) {
-    if (!protectedFrameAllows(L)) return 0;
     auto* w = widgetOf(L, 1);
-    if (!w || !w->setEnabled(false)) return 0;
+    // Slider:Disable (0x00972150): no protection test, and
+    // OnDisable runs whether or not the state changed.
+    const bool slider = w && w->objectType == "Slider";
+    if (!slider && !protectedFrameAllows(L)) return 0;
+    if (!w) return 0;
+    if (!w->setEnabled(false) && !slider) return 0;
     refreshButtonFont(L, w->id);
     taint::Quiet quiet;   // see callScriptOnTable
     lua_getfield(L, 1, "__scripts");
@@ -13487,12 +13510,16 @@ void LuaEngine::registerCoreAPI() {
         "    self.duration = tonumber(d)\n"
         "end\n"
         "function animMeta:GetDuration() return self.duration or 0 end\n"
-        // SetChange (0x004a6da0): a number.
+        // SetChange (0x004a6da0 -> 0x004982e0): a number, clamped to -1..1
+        // and kept as a short of 255ths (truncated); GetChange (0x004a6e20)
+        // answers that short times (float)1/255 - 0 before any.
         "function animMeta:SetChange(c)\n"
         "    if not tonumber(c) then animUsage(self, 'Usage: %s:SetChange(change)') end\n"
-        "    self.change = tonumber(c)\n"
+        "    local q = math.max(-1, math.min(1, tonumber(c))) * 255\n"
+        "    q = q < 0 and math.ceil(q) or math.floor(q)\n"
+        "    self.change = q * 0.003921568859368563\n"
         "end\n"
-        "function animMeta:GetChange() return self.change end\n"
+        "function animMeta:GetChange() return self.change or 0 end\n"
         // SetOffset (0x004a6040): two numbers.
         "function animMeta:SetOffset(x, y)\n"
         "    if not tonumber(x) or not tonumber(y) then animUsage(self, 'Usage: %s:SetOffset(x, y)') end\n"
@@ -13561,10 +13588,14 @@ void LuaEngine::registerCoreAPI() {
         "function animMeta:GetRadians() return self.radians or 0 end\n"
         // SetOrigin(point, x, y) / GetOrigin (0x004a61f0, 0x004a62c0).
         "function animMeta:SetOrigin(point, x, y)\n"
-        "    if type(point) ~= 'string' or type(x) ~= 'number' or type(y) ~= 'number' then\n"
+        // lua_isstring / lua_isnumber (numbers and numeric strings), and a
+        // point name that is none of the nine anchors is CENTER (0x004a6500).
+        "    if (type(point) ~= 'string' and type(point) ~= 'number') or not tonumber(x) or not tonumber(y) then\n"
         "        error(('Usage: %s:SetOrigin(point, offsetX, offsetY)'):format(tostring(self.name or '<unnamed>')), 2)\n"
         "    end\n"
-        "    self.originPoint, self.originX, self.originY = point:upper(), x, y\n"
+        "    local p = tostring(point):upper()\n"
+        "    local anchors = {TOPLEFT = 1, TOP = 1, TOPRIGHT = 1, LEFT = 1, CENTER = 1, RIGHT = 1, BOTTOMLEFT = 1, BOTTOM = 1, BOTTOMRIGHT = 1}\n"
+        "    self.originPoint, self.originX, self.originY = anchors[p] and p or 'CENTER', tonumber(x), tonumber(y)\n"
         "end\n"
         "function animMeta:GetOrigin() return self.originPoint or 'CENTER', self.originX or 0, self.originY or 0 end\n"
         "function animMeta:GetEndDelay() return self.endDelay or 0 end\n"
@@ -13833,10 +13864,10 @@ void LuaEngine::registerCoreAPI() {
         "end\n"
         "function animMeta:GetParent() return self.group end\n"
         // HasScript("type") (0x004a5af0, 0x004a7480): whether the kind has
-        // that handler at all - OnLoad, OnPlay, OnPause, OnStop, OnFinished
-        // and OnUpdate (0x00497500), and OnLoop for a group (0x00497800) -
-        // named in any case.
-        "local animScripts = {onload = 1, onplay = 1, onpause = 1, onstop = 1, onfinished = 1, onupdate = 1}\n"
+        // that handler at all - OnEvent (the base 0x00816830 first), OnLoad,
+        // OnPlay, OnPause, OnStop, OnFinished and OnUpdate (0x00497500), and
+        // OnLoop for a group (0x00497800) - named in any case.
+        "local animScripts = {onevent = 1, onload = 1, onplay = 1, onpause = 1, onstop = 1, onfinished = 1, onupdate = 1}\n"
         "local function hasScript(self, t, group)\n"
         "    if type(t) ~= 'string' and type(t) ~= 'number' then\n"
         "        error(('Usage: %s:HasScript(\\\"type\\\")'):format(tostring(scriptName(self) or '<unnamed>')), 3)\n"
@@ -13851,7 +13882,7 @@ void LuaEngine::registerCoreAPI() {
         // the usage error without a string (and, to set, a function or nil),
         // "%s doesn't have a \"%s\" script" for a name the kind has not, and
         // otherwise the handler's own spelling, so "onfinished" is OnFinished.
-        "local scriptSpelling = {onload = 'OnLoad', onplay = 'OnPlay', onpause = 'OnPause', onstop = 'OnStop',\n"
+        "local scriptSpelling = {onevent = 'OnEvent', onload = 'OnLoad', onplay = 'OnPlay', onpause = 'OnPause', onstop = 'OnStop',\n"
         "                        onfinished = 'OnFinished', onupdate = 'OnUpdate', onloop = 'OnLoop'}\n"
         "local function scriptSlot(self, t, group, usage)\n"
         "    local n = tostring(scriptName(self) or '<unnamed>')\n"
@@ -13863,8 +13894,9 @@ void LuaEngine::registerCoreAPI() {
         "    return scriptSpelling[t:lower()]\n"
         "end\n"
         "for meta, group in pairs({[animMeta] = false, [groupMeta] = true}) do\n"
-        "    meta.SetScript = function(self, t, fn)\n"
-        "        if fn ~= nil and type(fn) ~= 'function' then\n"
+        "    meta.SetScript = function(self, t, ...)\n"
+        "        local fn = ...\n"
+        "        if select('#', ...) == 0 or (fn ~= nil and type(fn) ~= 'function') then\n"
         "            error(('Usage: %s:SetScript(\"type\", function)'):format(tostring(scriptName(self) or '<unnamed>')), 2)\n"
         "        end\n"
         "        return __WoweeSetScriptSlot(self, scriptSlot(self, t, group, 'Usage: %s:SetScript(\"type\", function)'), fn)\n"
@@ -14014,9 +14046,10 @@ void LuaEngine::registerCoreAPI() {
         "end\n"
         // Finish asks a playing group to stop at the end of the loop it is
         // in (the pending-finish flag, +0x88 bit 2, 0x004a7090); a group
-        // that is not playing has nothing to finish.
+        // that is not playing, or is done (one of no length always is,
+        // 0x00498580 -> 0x00497920), has nothing to finish.
         "function groupMeta:Finish()\n"
-        "    if self.isPlaying then self.pendingFinish = true end\n"
+        "    if self.isPlaying and not self:IsDone() then self.pendingFinish = true end\n"
         "end\n"
         "function groupMeta:IsPendingFinish() return self.pendingFinish == true end\n"
         // The end (0x0049b470): OnUpdate once more and OnFinished with whether Finish was
@@ -16759,10 +16792,15 @@ void LuaEngine::registerCoreAPI() {
         // their own errors, and one that would end up following itself the
         // loop error. Takes what the other font has and it has not set itself, now and
         // as that changes; GetFontObject (0x004a42d0) answers the font followed, or nil.
-        "    SetFontObject = function(self, src)\n"
+        "    SetFontObject = function(self, ...)\n"
+        "        if select('#', ...) == 0 then fontUsage(self, 'Usage: %s:SetFontObject(font or \"font\" or nil)') end\n"
+        "        local src = ...\n"
         "        local was = rawget(self, 'fontObject')\n"
-        "        if was and was ~= src and fontKids[was] then fontKids[was][self] = nil end\n"
-        "        if src == nil then self.fontObject = nil return end\n"
+        "        if src == nil then\n"
+        "            if was and fontKids[was] then fontKids[was][self] = nil end\n"
+        "            self.fontObject = nil\n"
+        "            return\n"
+        "        end\n"
         "        if type(src) == 'string' then\n"
         "            local f = _G[src]\n"
         "            if type(f) ~= 'table' or getmetatable(f) ~= __WoweeFontMT then\n"
@@ -16786,6 +16824,7 @@ void LuaEngine::registerCoreAPI() {
         "            p = rawget(p, 'fontObject')\n"
         "        end\n"
         "        if was == src then return end\n"
+        "        if was and fontKids[was] then fontKids[was][self] = nil end\n"
         "        self.fontObject = src\n"
         "        fontKids[src] = fontKids[src] or setmetatable({}, {__mode = 'k'})\n"
         "        fontKids[src][self] = true\n"

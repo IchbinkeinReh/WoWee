@@ -5147,6 +5147,58 @@ TEST_CASE("the group's voice channel silences through the group (0x00500d80)", "
     CHECK(s.sent().of(Opcode::CMSG_CHANNEL_UNSILENCE_VOICE).size() == 1);
 }
 
+// unrev3 reviews (FIXER BW): GetStringHeight 0x0048df00, the switch reader
+// 0x00815500 (low 32 bits), Animation SetScript 0x004a5cc0 / Alpha GetChange
+// 0x004a6e20 / Rotation SetOrigin 0x004a6500, Font SetFontObject 0x004a4280,
+// Quit 0x00510450, ForceLogout 0x005109f0, DetectWowMouse 0x005fa050.
+TEST_CASE("reviewed widget and system calls answer as 12340 (BW)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    ui.run("bwF = CreateFrame('Frame', 'BwFrame', UIParent) bwS = bwF:CreateFontString()");
+    CHECK(ui.is("bwS:GetStringHeight() == 0"));
+    ui.run("bwB = CreateFrame('Button', nil, UIParent)");
+    CHECK(ui.is("bwB:GetTextHeight() == 0"));   // no font string (0x00978150)
+    ui.run("bwSl = CreateFrame('Slider', nil, UIParent) bwEn = 0 "
+           "bwSl:SetScript('OnEnable', function() bwEn = bwEn + 1 end) bwSl:Enable() bwSl:Enable()");
+    CHECK(ui.is("bwEn == 2"));   // 0x009720e0 runs it every time
+    ui.run("bwF:SetResizable(4294967296)");
+    CHECK(ui.is("not bwF:IsResizable()"));
+    ui.run("bwF:SetResizable(4294967297)");
+    CHECK(ui.is("bwF:IsResizable()"));
+
+    ui.run("bwG = bwF:CreateAnimationGroup() bwA = bwG:CreateAnimation('Alpha') bwR = bwG:CreateAnimation('Rotation')");
+    CHECK(ui.is("not pcall(bwA.SetScript, bwA, 'OnPlay')"));
+    CHECK(ui.is("pcall(bwA.SetScript, bwA, 'OnPlay', nil)"));
+    CHECK(ui.is("bwA:HasScript('OnEvent') == 1 and pcall(bwG.SetScript, bwG, 'onevent', function() end)"));
+    CHECK(ui.is("bwA:GetChange() == 0"));
+    ui.run("bwA:SetChange(0.5)");
+    CHECK(ui.is("math.abs(bwA:GetChange() - 127 / 255) < 1e-6"));
+    ui.run("bwA:SetChange(3)");
+    CHECK(ui.is("math.abs(bwA:GetChange() - 1) < 1e-6"));
+    ui.run("bwR:SetOrigin('foo', '10', 20)");
+    CHECK(ui.is("select(1, bwR:GetOrigin()) == 'CENTER'"));
+
+    ui.run("bwFa = CreateFont('BwFontA') bwFb = CreateFont('BwFontB') bwFb:SetFontObject(bwFa)");
+    CHECK(ui.is("not pcall(bwFb.SetFontObject, bwFb)"));
+    CHECK(ui.is("bwFb:GetFontObject() == bwFa"));
+    CHECK(ui.is("not pcall(bwFb.SetFontObject, bwFb, 'BwNoSuchFont') and bwFb:GetFontObject() == bwFa"));
+    ui.run("bwFb:SetFontObject(nil)");
+    CHECK(ui.is("bwFb:GetFontObject() == nil"));
+
+    ui.run("bwMouse = 0 local f = CreateFrame('Frame') f:RegisterEvent('WOW_MOUSE_NOT_FOUND') "
+           "f:SetScript('OnEvent', function() bwMouse = bwMouse + 1 end)");
+    CHECK(ui.is("select('#', DetectWowMouse()) == 0 and bwMouse == 1"));
+
+    ui.run("ForceLogout()");
+    CHECK(s.sent().of(Opcode::CMSG_PLAYER_LOGOUT).size() == 1);
+    CHECK(s.sent().of(Opcode::CMSG_LOGOUT_REQUEST).empty());
+    s.handler().requestLogout(false);
+    s.handler().requestLogout(true);   // a logout pending: nothing
+    CHECK(s.sent().of(Opcode::CMSG_LOGOUT_REQUEST).size() == 1);
+}
+
 // T511 follow-up: neither AcceptQuest (0x0058cd20) nor ConfirmAcceptQuest
 // (0x0058c910) watches the quest; FrameXML's QuestLogFrame does on
 // QUEST_ACCEPTED (AddQuestWatch(arg1) with AUTO_QUEST_WATCH "1") - once.

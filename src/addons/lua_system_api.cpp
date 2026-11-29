@@ -4515,7 +4515,8 @@ static int lua_GetCurrentMultisampleFormat(lua_State* L) {
 /// SetMultisampleFormat(row) - the dropdown's row, counted from one.
 static int lua_SetMultisampleFormat(lua_State* L) {
     auto* svc = getLuaServices(L);
-    const int row = static_cast<int>(luaL_optnumber(L, 1, 0));
+    // 0x0054f980: anything but a number is row 1.
+    const int row = lua_isnumber(L, 1) ? static_cast<int>(lua_tonumber(L, 1)) : 1;
     if (svc && svc->setAntiAliasingIndex && row >= 1) svc->setAntiAliasingIndex(row - 1);
     return 0;
 }
@@ -4583,7 +4584,8 @@ static int lua_GetRefreshRates(lua_State* L) {
 
 static int lua_SetScreenResolution(lua_State* L) {
     auto* svc = getLuaServices(L);
-    const int row = static_cast<int>(luaL_optnumber(L, 1, 0));
+    // 0x0054f570: anything but a number is row 1.
+    const int row = lua_isnumber(L, 1) ? static_cast<int>(lua_tonumber(L, 1)) : 1;
     if (svc && svc->setResolutionIndex && row >= 1) svc->setResolutionIndex(row - 1);
     return 0;
 }
@@ -8107,24 +8109,22 @@ static int lua_Quit(lua_State* L) {
 
 /// ForceQuit() / ForceLogout() - leave now rather than after the timer.
 ///
-/// QUIT's OnAccept calls the first, and the popup exists to offer exactly this:
-/// the server has imposed a countdown and the player would rather not wait.
-/// There is no message that shortens it - the server owns the timer - so what
-/// this can honestly do is ask again, which is what the real client's button
-/// amounts to once the timer is already running.
+/// QUIT's OnAccept calls the first (the popup's "exit now").
 ///
-/// Bound together because CAMP carries the same pair and it would be strange
-/// for one to answer and not the other, even though Blizzard has that call
-/// commented out with a note saying forced logout is unfinished.
+/// 12340: ForceQuit (0x00510a00 -> 0x004033c0(0)) ends the process at once,
+/// no packet; ForceLogout (0x005109f0 -> 0x006b21f0 -> 0x006b1930(0, 1))
+/// sends an empty CMSG_PLAYER_LOGOUT, pending logout or not, and starts no
+/// logout of its own.
 static int lua_ForceQuit(lua_State* L) {
-    // The same thing Quit does, and deliberately the same code: asking again
-    // is what the popup's button amounts to once the server owns the timer.
-    return lua_Quit(L);
+    if (auto* svc = getLuaServices(L); svc && svc->quitApplication) svc->quitApplication();
+    return 0;
 }
 
 static int lua_ForceLogout(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (gh) gh->requestLogout(/*exitAfterLogout=*/false);
+    if (!gh || game::wireOpcode(game::Opcode::CMSG_PLAYER_LOGOUT) == 0xFFFF) return 0;
+    network::Packet packet(game::wireOpcode(game::Opcode::CMSG_PLAYER_LOGOUT));
+    gh->sendInterfaceRequest(packet);
     return 0;
 }
 
@@ -11425,8 +11425,19 @@ void registerSystemLuaAPI(lua_State* L) {
             if (auto* gh = getGameHandler(L)) gh->resetTutorials();
             return 0;
         }},
-                // A Mac-only mouse this build does not look for.
-                {"DetectWowMouse",              luaReturnNil},
+                // DetectWowMouse() (0x005fa050 -> 0x005f9790): enableWowMouse
+                // "1", and with no such mouse found WOW_MOUSE_NOT_FOUND and the
+                // CVar back to "0" (none is ever found here). No values.
+                {"DetectWowMouse", [](lua_State* L) -> int {
+            auto& store = cvarStore();
+            if (const auto it = store.find("enablewowmouse"); it != store.end() && it->second != "0") {
+                noteCVarChange("enablewowmouse", "0");
+                it->second = "0";
+                saveStoredCVars();
+            }
+            if (auto* gh = getGameHandler(L)) gh->fireAddonEvent("WOW_MOUSE_NOT_FOUND", {});
+            return 0;
+        }},
                 // No Battle.net, so no chat to filter.
                 {"BNSetMatureLanguageFilter",   lua_ReturnNothing},
                 // ShowHelm([show]) (0x0051c0b0): the flag as the client

@@ -1951,20 +1951,9 @@ void SocialHandler::requestLogout(bool exitAfterLogout) {
         }
         return;
     }
-    if (loggingOut_) {
-        // Asked a second time while a logout is already running. For Exit that
-        // is the player saying they would rather not wait, which is exactly
-        // what ForceQuit is described as doing and what the countdown popup's
-        // own button is for.
-        if (exitAfterLogout) {
-            LOG_WARNING("Exit Game asked for during a logout - closing now");
-            if (owner_.logoutCompleteCallbackRef()) owner_.logoutCompleteCallbackRef()(true);
-            return;
-        }
-        // Nothing said: the countdown popup is already up. This printed
-        // "Already logging out."
-        return;
-    }
+    // Asked again while a logout is pending: nothing, for Logout and Quit
+    // alike (0x006b1930 returns on +0x2f59). Leaving at once is ForceQuit's.
+    if (loggingOut_) return;
     auto packet = LogoutRequestPacket::build();
     owner_.getSocket()->send(packet);
     loggingOut_ = true;
