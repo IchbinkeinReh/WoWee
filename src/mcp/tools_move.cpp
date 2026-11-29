@@ -334,7 +334,7 @@ void addMoveTools(Toolbox& box) {
                 optional("timeout", number("seconds, 60 by default", 1, 300)),
                 optional("stop_in_combat", flag("end the walk when combat begins"))}),
         walk);
-    w.patienceOf = [](const json& a) { return a.value("timeout", 60.0) + 10.0; };
+    w.patienceOf = [](const json& a) { return a.value("timeout", 60.0) + 20.0; };
     box.push_back(std::move(w));
     box.push_back(handsTool(
         "camera",

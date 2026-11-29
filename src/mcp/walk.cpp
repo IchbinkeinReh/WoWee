@@ -55,7 +55,9 @@ public:
         const float dz = goal->z - me.z;
         const bool floats = cc->isSwimming() || cc->isFlightAirborne();
         if (away <= options_.stopWithin && (std::fabs(dz) < 4.0f || floats)) return over(s, "arrived", true);
-        if (s.now() - start_ > options_.timeout) return over(s, "time ran out", false);
+        // From the call's start, keys freed first included, so the answer
+        // comes before the server's patience (timeout + 20 s) runs out.
+        if (s.elapsed() > options_.timeout) return over(s, "time ran out", false);
         if (options_.stopInCombat && inCombat(*gh)) return over(s, "in combat", false);
 
         if (backUntil_ > s.now()) return Script::Step::Again;
