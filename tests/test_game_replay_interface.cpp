@@ -8393,6 +8393,42 @@ TEST_CASE("an inventory refusal of the looted item closes the loot (0x006e2e90)"
     CHECK(ui.is("seen[1] == 'LOOT_OPENED 1'"));
 }
 
+// FIXER CJ: SMSG_INIT_WORLD_STATES sets each value as a single update does
+// (0x00526530 case 0x2c2 -> 0x00549440) and empties nothing: 12340's table
+// of held values (0x00be8f58) is only ever written by 0x00549440. WoWee
+// cleared it at every INIT_WORLD_STATES and every new world.
+TEST_CASE("INIT_WORLD_STATES keeps the values it does not name (0x00549440)", "[replay][interface]") {
+    const auto init = [](uint32_t map, uint32_t zone, std::vector<std::pair<uint32_t, uint32_t>> pairs) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_INIT_WORLD_STATES));
+        p.writeUInt32(map);
+        p.writeUInt32(zone);
+        p.writeUInt32(0);
+        p.writeUInt16(static_cast<uint16_t>(pairs.size()));
+        for (const auto& [k, v] : pairs) {
+            p.writeUInt32(k);
+            p.writeUInt32(v);
+        }
+        return p;
+    };
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("n = 0 local f = CreateFrame('Frame') f:RegisterEvent('UPDATE_WORLD_STATES') "
+           "f:SetScript('OnEvent', function() n = n + 1 end)");
+    s.receive(init(489, 3277, {{1581, 2}, {1582, 3}}));
+    CHECK(s.handler().getWorldState(1581) == 2u);
+    CHECK(ui.is("n == 1"));
+    // The next place's packet names only one of them.
+    s.receive(init(1, 14, {{1581, 0}, {3191, 8}}));
+    CHECK(s.handler().getWorldState(1581) == 0u);
+    CHECK(s.handler().getWorldState(1582) == 3u);
+    CHECK(s.handler().getWorldState(3191) == 8u);
+    CHECK(ui.is("n == 2"));
+    // The same again moves nothing: no event.
+    s.receive(init(1, 14, {{1581, 0}, {3191, 8}}));
+    CHECK(ui.is("n == 2"));
+}
+
 // T423 (FIXER AD): an item's use goes out through the cast routine
 // (0x0080ac90: CMSG_USE_ITEM, then the tail CMSG_CAST_SPELL shares), which
 // fires UNIT_SPELLCAST_SENT with the spell's name and rank; WoWee raised it
