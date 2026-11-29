@@ -1675,6 +1675,14 @@ void GameHandler::registerCoreOpcodes() {
                 return;
             }
             standState_ = newStandState;
+            // 0x006e2b30, any state but standing: a loot open is closed and
+            // released as by moving (0x0071b6b0 -> 0x00523640(1,1,0), an
+            // item's loot stays), and an auto attack stopped (0x0071af90 ->
+            // 0x006e1660).
+            if (newStandState != 0) {
+                closeLootByMoving();
+                if (isAutoAttacking()) stopAutoAttack();
+            }
             // Out of the chair the barber's window closes (0x006e2b30).
             if (barberShopOpen_ && (newStandState < 4 || newStandState > 6)) {
                 barberLeft_ = true;

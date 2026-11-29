@@ -3541,6 +3541,55 @@ TEST_CASE("leaving the barber's chair keeps the paid style (V661)", "[replay][in
     CHECK(ch->appearanceBytes == 0x01000000u);
 }
 
+// 0x006e2b30: sitting (any stand state but 0) closes and releases a loot as
+// moving does (0x0071b6b0 -> 0x00523640(1,1,0)) - an item's loot stays - and
+// stops an auto attack (0x0071af90 -> 0x006e1660); standing up does neither.
+TEST_CASE("sitting down closes the loot and stops the attack (0x006e2b30)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181}, {UF::UNIT_FIELD_FLAGS, 0x8}});
+    auto& gh = s.handler();
+    const auto state = [&](uint8_t v) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_STANDSTATE_UPDATE));
+        p.writeUInt8(v);
+        s.receive(p);
+    };
+    const auto openLoot = [&](uint64_t guid) {
+        wowee::network::Packet loot(wowee::game::wireOpcode(Opcode::SMSG_LOOT_RESPONSE));
+        loot.writeUInt64(guid);
+        loot.writeUInt8(1);
+        loot.writeUInt32(25);
+        loot.writeUInt8(0);
+        s.receive(loot);
+    };
+    openLoot(0xF130000BEC001511ull);
+    REQUIRE(gh.isLootWindowOpen());
+    state(1);
+    CHECK_FALSE(gh.isLootWindowOpen());
+    CHECK(s.sent().of(Opcode::CMSG_LOOT_RELEASE).size() == 1);
+    state(0);
+    // An item's loot (a clam opened) is not closed by sitting.
+    openLoot(0x4000000000000933ull);
+    REQUIRE(gh.isLootWindowOpen());
+    state(1);
+    CHECK(gh.isLootWindowOpen());
+    CHECK(s.sent().of(Opcode::CMSG_LOOT_RELEASE).size() == 1);
+    gh.closeLoot();
+    state(0);
+
+    constexpr uint64_t kMammoth = 0xF130005D7C000002ull;
+    s.receive(UpdateObject().create(kMammoth, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 100},
+                                     {UF::UNIT_FIELD_MAXHEALTH, 100},
+                                     {UF::UNIT_FIELD_FACTIONTEMPLATE, 14}}));
+    gh.startAutoAttack(kMammoth);
+    REQUIRE(gh.isAutoAttacking());
+    const size_t stops = s.sent().of(Opcode::CMSG_ATTACKSTOP).size();
+    state(0);   // the same state: nothing
+    CHECK(s.sent().of(Opcode::CMSG_ATTACKSTOP).size() == stops);
+    state(8);   // kneel
+    CHECK(s.sent().of(Opcode::CMSG_ATTACKSTOP).size() == stops + 1);
+}
+
 // T364: PickupInventoryItem takes the bank's slots (40-67) and its bags'
 // slots (68-74) while a banker is open (0x005e7c00, 0x005e85d0 refuses them
 // only with none open). It did nothing for any slot past 23.
