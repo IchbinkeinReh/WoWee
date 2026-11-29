@@ -312,6 +312,9 @@ TEST_CASE("starting to move lets go of the loot", "[replay][playtest]") {
         p.writeUInt8(0);
         s.receive(p);
     };
+    s.receive(UpdateObject().create(0xF130005D7C000001ull, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 0}, {UF::UNIT_FIELD_MAXHEALTH, 100}}, false));
+    s.handler().lootTarget(0xF130005D7C000001ull);  // asked for, in sight (0x006d53b0)
     open(0xF130005D7C000001ull);
     REQUIRE(s.handler().isLootWindowOpen());
     s.handler().sendMovement(Opcode::MSG_MOVE_STOP);
@@ -322,6 +325,8 @@ TEST_CASE("starting to move lets go of the loot", "[replay][playtest]") {
     CHECK_FALSE(s.handler().isLootWindowOpen());
     CHECK(s.sent().of(Opcode::CMSG_LOOT_RELEASE).size() == 1);
     // An item's comes along.
+    s.receive(UpdateObject().create(0x4000000000000123ull, wowee::game::ObjectType::ITEM, {}, false));
+    s.handler().lootTarget(0x4000000000000123ull);  // the opened item is the asked loot (0x006dcd70)
     open(0x4000000000000123ull);
     REQUIRE(s.handler().isLootWindowOpen());
     s.handler().sendMovement(Opcode::MSG_MOVE_START_BACKWARD);
@@ -3387,4 +3392,32 @@ TEST_CASE("an aura update for a unit not in sight keeps nothing (0x007300a0)", "
     REQUIRE(auras != nullptr);
     REQUIRE_FALSE(auras->empty());
     CHECK(auras->front().spellId == 774);
+}
+
+// 0x006d53b0: a loot answer for a corpse nobody asked for is released, not
+// opened; one for the asked corpse in sight opens.
+TEST_CASE("a loot not asked for is released (0x006d53b0)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    constexpr uint64_t kCorpse = 0xF130005D7C000003ull;
+    s.receive(UpdateObject().create(kCorpse, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 0}, {UF::UNIT_FIELD_MAXHEALTH, 100}}, false));
+    const auto answer = [&](uint8_t type) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_LOOT_RESPONSE));
+        p.writeUInt64(kCorpse);
+        p.writeUInt8(type);
+        p.writeUInt32(25);
+        p.writeUInt8(0);
+        s.receive(p);
+    };
+    answer(1);
+    CHECK_FALSE(s.handler().isLootWindowOpen());
+    CHECK(s.sent().of(Opcode::CMSG_LOOT_RELEASE).size() == 1);
+    // Skinning needs no asking.
+    answer(6);
+    CHECK(s.handler().isLootWindowOpen());
+    s.handler().closeLoot();
+    s.handler().lootTarget(kCorpse);
+    answer(1);
+    CHECK(s.handler().isLootWindowOpen());
 }

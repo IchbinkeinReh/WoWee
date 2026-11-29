@@ -1402,6 +1402,8 @@ void InventoryHandler::closeLoot() {
         owner_.getSocket()->send(packet);
     }
     lootWindowOpen_ = false;
+    // 0x00523640 -> 0x006cedd0: the asked loot is let go with the open one.
+    pendingLootGuid_ = 0;
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("LOOT_CLOSED", {});
     // Do NOT locally despawn a gather node on loot-close. Node lifetime is
     // server-authoritative: a mineral vein / herb can still hold charges for another
@@ -1425,24 +1427,61 @@ void InventoryHandler::handleLootResponse(network::Packet& packet) {
     // it: by its game error, with its sound, for the loot the player asked
     // for; for anything else only an already picked pocket. The parse
     // below finds nothing in it and goes no further.
-    if (const size_t start = packet.getReadPos(); packet.hasRemaining(10)) {
+    //
+    // Before anything, whether the answer is taken at all (0x006d53b0's
+    // first test, loot_error::answerTaken): one for a loot the player did
+    // not ask for is released again (CMSG_LOOT_RELEASE unless it is a
+    // refusal), and the asked loot forgotten.
+    if (const size_t start = packet.getReadPos(); packet.hasRemaining(9)) {
         const uint64_t guid = packet.readUInt64();
         const uint8_t lootType = packet.readUInt8();
-        if (lootType == 0) {
-            const uint8_t reason = packet.readUInt8();
-            const bool asked = guid != 0 && guid == pendingLootGuid_;
-            if (asked || reason == loot_error::kAlreadyPickpocketed) {
-                const loot_error::Line line =
-                    asked ? loot_error::forReason(reason) : loot_error::alreadyPickpocketed();
-                owner_.addUIError(uiText(line.key, line.enUS));
-                owner_.playGameErrorSound(line.key);
+        const bool asked = loot_error::answerTaken(pendingLootGuid_, guid, lootType);
+        if (!asked) {
+            if (lootType == 0) {
+                if (packet.hasRemaining(1) && packet.readUInt8() == loot_error::kAlreadyPickpocketed) {
+                    const loot_error::Line line = loot_error::alreadyPickpocketed();
+                    owner_.addUIError(uiText(line.key, line.enUS));
+                    owner_.playGameErrorSound(line.key);
+                }
+            } else if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket()) {
+                LOG_INFO("SMSG_LOOT_RESPONSE for loot not asked for: guid=0x", std::hex, guid, std::dec,
+                         " type=", static_cast<int>(lootType), " - released");
+                owner_.getSocket()->send(LootReleasePacket::build(guid));
             }
-            if (asked) pendingLootGuid_ = 0;
+            pendingLootGuid_ = 0;
+            std::erase(awaitingRealm_, guid);
+            packet.skipAll();
+            return;
         }
+        if (lootType == 0) {
+            const uint8_t reason = packet.hasRemaining(1) ? packet.readUInt8() : 0;
+            const loot_error::Line line = loot_error::forReason(reason);
+            owner_.addUIError(uiText(line.key, line.enUS));
+            owner_.playGameErrorSound(line.key);
+            if (!loot_error::refusalKeepsAsked(reason)) {
+                pendingLootGuid_ = 0;
+                std::erase(awaitingRealm_, guid);
+            }
+            packet.skipAll();
+            return;
+        }
+        // A loot of something not in sight (0x004d4db0 mask 1) is the
+        // DIDNT_KILL line and released again.
+        if (!owner_.getEntityManager().getEntity(guid) &&
+            owner_.onlineItemsRef().find(guid) == owner_.onlineItemsRef().end()) {
+            const loot_error::Line line = loot_error::forReason(0);
+            owner_.addUIError(uiText(line.key, line.enUS));
+            owner_.playGameErrorSound(line.key);
+            if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket())
+                owner_.getSocket()->send(LootReleasePacket::build(guid));
+            packet.skipAll();
+            return;
+        }
+        // Taken: it is the asked loot from now on, until it is let go.
+        pendingLootGuid_ = guid;
         packet.setReadPos(start);
     }
     if (!LootResponseParser::parse(packet, currentLoot_)) return;
-    if (currentLoot_.lootGuid == pendingLootGuid_) pendingLootGuid_ = 0;
     LOG_INFO("SMSG_LOOT_RESPONSE: guid=0x", std::hex, currentLoot_.lootGuid, std::dec,
              " items=", currentLoot_.items.size(), " gold=", currentLoot_.gold);
     lootWindowOpen_ = true;
@@ -1559,7 +1598,10 @@ void InventoryHandler::handleLootReleaseResponse(network::Packet& packet) {
     // fires 0xfc only while one is set), so an answer for loot no longer open
     // - or for other loot than what is open now - closes nothing.
     const uint64_t released = packet.hasRemaining(8) ? packet.readUInt64() : 0;
+    const uint8_t releasedOk = packet.hasRemaining(1) ? packet.readUInt8() : 0;
     packet.skipAll();
+    // 0x006d59e0: a release of the asked loot (its byte set) forgets it.
+    if (releasedOk != 0 && released == pendingLootGuid_) pendingLootGuid_ = 0;
     if (released != 0) localLootState_.erase(released);
     if (!lootWindowOpen_ || (released != 0 && released != currentLoot_.lootGuid)) return;
     const uint64_t lootGuid = currentLoot_.lootGuid;
@@ -2657,7 +2699,7 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
     constexpr uint32_t kItemFieldFlagWrapped = 0x8;
     if (itemInfo && itemInfo->valid && (itemInfo->itemFlags & kItemFlagWrapper) != 0) {
         if ((owner_.getItemFieldFlags(itemGuid) & kItemFieldFlagWrapped) != 0) {
-            beginOpenItem();
+            beginOpenItem(0);
             // The paper torn, as the request goes (0x006dce70).
             if (auto* ac = owner_.services().audioCoordinator)
                 if (auto* sfx = ac->getUiSoundManager()) sfx->playByName("UnwrapGift");
@@ -3309,18 +3351,24 @@ bool InventoryHandler::placePendingGlyph(uint32_t socketIndex) {
     return true;
 }
 
-void InventoryHandler::beginOpenItem() {
+void InventoryHandler::beginOpenItem(uint64_t itemGuid) {
     // 0x006dcd70: the open loot let go (0x00523640), and whether what the
-    // item holds is taken at once (0x00513700).
+    // item holds is taken at once (0x00513700); the item is the asked loot
+    // from now on (+0x18e0), which its loot answer must name (0x006d53b0).
+    // A wrapped gift (0x006dce70) asks no loot: itemGuid 0.
     closeLoot();
     autoLoot_ = owner_.clickAutoLoots();
+    if (itemGuid != 0) pendingLootGuid_ = itemGuid;
 }
 
 void InventoryHandler::openItemBySlot(int backpackIndex) {
     if (backpackIndex < 0 || backpackIndex >= owner_.inventoryRef().getBackpackSize()) return;
-    if (owner_.inventoryRef().getBackpackSlot(backpackIndex).empty()) return;
+    const auto& slot = owner_.inventoryRef().getBackpackSlot(backpackIndex);
+    if (slot.empty()) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    beginOpenItem();
+    uint64_t itemGuid = slot.item.guid;
+    if (itemGuid == 0) itemGuid = owner_.backpackSlotGuidsRef()[backpackIndex];
+    beginOpenItem(itemGuid);
     auto packet = OpenItemPacket::build(0xFF, static_cast<uint8_t>(Inventory::NUM_EQUIP_SLOTS + backpackIndex));
     LOG_INFO("openItemBySlot: CMSG_OPEN_ITEM bag=0xFF slot=", (Inventory::NUM_EQUIP_SLOTS + backpackIndex));
     owner_.getSocket()->send(packet);
@@ -3329,10 +3377,18 @@ void InventoryHandler::openItemBySlot(int backpackIndex) {
 void InventoryHandler::openItemInBag(int bagIndex, int slotIndex) {
     if (bagIndex < 0 || bagIndex >= owner_.inventoryRef().NUM_BAG_SLOTS) return;
     if (slotIndex < 0 || slotIndex >= owner_.inventoryRef().getBagSize(bagIndex)) return;
-    if (owner_.inventoryRef().getBagSlot(bagIndex, slotIndex).empty()) return;
+    const auto& slot = owner_.inventoryRef().getBagSlot(bagIndex, slotIndex);
+    if (slot.empty()) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     uint8_t wowBag = static_cast<uint8_t>(Inventory::FIRST_BAG_EQUIP_SLOT + bagIndex);
-    beginOpenItem();
+    uint64_t itemGuid = slot.item.guid;
+    if (const uint64_t bagGuid = owner_.equipSlotGuidsRef()[Inventory::FIRST_BAG_EQUIP_SLOT + bagIndex];
+        itemGuid == 0 && bagGuid != 0) {
+        auto it = owner_.containerContentsRef().find(bagGuid);
+        if (it != owner_.containerContentsRef().end() && slotIndex < static_cast<int>(it->second.numSlots))
+            itemGuid = it->second.slotGuids[slotIndex];
+    }
+    beginOpenItem(itemGuid);
     auto packet = OpenItemPacket::build(wowBag, static_cast<uint8_t>(slotIndex));
     LOG_INFO("openItemInBag: CMSG_OPEN_ITEM bag=", (int)wowBag, " slot=", slotIndex);
     owner_.getSocket()->send(packet);

@@ -22,6 +22,22 @@ TEST_CASE("a refused loot is shown by its reason", "[loot_error]") {
     CHECK(std::string_view(le::forReason(16).key) == "ERR_NOT_WHILE_SHAPESHIFTED");
 }
 
+TEST_CASE("a loot answer is taken only for the asked guid (0x006d53b0)", "[loot_error]") {
+    constexpr uint64_t corpse = 0xF130000001000010ull;
+    constexpr uint64_t other = 0xF130000001000011ull;
+    CHECK(le::answerTaken(corpse, corpse, 1));
+    CHECK_FALSE(le::answerTaken(corpse, other, 1));
+    // With a loot asked, even a fishing answer for something else is refused.
+    CHECK_FALSE(le::answerTaken(corpse, other, 3));
+    // Nothing asked: only the kinds no CMSG_LOOT names.
+    CHECK_FALSE(le::answerTaken(0, other, 1));
+    CHECK_FALSE(le::answerTaken(0, other, 0));
+    CHECK_FALSE(le::answerTaken(0, other, 5));
+    for (uint8_t t : {2, 3, 4, 6, 7, 8}) CHECK(le::answerTaken(0, other, t));
+    CHECK(le::refusalKeepsAsked(16));
+    CHECK_FALSE(le::refusalKeepsAsked(4));
+}
+
 TEST_CASE("the loot refusals the character speaks", "[loot_error]") {
     CHECK(forGameError(le::forReason(4).key) == PlayerErrorSpeech::LOOT_TOO_FAR);
     CHECK(forGameError(le::forReason(5).key) == PlayerErrorSpeech::LOOT_BAD_FACING);

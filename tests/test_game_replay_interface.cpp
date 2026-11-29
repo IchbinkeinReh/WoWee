@@ -406,6 +406,9 @@ TEST_CASE("a letter's attachment is named and read with what it rolled", "[repla
                 "and strfind(looted[1], 'Gorilla') ~= nil"));
     CHECK(ui.is("GetLootRollItemInfo(rollId) == nil"));
     // And in a loot window: named and linked with what it rolled (0x00588430, 0x005884a0).
+    s.receive(UpdateObject().create(0xF130000BEC00150Full, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 0}, {UF::UNIT_FIELD_MAXHEALTH, 100}}, false));
+    s.handler().lootTarget(0xF130000BEC00150Full);  // asked for, in sight (0x006d53b0)
     wowee::network::Packet loot(wowee::game::wireOpcode(Opcode::SMSG_LOOT_RESPONSE));
     loot.writeUInt64(0xF130000BEC00150Full);
     loot.writeUInt8(1);
@@ -3600,6 +3603,9 @@ TEST_CASE("sitting down closes the loot and stops the attack (0x006e2b30)", "[re
         loot.writeUInt8(0);
         s.receive(loot);
     };
+    s.receive(UpdateObject().create(0xF130000BEC001511ull, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 0}, {UF::UNIT_FIELD_MAXHEALTH, 100}}, false));
+    s.handler().lootTarget(0xF130000BEC001511ull);  // asked for, in sight (0x006d53b0)
     openLoot(0xF130000BEC001511ull);
     REQUIRE(gh.isLootWindowOpen());
     state(1);
@@ -3607,6 +3613,8 @@ TEST_CASE("sitting down closes the loot and stops the attack (0x006e2b30)", "[re
     CHECK(s.sent().of(Opcode::CMSG_LOOT_RELEASE).size() == 1);
     state(0);
     // An item's loot (a clam opened) is not closed by sitting.
+    s.receive(UpdateObject().create(0x4000000000000933ull, wowee::game::ObjectType::ITEM, {}, false));
+    s.handler().lootTarget(0x4000000000000933ull);  // the opened item is the asked loot (0x006dcd70)
     openLoot(0x4000000000000933ull);
     REQUIRE(gh.isLootWindowOpen());
     state(1);
@@ -3924,6 +3932,9 @@ TEST_CASE("a loot slot answers five values and the coin goes at once (0x00588570
     Interface ui(s);
     ui.run("cleared = {} local f = CreateFrame('Frame') f:RegisterEvent('LOOT_SLOT_CLEARED') "
            "f:SetScript('OnEvent', function(self, event, a) cleared[#cleared + 1] = a end)");
+    s.receive(UpdateObject().create(0xF130000BEC001510ull, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 0}, {UF::UNIT_FIELD_MAXHEALTH, 100}}, false));
+    s.handler().lootTarget(0xF130000BEC001510ull);  // asked for, in sight (0x006d53b0)
     wowee::network::Packet loot(wowee::game::wireOpcode(Opcode::SMSG_LOOT_RESPONSE));
     loot.writeUInt64(0xF130000BEC001510ull);
     loot.writeUInt8(1);
@@ -3965,6 +3976,8 @@ TEST_CASE("IsFishingLoot answers loot type 3, not pickpocketing (0x005888e0)", "
     Session s;
     s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
     Interface ui(s);
+    s.receive(UpdateObject().create(0xF130000BEC001510ull, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}}, false));
     const auto open = [&](uint8_t type) {
         wowee::network::Packet loot(wowee::game::wireOpcode(Opcode::SMSG_LOOT_RESPONSE));
         loot.writeUInt64(0xF130000BEC001510ull);

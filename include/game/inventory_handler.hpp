@@ -189,6 +189,10 @@ public:
 
     // ---- Loot ----
     void lootTarget(uint64_t targetGuid);
+    /// The loot the player asks for other than by CMSG_LOOT (+0x18e0): the
+    /// chest of the player's own open-lock cast (SPELL_GO, 0x006d6520), 0 at
+    /// a new character's world entry (0x006e6b40).
+    void setAskedLoot(uint64_t guid) { pendingLootGuid_ = guid; }
     /// Take the coin on the corpse. Its own request, with no slot:
     /// money is not one of the numbered loot slots on the wire even
     /// though the interface shows it as one.
@@ -1221,7 +1225,7 @@ private:
     bool lootWindowOpen_ = false;
     bool autoLoot_ = false;
     void lootReady();
-    void beginOpenItem();
+    void beginOpenItem(uint64_t itemGuid);
     /// An item's own sound, 0 picked up, 1 put down (0x004d0090).
     void playItemSound(uint32_t displayInfoId, int which);
     uint64_t pendingMoveGuid_ = 0;
@@ -1229,8 +1233,10 @@ private:
     bool autoSellGrey_ = false;
     bool autoRepair_ = false;
     LootResponseData currentLoot_;
-    /// The loot the player last asked for by CMSG_LOOT (+0x18e0): a refusal
-    /// of it is shown and spoken (game/loot_error.hpp).
+    /// The loot the player asked for (+0x18e0): by CMSG_LOOT, by opening an
+    /// item, by an open-lock cast on a chest; kept while that loot is open,
+    /// let go with it. Only an answer for it is taken, and a refusal of it
+    /// shown and spoken (game/loot_error.hpp, 0x006d53b0).
     uint64_t pendingLootGuid_ = 0;
     std::vector<uint64_t> masterLootCandidates_;
 

@@ -841,6 +841,8 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
         // Buyback mirror persists across vendor windows within a session but
         // must not leak into another character's session.
         if (inventoryHandler_) inventoryHandler_->clearBuybackState();
+        // A new player object asks no loot (0x006e6b40 clears +0x18e0).
+        if (inventoryHandler_) inventoryHandler_->setAskedLoot(0);
 
         // Reset talent initialization so the first SMSG_TALENTS_INFO after login
         // correctly sets the active spec (static locals don't reset across logins).

@@ -46,4 +46,26 @@ constexpr Line alreadyPickpocketed() {
     return {"ERR_ALREADY_PICKPOCKETED", "Your target has already had its pockets picked"};
 }
 
+/// Whether 0x006d53b0 takes a loot answer at all. `asked` is the loot the
+/// player asked for (+0x18e0: set by CMSG_LOOT 0x006dad90/0x006dac40, by
+/// opening an item 0x006dcd70, by the player's open-lock cast on a chest
+/// 0x006d6520). An answer for that guid is taken; with nothing asked, only
+/// the kinds no request names - pickpocketing 2, fishing 3, disenchanting 4,
+/// skinning 6, prospecting 7, milling 8. Anything else is refused: a loot
+/// is released again (CMSG_LOOT_RELEASE for a type other than 0) and the
+/// asked guid forgotten.
+constexpr bool answerTaken(uint64_t asked, uint64_t guid, uint8_t lootType) {
+    if (asked != 0) return guid == asked;
+    return lootType == 2 || lootType == 3 || lootType == 4 || lootType == 6 ||
+           lootType == 7 || lootType == 8;
+}
+
+/// A refusal of the asked loot whose line 0x006d53b0 says and returns at
+/// once, keeping +0x18e0 (PLAYER_NOT_FOUND 10, MASTER_INV_FULL 12,
+/// MASTER_UNIQUE_ITEM 13, MASTER_OTHER 14, NOT_WHILE_SHAPESHIFTED 16); every
+/// other reason forgets it.
+constexpr bool refusalKeepsAsked(uint8_t reason) {
+    return reason == 10 || reason == 12 || reason == 13 || reason == 14 || reason == 16;
+}
+
 }  // namespace wowee::game::loot_error

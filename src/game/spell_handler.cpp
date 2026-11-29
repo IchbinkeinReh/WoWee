@@ -2,6 +2,7 @@
 #include "game/spell_handler.hpp"
 #include "game/removed_spell.hpp"
 #include "game/combat_handler.hpp"
+#include "game/inventory_handler.hpp"
 #include "game/combat_text_filter.hpp"
 #include "game/spell_book_tabs.hpp"
 #include "game/unit_combat.hpp"
@@ -5373,6 +5374,26 @@ void SpellHandler::handleSpellGo(network::Packet& packet) {
     if (data.hasPower) castPowerSaid(data.casterUnit, data.spellId, data.power, true);
     // 0x00805330 for a cast that had no start (instant), as for one that had.
     if (owner_.spellCastBeginCallbackRef()) owner_.spellCastBeginCallbackRef()(data.casterUnit, data.spellId);
+
+    // 0x0080e1b0 (0x0080f5e4-0x0080f6a5): the player's own cast (caster and
+    // caster unit the player, cast flags 0x41 clear) with an OPEN_LOCK
+    // effect (0x21) on its one hit target, a game object of type 3 (chest):
+    // that chest is the asked loot (0x006d6520 sets +0x18e0), so the loot
+    // answer the opening brings is taken (0x006d53b0).
+    if (data.casterUnit == owner_.getPlayerGuid() && data.casterGuid == data.casterUnit &&
+        (data.castFlags & 0x41u) == 0 && data.hitTargets.size() == 1) {
+        loadSpellNameCache();
+        const auto it = owner_.spellNameCacheRef().find(data.spellId);
+        const bool opensLock = it != owner_.spellNameCacheRef().end() &&
+                               std::find(std::begin(it->second.effectIds), std::end(it->second.effectIds),
+                                         33u) != std::end(it->second.effectIds);
+        const auto target = opensLock ? owner_.getEntityManager().getEntity(data.hitTargets.front()) : nullptr;
+        const uint16_t bytes1 = fieldIndex(UF::GAMEOBJECT_BYTES_1);
+        if (target && target->getType() == ObjectType::GAMEOBJECT && bytes1 != 0xFFFF &&
+            ((target->getField(bytes1) >> 8) & 0xFFu) == 3u) {
+            if (auto* inv = owner_.getInventoryHandler()) inv->setAskedLoot(data.hitTargets.front());
+        }
+    }
 
     // 0x0080e1b0: a unit the player charmed (else summoned) - the pet - puts
     // the cast in the pet's history: its cooldown and category's, through
