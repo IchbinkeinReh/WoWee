@@ -4345,8 +4345,11 @@ void EntityController::handleValuesUpdate(const UpdateBlock& block) {
         for (const char* event : fieldEvents)
             for (const auto& token : tokens) pendingEvents_.emit(event, {token});
     }
-    if (watchesCharmer && charmerOf() != oldCharmer && owner_.getSpellHandler())
-        owner_.getSpellHandler()->onUnitCharmedByChanged(block.guid, oldCharmer);
+    if (watchesCharmer && charmerOf() != oldCharmer) {
+        // 0x00728d60 also clears +0xa30 0x1000 (named like the player).
+        if (owner_.getMovementHandler()) owner_.getMovementHandler()->onCharmedByChanged(block.guid);
+        if (owner_.getSpellHandler()) owner_.getSpellHandler()->onUnitCharmedByChanged(block.guid, oldCharmer);
+    }
 
     for (int i = 0; i < 2; ++i) {
         if (!watchesPet[i] || guidAt(petLo[i]) == oldPet[i]) continue;

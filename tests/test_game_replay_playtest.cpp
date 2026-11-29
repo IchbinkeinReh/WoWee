@@ -673,15 +673,17 @@ TEST_CASE("a teleport is the named unit's", "[replay][playtest]") {
     CHECK(eye->getY() == Catch::Approx(600.0f));
 }
 
-// T519 (+0xa30 0x1000): a unit whose control is taken while it charms another
-// (0x0071c930(0)) is named like the player until its charm changes (0x00728d60).
-TEST_CASE("a unit taken over while it charms is named like the player", "[replay][playtest]") {
+// T519 (+0xa30 0x1000): a unit whose control is taken while it is charmed
+// (0x0071c930(0) reads unit field +0x18, UNIT_FIELD_CHARMEDBY) is named like
+// the player until that field changes at all (0x00728d60, its watcher) - also
+// when it changes away and back to the same charmer.
+TEST_CASE("a unit taken over while it is charmed is named like the player", "[replay][playtest]") {
     constexpr uint64_t kUnit = 0xACull, kOther = 0xADull;
     Session s;
     spawnPlayer(s);
     s.receive(replay::UpdateObject().create(kUnit, wowee::game::ObjectType::UNIT,
                                             {{UF::UNIT_FIELD_HEALTH, 100},
-                                             {UF::UNIT_FIELD_CHARM, static_cast<uint32_t>(kOther)}}));
+                                             {UF::UNIT_FIELD_CHARMEDBY, static_cast<uint32_t>(kOther)}}));
     auto* mh = s.handler().getMovementHandler();
     REQUIRE(mh);
     CHECK_FALSE(mh->namedLikePlayer(kUnit));
@@ -690,8 +692,14 @@ TEST_CASE("a unit taken over while it charms is named like the player", "[replay
     control.writeUInt8(0);
     s.receive(control);
     CHECK(mh->namedLikePlayer(kUnit));
-    s.receive(replay::UpdateObject().values(kUnit, {{UF::UNIT_FIELD_CHARM, 0u}}));
+    s.receive(replay::UpdateObject().values(kUnit, {{UF::UNIT_FIELD_CHARMEDBY, 0u}}));
+    s.receive(replay::UpdateObject().values(kUnit, {{UF::UNIT_FIELD_CHARMEDBY, static_cast<uint32_t>(kOther)}}));
     CHECK_FALSE(mh->namedLikePlayer(kUnit));
+    // Its UNIT_FIELD_CHARM is not the field.
+    s.receive(control);
+    CHECK(mh->namedLikePlayer(kUnit));
+    s.receive(replay::UpdateObject().values(kUnit, {{UF::UNIT_FIELD_CHARM, 0x99u}}));
+    CHECK(mh->namedLikePlayer(kUnit));
 }
 
 // U7: 0x005488f0. Wintergrasp's "next battle" stood still between the server's answers.

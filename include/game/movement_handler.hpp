@@ -87,10 +87,13 @@ public:
     /// unit it possesses - or none (0). movementInfo is that unit's movement.
     [[nodiscard]] uint64_t activeMover() const;
     /// +0xa30 0x1000 of a unit but the player: set when a control update
-    /// takes control of it while its UNIT_FIELD_CHARM names a unit
-    /// (0x0071c930(0)), cleared when that field changes (0x00728d60). Such a
-    /// unit is named like the player (0x0071ffc0).
-    [[nodiscard]] bool namedLikePlayer(uint64_t guid) const;
+    /// takes control of it while its UNIT_FIELD_CHARMEDBY names a unit
+    /// (0x0071c930(0) reads unit field +0x18), cleared by any change of that
+    /// field (0x00728d60, its watcher: 0x004d5ba0(3, 0x18, ...)). Such a unit
+    /// is named like the player (0x0071ffc0).
+    [[nodiscard]] bool namedLikePlayer(uint64_t guid) const { return namedLikePlayer_.count(guid) != 0; }
+    /// 0x00728d60: the unit's UNIT_FIELD_CHARMEDBY changed.
+    void onCharmedByChanged(uint64_t guid) { namedLikePlayer_.erase(guid); }
     /// The unit the camera looks through (the camera's +0x88): the farsight
     /// object in view, else the player.
     [[nodiscard]] uint64_t cameraTarget() const;
@@ -658,7 +661,7 @@ private:
     std::unordered_map<uint64_t, vehicle::MoveSpline> moveSplines_;
         MovementInfo heldPlayerMovement_;      ///< the player's while another unit moves
     std::unordered_map<uint64_t, bool> unitControl_;  ///< +0xa30 0x400 of units but the player
-    std::unordered_map<uint64_t, uint64_t> charmingWhenControlLost_;  ///< +0xa30 0x1000: the charm then
+    std::unordered_set<uint64_t> namedLikePlayer_;  ///< +0xa30 0x1000
     /// A control update for a unit not in view, kept for its create
     /// (0x00716060: DAT_00ca1248..50).
     std::optional<std::pair<uint64_t, bool>> pendingControl_;
