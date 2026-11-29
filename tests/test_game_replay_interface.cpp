@@ -6649,13 +6649,21 @@ TEST_CASE("each registrar close shuts its own window (0x005a24f0, 0x00599f00)", 
     Interface ui(s);
     ui.run("seen = '' local f = CreateFrame('Frame') f:RegisterEvent('PETITION_VENDOR_CLOSED') "
            "f:RegisterEvent('GUILD_REGISTRAR_CLOSED') f:SetScript('OnEvent', function(_, e) seen = seen .. e .. ';' end)");
-    const auto offer = [&](uint32_t itemId) {
+    // FIXER CL: a window only for a registrar in sight (0x006d69f0), which
+    // one by its NPC flags (0x40000 | 0x80000 the guild's).
+    const auto offer = [&](uint32_t itemId, uint64_t npc = 0xF130000000000777ull) {
+        if (npc != 0xF130000000000778ull)
+            s.receive(UpdateObject().create(npc, wowee::game::ObjectType::UNIT,
+                                            {{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100},
+                                             {UF::UNIT_NPC_FLAGS, itemId == 5863 ? 0xC0000u : 0x40000u}}, false));
         wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_PETITION_SHOWLIST));
-        p.writeUInt64(0xF130000000000777ull);
+        p.writeUInt64(npc);
         p.writeUInt8(1);
         for (uint32_t v : {1u, itemId, 16161u, 1000u, 0u, 9u}) p.writeUInt32(v);
         s.receive(p);
     };
+    offer(5863, 0xF130000000000778ull);        // a registrar not in sight: nothing
+    CHECK_FALSE(s.handler().hasPetitionShowlist());
     offer(5863);                               // a guild charter: the guild registrar
     ui.run("ClosePetitionVendor()");
     CHECK(ui.is("seen == ''"));
@@ -6663,7 +6671,7 @@ TEST_CASE("each registrar close shuts its own window (0x005a24f0, 0x00599f00)", 
     ui.run("CloseGuildRegistrar()");
     CHECK(ui.is("seen == 'GUILD_REGISTRAR_CLOSED;'"));
     CHECK_FALSE(s.handler().hasPetitionShowlist());
-    offer(23560);                              // an arena charter
+    offer(23560, 0xF130000000000779ull);       // an arena charter
     ui.run("CloseGuildRegistrar()");
     CHECK(ui.is("seen == 'GUILD_REGISTRAR_CLOSED;'"));
     ui.run("ClosePetitionVendor()");

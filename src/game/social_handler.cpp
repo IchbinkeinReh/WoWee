@@ -4005,6 +4005,13 @@ void SocialHandler::handleGuildCommandResult(network::Packet& packet) {
 void SocialHandler::handlePetitionShowlist(network::Packet& packet) {
     PetitionShowlistData data;
     if (!PetitionShowlistParser::parse(packet, data)) return;
+    // 0x006d69f0 keeps the list, then opens a window only for a registrar in
+    // sight as a unit (0x004d4db0 mask 8).
+    const auto unit = std::dynamic_pointer_cast<Unit>(owner_.getEntityManager().getEntity(data.npcGuid));
+    if (!unit) {
+        petitionCharters_ = data.charters;
+        return;
+    }
     // Either registrar's window opens with it (0x006d69f0 -> 0x00599e00 or
     // 0x005a22a0), set as the interaction object before the window takes it
     // (0x0051fce0): one open with that registrar already closes first.
@@ -4017,11 +4024,8 @@ void SocialHandler::handlePetitionShowlist(network::Packet& packet) {
     showPetitionDialog_ = true;
     // Which window by the registrar's own flags, as 0x006d69f0 picks it: a
     // petitioner that is also a tabard designer (NPC flags 0x40000 and
-    // 0x80000) is the guild registrar, any other the arena one. The charter
-    // on offer only stands in when the unit is not to hand.
-    petitionIsGuildCharter_ = data.isGuildCharter();
-    if (auto unit = std::dynamic_pointer_cast<Unit>(owner_.getEntityManager().getEntity(data.npcGuid)))
-        petitionIsGuildCharter_ = (unit->getNpcFlags() & 0xC0000u) == 0xC0000u;
+    // 0x80000) is the guild registrar, any other the arena one.
+    petitionIsGuildCharter_ = (unit->getNpcFlags() & 0xC0000u) == 0xC0000u;
     // The vendor panel opens on this. showPetitionDialog_ is what this
     // client's own dialog reads, and the interface's version was told
     // nothing, so walking up to a guild master or an arena registrar opened
@@ -4094,6 +4098,18 @@ void SocialHandler::handlePetitionQueryResponse(network::Packet& packet) {
 void SocialHandler::handlePetitionShowSignatures(network::Packet& packet) {
     auto rem = [&]() { return packet.getRemainingSize(); };
     if (rem() < 21) return;
+    // A charter whose owner is on the ignore list shows nothing (0x006d6d20
+    // asks 0x006b52e0 before anything else is done).
+    {
+        const size_t at = packet.getReadPos();
+        packet.readUInt64();
+        const uint64_t owner = packet.readUInt64();
+        packet.setReadPos(at);
+        if (owner_.ignoreListGuidsRef().count(owner) != 0) {
+            packet.skipAll();
+            return;
+        }
+    }
     // The charter shown before is closed first (0x006d6dda -> 0x005ceef0).
     closePetition();
     petitionInfo_ = PetitionInfo{};
@@ -7446,9 +7462,21 @@ void SocialHandler::sendMinimapPing(float wowX, float wowY) {
 void SocialHandler::handleSummonRequest(network::Packet& packet) {
     if (!packet.hasRemaining(16)) return;
 
-    owner_.summonerGuidRef()        = packet.readUInt64();
+    const uint64_t summoner     = packet.readUInt64();
     uint32_t zoneId             = packet.readUInt32();
     uint32_t timeoutMs          = packet.readUInt32();
+    // 0x006d8680: a dead player or a ghost (vtable +0x128) answers at once
+    // with CMSG_SUMMON_RESPONSE (that summoner, 0) and keeps nothing.
+    if (owner_.isPlayerDead() || owner_.isPlayerGhost()) {
+        if (owner_.getSocket()) {
+            network::Packet pkt(wireOpcode(Opcode::CMSG_SUMMON_RESPONSE));
+            pkt.writeUInt64(summoner);
+            pkt.writeUInt8(0);
+            owner_.getSocket()->send(pkt);
+        }
+        return;
+    }
+    owner_.summonerGuidRef()        = summoner;
     // The request names where the player would land, as an AreaTable id. The
     // client keeps all of it - the guid pair, this id, and `now + the length it
     // was given` as one stamp (0x00513bf0, which then fires CONFIRM_SUMMON) - and
