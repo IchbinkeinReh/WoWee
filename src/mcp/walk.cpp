@@ -62,6 +62,11 @@ public:
         if (s.elapsed() > options_.timeout) return over(s, "time ran out", false);
         if (options_.stopInCombat && inCombat(*gh)) return over(s, "in combat", false);
 
+        // Held again and again a step or two short: something solid stands
+        // on the very place (T527 (4): 40 stucks, 20 jumps for a minute 1.1
+        // yd from the goal). Said, not walked on.
+        nearGoal_ = away < std::max(3.0f, options_.stopWithin + 2.0f);
+        if (nearStucks_ >= 4) return over(s, "blocked at the goal", false);
         if (backUntil_ > s.now()) return Script::Step::Again;
         back_.set(false);
         // Afloat, straight at it: the ways planned are over the ground, and
@@ -238,6 +243,7 @@ private:
             if (moved > 2.5f) stuckRun_ = 0;
             return;
         }
+        if (nearGoal_) ++nearStucks_;
         if (swimming) {
             ++stuck_;
             ++stuckRun_;
@@ -373,6 +379,8 @@ private:
     int detours_ = 0;
     int stuck_ = 0;
     int stuckRun_ = 0;
+    bool nearGoal_ = false;  ///< a step or two from the goal, this step
+    int nearStucks_ = 0;     ///< held there
     std::vector<glm::vec3> stuckAt_;
     int jumps_ = 0;
     Steps pending_;
