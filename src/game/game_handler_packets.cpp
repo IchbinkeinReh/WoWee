@@ -1377,8 +1377,27 @@ void GameHandler::registerCoreOpcodes() {
     // Spirit healer / resurrect
     dispatchTable_[Opcode::SMSG_SPIRIT_HEALER_CONFIRM] = [this](network::Packet& packet) {
         if (!packet.hasRemaining(8)) return;
-        uint64_t npcGuid = packet.readUInt64();
-        if (npcGuid) {
+        const uint64_t named = packet.readUInt64();
+        // 0x006db010: for a ghost only (PLAYER_FLAGS 0x10), and only with the
+        // spirit healer a unit in sight no further than its combat reach
+        // (+0xf0) plus 4 yards - centre to centre, in three dimensions. A
+        // packet naming none means the one it named last, and accepts at
+        // once: CMSG_SPIRIT_HEALER_ACTIVATE, no question.
+        if (!isPlayerGhost()) return;
+        const uint64_t npcGuid = named != 0 ? named : spiritHealerConfirmGuid_;
+        const auto healer = npcGuid != 0 ? getEntityManager().getEntity(npcGuid) : nullptr;
+        const auto me = getEntityManager().getEntity(playerGuid);
+        if (!healer || !healer->isUnit() || !me) return;
+        const float reach = static_cast<const Unit&>(*healer).getCombatReach() + 4.0f;
+        const float dx = healer->getX() - me->getX(), dy = healer->getY() - me->getY(),
+                    dz = healer->getZ() - me->getZ();
+        if (dx * dx + dy * dy + dz * dz > reach * reach) return;
+        if (named == 0) {
+            activateSpiritHealer(npcGuid);
+            return;
+        }
+        spiritHealerConfirmGuid_ = named;
+        {
             resurrectCasterGuid_ = npcGuid;
             resurrectCasterName_ = "";
             resurrectIsSpiritHealer_ = true;

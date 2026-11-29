@@ -8429,6 +8429,42 @@ TEST_CASE("INIT_WORLD_STATES keeps the values it does not name (0x00549440)", "[
     CHECK(ui.is("n == 2"));
 }
 
+// FIXER CJ: SMSG_SPIRIT_HEALER_CONFIRM (0x006db010) asks only a ghost, and
+// only with the spirit healer in sight within its combat reach plus 4
+// yards; a packet naming no one accepts for the one named last at once
+// (CMSG_SPIRIT_HEALER_ACTIVATE).
+TEST_CASE("SPIRIT_HEALER_CONFIRM asks a ghost beside the healer (0x006db010)", "[replay][interface]") {
+    constexpr uint64_t kHealer = 0xF13000177D000501ull;
+    const auto confirm = [](uint64_t guid) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_SPIRIT_HEALER_CONFIRM));
+        p.writeUInt64(guid);
+        return p;
+    };
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 1}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::PLAYER_FLAGS, 0x10}});
+    Interface ui(s);
+    s.setConnected(true);
+    s.receive(UpdateObject().create(kHealer, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}}, false));
+    REQUIRE(s.handler().isPlayerGhost());
+    auto healer = s.handler().getEntityManager().getEntity(kHealer);
+    auto me = s.handler().getEntityManager().getEntity(Session::kPlayerGuid);
+    REQUIRE(healer);
+    REQUIRE(me);
+    // Too far: nothing.
+    healer->setPosition(me->getX() + 20.0f, me->getY(), me->getZ(), 0.0f);
+    s.receive(confirm(kHealer));
+    CHECK_FALSE(s.handler().showResurrectDialog());
+    // Beside the ghost: asked.
+    healer->setPosition(me->getX() + 3.0f, me->getY(), me->getZ(), 0.0f);
+    s.receive(confirm(kHealer));
+    CHECK(s.handler().showResurrectDialog());
+    CHECK(s.sent().of(Opcode::CMSG_SPIRIT_HEALER_ACTIVATE).empty());
+    // None named: the last one, accepted at once.
+    s.receive(confirm(0));
+    CHECK(s.sent().of(Opcode::CMSG_SPIRIT_HEALER_ACTIVATE).size() == 1);
+}
+
 // T423 (FIXER AD): an item's use goes out through the cast routine
 // (0x0080ac90: CMSG_USE_ITEM, then the tail CMSG_CAST_SPELL shares), which
 // fires UNIT_SPELLCAST_SENT with the spell's name and rank; WoWee raised it

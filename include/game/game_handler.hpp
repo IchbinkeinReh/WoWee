@@ -8292,6 +8292,9 @@ private:
     // (pet unlearn confirm state lives in SpellHandler)
     bool resurrectIsSpiritHealer_ = false;  // true = SMSG_SPIRIT_HEALER_CONFIRM, false = SMSG_RESURRECT_REQUEST
     uint64_t resurrectCasterGuid_ = 0;
+    /// The spirit healer SMSG_SPIRIT_HEALER_CONFIRM last named (0x00c9eb10),
+    /// which one naming none accepts at once.
+    uint64_t spiritHealerConfirmGuid_ = 0;
     std::string resurrectCasterName_;
     bool repopPending_ = false;
     uint64_t lastRepopRequestMs_ = 0;

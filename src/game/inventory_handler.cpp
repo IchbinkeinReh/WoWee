@@ -5205,6 +5205,11 @@ void InventoryHandler::withdrawItem(uint8_t srcBag, uint8_t srcSlot) {
 void InventoryHandler::handleShowBank(network::Packet& packet) {
     if (!packet.hasRemaining(8)) return;
     uint64_t guid = packet.readUInt64();
+    // 0x0057b8d0: no banker named closes it - BANKFRAME_CLOSED, open or not.
+    if (guid == 0) {
+        closeBank();
+        return;
+    }
     openBank(guid);
 }
 
