@@ -12827,13 +12827,31 @@ void registerSystemLuaAPI(lua_State* L) {
             if (!taint::allowed(L, 0x13)) return 0;
             auto* gh = getGameHandler(L);
             if (!gh) return 0;
+            // 0x005bc310: nothing while a request is out (0xc207f3), with no
+            // event open or with a new one open (+0x500); without the right
+            // to edit it (0x005b7d20), CALENDAR_ERROR_PERMISSIONS.
+            if (gh->isCalendarActionPending() || gh->isCalendarDraftOpen()) return 0;
             const auto& open = gh->getCalendarEventDetail();
             if (open.eventId == 0) return 0;
-            // 0x005f1ef0: nothing unless +0x501 is set, which it clears.
+            if (!gh->calendarCanEditOpenEvent()) {
+                gh->calendarSayError("CALENDAR_ERROR_PERMISSIONS", "You do not have permission to do that.");
+                return 0;
+            }
+            // 0x005f1ef0: nothing unless +0x501 is set, which it clears; an
+            // event whose date (+0x4bc) is now or gone by the game clock
+            // (0x0076ccc0: 0x0076c890 equal or 0x0076c6d0 earlier) says
+            // CALENDAR_ERROR_EVENT_PASSED. Otherwise the event id and the
+            // invite id it keeps for the player (+0x28).
             auto& fields = calendarOpenFields(gh);
             if (!calendarEdit().changed) return 0;
             calendarEdit().changed = false;
-            gh->updateCalendarEvent(open.eventId, 0, fields);
+            if (const auto now = gh->getGameDate();
+                now && wowee::game::calendarMinuteKey(fields.eventTime) <= wowee::game::calendarMinuteKey(*now)) {
+                gh->calendarSayError("CALENDAR_ERROR_EVENT_PASSED", "This event has passed.");
+                return 0;
+            }
+            gh->updateCalendarEvent(open.eventId, wowee::game::calendarOwnInviteId(open, gh->getPlayerGuid()),
+                                    fields);
             return 0;
         }},
                 {"CalendarRemoveEvent", [](lua_State* L) -> int {

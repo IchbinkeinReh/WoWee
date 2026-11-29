@@ -9168,3 +9168,64 @@ TEST_CASE("a tradeable bound item is offered, an enchanting one is used on the p
     ui.run("UseContainerItem(0, 2)");
     CHECK(offers().size() == 2);
 }
+
+// CalendarUpdateEvent (0x005bc310 -> 0x005f1ef0) sends the invite id the
+// event keeps for the player (+0x28: their own row's, with a rank), and for an
+// event whose date is now or gone by the game clock says
+// CALENDAR_ERROR_EVENT_PASSED and sends nothing - the change flag cleared
+// either way.
+TEST_CASE("CalendarUpdateEvent sends the own invite id and refuses a passed event (0x005f1ef0)",
+          "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    wowee::game::GameHandlerTestAccess::setCharacter(s.handler(), "A", "Locki", Session::kPlayerGuid);
+    s.setConnected(true);
+    Interface ui(s);
+    wowee::network::Packet speed(wowee::game::wireOpcode(Opcode::SMSG_LOGIN_SETTIMESPEED));
+    speed.writeUInt32((26u << 24) | (10u << 20) | (25u << 14) | (12u << 6));   // 2026-11-26 12:00
+    speed.writeFloat(1.0f / 60.0f);
+    speed.writeUInt32(0);
+    s.receive(speed);
+    REQUIRE(s.handler().getGameDate());
+    const auto event = [&](uint32_t packedTime) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_CALENDAR_SEND_EVENT));
+        p.writeUInt8(0);
+        p.writePackedGuid(0x99);   // made by another
+        p.writeUInt64(4343);
+        p.writeString("Raid");
+        p.writeString("");
+        p.writeUInt8(1);
+        p.writeUInt8(0);
+        p.writeUInt32(25);
+        p.writeUInt32(static_cast<uint32_t>(-1));
+        p.writeUInt32(0);
+        p.writeUInt32(packedTime);
+        p.writeUInt32(0x1FFFFFFFu);
+        p.writeUInt32(0);
+        p.writeUInt32(1);
+        p.writePackedGuid(Session::kPlayerGuid);
+        p.writeUInt8(80);
+        p.writeUInt8(1);
+        p.writeUInt8(1);     // a moderator
+        p.writeUInt8(0);
+        p.writeUInt64(777);  // the player's invite
+        p.writeUInt32(0);
+        p.writeString("");
+        s.receive(p);
+    };
+    event((15u) | (20u << 6) | (4u << 11) | (23u << 14) | (11u << 20) | (26u << 24));   // 2026-12-24
+    ui.run("CalendarEventSetTitle('Raid 2') CalendarUpdateEvent()");
+    REQUIRE(s.sent().of(Opcode::CMSG_CALENDAR_UPDATE_EVENT).size() == 1);
+    auto sent = s.sent().of(Opcode::CMSG_CALENDAR_UPDATE_EVENT).at(0);
+    CHECK(sent.readUInt64() == 4343);
+    CHECK(sent.readUInt64() == 777);
+    // The answer clears the pending request; an event of yesterday is passed.
+    event((15u) | (20u << 6) | (24u << 14) | (10u << 20) | (26u << 24));   // 2026-11-25
+    s.handler().setCalendarActionPending(false);
+    ui.run("errs = 0 local f = CreateFrame('Frame') f:RegisterEvent('CALENDAR_UPDATE_ERROR') "
+           "f:SetScript('OnEvent', function() errs = errs + 1 end)");
+    ui.run("CalendarEventSetTitle('Raid 3') CalendarUpdateEvent()");
+    CHECK(s.sent().of(Opcode::CMSG_CALENDAR_UPDATE_EVENT).size() == 1);
+    CHECK(ui.is("errs == 1"));
+    CHECK_FALSE(ui.is("CalendarEventHaveSettingsChanged()"));
+}
