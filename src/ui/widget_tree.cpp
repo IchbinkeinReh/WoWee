@@ -197,6 +197,39 @@ uint32_t WidgetTree::create(WidgetKind kind, uint32_t parent, const std::string&
     return id;
 }
 
+bool WidgetTree::frameProtected(uint32_t id) const {
+    if (protectedMarksGeneration_ != layoutGeneration_ || protectedMarksKey_ != protectedKey_ ||
+        protectedMarks_.size() != widgets_.size()) {
+        protectedMarksGeneration_ = layoutGeneration_;
+        protectedMarksKey_ = protectedKey_;
+        const auto n = static_cast<uint32_t>(widgets_.size());
+        protectedMarks_.assign(n, 0);
+        std::vector<uint32_t> work;
+        for (uint32_t i = 1; i < n; ++i) {
+            if (const Widget* x = get(i); x && x->protectedFrame) {
+                protectedMarks_[i] = 1;
+                work.push_back(i);
+            }
+        }
+        // From each protected region: what it is anchored to (none named = its
+        // parent), and for a frame its parent.
+        const auto mark = [&](uint32_t to) {
+            if (to != 0 && to < n && !protectedMarks_[to]) {
+                protectedMarks_[to] = 1;
+                work.push_back(to);
+            }
+        };
+        while (!work.empty()) {
+            const Widget* x = get(work.back());
+            work.pop_back();
+            if (!x) continue;
+            if (x->kind == WidgetKind::Frame) mark(x->parent);
+            for (const auto& a : x->anchors) mark(a.relativeTo != 0 ? a.relativeTo : x->parent);
+        }
+    }
+    return id < protectedMarks_.size() && protectedMarks_[id] != 0;
+}
+
 void WidgetTree::setParent(uint32_t id, uint32_t newParent) {
     markLayoutDirty();
     Widget* w = get(id);

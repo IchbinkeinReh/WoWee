@@ -265,8 +265,8 @@ struct Widget {
     /// Declared protected="true", itself or by a template (the client's
     /// region flag +0x60 0x10000, IsProtected's second answer). Insecure code
     /// may not move, size, show or hide such a frame in combat lockdown
-    /// (0x00488540). The client also counts a frame protected through what it
-    /// is anchored to (0x00489b50); that half is not kept here.
+    /// (0x00488540). The implicit kind - through its child frames and what is
+    /// anchored to it - is WidgetTree::frameProtected's.
     bool protectedFrame = false;
     /// Whether the frame receives OnKeyDown and OnKeyUp, and whether it lets
     /// the key through afterwards. WoW consumes by default and passes on only
@@ -1421,6 +1421,16 @@ public:
         ++placedKey_;
     }
 
+    /// Whether a widget is protected either way 0x00489bb0 answers: explicitly
+    /// (Widget::protectedFrame, +0x60 0x10000) or implicitly (0x20000) - a frame
+    /// with a protected child frame (0x00491350, CSimpleFrame's vtable +0x10),
+    /// or a region a protected one is anchored to (0x00489b50 over the
+    /// dependents 0x00489c30 records), each protected either way in turn.
+    /// Worked out for the whole tree at once and kept until anything moves, is
+    /// made, changes parent or is made protected (noteProtected).
+    [[nodiscard]] bool frameProtected(uint32_t id) const;
+    void noteProtected() { ++protectedKey_; }
+
     /// Whether an id names a widget. The marks below take ids from Lua, and a
     /// set grows to hold whatever it is given - a stray huge number would be
     /// half a gigabyte of bits.
@@ -1840,6 +1850,10 @@ private:
     /// Bumped whenever anything moves. A widget resolved in this generation
     /// needs no further work; one from an older generation is stale.
     uint64_t layoutGeneration_ = 1;
+    uint64_t protectedKey_ = 1;
+    mutable uint64_t protectedMarksGeneration_ = 0;
+    mutable uint64_t protectedMarksKey_ = 0;
+    mutable std::vector<uint8_t> protectedMarks_;
     /// placed() as the layout asks it, of each widget once until something moves.
     [[nodiscard]] bool placedOnce(uint32_t id, int depth = 0);
     [[nodiscard]] bool placedBy(const Widget& w, const std::function<bool(uint32_t)>& other) const;

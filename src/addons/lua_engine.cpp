@@ -771,10 +771,12 @@ static int lua_Frame_HasScript(lua_State* L) {
 /// (0x00513640 -> 0x00513530, blocked in combat). Asked first thing by every
 /// method that moves, sizes, shows, hides, reparents or re-layers a frame,
 /// and by SetAttribute, SetID and the scroll and mouse switches.
+/// Protected either way (WidgetTree::frameProtected).
 static bool protectedFrameAllows(lua_State* L) {
     const auto* w = widgetOf(L, 1);
-    if (!w || !w->protectedFrame || taint::current() == 0 || !taint::combatLockdown())
-        return true;
+    if (!w || taint::current() == 0 || !taint::combatLockdown()) return true;
+    const auto* tree = wowee::addons::getWidgetTree(L);
+    if (!(tree ? tree->frameProtected(w->id) : w->protectedFrame)) return true;
     taint::reportRefusal(L, taint::Refusal::BlockedInCombat);
     return false;
 }
@@ -974,20 +976,25 @@ void recordScriptError(lua_State* L, const char* script) {
 // (0x0049cb60) and CanChangeAttribute (0x0049f260), answered 1 or nil as the
 // client answers them.
 static void pushFlag(lua_State* L, bool on) { wowee::addons::luaPushOneOrNil(L, on); }
-// IsProtected() -> protected, explicitly. Only the explicit kind is kept here
-// (see Widget::protectedFrame), so the two answers agree.
+/// Protected either way (0x00489bb0 - WidgetTree::frameProtected).
+static bool anyProtection(lua_State* L, const wowee::ui::Widget* w) {
+    if (!w) return false;
+    const auto* tree = wowee::addons::getWidgetTree(L);
+    return tree ? tree->frameProtected(w->id) : w->protectedFrame;
+}
+// IsProtected() -> protected either way, explicitly (0x0049cad0: 0x00489bb0,
+// then +0x60 0x10000).
 static int lua_Frame_IsProtected(lua_State* L) {
     const auto* w = widgetOf(L, 1);
-    const bool on = w && w->protectedFrame;
-    pushFlag(L, on);
-    pushFlag(L, on);
+    pushFlag(L, anyProtection(L, w));
+    pushFlag(L, w && w->protectedFrame);
     return 2;
 }
 // CanChangeProtectedState() -> nil for a protected frame in combat lockdown,
 // whoever asks.
 static int lua_Frame_CanChangeProtectedState(lua_State* L) {
     const auto* w = widgetOf(L, 1);
-    pushFlag(L, !(w && w->protectedFrame && taint::combatLockdown()));
+    pushFlag(L, !(anyProtection(L, w) && taint::combatLockdown()));
     return 1;
 }
 /// Whether SetAttribute is let through (0x0049f610): where the frame may be
@@ -996,7 +1003,8 @@ static int lua_Frame_CanChangeProtectedState(lua_State* L) {
 static bool attributeChangeAllowed(lua_State* L) {
     auto* tree = wowee::addons::getWidgetTree(L);
     const auto* w = widgetOf(L, 1);
-    if (!w || !w->protectedFrame || taint::current() == 0 || !taint::combatLockdown()) return true;
+    if (!w || taint::current() == 0 || !taint::combatLockdown()) return true;
+    if (!(tree ? tree->frameProtected(w->id) : w->protectedFrame)) return true;
     return tree && tree->attributesAllowed(w->id);
 }
 // CanChangeAttribute() -> whether SetAttribute would be let through, asked
@@ -1141,7 +1149,10 @@ static int lua_WoweeTemplate(lua_State* L) {
 // __WoweeSetProtected(frame): the emitter's line for protected="true", which
 // the client reads off the XML into the frame's flags as it is built.
 static int lua_WoweeSetProtected(lua_State* L) {
-    if (auto* w = widgetOf(L, 1)) w->protectedFrame = true;
+    if (auto* w = widgetOf(L, 1)) {
+        w->protectedFrame = true;
+        if (auto* tree = wowee::addons::getWidgetTree(L)) tree->noteProtected();
+    }
     return 0;
 }
 
@@ -1985,8 +1996,20 @@ const wowee::ui::Widget* textWidgetOf(lua_State* L, int index) {
 }
 
 std::string fontStringShown(const wowee::ui::Widget& w);
+float ownWidth(const wowee::ui::WidgetTree& tree, const wowee::ui::Widget& w);
 int lua_Region_GetTextWidth(lua_State* L) {
     syncTooltipLineStringOf(L, widgetOf(L, 1));
+    // Button:GetTextWidth (0x009780d0): 0 with no font string (+0x2ac), else
+    // that font string's layout width (vtable +0x28 = 0x00483f30: its set
+    // width or its text's 0x00483e80, at least 1).
+    if (const auto* self = widgetOf(L, 1); self && self->kind != wowee::ui::WidgetKind::FontString) {
+        const auto* fs = textWidgetOf(L, 1);
+        auto* tree = wowee::addons::getWidgetTree(L);
+        if (!fs || fs == self || !tree) { lua_pushnumber(L, 0.0); return 1; }
+        tree->resolveWidget(fs->id);
+        lua_pushnumber(L, std::max(1.0f, ownWidth(*tree, *fs)));
+        return 1;
+    }
     const auto* w = textWidgetOf(L, 1);
     // 0x00483e80: of what its box shows.
     lua_pushnumber(L, w ? measureTextWidth(fontStringShown(*w), w->fontFace, w->fontHeight, w->effScale) : 0.0);
@@ -11572,6 +11595,21 @@ static int lua_GetScreenHeight(lua_State* L) {
     return 1;
 }
 
+// The divisor Rotation/Scale SetOrigin keeps its offsets by (0x004a4ba0):
+// x / (0.75 * aspect * 1024) * aspect / sqrt(aspect^2 + 1) (the aspect setter
+// 0x0047bf90), i.e. x / (768 * sqrt(aspect^2 + 1)); GetOrigin (0x004a62c0)
+// answers the kept numbers.
+static int lua_wowee_originUnits(lua_State* L) {
+    // The aspect of the screen GetScreenWidth / GetScreenHeight describe.
+    lua_GetScreenWidth(L);
+    lua_GetScreenHeight(L);
+    const double w = lua_tonumber(L, -2), h = lua_tonumber(L, -1);
+    lua_pop(L, 2);
+    const double aspect = (w > 0.0 && h > 0.0) ? w / h : 4.0 / 3.0;
+    lua_pushnumber(L, 768.0 * std::sqrt(aspect * aspect + 1.0));
+    return 1;
+}
+
 // Modifier key state queries using ImGui IO
 
 
@@ -13492,9 +13530,13 @@ void LuaEngine::registerCoreAPI() {
     // the group returned nil. FrameXML animates the tutorial pointer and the
     // alert frames this way, and addons use it far more.
     bootstrap(kAnimationShowLua);
+    lua_pushcfunction(L_, lua_wowee_originUnits);
+    lua_setglobal(L_, "__WoweeOriginUnits");
     bootstrap(
         "local mt = __WoweeFrameMT\n"
         "local playing = __WoweePlayingAnimations\n"
+        "local originUnits = __WoweeOriginUnits\n"
+        "__WoweeOriginUnits = nil\n"
 
         // The usage errors the client's animation methods raise (0x004a51a0 and
         // its neighbours), worded with the animation's name.
@@ -13595,7 +13637,10 @@ void LuaEngine::registerCoreAPI() {
         "    end\n"
         "    local p = tostring(point):upper()\n"
         "    local anchors = {TOPLEFT = 1, TOP = 1, TOPRIGHT = 1, LEFT = 1, CENTER = 1, RIGHT = 1, BOTTOMLEFT = 1, BOTTOM = 1, BOTTOMRIGHT = 1}\n"
-        "    self.originPoint, self.originX, self.originY = anchors[p] and p or 'CENTER', tonumber(x), tonumber(y)\n"
+        // Kept in the client's screen units (0x004a4ba0), so GetOrigin
+        // answers x / (768 * sqrt(aspect^2 + 1)), not the number set.
+        "    local u = originUnits()\n"
+        "    self.originPoint, self.originX, self.originY = anchors[p] and p or 'CENTER', tonumber(x) / u, tonumber(y) / u\n"
         "end\n"
         "function animMeta:GetOrigin() return self.originPoint or 'CENTER', self.originX or 0, self.originY or 0 end\n"
         "function animMeta:GetEndDelay() return self.endDelay or 0 end\n"

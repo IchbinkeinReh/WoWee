@@ -4,6 +4,7 @@
 
 #include "addons/lua_api_helpers.hpp"
 #include "addons/lua_engine.hpp"
+#include "addons/lua_taint.hpp"
 #include "core/app_clock.hpp"
 #include "core/env.hpp"
 #include "core/input.hpp"
@@ -5198,6 +5199,74 @@ TEST_CASE("reviewed widget and system calls answer as 12340 (BW)", "[replay][int
     s.handler().requestLogout(true);   // a logout pending: nothing
     CHECK(s.sent().of(Opcode::CMSG_LOGOUT_REQUEST).size() == 1);
 }
+
+// BW's open items (FIXER BX): Button GetTextWidth 0x009780d0 (the font
+// string's layout width 0x00483f30, at least 1; 0 without one), Rotation
+// SetOrigin 0x004a6500 keeping x / (768 * sqrt(aspect^2 + 1)) (0x004a4ba0)
+// for GetOrigin 0x004a62c0, implicit protection 0x20000 (0x00489bb0: a
+// protected child 0x00491350 or a protected frame anchored to it 0x00489b50)
+// and SilenceMember('') = the target (0x0060abf0 with its third argument).
+TEST_CASE("BW's open items answer as 12340 (BX)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+
+    ui.run("bxB = CreateFrame('Button', nil, UIParent)");
+    CHECK(ui.is("bxB:GetTextWidth() == 0"));
+    ui.run("bxB:SetText('Hallo')");
+    CHECK(ui.is("bxB:GetTextWidth() >= 1"));
+    CHECK(ui.is("math.abs(bxB:GetTextWidth() - bxB:GetFontString():GetStringWidth()) < 1e-3"));
+    ui.run("bxB:GetFontString():SetWidth(77)");
+    CHECK(ui.is("math.abs(bxB:GetTextWidth() - 77) < 1e-3"));
+
+    ui.run("bxG = bxB:CreateAnimationGroup() bxR = bxG:CreateAnimation('Rotation') bxR:SetOrigin('TOP', 100, -50)");
+    CHECK(ui.is("select(1, bxR:GetOrigin()) == 'TOP'"));
+    CHECK(ui.is("(function() local a = GetScreenWidth() / GetScreenHeight() "
+                "local u = 768 * math.sqrt(a * a + 1) local _, x, y = bxR:GetOrigin() "
+                "return math.abs(x - 100 / u) < 1e-6 and math.abs(y + 50 / u) < 1e-6 end)()"));
+
+    ui.run("bxP = CreateFrame('Frame', nil, UIParent) bxC = CreateFrame('Button', nil, bxP) "
+           "bxA = CreateFrame('Frame', nil, UIParent) bxO = CreateFrame('Frame', nil, UIParent) "
+           "__WoweeSetProtected(bxC) bxC:SetPoint('TOP', bxA, 'BOTTOM')");
+    CHECK(ui.is("select('#', bxC:IsProtected()) == 2 and bxC:IsProtected() == 1 and select(2, bxC:IsProtected()) == 1"));
+    CHECK(ui.is("bxP:IsProtected() == 1 and select(2, bxP:IsProtected()) == nil"));   // its child
+    CHECK(ui.is("bxA:IsProtected() == 1 and select(2, bxA:IsProtected()) == nil"));   // anchored to it
+    CHECK(ui.is("bxO:IsProtected() == nil"));
+    wowee::addons::taint::setCombatLockdown(true);
+    CHECK(ui.is("bxA:CanChangeProtectedState() == nil and bxO:CanChangeProtectedState() == 1"));
+    wowee::addons::taint::setCombatLockdown(false);
+    ui.run("bxC:ClearAllPoints()");
+    CHECK(ui.is("bxA:IsProtected() == nil"));
+
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+    p.writeUInt8(0);   // a party
+    for (int i = 0; i < 3; ++i) p.writeUInt8(0);
+    p.writeUInt64(0x1234);
+    p.writeUInt32(1);
+    p.writeUInt32(1);
+    p.writeString("Nahbert");
+    p.writeUInt64(0x1001);
+    for (int i = 0; i < 4; ++i) p.writeUInt8(i == 0 ? 1 : 0);
+    p.writeUInt64(Session::kPlayerGuid);   // the player leads
+    for (int i = 0; i < 12; ++i) p.writeUInt8(0);
+    s.receive(p);
+    REQUIRE(s.handler().isInGroup());
+    ui.run("SilenceMember('')");   // no target: ERR_TARGET_NOT_IN_GROUP_S
+    CHECK(s.sent().of(Opcode::CMSG_PARTY_SILENCE).empty());
+    s.handler().setTarget(0x1001);
+    ui.run("SilenceMember('')");
+    const auto sil = s.sent().of(Opcode::CMSG_PARTY_SILENCE);
+    REQUIRE(sil.size() == 1);
+    auto first = sil[0];
+    first.setReadPos(0);
+    CHECK(first.readUInt64() == 0x1001);
+    s.handler().setTarget(0x7777);   // not in the party
+    ui.run("SilenceMember('') UnSilenceMember('')");
+    CHECK(s.sent().of(Opcode::CMSG_PARTY_SILENCE).size() == 1);
+    CHECK(s.sent().of(Opcode::CMSG_PARTY_UNSILENCE).empty());
+}
+
 
 // T511 follow-up: neither AcceptQuest (0x0058cd20) nor ConfirmAcceptQuest
 // (0x0058c910) watches the quest; FrameXML's QuestLogFrame does on

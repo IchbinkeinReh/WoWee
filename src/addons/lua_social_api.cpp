@@ -62,6 +62,21 @@ static int channelCommand(lua_State* L, game::Opcode opcode, const char* label) 
 
 namespace { uint64_t resolveGroupMember(game::GameHandler* gh, const std::string& text, bool exact); }
 
+/// Whom the silence verbs mean (0x00520190 with mask 0x10 and mode 5 party /
+/// 6 raid): '' is the current target, as 0x0060abf0 answers an empty text
+/// with its third argument set; a unit (token or '') counts only when it is
+/// in the party (0x0052c680, the player included) or the raid roster
+/// (0x00512a00) - 0x00518e40 / 0x005130d0 cases 5 and 6. Names go through
+/// the group's list by prefix as before.
+static uint64_t resolveSilenceMember(game::GameHandler* gh, const std::string& who) {
+    if (!gh) return 0;
+    const uint64_t guid = who.empty() ? gh->getTargetGuid() : resolveGroupMember(gh, who, false);
+    if (guid == 0 || guid == gh->getPlayerGuid()) return guid;
+    for (const auto& m : gh->getPartyData().members)
+        if (m.guid == guid) return guid;
+    return 0;
+}
+
 /// ChannelSilenceVoice / ChannelUnSilenceVoice (0x00501140 / 0x005012f0):
 /// the channel first (0x004fe160 - none, or a number naming no joined
 /// channel, does nothing at all); one called "Party", "Raid",
@@ -91,7 +106,7 @@ static int channelSilenceVoice(lua_State* L, game::Opcode opcode, bool silence, 
     if (same("Party") || same("Raid") || same("Battleground") || same(globalText("PARTY")) ||
         same(globalText("RAID")) || same(globalText("BATTLEFIELDS"))) {
         const std::string who = lua_tostring(L, 2) ? lua_tostring(L, 2) : "";
-        gh->silenceGroupMember(who, resolveGroupMember(gh, who, false), silence);
+        gh->silenceGroupMember(who, resolveSilenceMember(gh, who), silence);
         return 0;
     }
     return channelCommand(L, opcode, label);
@@ -3839,14 +3854,14 @@ void registerSocialLuaAPI(lua_State* L) {
                 {"SilenceMember", [](lua_State* L) -> int {
             if (auto* gh = getGameHandler(L); gh && lua_isstring(L, 1)) {
                 const std::string who = lua_tostring(L, 1);
-                gh->silenceGroupMember(who, resolveGroupMember(gh, who, false), true);
+                gh->silenceGroupMember(who, resolveSilenceMember(gh, who), true);
             }
             return 0;
         }},
                 {"UnSilenceMember", [](lua_State* L) -> int {
             if (auto* gh = getGameHandler(L); gh && lua_isstring(L, 1)) {
                 const std::string who = lua_tostring(L, 1);
-                gh->silenceGroupMember(who, resolveGroupMember(gh, who, false), false);
+                gh->silenceGroupMember(who, resolveSilenceMember(gh, who), false);
             }
             return 0;
         }},
