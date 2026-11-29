@@ -6486,6 +6486,15 @@ void SocialHandler::handleArenaTeamQueryResponse(network::Packet& packet) {
     if (!packet.hasRemaining(4)) return;
     uint32_t teamId = packet.readUInt32();
     std::string teamName = packet.readString();
+    // 0x00635480: an empty name is the not-found answer - no record is kept
+    // and the waiting questions fail (0x0067ad70); a cached one is dropped.
+    if (teamName.empty()) {
+        arenaTeamQueries_.erase(teamId);
+        ownArenaTeamQueriesAsked_.erase(teamId);
+        arenaTeamQueriesAsked_.erase(teamId);
+        packet.skipAll();
+        return;
+    }
     uint32_t teamType = 0;
     if (packet.hasRemaining(4)) teamType = packet.readUInt32();
     // The banner: background, emblem and its colour, border and its colour.
