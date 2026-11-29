@@ -7056,23 +7056,18 @@ void registerQuestLuaAPI(lua_State* L) {
                 // reply to a packet this client already knew how to ask for,
                 // and it was parsed and dropped.
                 //
-                // Midnight remains the answer until the reply lands, and for
-                // any realm that does not send one. Zero would be wrong in a
-                // way a wrong number is not: SecondsToTime renders it as "the
-                // reset is now", every time the tooltip is opened.
+                // 0x005e6de0 answers DAT_00c23aec - now and nothing else: no
+                // local midnight before the reply (DAT_00c23aec is still 0
+                // then, so minus the time) and no clamp past the reset.
                 {"GetQuestResetTime", [](lua_State* L) -> int {
-            if (auto* gh = getGameHandler(L)) {
-                // 0x005e6de0: a due re-ask (DAT_00c23af8) goes out first.
-                gh->reAskServerTimeIfDue();
-                if (const uint32_t left = gh->getSecondsUntilDailyReset(); left > 0) {
-                    lua_pushnumber(L, left);
-                    return 1;
-                }
+            auto* gh = getGameHandler(L);
+            if (!gh) {
+                lua_pushnumber(L, -static_cast<double>(time(nullptr)));
+                return 1;
             }
-            const time_t now = time(nullptr);
-            const std::tm t = core::localTime(now);
-            const int secondsIntoDay = t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec;
-            lua_pushnumber(L, 86400 - secondsIntoDay);
+            // 0x005e6de0: a due re-ask (DAT_00c23af8) goes out first.
+            gh->reAskServerTimeIfDue();
+            lua_pushnumber(L, gh->questResetTimeLeft());
             return 1;
         }},
                 // The cursor changes at a vendor: the hand that sells, and the

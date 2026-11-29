@@ -4210,10 +4210,10 @@ void SocialHandler::handleQueryTimeResponse(network::Packet& packet) {
     // local midnight instead, with a comment saying this was a realm setting
     // nothing sends. It is sent, in the reply to a packet this client already
     // knew how to ask for.
-    dailyResetOffset_ = data.timeOffset;
-    dailyResetReceivedAt_ = time(nullptr);
+    const time_t now = time(nullptr);
+    dailyResetAt_ = now + static_cast<int32_t>(data.timeOffset);
     // DAT_00c23af8: an hour on, or the reset if sooner.
-    serverTimeReAskAt_ = dailyResetReceivedAt_ + std::min<time_t>(3600, static_cast<int32_t>(data.timeOffset));
+    serverTimeReAskAt_ = std::min<time_t>(now + 3600, dailyResetAt_);
     // 0x005e08a0 -> 0x005dff40: the clock and the reset are kept, then
     // QUEST_LOG_UPDATE (event 0x125) - the daily quests' reset time is the
     // quest log's to show.
@@ -4237,13 +4237,8 @@ void SocialHandler::reAskServerTimeIfDue() {
     queryServerTime(false);
 }
 
-uint32_t SocialHandler::getSecondsUntilDailyReset() const {
-    if (dailyResetOffset_ == 0 || dailyResetReceivedAt_ == 0) return 0;
-    const auto elapsed = static_cast<int64_t>(time(nullptr) - dailyResetReceivedAt_);
-    const int64_t left = static_cast<int64_t>(dailyResetOffset_) - elapsed;
-    // Past the reset the answer is stale rather than negative; the next login
-    // asks again. Zero reads as "not known", which is the honest answer.
-    return left > 0 ? static_cast<uint32_t>(left) : 0;
+double SocialHandler::questResetTimeLeft() const {
+    return static_cast<double>(static_cast<int64_t>(dailyResetAt_) - static_cast<int64_t>(time(nullptr)));
 }
 
 int64_t SocialHandler::playedTimeNow() const {

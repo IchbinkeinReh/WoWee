@@ -93,10 +93,11 @@ public:
     /// Ask the server for the time. `announce` prints it to chat, which is
     /// what /time wants and what the login-time query must not do.
     void queryServerTime(bool announce = false);
-    /// Seconds until the daily quest reset, or 0 if the server has not said.
-    /// Counted down from when the answer arrived rather than stored raw, since
-    /// the reply is asked for once and read for the rest of the session.
-    [[nodiscard]] uint32_t getSecondsUntilDailyReset() const;
+    /// GetQuestResetTime's answer (0x005e6de0): DAT_00c23aec - now, where
+    /// 0x005dff40 sets DAT_00c23aec = arrival + the reply's offset. Not clamped:
+    /// past the reset it goes below zero until the re-ask lands, and before any
+    /// reply DAT_00c23aec is still 0, so it is minus the time.
+    [[nodiscard]] double questResetTimeLeft() const;
     /// DAT_00c23af8: an answer asks again an hour later, or at the reset if
     /// that is sooner (0x005dff40). Once due, the quest log's rebuild
     /// (0x005e6940) or GetQuestResetTime (0x005e6de0) sends CMSG_QUERY_TIME,
@@ -1037,8 +1038,7 @@ private:
     std::optional<std::chrono::steady_clock::time_point> totalTimePlayedAt_;
     /// SMSG_QUERY_TIME_RESPONSE's second word and when it landed. Zero means
     /// no answer yet, which is different from "the reset is now".
-    uint32_t dailyResetOffset_ = 0;
-    time_t   dailyResetReceivedAt_ = 0;
+    time_t   dailyResetAt_ = 0;   // DAT_00c23aec
     time_t   serverTimeReAskAt_ = 0;   ///< DAT_00c23af8, 0 for none
     bool     announceServerTime_ = false;
     uint32_t levelTimePlayed_ = 0;

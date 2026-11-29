@@ -2166,8 +2166,8 @@ void GameHandler::reAskServerTimeIfDue() {
     if (socialHandler_) socialHandler_->reAskServerTimeIfDue();
 }
 
-uint32_t GameHandler::getSecondsUntilDailyReset() const {
-    return socialHandler_ ? socialHandler_->getSecondsUntilDailyReset() : 0u;
+double GameHandler::questResetTimeLeft() const {
+    return socialHandler_ ? socialHandler_->questResetTimeLeft() : -static_cast<double>(time(nullptr));
 }
 
 void GameHandler::requestPlayedTime(bool forChat) {

@@ -9968,6 +9968,27 @@ TEST_CASE("the server time is asked again at the daily reset (DAT_00c23af8)", "[
     CHECK(s.sent().of(Opcode::CMSG_QUERY_TIME).size() == before + 1);
 }
 
+// 0x005e6de0 answers DAT_00c23aec - now: before any reply DAT_00c23aec is 0,
+// so minus the time (no local midnight); after one, arrival + offset - now,
+// not clamped at the reset.
+TEST_CASE("GetQuestResetTime is the reply's reset minus now (0x005e6de0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    CHECK(ui.is("GetQuestResetTime() < -1000000000"));
+    wowee::network::Packet t(wowee::game::wireOpcode(Opcode::SMSG_QUERY_TIME_RESPONSE));
+    t.writeUInt32(1700000000);
+    t.writeUInt32(5000);
+    s.receive(t);
+    CHECK(ui.is("GetQuestResetTime() > 4990 and GetQuestResetTime() <= 5000"));
+    wowee::network::Packet z(wowee::game::wireOpcode(Opcode::SMSG_QUERY_TIME_RESPONSE));
+    z.writeUInt32(1700000000);
+    z.writeUInt32(0);
+    s.receive(z);
+    CHECK(ui.is("GetQuestResetTime() <= 0 and GetQuestResetTime() > -10"));
+}
+
 // SMSG_ARENA_TEAM_ROSTER (0x005a3e10) and SMSG_ARENA_TEAM_STATS (0x005a2d50)
 // are kept and told only for one of the player's own teams (DAT_00c0f840,
 // from PLAYER_FIELD_ARENA_TEAM_INFO); another team's are dropped.
