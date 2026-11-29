@@ -424,6 +424,52 @@ TEST_CASE("a letter's attachment is named and read with what it rolled", "[repla
     CHECK(ui.is("strfind(GetLootSlotLink(1), 'item:12047:0:0:0:0:0:%-24:35:.*Gorilla') ~= nil"));
 }
 
+// 0x0072ceb0, the OBJECT_FIELD_ENTRY watcher: a unit made another creature
+// takes the cached record at once (name, UNIT_NAME_UPDATE, then
+// UNIT_CLASSIFICATION_CHANGED), or asks for it.
+TEST_CASE("a creature turned into another takes that one's record (0x0072ceb0)", "[replay][interface]") {
+    constexpr uint64_t kMob = 0xF130000064000123ull;
+    Session s;
+    s.setConnected(true);
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    const auto answer = [&](uint32_t entry, const char* name) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_CREATURE_QUERY_RESPONSE));
+        p.writeUInt32(entry);
+        p.writeString(name);
+        for (int i = 0; i < 5; ++i) p.writeString("");
+        for (uint32_t v : {0u, 0u, 0u, 0u, 0u, 0u, 2405u, 0u, 0u, 0u}) p.writeUInt32(v);
+        for (int i = 0; i < 20; ++i) p.writeUInt32(0);
+        s.receive(p);
+    };
+    s.receive(UpdateObject().create(kMob, wowee::game::ObjectType::UNIT,
+                                    {{UF::OBJECT_FIELD_ENTRY, 100}, {UF::UNIT_FIELD_HEALTH, 10},
+                                     {UF::UNIT_FIELD_MAXHEALTH, 10}}));
+    answer(100, "Before");
+    answer(200, "After");
+    s.handler().setTarget(kMob);
+    ui.run("seen = '' local f = CreateFrame('Frame') f:RegisterEvent('UNIT_NAME_UPDATE') "
+           "f:RegisterEvent('UNIT_CLASSIFICATION_CHANGED') "
+           "f:SetScript('OnEvent', function(_, e, u) if u == 'target' then seen = seen .. e .. ';' end end)");
+    REQUIRE(ui.is("UnitName('target') == 'Before'"));
+    s.receive(UpdateObject().values(kMob, {{UF::OBJECT_FIELD_ENTRY, 200}}));
+    CHECK(ui.is("UnitName('target') == 'After'"));
+    CHECK(ui.is("seen == 'UNIT_NAME_UPDATE;UNIT_CLASSIFICATION_CHANGED;'"));
+    // One not known yet is asked for (0x0067b6a0 with 0x0072cde0).
+    const auto asked = [&](uint32_t entry) {
+        for (auto q : s.sent().of(Opcode::CMSG_CREATURE_QUERY)) {
+            q.setReadPos(0);
+            if (q.readUInt32() == entry) return true;
+        }
+        return false;
+    };
+    CHECK_FALSE(asked(300));
+    s.receive(UpdateObject().values(kMob, {{UF::OBJECT_FIELD_ENTRY, 300}}));
+    CHECK(asked(300));
+    answer(300, "Third");
+    CHECK(ui.is("UnitName('target') == 'Third'"));
+}
+
 // P54: GetCompanionInfo answers the creature (0x0053e2c0), and SetCreature
 // shows it once its template is known (0x00597960).
 TEST_CASE("a model frame shows the creature it is given once that is known", "[replay][interface]") {

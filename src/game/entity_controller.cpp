@@ -4331,6 +4331,13 @@ void EntityController::handleValuesUpdate(const UpdateBlock& block) {
     const bool watchesScale = entity->getType() == ObjectType::PLAYER && scaleIdx != 0xFFFF &&
                               block.fields.find(scaleIdx) != block.fields.end();
     const uint32_t oldScaleBits = watchesScale ? entity->getField(scaleIdx) : 0;
+    // OBJECT_FIELD_ENTRY of a creature, which the client watches (0x00741d00
+    // registers 0x0072ceb0 on field 3): a unit turned into another creature
+    // takes that creature's record - its name, rank and a totem's slot.
+    const uint16_t entryAt = fieldIndex(UF::OBJECT_FIELD_ENTRY);
+    const bool watchesEntry = entity->getType() == ObjectType::UNIT && entryAt != 0xFFFF &&
+                              block.fields.find(entryAt) != block.fields.end();
+    const uint32_t oldEntry = watchesEntry ? entity->getField(entryAt) : 0;
 
     // The events of its fields (unit_field_events.hpp), for the tokens it has.
     const auto tokens = isUnit && owner_.addonEventCallbackRef() ? owner_.unitTokensForGuid(block.guid)
@@ -4412,6 +4419,21 @@ void EntityController::handleValuesUpdate(const UpdateBlock& block) {
 
     if (watchesLanguages && ((entity->getField(flags2) ^ oldFlags2) & 0x8u) != 0)
         pendingEvents_.emit("LANGUAGE_LIST_CHANGED", {});
+    if (watchesEntry && entity->getField(entryAt) != oldEntry && entity->getField(entryAt) != 0) {
+        // 0x0072ceb0: the new creature's record from the cache, or asked for
+        // with 0x0072cde0 to finish the same way when it comes.
+        const uint32_t entry = entity->getField(entryAt);
+        auto unit = std::static_pointer_cast<Unit>(entity);
+        unit->setEntry(entry);
+        if (creatureInfoCache.count(entry)) {
+            const std::string* own =
+                owner_.getSpellHandler() ? owner_.getSpellHandler()->ownPetName(block.guid) : nullptr;
+            unit->setName(own ? *own : getCachedCreatureName(entry));
+            announceCreatureRecord(block.guid);
+        } else {
+            queryCreatureInfo(entry, block.guid);
+        }
+    }
     if (watchesPetNumber && oldPetNumber != 0 && entity->getField(petNumberAt) == 0) {
         if (auto* spells = owner_.getSpellHandler()) spells->forgetPetName(block.guid);
         if (auto* unit = dynamic_cast<Unit*>(entity.get())) {
@@ -4725,6 +4747,21 @@ void EntityController::queryPlayerName(uint64_t guid) {
     owner_.getSocket()->send(packet);
 }
 
+// 0x0072cde0 / 0x0072ceb0, a unit's creature record taken: the name first
+// (and its tooltip, 0x00512b00), then the classification, each to every token
+// the unit has (0x0060bf10); one of the player's totems redraws its slot with
+// the name that came (0x005139b0, PLAYER_TOTEM_UPDATE).
+void EntityController::announceCreatureRecord(uint64_t guid) {
+    owner_.announceUnitName(guid);
+    for (const auto& unitId : owner_.unitTokensForGuid(guid)) {
+        owner_.fireAddonEvent("UNIT_CLASSIFICATION_CHANGED", {unitId});
+    }
+    for (int slot = 0; slot < GameHandler::NUM_TOTEM_SLOTS; ++slot) {
+        if (owner_.getTotemSlot(slot).guid == guid)
+            owner_.fireAddonEvent("PLAYER_TOTEM_UPDATE", {std::to_string(slot + 1)});
+    }
+}
+
 void EntityController::queryCreatureInfo(uint32_t entry, uint64_t guid) {
     if (creatureInfoCache.count(entry) || pendingCreatureQueries.count(entry)) return;
     if (!owner_.isInWorld()) return;
@@ -4918,20 +4955,7 @@ void EntityController::handleCreatureQueryResponse(network::Packet& packet) {
                     // compares the argument against its own unit and ignores
                     // anything else, and most of a zone is neither targeted nor
                     // focused.
-                    //
-                    // 0x0072cde0: the name first (and its tooltip, 0x00512b00),
-                    // then the classification, each to every token the unit
-                    // has (0x0060bf10).
-                    owner_.announceUnitName(guid);
-                    for (const auto& unitId : owner_.unitTokensForGuid(guid)) {
-                        owner_.fireAddonEvent("UNIT_CLASSIFICATION_CHANGED", {unitId});
-                    }
-                    // One of the player's totems: the bar redraws its slot
-                    // with the name that came (0x005139b0, PLAYER_TOTEM_UPDATE).
-                    for (int slot = 0; slot < GameHandler::NUM_TOTEM_SLOTS; ++slot) {
-                        if (owner_.getTotemSlot(slot).guid == guid)
-                            owner_.fireAddonEvent("PLAYER_TOTEM_UPDATE", {std::to_string(slot + 1)});
-                    }
+                    announceCreatureRecord(guid);
                 }
             }
         }

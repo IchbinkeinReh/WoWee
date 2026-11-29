@@ -35,6 +35,9 @@ public:
     // --- Name / info cache queries ---
     void queryPlayerName(uint64_t guid);
     void queryCreatureInfo(uint32_t entry, uint64_t guid);
+    /// A unit's creature record taken (0x0072cde0 / 0x0072ceb0): its name,
+    /// classification and totem slot told.
+    void announceCreatureRecord(uint64_t guid);
     void queryGameObjectInfo(uint32_t entry, uint64_t guid);
     /// Every query still without its answer, once more (GameHandler::askUnansweredAgain).
     void askAgain();
