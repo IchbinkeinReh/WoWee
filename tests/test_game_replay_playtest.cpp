@@ -2995,7 +2995,14 @@ TEST_CASE("the auction house's lists are asked for as they may have changed", "[
     s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::PLAYER_FIELD_COINAGE, 900000}});
     auto& gh = s.handler();
     auto* inv = gh.getInventoryHandler();
-    inv->openAuctionHouse(0x77);
+    {
+        // House 6 opened (0x0059f000 keeps its id, 0x00c0f3f0).
+        wowee::network::Packet hello(wowee::game::wireOpcode(Opcode::MSG_AUCTION_HELLO));
+        hello.writeUInt64(0x77);
+        hello.writeUInt32(6);
+        hello.writeUInt8(1);
+        s.receive(hello);
+    }
     const auto count = [&](Opcode op) { return s.sent().of(op).size(); };
     const auto list = [&](Opcode op, std::vector<uint32_t> ids, uint32_t total) {
         wowee::network::Packet p(wowee::game::wireOpcode(op));
@@ -3062,14 +3069,20 @@ TEST_CASE("the auction house's lists are asked for as they may have changed", "[
     CHECK(count(Opcode::CMSG_AUCTION_LIST_ITEMS) == 0);
 
     // Outbid on it (0x005a0480): told in its row, and asked for with the bid on.
-    const auto told = [&](uint32_t bid) {
+    const auto told = [&](uint32_t bid, uint32_t house = 6) {
         wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_AUCTION_BIDDER_NOTIFICATION));
-        p.writeUInt32(6);
+        p.writeUInt32(house);
         p.writeUInt32(9);
         p.writeUInt64(0x1002);
         for (uint32_t v : {bid, 30u, 2589u, 0u}) p.writeUInt32(v);
         s.receive(p);
     };
+    // Of another house: no row of the open one is touched; the mail is
+    // looked at again all the same (0x005704d0(0)).
+    const size_t mailAsked = count(Opcode::MSG_QUERY_NEXT_MAIL_TIME);
+    told(280, 7);
+    CHECK(inv->getAuctionBrowseResults().auctions.front().currentBid == 250);
+    CHECK(count(Opcode::MSG_QUERY_NEXT_MAIL_TIME) == mailAsked + 1);
     told(300);
     CHECK(inv->getAuctionBrowseResults().auctions.front().currentBid == 300);
     CHECK(inv->getAuctionBrowseResults().auctions.front().bidderGuid == 0x1002);

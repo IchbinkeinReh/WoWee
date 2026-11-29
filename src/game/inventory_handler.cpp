@@ -1266,16 +1266,22 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
             auctionItemLine(owner_, itemEntry, bidRandProp, "ERR_AUCTION_OUTBID_S",
                             "You have been outbid on %s.");
         // Won, it is in no list any more; outbid, it is kept for the next
-        // asking, and its rows are told.
+        // asking, and its rows are told - only while that house is the one
+        // open (0x005a0480 compares 0x00c0f3f0 with the packet's house).
         if (bidAmount == 0) {
             forgetAuction(auctionId);
         } else {
             const std::pair outbid{auctionHouseId, auctionId};
             if (std::find(auctionsOutbid_.begin(), auctionsOutbid_.end(), outbid) == auctionsOutbid_.end())
                 auctionsOutbid_.push_back(outbid);
-            auctionBidIs(auctionId, bidAmount, outbidAmount, bidderGuid, /*inSearch=*/true);
+            if (auctionHouseId_ != 0 && auctionHouseId_ == auctionHouseId)
+                auctionBidIs(auctionId, bidAmount, outbidAmount, bidderGuid, /*inSearch=*/true);
         }
         packet.skipAll();
+        // Either way the mail is looked at again (0x005704d0(0)): asked with
+        // MSG_QUERY_NEXT_MAIL_TIME and UPDATE_PENDING_MAIL, or once the mailbox
+        // closes - the won item or the returned bid comes by mail.
+        checkForMail(0.0f);
     };
 
     table[Opcode::SMSG_AUCTION_REMOVED_NOTIFICATION] = [this](network::Packet& packet) {
