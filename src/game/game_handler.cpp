@@ -4393,9 +4393,11 @@ bool GameHandler::interactionLeft(uint64_t guid) {
             // peaceable (0x00729b30).
             return distSq > 123.45678f || !unitsCooperate(playerGuid, guid);
         case ObjectType::UNIT: {
-            // Its bounding radius and four yards, and one that is still
+            // Its combat reach and four yards, and one that is still
             // spoken to (0x00729530).
-            const float limit = static_cast<const Unit&>(*object).getBoundingRadius() + 4.0f;
+            // Descriptor +0xf0 is UNIT_FIELD_COMBATREACH (wire 66; +0x130 is
+            // UNIT_NPC_FLAGS, 82), as 0x006db010 reads it too.
+            const float limit = static_cast<const Unit&>(*object).getCombatReach() + 4.0f;
             const bool tooFar = distSq > limit * limit;
             const bool refused = !tooFar && !mayInteractWith(guid);
             if (tooFar || refused)

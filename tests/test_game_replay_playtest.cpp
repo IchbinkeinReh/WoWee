@@ -599,7 +599,16 @@ TEST_CASE("a window closes as its object is left", "[replay][playtest]") {
     open();
     s.handler().update(0.016f);
     CHECK(s.handler().isBankOpen());
-    // Its bounding radius and four yards.
+    // Its combat reach (descriptor +0xf0) and four yards.
+    banker->setPosition(me.x + 9.0f, me.y, me.z, 0.0f);
+    s.handler().update(0.016f);
+    CHECK_FALSE(s.handler().isBankOpen());
+    open();
+    std::static_pointer_cast<wowee::game::Unit>(banker)->setCombatReach(3.0f);
+    banker->setPosition(me.x + 6.5f, me.y, me.z, 0.0f);
+    s.handler().update(0.016f);
+    CHECK(s.handler().isBankOpen());
+    std::static_pointer_cast<wowee::game::Unit>(banker)->setCombatReach(0.0f);
     banker->setPosition(me.x + 9.0f, me.y, me.z, 0.0f);
     s.handler().update(0.016f);
     CHECK_FALSE(s.handler().isBankOpen());
