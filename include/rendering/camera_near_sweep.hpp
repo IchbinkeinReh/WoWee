@@ -29,6 +29,21 @@ inline constexpr float kPullback = 1.0f / 9.0f;
 /// The larger of the two rectangles the client sweeps, over the near clip's.
 inline constexpr float kNearRectScale = 1.75f;
 
+/// The world's share of the camera's field of view (0x00607cb0: 0.6 of it is
+/// the vertical angle the world is drawn with, 54 degrees of the pi/2).
+inline constexpr float kWorldFovShare = 0.6f;
+
+/// The vertical angle, in degrees, of the rectangle 0x006059e0 sweeps: not
+/// the world's 0.6 of the camera's field of view but the whole of it over
+/// sqrt(1 + aspect^2) (0x006bfe00) - 54 degrees at 4:3, about 44 at 16:9, so
+/// on a wide window the swept rectangle is smaller than the drawn near plane
+/// and still inside its 1.75 times. `worldFovDegrees` is the angle the world
+/// is drawn with (WoWee's setting, 54 by default), the camera's own being
+/// that over kWorldFovShare.
+inline float sweptFovDegrees(float worldFovDegrees, float aspect) {
+    return worldFovDegrees / kWorldFovShare / std::sqrt(1.0f + aspect * aspect);
+}
+
 /// The near clip's half-extents (right, up) for a vertical field of view in
 /// degrees and a width-over-height aspect.
 inline glm::vec2 nearHalfExtents(float nearClip, float fovYDegrees, float aspect) {

@@ -104,6 +104,29 @@ TEST_CASE("the camera sweep holds the near plane at 1.75 times its size", "[came
     CHECK(camera_sweep::box(pivot - glm::vec3(0, 0.1f, 0), pivot, 0.2f, 54.0f, 1.0f, 1.0f).length == 0.0f);
 }
 
+// T533 (FIXER CJ): the swept rectangle's angle is the camera's pi/2 over
+// sqrt(1 + aspect^2) (0x006059e0 -> 0x006bfe00), not the world's 54 degrees
+// (0x00607cb0) - on a 16:9 window about 44, so a wall a third of a yard
+// beside the head no longer holds the camera there.
+TEST_CASE("the camera sweep's rectangle takes the camera's angle over the window's diagonal", "[camera]") {
+    CHECK(camera_sweep::sweptFovDegrees(54.0f, 4.0f / 3.0f) == Catch::Approx(54.0f));
+    const float wide = camera_sweep::sweptFovDegrees(54.0f, 16.0f / 9.0f);
+    CHECK(wide == Catch::Approx(90.0f / std::sqrt(1.0f + (16.0f / 9.0f) * (16.0f / 9.0f))));
+    CHECK(wide < 45.0f);
+    // Still wider than the drawn near plane at 1.75 times.
+    const glm::vec2 drawn = camera_sweep::nearHalfExtents(0.2f, 54.0f, 16.0f / 9.0f);
+    const glm::vec2 swept = camera_sweep::nearHalfExtents(0.2f, wide, 16.0f / 9.0f) * camera_sweep::kNearRectScale;
+    CHECK(swept.x > drawn.x);
+    CHECK(swept.y > drawn.y);
+    // A wall 0.3 yd beside the line at the pivot: in the world's box, not in the camera's.
+    const glm::vec3 pivot(0.0f, 0.0f, 10.0f), eye(0.0f, -5.0f, 10.0f);
+    const auto world = camera_sweep::box(eye, pivot, 0.2f, 54.0f, 16.0f / 9.0f, camera_sweep::kNearRectScale);
+    const auto own = camera_sweep::box(eye, pivot, 0.2f, wide, 16.0f / 9.0f, camera_sweep::kNearRectScale);
+    const glm::vec3 a(0.3f, -2.0f, 0.0f), b(0.3f, 2.0f, 0.0f), c(0.3f, 0.0f, 20.0f);
+    CHECK(camera_sweep::reach(world, a, b, c) == Catch::Approx(1.0f));
+    CHECK(camera_sweep::reach(own, a, b, c) < 0.0f);
+}
+
 TEST_CASE("the camera box sweep takes every triangle inside it (0x006057b0)", "[camera]") {
     const glm::vec3 pivot(0.0f, 0.0f, 10.0f), eye(0.0f, -5.0f, 10.0f);
     const auto b = camera_sweep::box(eye, pivot, 0.2f, 54.0f, 16.0f / 9.0f, camera_sweep::kNearRectScale);

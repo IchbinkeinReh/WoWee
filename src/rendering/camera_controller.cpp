@@ -1133,8 +1133,9 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
             const float nearClip = camera->getNearPlane();
             if (nearest - nearClip > 9.536743e-07f) {
                 const glm::vec3 eye = pivot + dir * nearest;
-                const float fov = camera->getFovDegrees();
                 const float aspect = camera->getAspectRatio();
+                // The rectangle's own angle (0x006bfe00), not the world's.
+                const float fov = camera_sweep::sweptFovDegrees(camera->getFovDegrees(), aspect);
                 float reached = -1.0f;
                 const camera_sweep::Box solid =
                     camera_sweep::box(eye, pivot, nearClip, fov, aspect, camera_sweep::kNearRectScale);
