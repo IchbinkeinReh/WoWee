@@ -866,6 +866,9 @@ void CombatHandler::autoTargetAttacker(uint64_t attackerGuid) {
 void CombatHandler::handleAttackStart(network::Packet& packet) {
     AttackStartData data;
     if (!AttackStartParser::parse(packet, data)) return;
+    // 0x00756800 case 0x143: nothing at all for an attacker that is not a unit
+    // in sight (0x004d4db0 mask 8).
+    if (!owner_.getUnitByGuid(data.attackerGuid)) return;
 
     // CREEP is a client presentation flag, not an instruction to keep a unit
     // translucent after it has openly engaged. The stock client reveals both
@@ -924,6 +927,8 @@ void CombatHandler::handleAttackStart(network::Packet& packet) {
 void CombatHandler::handleAttackStop(network::Packet& packet) {
     AttackStopData data;
     if (!AttackStopParser::parse(packet, data)) return;
+    // 0x00756800 case 0x144 (and 0x261): likewise only for a unit in sight.
+    if (!owner_.getUnitByGuid(data.attackerGuid)) return;
 
     // 0x00756770: the attacker's melee target is gone, and the hit it
     // kept settled.
