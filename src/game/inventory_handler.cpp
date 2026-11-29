@@ -896,6 +896,10 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
                     case 9: err = {"ERR_INTERNAL_BAG_ERROR", "Internal Bag Error"}; break;
                     default: break;
                 }
+                // Said only while the vendor is a unit in sight (0x004d4db0
+                // mask 8); the item is let go either way (0x00513770).
+                if (!owner_.getUnitByGuid(vendorGuid)) err = {};
+                std::erase(awaitingRealm_, itemGuid);
                 const char* msg = err.key ? err.key : "no error text";
                 if (err.key) owner_.addUIError(uiText(err.key, err.enUS));
                 if (err.key) owner_.playGameErrorSound(err.key);
@@ -1025,7 +1029,7 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
 
     table[Opcode::SMSG_BUY_ITEM] = [this](network::Packet& packet) {
         if (packet.hasRemaining(20)) {
-            /*uint64_t vendorGuid =*/ packet.readUInt64();
+            const uint64_t vendorGuid = packet.readUInt64();
             const uint32_t vendorSlot = packet.readUInt32();   // 1-based, as the list numbers them
             const uint32_t newCount   = packet.readUInt32();   // 0xFFFFFFFF for an unlimited item
             /*uint32_t itemCount =*/ packet.readUInt32();
@@ -1040,8 +1044,10 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
             // closing and reopening the vendor pulled a fresh one. The server
             // numbers the slot the same way here and in the list, so the two
             // match directly; 0xFFFFFFFF is its way of saying unlimited, which
-            // is -1 here.
+            // is -1 here. Only the open merchant's (0x006cdd10 compares the
+            // guid with DAT_00c9ea90).
             for (auto& vi : currentVendorItems_.items) {
+                if (vendorGuid != currentVendorItems_.vendorGuid) break;
                 if (vi.slot != vendorSlot) continue;
                 vi.maxCount = (newCount == 0xFFFFFFFFu)
                                   ? -1 : static_cast<int32_t>(newCount);
