@@ -1177,15 +1177,20 @@ void GameHandler::registerCoreOpcodes() {
     dispatchTable_[Opcode::SMSG_ACHIEVEMENT_DELETED] = [this](network::Packet& packet) {
         if (packet.hasRemaining(4)) {
             uint32_t achId = packet.readUInt32();
-            earnedAchievements_.erase(achId);
+            // 0x005b3610: a held achievement is unlinked and ACHIEVEMENT_EARNED
+            // (event 600, "%d") names it, so the panel redraws without it.
+            const bool held = earnedAchievements_.erase(achId) != 0;
             achievementDates_.erase(achId);
+            if (held) fireAddonEvent("ACHIEVEMENT_EARNED", {std::to_string(achId)});
         }
         packet.skipAll();
     };
     dispatchTable_[Opcode::SMSG_CRITERIA_DELETED] = [this](network::Packet& packet) {
         if (packet.hasRemaining(4)) {
             uint32_t critId = packet.readUInt32();
-            criteriaProgress_.erase(critId);
+            // 0x005b36f0: a held criterion is unlinked and CRITERIA_UPDATE
+            // (event 0x259) raised.
+            if (criteriaProgress_.erase(critId) != 0) fireAddonEvent("CRITERIA_UPDATE", {});
         }
         packet.skipAll();
     };
@@ -1195,9 +1200,15 @@ void GameHandler::registerCoreOpcodes() {
         // Packed, not plain: Unit::BreakTarget sizes the packet with
         // GetPackGUID().size() and writes GetPackGUID(). Read as a uint64 the
         // guid never matched the target, so the target was never dropped.
+        // 0x00526530 case 0x152: one of the group (0x00512a30) is kept unless
+        // in sight and in a duel with the player (0x0071f5c0); anyone else is
+        // forgotten as a unit leaving is (0x00524350: target with
+        // CMSG_SET_SELECTION and PLAYER_TARGET_CHANGED, last target, focus).
+        // WoWee only zeroed the target, telling neither the realm nor the
+        // interface.
         if (packet.hasRemaining(1)) {
             uint64_t bGuid = packet.readPackedGuid();
-            if (bGuid == targetGuid) targetGuid = 0;
+            if (combatHandler_) combatHandler_->breakTarget(bGuid);
         }
     };
     dispatchTable_[Opcode::SMSG_CLEAR_TARGET] = [this](network::Packet& packet) {
@@ -2506,6 +2517,12 @@ void GameHandler::registerRemainingOpcodes() {
         if (packet.hasRemaining(9)) {
             uint64_t npcGuid = packet.readUInt64();
             uint8_t  status  = packet.readUInt8();
+            // 0x006d5fc0: kept only on a unit in sight that is a flight
+            // master (UNIT_NPC_FLAGS 0x2000).
+            const auto unit = entityController_->getEntityManager().getEntity(npcGuid);
+            if (!unit || !unit->isUnit() ||
+                (std::static_pointer_cast<Unit>(unit)->getNpcFlags() & 0x2000u) == 0)
+                return;
             taxiNpcHasRoutes_[npcGuid] = (status != 0);
         }
     };
@@ -3204,16 +3221,17 @@ void GameHandler::registerRemainingOpcodes() {
         }
     };
     dispatchTable_[Opcode::SMSG_PLAY_OBJECT_SOUND] = [this](network::Packet& packet) {
+        // 0x00526530 case 0x278: played at the object only while it is in
+        // sight (0x004d4db0 mask 1); otherwise nothing is heard. WoWee
+        // played it flat for an object it did not have, and for a packet
+        // with no guid.
         if (packet.hasRemaining(12)) {
             // uint32 soundId + uint64 sourceGuid
             uint32_t soundId = packet.readUInt32();
             uint64_t srcGuid = packet.readUInt64();
             LOG_DEBUG("SMSG_PLAY_OBJECT_SOUND: id=", soundId, " src=0x", std::hex, srcGuid, std::dec);
+            if (!entityController_->getEntityManager().getEntity(srcGuid)) return;
             if (playPositionalSoundCallback_) playPositionalSoundCallback_(soundId, srcGuid);
-            else if (playSoundCallback_) playSoundCallback_(soundId);
-        } else if (packet.hasRemaining(4)) {
-            uint32_t soundId = packet.readUInt32();
-            if (playSoundCallback_) playSoundCallback_(soundId);
         }
     };
     // uint64 unit + uint32 SpellVisualKit id: the kit on the unit, type 1

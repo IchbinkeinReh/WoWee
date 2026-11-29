@@ -1920,6 +1920,10 @@ void CombatHandler::forgetUnit(uint64_t guid) {
 
 void CombatHandler::unitLeavesView(uint64_t guid) {
     clearThreat(guid);   // 0x00734fd0
+    breakTarget(guid);
+}
+
+void CombatHandler::breakTarget(uint64_t guid) {
     const bool group = isGroupMemberGuid(guid);
     bool duel = false;
     if (group) {
