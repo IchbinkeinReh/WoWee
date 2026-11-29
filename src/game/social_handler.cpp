@@ -4663,6 +4663,9 @@ void SocialHandler::handleFriendStatus(network::Packet& packet) {
 void SocialHandler::handleRandomRoll(network::Packet& packet) {
     RandomRollData data;
     if (!RandomRollParser::parse(packet, data)) return;
+    // 0x006e2e90 case 0x1fb: a roll of a player on the ignore list
+    // (0x006b52e0) is not said.
+    if (data.rollerGuid != 0 && owner_.ignoreListGuidsRef().count(data.rollerGuid) != 0) return;
     // RANDOM_ROLL_RESULT with the roller's name - the player's own too - the
     // number and the range, a system line (0x006e2e90, MSG_RANDOM_ROLL). A
     // roller whose name is not known yet is asked for and the line waits for

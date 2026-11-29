@@ -1005,6 +1005,13 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
                 pendingBuybackSlot_ = -1;
                 pendingBuybackWireSlot_ = 0;
             }
+            // Sold out (1) at the open merchant: every row of that item is
+            // left with none (0x006cdba0 -> 0x005840e0, MERCHANT_UPDATE).
+            if (errCode == 1 && vendorGuid != 0 && vendorGuid == currentVendorItems_.vendorGuid) {
+                for (auto& vi : currentVendorItems_.items)
+                    if (vi.itemId == itemIdOrSlot) vi.maxCount = 0;
+                if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MERCHANT_UPDATE", {});
+            }
             // The game error 0x006cdba0 picks for the code, on screen only.
             // This had English of its own for five codes - two of them on
             // the wrong numbers - and "Purchase failed." for the rest, in
