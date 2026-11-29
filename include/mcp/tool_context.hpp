@@ -5,6 +5,8 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -23,6 +25,39 @@ namespace wowee::core { class Application; }
 namespace wowee::mcp {
 
 using json = nlohmann::json;
+
+/// Every event the interface was told since the server started, one row a
+/// name: how often, and the first and last time with their arguments. The
+/// ring of events forgets what came early (the login's) once enough came
+/// after it; this does not.
+class EventTally {
+public:
+    struct Row {
+        uint64_t count = 0;
+        double firstAt = 0.0;
+        double lastAt = 0.0;
+        std::vector<std::string> firstArgs;
+        std::vector<std::string> lastArgs;
+    };
+    void note(const std::string& name, const std::vector<std::string>& args, double at) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        Row& r = rows_[name];
+        if (r.count++ == 0) {
+            r.firstAt = at;
+            r.firstArgs = args;
+        }
+        r.lastAt = at;
+        r.lastArgs = args;
+    }
+    [[nodiscard]] std::map<std::string, Row> rows() const {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return rows_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::map<std::string, Row> rows_;
+};
 
 struct LogLine {
     int level = 0;  ///< core::LogLevel
@@ -65,6 +100,7 @@ struct ToolContext {
     /// that is being logged as it ends.
     RingLog<LogLine>& log;
     RingLog<EventLine> events{4000};
+    EventTally eventTally;
     RingLog<EventLine> chat{1000};
     RingLog<EventLine> combat{2000};
     RingLog<RefusedLine> refusals{200};

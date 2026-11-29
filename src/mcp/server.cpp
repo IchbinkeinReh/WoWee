@@ -337,6 +337,7 @@ bool Server::sendAllowed(uint16_t wireOpcode, std::span<const uint8_t> payload) 
 void Server::heard(const std::string& event, const std::vector<std::string>& args) {
     if (event == "COMBAT_LOG_EVENT") return;  // the filtered copy of the next
     EventLine line{.name = event, .args = shownArgs(args), .at = context_.now};
+    if (event != "COMBAT_LOG_EVENT_UNFILTERED") context_.eventTally.note(event, line.args, line.at);
     if (event == "COMBAT_LOG_EVENT_UNFILTERED") {
         context_.combat.push(std::move(line));
     } else if (event.rfind("CHAT_MSG_", 0) == 0) {

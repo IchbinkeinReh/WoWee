@@ -78,6 +78,22 @@ json eventsTool(ToolContext& context, const json& args) {
         }
         return false;
     };
+    if (args.value("tally", false)) {
+        // Since the server started, by name: what the ring has lost too.
+        json rows = json::array();
+        for (const auto& [name, r] : context.eventTally.rows()) {
+            if (!wanted(name)) continue;
+            json row = {{"event", name},
+                        {"count", r.count},
+                        {"first_ago_s", rounded(context.now - r.firstAt, 2)},
+                        {"last_ago_s", rounded(context.now - r.lastAt, 2)}};
+            if (!r.firstArgs.empty()) row["first_args"] = r.firstArgs;
+            if (!r.lastArgs.empty()) row["last_args"] = r.lastArgs;
+            rows.push_back(std::move(row));
+            if (rows.size() >= 300) break;
+        }
+        return json{{"tally", std::move(rows)}};
+    }
     json out = cursorOf(context.events, since);
     json lines = json::array();
     for (const auto& e :
@@ -158,7 +174,10 @@ void addLogTools(Toolbox& box) {
                            logTool, Tool::Where::Anywhere));
     box.push_back(lookTool("events", "The events the interface was told (PLAYER_TARGET_CHANGED, ...), with arguments.",
                            object({since(), limit("events, 60 by default, the newest"),
-                                   optional("names", text("parts of names, comma separated", 256))}),
+                                   optional("names", text("parts of names, comma separated", 256)),
+                                   optional("tally", flag("instead: every event name since the client started "
+                                                          "(also the login's, which the newest-first list loses) "
+                                                          "with its count and first/last time and arguments"))}),
                            eventsTool, Tool::Where::Anywhere));
     box.push_back(lookTool("chat",
                            "Chat lines, by kind (SYSTEM, SAY, LOOT, MONSTER_SAY, WHISPER, ...; FRAME: what the "
