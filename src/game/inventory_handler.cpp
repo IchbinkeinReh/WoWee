@@ -8772,17 +8772,9 @@ void InventoryHandler::updateOtherPlayerVisibleItems(uint64_t guid, const FlatFi
                  " mainhand=", newEntries[15], " offhand=", newEntries[16]);
     }
 
-    if (sparseTbcVisible) {
-        if (!hasInspectedEntries && owner_.getSocket() && owner_.getState() == WorldState::IN_WORLD) {
-            owner_.pendingAutoInspectRef().insert(guid);
-            LOG_DEBUG("updateOtherPlayerVisibleItems: guid=0x", std::hex, guid, std::dec,
-                      " sparse TBC visible fields (nonZero=", nonZero,
-                      ", base=", base, ", stride=", stride,
-                      ") - queuing auto-inspect");
-        } else if (hasInspectedEntries) {
-            LOG_DEBUG("updateOtherPlayerVisibleItems: guid=0x", std::hex, guid, std::dec,
-                      " sparse TBC visible fields ignored; inspect gear already cached");
-        }
+    if (sparseTbcVisible && hasInspectedEntries) {
+        LOG_DEBUG("updateOtherPlayerVisibleItems: guid=0x", std::hex, guid, std::dec,
+                  " sparse TBC visible fields ignored; inspect gear already cached");
     }
 
     bool changed = false;
@@ -8828,17 +8820,9 @@ void InventoryHandler::updateOtherPlayerVisibleItems(uint64_t guid, const FlatFi
         }
     }
 
-    // Only fall back to auto-inspect if ALL extracted entries are zero (server didn't
-    // send visible item fields at all). If we got at least one non-zero entry, the
-    // update-field approach is working and inspect is unnecessary.
-    if (nonZero == 0) {
-        LOG_DEBUG("updateOtherPlayerVisibleItems: guid=0x", std::hex, guid, std::dec,
-                  " all entries zero (base=", base, " stride=", stride,
-                  " fieldCount=", fields.size(), ") - queuing auto-inspect");
-        if (owner_.getSocket() && owner_.getState() == WorldState::IN_WORLD) {
-            owner_.pendingAutoInspectRef().insert(guid);
-        }
-    }
+    // All-zero entries are a naked player, not a reason to inspect: 12340
+    // dresses others from these fields only (0x006de360) and never sends
+    // CMSG_INSPECT on its own.
 
     if (changed) {
         owner_.otherPlayerVisibleDirtyRef().insert(guid);
@@ -9046,11 +9030,6 @@ void InventoryHandler::emitOtherPlayerEquipment(uint64_t guid) {
     player_display::applyHidden(hiddenFor(guid), displayIds, invTypes);
     owner_.playerEquipmentCallbackRef()(guid, displayIds, invTypes);
     owner_.otherPlayerVisibleDirtyRef().erase(guid);
-
-    // If we had entries but couldn't resolve any templates, also try inspect as a fallback.
-    if (anyEntry && !resolved) {
-        owner_.pendingAutoInspectRef().insert(guid);
-    }
 }
 
 void InventoryHandler::emitAllOtherPlayerEquipment() {

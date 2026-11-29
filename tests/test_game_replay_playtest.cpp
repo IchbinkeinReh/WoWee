@@ -3606,6 +3606,20 @@ TEST_CASE("inspect answers count only for the inspect target (0x006ce0c0)", "[re
     CHECK(s.handler().getInspectResult()->unspentTalents == 5);
 }
 
+// 12340 sends CMSG_INSPECT only from NotifyInspect (0x005e76b0): another
+// player with no visible item (naked) is not inspected on his own.
+TEST_CASE("a naked player in sight is never inspected on his own", "[replay][inspect]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    s.receive(UpdateObject().create(0x61, wowee::game::ObjectType::PLAYER,
+                                    {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10}}));
+    for (int i = 0; i < 4; ++i) s.handler().update(2.5f);
+    CHECK(s.sent().of(Opcode::CMSG_INSPECT).empty());
+    s.handler().inspectUnit(0x61);
+    CHECK(s.sent().of(Opcode::CMSG_INSPECT).size() == 1);
+}
+
 // T539: a resurrection accepted at the corpse ends when the health comes back
 // (0x0073d530); it held every movement packet until the next map.
 TEST_CASE("a corpse brought back where it lies has no resurrection pending (T539)", "[replay][death]") {

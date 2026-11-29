@@ -6117,7 +6117,6 @@ public:
     auto& pendingItemQueriesRef() { return pendingItemQueries_; }
     auto& pendingMoneyDeltaRef() { return pendingMoneyDelta_; }
     auto& pendingMoneyDeltaTimerRef() { return pendingMoneyDeltaTimer_; }
-    auto& pendingAutoInspectRef() { return pendingAutoInspect_; }
     auto& localLootStateRef() { return localLootState_; }
 
     // ── Combat & Player Stats ────────────────────────────────────────
@@ -7393,8 +7392,6 @@ private:
     // the same record the visible-item fields are read into, so the numbers are
     // not an addition to the entry but part of the one row.
     std::unordered_map<uint64_t, std::array<ItemLinkInstance, 19>> inspectedPlayerItemInstances_;
-    std::unordered_set<uint64_t> pendingAutoInspect_;
-    float inspectRateLimit_ = 0.0f;
 
     // ---- Combat ----
     std::deque<std::string>    areaTriggerMsgs_;

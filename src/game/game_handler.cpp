@@ -858,20 +858,10 @@ void GameHandler::updateTimers(float deltaTime) {
         }
     }
 
-    // Auto-inspect throttling (fallback for player equipment visuals).
-    if (inspectRateLimit_ > 0.0f) {
-        inspectRateLimit_ = std::max(0.0f, inspectRateLimit_ - deltaTime);
-    }
-    if (isInWorld() && inspectRateLimit_ <= 0.0f && !pendingAutoInspect_.empty()) {
-        uint64_t guid = *pendingAutoInspect_.begin();
-        pendingAutoInspect_.erase(pendingAutoInspect_.begin());
-        if (guid != 0 && guid != playerGuid && entityController_->getEntityManager().hasEntity(guid)) {
-            auto pkt = InspectPacket::build(guid);
-            socket->send(pkt);
-            inspectRateLimit_ = 2.0f; // throttle to avoid compositing stutter
-            LOG_DEBUG("Sent CMSG_INSPECT for player 0x", std::hex, guid, std::dec);
-        }
-    }
+    // No auto-inspect: 12340 sends CMSG_INSPECT only from NotifyInspect
+    // (0x00522870 -> 0x005e76b0), never on its own to dress a model. Other
+    // players are dressed from their visible-item fields (0x006de360), and an
+    // inspect answer for anyone but the inspect target is dropped (0x006ce0c0).
 }
 
 void GameHandler::update(float deltaTime) {

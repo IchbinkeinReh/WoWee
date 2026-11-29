@@ -260,7 +260,6 @@ void EntityController::processOutOfRangeObjects(const std::vector<uint64_t>& gui
             owner_.otherPlayerMoveTimeMsRef().erase(guid);
             owner_.inspectedPlayerItemEntriesRef().erase(guid);
             owner_.inspectedPlayerItemInstancesRef().erase(guid);
-            owner_.pendingAutoInspectRef().erase(guid);
         } else if (entity->getType() == ObjectType::GAMEOBJECT && owner_.gameObjectDestroyCallbackRef()) {
             owner_.gameObjectDestroyCallbackRef()(guid);   // 0x004d7230
         } else if (entity->getType() == ObjectType::DYNAMICOBJECT && owner_.dynamicObjectDespawnCallbackRef()) {
@@ -4606,7 +4605,6 @@ void EntityController::handleDestroyObject(network::Packet& packet) {
                 owner_.otherPlayerMoveTimeMsRef().erase(data.guid);
                 owner_.inspectedPlayerItemEntriesRef().erase(data.guid);
                 owner_.inspectedPlayerItemInstancesRef().erase(data.guid);
-                owner_.pendingAutoInspectRef().erase(data.guid);
             } else if (entity->getType() == ObjectType::GAMEOBJECT && owner_.gameObjectDestroyCallbackRef()) {
                 owner_.gameObjectDestroyCallbackRef()(data.guid);   // 0x004d7610
             } else if (entity->getType() == ObjectType::DYNAMICOBJECT && owner_.dynamicObjectDespawnCallbackRef()) {
