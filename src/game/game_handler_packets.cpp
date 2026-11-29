@@ -2557,16 +2557,16 @@ void GameHandler::registerRemainingOpcodes() {
         }
     };
     dispatchTable_[Opcode::SMSG_ITEM_NAME_QUERY_RESPONSE] = [this](network::Packet& packet) {
+        // 0x006351d0 -> 0x0067c570(..., 1): one record for 12340's own item-name
+        // cache (ItemNameCache.wdb: the name and the inventory type), the id's
+        // high bit for "not found" - never the item cache GetItemInfo and the
+        // tooltips read. A name-only stub there stood as a valid item with no
+        // stats, quality or icon and stopped its real query. This client
+        // keeps no item-name cache, so the answer is only logged.
         if (packet.hasRemaining(4)) {
-            uint32_t itemId = packet.readUInt32();
-            std::string name = packet.readString();
-            if (!itemInfoCache_.count(itemId) && !name.empty()) {
-                ItemQueryResponseData stub;
-                stub.entry = itemId;
-                stub.name  = std::move(name);
-                stub.valid = true;
-                itemInfoCache_[itemId] = std::move(stub);
-            }
+            const uint32_t raw = packet.readUInt32();
+            LOG_DEBUG("SMSG_ITEM_NAME_QUERY_RESPONSE: item ", raw & 0x7fffffffu,
+                      (raw & 0x80000000u) ? " not found" : "");
         }
         packet.skipAll();
     };
