@@ -2783,8 +2783,10 @@ bool SpellHandler::castAtGameObject(uint32_t spellId, uint64_t gameObjectGuid, u
     if (!castChecksPass(spellId, 0, itemGuid)) return false;
     playCastActivateSound(spellId, itemGuid);
     if (itemGuid != 0) {
+        const uint8_t castCount = nextCastCount();
         owner_.getSocket()->send(UseItemPacket::build(bag, slot, itemGuid, spellId, 0, 0, gameObjectGuid, 0, 0,
-                                                      nextCastCount()));
+                                                      castCount));
+        itemUseSent(castCount, spellId, 0, itemGuid);  // 0x0080ac90, Spell_C +0x8
     } else {
         owner_.getSocket()->send(owner_.getPacketParsers()
                                      ? owner_.getPacketParsers()->buildCastGameObjectSpell(spellId, gameObjectGuid, 0)

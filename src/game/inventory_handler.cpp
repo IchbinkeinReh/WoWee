@@ -3091,13 +3091,15 @@ bool InventoryHandler::castPendingAtTradeSlot() {
         // An item's use carries the same targets after its own header; the
         // builder writes the mask alone when nothing else is named, and the
         // slot follows it.
+        auto* spells = owner_.getSpellHandler();
+        const uint8_t castCount = spells ? spells->nextCastCount() : 0;
         network::Packet packet = UseItemPacket::build(pending.bag, pending.slot, pending.itemGuid,
                                                       pending.spellId, 0, 0, 0, 0,
-                                                      kTargetFlagTradeItem,
-                                                      owner_.getSpellHandler()
-                                                          ? owner_.getSpellHandler()->nextCastCount() : 0);
+                                                      kTargetFlagTradeItem, castCount);
         packet.writePackedGuid(static_cast<uint64_t>(TRADE_SLOT_NONTRADED));
         owner_.getSocket()->send(packet);
+        // A pending cast with its item (0x0080ac90, Spell_C +0x8), as sendUseItem.
+        if (spells) spells->itemUseSent(castCount, pending.spellId, 0, pending.itemGuid);
     }
     LOG_INFO("Casting ", pending.itemName, " (spell ", pending.spellId,
              ") at the trade window's untraded slot");
@@ -3423,13 +3425,15 @@ bool InventoryHandler::placePendingGlyph(uint32_t socketIndex) {
     }
     // The socket is the use's glyph index, and the cast is aimed at a glyph
     // socket (0x0080c3e0 puts 0x20000 on its target mask).
+    auto* spells = owner_.getSpellHandler();
+    const uint8_t castCount = spells ? spells->nextCastCount() : 0;
     auto packet = UseItemPacket::build(pending.bag, pending.slot, pending.itemGuid, pending.spellId,
-                                       0, 0, 0, socketIndex, glyph_socket::kTargetFlagGlyph,
-                                       owner_.getSpellHandler()
-                                           ? owner_.getSpellHandler()->nextCastCount() : 0);
+                                       0, 0, 0, socketIndex, glyph_socket::kTargetFlagGlyph, castCount);
     LOG_INFO("Placing glyph: bag=", static_cast<int>(pending.bag), " slot=",
              static_cast<int>(pending.slot), " spell=", pending.spellId, " socket=", socketIndex);
     owner_.getSocket()->send(packet);
+    // A pending cast with its item (0x0080ac90, Spell_C +0x8), as sendUseItem.
+    if (spells) spells->itemUseSent(castCount, pending.spellId, 0, pending.itemGuid);
     return true;
 }
 
