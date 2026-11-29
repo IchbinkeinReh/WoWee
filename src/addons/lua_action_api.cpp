@@ -3775,6 +3775,20 @@ static int lua_ClickTradeButton(lua_State* L) {
     }
     if (s_cursorType == CursorType::ITEM && s_cursorBag >= 0 &&
         cursorWireSlot(srcBag, srcSlot)) {
+        // T504: 0x005879d0 refuses a bound item for the six traded slots -
+        // ERR_TRADE_QUEST_ITEM for a quest item (bonding 4), else
+        // ERR_TRADE_BOUND_ITEM - and sends nothing.
+        if (i <= 6) {
+            const auto* held = containerItemSlot(gh->getInventory(), s_cursorBag, s_cursorSlot);
+            if (held && !held->empty() && held->item.soulbound) {
+                const bool quest = held->item.bindType == 4;
+                const char* key = quest ? "ERR_TRADE_QUEST_ITEM" : "ERR_TRADE_BOUND_ITEM";
+                gh->addUIError(game::interfaceString(key, quest ? "You can't trade a quest item."
+                                                                : "You can't trade a soulbound item."));
+                gh->playGameErrorSound(key);
+                return 0;
+            }
+        }
         gh->setTradeItem(static_cast<uint8_t>(i - 1), srcBag, srcSlot);
         clearCursorItem(L);
     } else {

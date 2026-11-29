@@ -3439,10 +3439,8 @@ static int lua_UseContainerItem(lua_State* L) {
     // stock a guild bank at all - and a right-click ran on to the branches
     // below and *used* the item instead.
     //
-    // Trade is deliberately not here. setTradeItem needs a slot to put the item
-    // in and this client's own window has never offered a right-click for it,
-    // so a branch would be inventing behaviour rather than restoring it; a
-    // trade is made by dragging, which the cursor bridge carries.
+    // Trade (T504): 0x005d8650 with a trade going hands the item to 0x005877b0,
+    // below with the other windows.
     // A key, before any of the window branches below. Those read the container
     // as a worn bag - attachItemFromBag(bag - 1, ...) and sellItemInBag do -
     // and a key cannot be mailed, sold or banked in any case: the keyring is
@@ -3492,6 +3490,28 @@ static int lua_UseContainerItem(lua_State* L) {
     if (gh->isVendorWindowOpen()) {
         if (bag == 0) gh->sellItemBySlot(slot - 1);
         else          gh->sellItemInBag(bag - 1, slot - 1);
+        return 0;
+    }
+
+    // T504: with a trade going, 0x005877b0 offers the item: one not bound goes
+    // into the first free of the six own slots (none free: nothing); a bound
+    // one into the seventh, the slot that is not traded, while it is free - a
+    // quest item (bonding 4) refused with ERR_TRADE_QUEST_ITEM.
+    if (gh->isTradeOpen()) {
+        const auto& mine = gh->getMyTradeSlots();
+        int tradeSlot = -1;
+        if (!itemSlot->item.soulbound) {
+            for (int t = 0; t < 6 && tradeSlot < 0; ++t)
+                if (!mine[static_cast<size_t>(t)].occupied) tradeSlot = t;
+        } else if (itemSlot->item.bindType == 4) {
+            gh->addUIError(game::interfaceString("ERR_TRADE_QUEST_ITEM", "You can't trade a quest item."));
+            gh->playGameErrorSound("ERR_TRADE_QUEST_ITEM");
+            return 0;
+        } else if (!mine[6].occupied) {
+            tradeSlot = 6;
+        }
+        if (tradeSlot >= 0)
+            gh->setTradeItem(static_cast<uint8_t>(tradeSlot), wireBag, static_cast<uint8_t>(wireSlot));
         return 0;
     }
 

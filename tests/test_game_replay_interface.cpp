@@ -9058,3 +9058,40 @@ TEST_CASE("an opened event's settings count as changed only when a setter change
     CHECK(sent.readString() == "Bring food");
     CHECK_FALSE(ui.is("CalendarEventHaveSettingsChanged()"));
 }
+
+// T504: UseContainerItem with a trade going offers the item (0x005d8650 ->
+// 0x005877b0): an unbound one into the first free own slot; a bound quest item
+// is refused. ClickTradeButton refuses a bound item for slots 1-6 (0x005879d0).
+TEST_CASE("a right-click offers a bag item to the trade, a bound one is refused (T504)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    Interface ui(s);
+    carryForAuction(s, 0, 0x4000000000000B01ull, 2589, 1);
+    {
+        wowee::game::ItemDef def;
+        def.itemId = 2592;
+        def.name = "Bound";
+        def.guid = 0x4000000000000B02ull;
+        def.stackCount = 1;
+        def.soulbound = true;
+        def.bindType = 4;
+        REQUIRE(s.handler().inventoryRef().setBackpackSlot(1, def));
+        s.handler().backpackSlotGuidsRef()[1] = def.guid;
+    }
+    wowee::network::Packet open(wowee::game::wireOpcode(Opcode::SMSG_TRADE_STATUS));
+    open.writeUInt32(2);
+    open.writeUInt32(0);
+    s.receive(open);
+    REQUIRE(s.handler().isTradeOpen());
+    const auto offers = [&] { return s.sent().of(Opcode::CMSG_SET_TRADE_ITEM); };
+    ui.run("UseContainerItem(0, 1)");
+    REQUIRE(offers().size() == 1);
+    auto first = offers().at(0);
+    CHECK(first.readUInt8() == 0);   // the first own slot
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).empty());
+    ui.run("UseContainerItem(0, 2)");
+    CHECK(offers().size() == 1);
+    ui.run("PickupContainerItem(0, 2) ClickTradeButton(2)");
+    CHECK(offers().size() == 1);
+}
