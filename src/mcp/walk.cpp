@@ -54,7 +54,9 @@ public:
         const float away = flat(me, *goal);
         const float dz = goal->z - me.z;
         const bool floats = cc->isSwimming() || cc->isFlightAirborne();
-        if (away <= options_.stopWithin && (std::fabs(dz) < 4.0f || floats)) return over(s, "arrived", true);
+        // Afloat a little more height is let (a goal on the surface, the body
+        // under it), not any (T527: 'arrived' under a dock 10 yd below its top).
+        if (away <= options_.stopWithin && std::fabs(dz) < (floats ? 6.0f : 4.0f)) return over(s, "arrived", true);
         // From the call's start, keys freed first included, so the answer
         // comes before the server's patience (timeout + 20 s) runs out.
         if (s.elapsed() > options_.timeout) return over(s, "time ran out", false);
@@ -68,6 +70,10 @@ public:
             points_.clear();
             replan_ = true;
             blank_ = 0;
+            // What the plans over the ground gave up on is not given up
+            // afloat (T527: a blank plan of a moment ashore ended a swim in
+            // open water 7.6 yd short).
+            planGaveUp_ = false;
             // Held at a bank or a wall: off to one side for a while, then
             // straight at it again (watch() sets the turn).
             glm::vec3 aim = *goal;
@@ -78,7 +84,11 @@ public:
                 const float len = glm::length(side);
                 if (len > 0.01f) aim = me + glm::vec3(side / len * 12.0f, 0.0f);
             }
-            steer(me, aim, true, true, dz);
+            // Down only when the goal's depth is near enough to need it; far
+            // off, level (T527: 'descending' all the way over a seabed above
+            // the goal's height, scraping into a stuck place).
+            const bool deepen = dz < -1.5f && away < 3.0f * -dz + 5.0f;
+            steer(me, aim, true, true, dz < -1.5f && !deepen ? 0.0f : dz);
             watch(s, me, *cc);
             return gaveUp_ ? over(s, "no way there was found", false) : Script::Step::Again;
         }
@@ -87,7 +97,7 @@ public:
             steer(me, *goal, false, false, dz);
             return Script::Step::Again;
         }
-        if (gaveUp_) return over(s, "no way there was found", false);
+        if (gaveUp_ || planGaveUp_) return over(s, "no way there was found", false);
 
         glm::vec3 next = *goal;
         while (!points_.empty() && passed(me, points_.front())) {
@@ -157,7 +167,7 @@ private:
                     wide_ = true;
                     replan_ = true;
                 } else if (++blank_ >= 2) {
-                    gaveUp_ = true;
+                    planGaveUp_ = true;
                 }
             } else {
                 blank_ = 0;
@@ -336,6 +346,7 @@ private:
     bool reaches_ = false;
     bool replan_ = false;
     bool gaveUp_ = false;
+    bool planGaveUp_ = false;   ///< from blank plans; not counted afloat
     /// The next plan looks wider (wideWalkLimits), the one under way does,
     /// and how many have.
     static constexpr int kMostWideLooks = 4;
