@@ -8393,6 +8393,49 @@ TEST_CASE("an inventory refusal of the looted item closes the loot (0x006e2e90)"
     CHECK(ui.is("seen[1] == 'LOOT_OPENED 1'"));
 }
 
+// FIXER CK: MSG_MOVE_TELEPORT_ACK lets an open loot go as moving does
+// (0x0072d2d0 -> 0x0072aec0(1, 0) -> 0x0071b6b0 -> 0x00523640(1, 1, 0)), and
+// its answer carries the client's own clock, not the teleport's time
+// (0x006ed0f0 event 0x2c -> 0x007413f0 with the world's time).
+TEST_CASE("a teleport closes the open loot and answers with the client's clock (0x0072d2d0)", "[replay][interface]") {
+    constexpr uint64_t kCorpse = 0xF130000BEC00160Bull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    s.receive(UpdateObject().create(kCorpse, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 0}, {UF::UNIT_FIELD_MAXHEALTH, 100}}, false));
+    s.handler().lootTarget(kCorpse);
+    wowee::network::Packet loot(wowee::game::wireOpcode(Opcode::SMSG_LOOT_RESPONSE));
+    loot.writeUInt64(kCorpse);
+    loot.writeUInt8(1);
+    loot.writeUInt32(0);
+    loot.writeUInt8(1);
+    loot.writeUInt8(0);
+    for (uint32_t v : {12047u, 1u, 0u, 0u, 0u}) loot.writeUInt32(v);
+    loot.writeUInt8(0);
+    s.receive(loot);
+    REQUIRE(s.handler().getInventoryHandler()->isLootWindowOpen());
+
+    constexpr uint32_t kTeleportTime = 0x7FFF0000u;
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::MSG_MOVE_TELEPORT_ACK));
+    p.writePackedGuid(Session::kPlayerGuid);
+    p.writeUInt32(5);
+    p.writeUInt32(0);
+    p.writeUInt16(0);
+    p.writeUInt32(kTeleportTime);
+    for (float f : {-100.0f, 200.0f, 30.0f, 1.0f}) p.writeFloat(f);
+    p.writeUInt32(0);
+    s.receive(p);
+    CHECK_FALSE(s.handler().getInventoryHandler()->isLootWindowOpen());
+    CHECK(s.sent().of(Opcode::CMSG_LOOT_RELEASE).size() == 1);
+    auto acks = s.sent().of(Opcode::MSG_MOVE_TELEPORT_ACK);
+    REQUIRE(acks.size() == 1);
+    auto& ack = acks.front();
+    CHECK(ack.readPackedGuid() == Session::kPlayerGuid);
+    CHECK(ack.readUInt32() == 5u);
+    CHECK(ack.readUInt32() != kTeleportTime);
+}
+
 // FIXER CJ: SMSG_INIT_WORLD_STATES sets each value as a single update does
 // (0x00526530 case 0x2c2 -> 0x00549440) and empties nothing: 12340's table
 // of held values (0x00be8f58) is only ever written by 0x00549440. WoWee

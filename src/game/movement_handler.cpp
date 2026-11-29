@@ -2871,8 +2871,13 @@ void MovementHandler::handleTeleportAck(network::Packet& packet) {
 
     glm::vec3 canonical = core::coords::serverToCanonical(glm::vec3(serverX, serverY, serverZ));
 
-    // Put somewhere else: a click-to-move is over (0x0072d1b0 -> 0x007272c0).
+    // Put somewhere else: a click-to-move is over (0x0072d1b0 -> 0x007272c0),
+    // and an open loot is let go as by moving - the teleport handler
+    // 0x0072d2d0 calls 0x0072aec0(1, 0), which for the player as the mover
+    // asks 0x0071b6b0 (a loot guid at +0x18e0) and closes it with
+    // 0x00523640(1, 1, 0) before the place is queued.
     owner_.stopClickToMove();
+    owner_.closeLootByMoving();
 
     // A destination that is the map origin itself, which is a server-side
     // area-trigger misfire rather than anywhere anyone goes.
@@ -3015,7 +3020,12 @@ void MovementHandler::sendTeleportAck(const TeleportAckGate::Ack& pending) {
         ack.writePackedGuid(owner_.getPlayerGuid());
     }
     ack.writeUInt32(pending.counter);
-    ack.writeUInt32(pending.moveTime);
+    // The client's own movement clock at the answer, not the teleport's
+    // time: 0x006ed0f0 (event 0x2c) hands 0x007413f0 -> 0x0071ef80 the
+    // world's current time (+300 of 0x004d3810) with opcode 199, and the
+    // loading-screen branch of 0x0072d2d0 writes 0x0086ae20() - the clock
+    // every other movement packet carries.
+    ack.writeUInt32(nextMovementTimestampMs());
     owner_.getSocket()->send(ack);
     // Nothing follows it but what the keys still held start again
     // (0x007413f0, 0xC7: 0x005f95e0, 0x005fbbc0): a stop and a heartbeat sent
