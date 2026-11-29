@@ -4,7 +4,9 @@
 
 #include <optional>
 
+#include "addons/lua_api_registrations.hpp"
 #include "core/coordinates.hpp"
+#include "core/env.hpp"
 #include "game/game_object_type.hpp"
 #include "game/inventory_handler.hpp"
 #include "game_replay.hpp"
@@ -17,6 +19,7 @@
 
 #include <array>
 #include <algorithm>
+#include <filesystem>
 #include <utility>
 #include <vector>
 
@@ -4017,4 +4020,42 @@ TEST_CASE("a totem's slot is told when its unit comes and goes (0x0073fcc0)", "[
     REQUIRE(heard.size() == 2);
     CHECK(heard[1] == std::vector<std::string>{"2"});
     s.handler().setAddonEventCallback({});
+}
+
+// 0x006e2e90 case 0x3e5: 5 and 6 switch enablePVPNotifyAFK and are said
+// only when they change it.
+TEST_CASE("the AFK report system is said only when it changes (0x006e2e90)", "[replay][playtest]") {
+    const int tag = 0;
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() /
+        ("wowee_pvp_afk_" + std::to_string(reinterpret_cast<std::uintptr_t>(&tag)));
+    std::filesystem::create_directories(root);
+    wowee::core::setEnvVar("WOWEE_CONFIG_ROOT", root.string().c_str());
+    {
+        Session s;
+        spawnPlayer(s);
+        wowee::addons::setStoredCVar("enablePVPNotifyAFK", "1");
+        const auto result = [&](uint8_t r) {
+            wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_REPORT_PVP_AFK_RESULT));
+            p.writeUInt8(r);
+            p.writeUInt8(0);
+            p.writeUInt8(0);
+            p.writeUInt64(0);
+            s.receive(p);
+        };
+        const size_t chat = s.handler().getChatHistory().size();
+        result(5);  // already on: nothing
+        CHECK(s.handler().getChatHistory().size() == chat);
+        result(6);
+        CHECK(s.handler().getChatHistory().size() == chat + 1);
+        CHECK(wowee::addons::storedCVarValue("enablePVPNotifyAFK", "1") == "0");
+        result(6);  // already off: nothing
+        CHECK(s.handler().getChatHistory().size() == chat + 1);
+        result(5);
+        CHECK(s.handler().getChatHistory().size() == chat + 2);
+        CHECK(wowee::addons::storedCVarValue("enablePVPNotifyAFK", "0") == "1");
+    }
+    wowee::core::unsetEnvVar("WOWEE_CONFIG_ROOT");
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
 }

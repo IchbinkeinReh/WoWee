@@ -1021,13 +1021,19 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
         // Only the reporting system being switched on (5) or off (6) is said,
         // as PVP_REPORT_AFK_SYSTEM_ENABLED / _DISABLED system lines
         // (0x006e2e90); any other result is silent. This announced every
-        // report in English, or refused it on screen.
+        // report in English, or refused it on screen. Each is a change of
+        // the CVar enablePVPNotifyAFK (DAT_00bd09e0, set by 0x00766940): one
+        // that finds the CVar already so is not said at all.
         if (packet.hasRemaining(1)) {
             const uint8_t result = packet.readUInt8();
-            if (result == 5)
+            const bool on = addons::storedCVarValue("enablePVPNotifyAFK", "1") != "0";
+            if (result == 5 && !on) {
+                addons::setStoredCVar("enablePVPNotifyAFK", "1");
                 owner_.addSystemChatMessage(interfaceString("PVP_REPORT_AFK_SYSTEM_ENABLED", "The notification system has been enabled."));
-            else if (result == 6)
+            } else if (result == 6 && on) {
+                addons::setStoredCVar("enablePVPNotifyAFK", "0");
                 owner_.addSystemChatMessage(interfaceString("PVP_REPORT_AFK_SYSTEM_DISABLED", "The notification system has been disabled."));
+            }
         }
         packet.skipAll();
     };

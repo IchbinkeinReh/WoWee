@@ -1293,6 +1293,9 @@ static void pushCvarDefault(lua_State* L, const std::string& n,
     // Nothing filled yet (registered "0"): a bit per totem bar element the
     // client has already filled with its first spell (0x005ab9d0).
     else if (n == "autofilledmulticastslots") lua_pushstring(L, "0");
+    // The AFK report system on (00510000.c:11514 registers "1"); the realm's
+    // REPORT_PVP_AFK_RESULT 5/6 switch it (0x006e2e90 case 0x3e5).
+    else if (n == "enablepvpnotifyafk") lua_pushstring(L, "1");
     // The client registers both (0x007f3a10, 0x0078e400): violenceLevel at
     // its locale's limit, 2 here, which shows a spell's first SpellVisual
     // (0x007fa290); spellEffectLevel ("Spell Detail") at 9, which drops all
