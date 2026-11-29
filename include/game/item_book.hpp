@@ -30,6 +30,9 @@ public:
         pages_[id] = {std::move(text), next};
         return waited && id != 0;
     }
+    /// A page the server has not (its id with the high bit): the cached
+    /// copy, if any, is dropped (0x0067e570).
+    void forget(uint32_t id) { pages_.erase(id); }
     /// The page shown whose text is not there yet, 0 for none.
     [[nodiscard]] uint32_t wanted() const { return isOpen() && !here() ? shown_[at_] : 0; }
 

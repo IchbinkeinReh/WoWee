@@ -44,3 +44,14 @@ TEST_CASE("a book's pages are asked for as they are turned to", "[item_book]") {
     CHECK(book.wanted() == 0);
     CHECK(book.page() == 0);
 }
+
+TEST_CASE("a page the server has not drops the cached copy (0x0067e570)", "[item_book]") {
+    ItemBook book;
+    book.open(10);
+    CHECK(book.arrived(10, "one", 0));
+    book.close();
+    book.forget(10);
+    book.open(10);
+    // Asked for again: the copy is gone.
+    CHECK(book.wanted() == 10);
+}

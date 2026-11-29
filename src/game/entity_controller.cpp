@@ -5071,6 +5071,18 @@ void EntityController::showGameObjectPageText(uint64_t guid) {
 }
 
 void EntityController::handlePageTextQueryResponse(network::Packet& packet) {
+    // 0x006352a0 -> 0x0067e570: an id with the high bit is a page the server
+    // has not - no text follows, the cached page of that id is dropped and
+    // its waiters told it failed (nothing is drawn).
+    if (const size_t start = packet.getReadPos(); packet.hasRemaining(4)) {
+        const uint32_t id = packet.readUInt32();
+        if ((id & 0x80000000u) != 0) {
+            owner_.bookRef().forget(id & 0x7FFFFFFFu);
+            packet.skipAll();
+            return;
+        }
+        packet.setReadPos(start);
+    }
     PageTextQueryResponseData data;
     if (!PageTextQueryResponseParser::parse(packet, data)) {
         // The other two ways a read ends with an empty page, and the two that
