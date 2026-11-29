@@ -8531,6 +8531,43 @@ TEST_CASE("using an item raises UNIT_SPELLCAST_SENT (T423)", "[replay][interface
     CHECK(ui.is("sent ~= nil and sent:sub(1, 13) == 'player/Drink/'"));
 }
 
+// FIXER CL: the use of an item is a pending cast that keeps its item (Spell_C
+// +0x8); an inventory refusal naming the item cancels it before it started
+// (0x006e2e90 -> 0x00806390 -> 0x00806200 with 0x1b, FAILED_QUIET).
+TEST_CASE("an inventory refusal cancels the item's not started use (0x00806390)", "[replay][interface]") {
+    constexpr uint64_t kWater = 0x4000000000000B31ull;
+    const auto failure = [](uint64_t item) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_INVENTORY_CHANGE_FAILURE));
+        p.writeUInt8(50);
+        p.writeUInt64(item);
+        p.writeUInt64(0);
+        p.writeUInt8(0);
+        return p;
+    };
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    auto& gh = s.handler();
+    carryForAuction(s, 0, kWater, 159, 5);
+    auto& info = gh.itemInfoCacheRef()[159];
+    info.spells[0].spellId = 430;
+    info.spells[0].spellTrigger = 0;
+    gh.spellNameCacheRef()[430].name = "Drink";
+    ui.run("quiet = {} local f = CreateFrame('Frame') f:RegisterEvent('UNIT_SPELLCAST_FAILED_QUIET') "
+           "f:SetScript('OnEvent', function(self, e, u, name, rank, count) quiet[#quiet + 1] = u .. '/' .. name end)");
+    ui.run("UseContainerItem(0, 1)");
+    REQUIRE(s.sent().of(Opcode::CMSG_USE_ITEM).size() == 1);
+    // Another item's refusal leaves the use.
+    s.receive(failure(0x4000000000000C01ull));
+    CHECK(ui.is("#quiet == 0"));
+    // The item's own ends it, once.
+    s.receive(failure(kWater));
+    CHECK(ui.is("#quiet == 1 and quiet[1] == 'player/Drink'"));
+    s.receive(failure(kWater));
+    CHECK(ui.is("#quiet == 1"));
+}
+
 // T482: 0x00708c20 asks 0x006dc3f0 first; an unmet requirement is the
 // client's game error (0xa9 ERR_CANT_USE_ITEM), nothing sent.
 TEST_CASE("an item whose requirements are not met is not used (T482)", "[replay][interface]") {

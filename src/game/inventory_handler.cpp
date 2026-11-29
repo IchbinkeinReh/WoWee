@@ -2913,6 +2913,9 @@ void InventoryHandler::sendUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t ite
              " selected=", owner_.getTargetGuid() != 0 ? 1 : 0,
              " packetSize=", packet.getSize());
     owner_.getSocket()->send(packet);
+    // The use is a pending cast of that count with its item (Spell_C +0x8),
+    // which 0x00806390 cancels when the item is refused or gone.
+    if (auto* spells = owner_.getSpellHandler()) spells->itemUseSent(castCount, spellId, targetGuid, itemGuid);
     // T423: the use goes out through the cast routine (0x0080ac90 builds
     // CMSG_USE_ITEM and jumps to the tail CMSG_CAST_SPELL shares), which
     // ends with UNIT_SPELLCAST_SENT ("player", the spell's name and rank,

@@ -4282,10 +4282,23 @@ void SpellHandler::setPendingSwing(const PendingSwing& swing) {
 
 void SpellHandler::cancelCastsOfItem(uint64_t itemGuid) {
     // 0x00806390: the pending casts whose item (+0x8) is this one go through
-    // 0x00806200(cast, 1, 1, 0x1b). The running cast is the one WoWee knows
-    // the item of (SPELL_START's caster guid); a channel is not in the list.
-    if (itemGuid == 0 || !casting_ || castIsChannel_ || castItemGuid_ != itemGuid) return;
-    cancelCast(kCancelDontReport);
+    // 0x00806200(cast, 1, 1, 0x1b). A use's item is kept with its count when
+    // CMSG_USE_ITEM goes (itemUseSent), so one not started yet goes too; the
+    // running cast's item is also SPELL_START's caster guid. A channel is not
+    // in the list.
+    if (itemGuid == 0) return;
+    std::vector<std::pair<uint8_t, uint32_t>> pending;
+    for (const auto& [count, cast] : sentCasts_)
+        if (cast.item == itemGuid) pending.emplace_back(count, cast.spellId);
+    for (const auto& [count, spellId] : pending) {
+        if (casting_ && runningCastCount_ == count) continue;  // below
+        endOwnCast(count, spellId, kCancelDontReport);
+    }
+    if (!casting_ || castIsChannel_) return;
+    const bool running = castItemGuid_ == itemGuid ||
+        std::any_of(pending.begin(), pending.end(),
+                    [&](const auto& p) { return p.first == runningCastCount_; });
+    if (running) cancelCast(kCancelDontReport);
 }
 
 void SpellHandler::cancelPendingCasts(uint32_t attributeMask) {

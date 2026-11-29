@@ -965,6 +965,11 @@ public:
     /// (the cast's item guid, Spell_C +0x8) is cancelled (0x00806200 with
     /// 0x1b) - an inventory refusal naming the item, the item gone.
     void cancelCastsOfItem(uint64_t itemGuid);
+    /// 0x0080ac90 for CMSG_USE_ITEM: the use is a pending cast of its count,
+    /// spell and unit target, with the item it came from (Spell_C +0x8).
+    void itemUseSent(uint8_t castCount, uint32_t spellId, uint64_t target, uint64_t item) {
+        if (spellId != 0 && item != 0) sentCasts_[castCount] = SentCast{spellId, target, item};
+    }
     /// 0x00806480 / 0x00806550: the player's pending casts whose Spell
     /// Attributes meet `attributeMask` are cancelled (0x00806200 with error
     /// 0x1b): CMSG_CANCEL_CAST for one with a cast time or on the next swing.
@@ -1062,10 +1067,12 @@ private:
     };
     std::unordered_map<uint32_t, LateItemCooldown> lateItemCooldowns_;
     /// The player's casts sent and not yet ended, by cast count: the spell
-    /// and the unit it was aimed at (the pending cast's +0x30).
+    /// and the unit it was aimed at (the pending cast's +0x30); for a use of
+    /// an item, the item (+0x8).
     struct SentCast {
         uint32_t spellId = 0;
         uint64_t target = 0;
+        uint64_t item = 0;
     };
     std::unordered_map<uint8_t, SentCast> sentCasts_;
     /// The last failure 0x00808200 reported, held three seconds. Mutable:
