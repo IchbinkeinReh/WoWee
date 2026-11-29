@@ -624,3 +624,48 @@ TEST_CASE("a complete quest's timer does not fail it", "[replay][quest]") {
     s.receive(p);
     CHECK_FALSE(questOf(s, 9387)->timerFailed);
 }
+
+// T491: 0x005e6940 asks for the POIs of the log's quests that are in the quest
+// cache and have no POI table entry (0x005e28b0), all in one packet; while
+// quests it found uncached are awaited it does not run, and the last of them
+// arriving runs it again (0x005de8f0). An answered quest - even one with no
+// POI - is not asked for again.
+TEST_CASE("quest POIs are asked for the log's cached, unanswered quests (T491)", "[replay][quest]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181}});
+    s.setConnected(true);
+    auto* qh = s.handler().getQuestHandler();
+    const auto queries = [&] { return s.sent().of(Opcode::CMSG_QUEST_POI_QUERY); };
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{slotField(0, 0, 5), 9387}, {slotField(1, 0, 5), 9388}}));
+    qh->flushQuestPoiQueries();
+    CHECK(queries().empty());   // neither is cached yet
+    s.receive(questAnswer(9387, "wotlk"));
+    qh->flushQuestPoiQueries();
+    CHECK(queries().empty());   // one still awaited
+    s.receive(questAnswer(9388, "wotlk"));
+    qh->flushQuestPoiQueries();
+    REQUIRE(queries().size() == 1);
+    auto first = queries().at(0);
+    CHECK(first.readUInt32() == 2);
+    CHECK(first.readUInt32() == 9387);
+    CHECK(first.readUInt32() == 9388);
+    qh->flushQuestPoiQueries();
+    CHECK(queries().size() == 1);   // nothing owed
+    // Both answered, 9388 with no POI at all.
+    wowee::network::Packet answer(wowee::game::wireOpcode(Opcode::SMSG_QUEST_POI_QUERY_RESPONSE));
+    answer.writeUInt32(2);
+    answer.writeUInt32(9387);
+    answer.writeUInt32(1);
+    for (const uint32_t v : {1u, 0u, 1u, 9u, 0u, 0u, 0u, 1u, 0u, 0u}) answer.writeUInt32(v);
+    answer.writeUInt32(9388);
+    answer.writeUInt32(0);
+    s.receive(answer);
+    // A third quest, already in the cache: only it is asked for.
+    s.receive(questAnswer(9389, "wotlk"));
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{slotField(2, 0, 5), 9389}}));
+    qh->flushQuestPoiQueries();
+    REQUIRE(queries().size() == 2);
+    auto second = queries().at(1);
+    CHECK(second.readUInt32() == 1);
+    CHECK(second.readUInt32() == 9389);
+}

@@ -136,8 +136,11 @@ public:
     /// points of interest dropped and asked for again, the whole log in one
     /// CMSG_QUEST_POI_QUERY (0x005e6940).
     void refreshQuestPois();
-    /// The quests asked about since the last frame, their POIs in one
-    /// CMSG_QUEST_POI_QUERY of up to 25 (0x005e6940, T491).
+    /// 0x005e6940's POI half, once a frame when owed: skipped while quests of
+    /// the last run are still awaited from the cache (0x00c23af4; 0x005de8f0
+    /// runs it again when the last arrives). Otherwise the log's quests in slot
+    /// order that are cached and have no POI table entry (0x005e28b0) go in
+    /// one CMSG_QUEST_POI_QUERY, and the uncached ones are awaited (T491).
     void flushQuestPoiQueries();
     /// The client's 25-entry quest POI icon list, filled from
     /// SMSG_QUEST_POI_QUERY_RESPONSE (0x005e7370) for every map.
@@ -423,6 +426,8 @@ public:
                                  const std::string& itemName);
 
     void clearQuestStateForCharacterSwitch() {
+        poiLogRebuildWanted_ = false;
+        poiAwaitedQuests_.clear();
         slotQuestIds_.fill(0);
         slotQuestStates_.fill(0);
         slotsSeen_ = false;
@@ -562,8 +567,12 @@ private:
     std::vector<QuestLogEntry> questLog_;
     uint32_t selectedQuestId_ = 0;
     std::unordered_set<uint32_t> pendingQuestQueryIds_;
-    /// Quests whose POIs are to be asked for, in the order asked (T491).
-    std::vector<uint32_t> pendingPoiQuests_;
+    /// The quest log changed, or the last quest the rebuild waited for came
+    /// into the cache: the POI half of 0x005e6940 is owed (T491).
+    bool poiLogRebuildWanted_ = false;
+    /// The log quests the last rebuild found missing from the cache
+    /// (0x00c23af4 counts them); while any is awaited a rebuild is skipped.
+    std::unordered_set<uint32_t> poiAwaitedQuests_;
 
     // Quest giver status per NPC
     std::unordered_map<uint64_t, QuestGiverStatus> npcQuestStatus_;

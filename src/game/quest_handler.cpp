@@ -1156,6 +1156,9 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
             if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
             break;
         }
+        // 0x005de8f0: one the rebuild waited for; the last of them runs it again.
+        if (poiAwaitedQuests_.erase(questId) != 0 && poiAwaitedQuests_.empty() && questCacheRecord(questId))
+            poiLogRebuildWanted_ = true;
 
         pendingQuestQueryIds_.erase(questId);
         // The quest cache's callbacks (0x0067de90): an open quest link's
@@ -1311,30 +1314,41 @@ bool QuestHandler::requestQuestQuery(uint32_t questId, bool force) {
     pkt.writeUInt32(questId);
     owner_.getSocket()->send(pkt);
     pendingQuestQueryIds_.insert(questId);
-
-    // WotLK's objective map locations: not one CMSG_QUEST_POI_QUERY a quest
-    // but the quests of the moment together, up to 25 a packet
-    // (0x005e6940, T491) - flushQuestPoiQueries, next frame.
-    if (owner_.getPacketParsers() && owner_.getPacketParsers()->questLogStride() == 5 &&
-        std::find(pendingPoiQuests_.begin(), pendingPoiQuests_.end(), questId) == pendingPoiQuests_.end())
-        pendingPoiQuests_.push_back(questId);
     return true;
 }
 
 void QuestHandler::flushQuestPoiQueries() {
-    if (pendingPoiQuests_.empty()) return;
+    if (!poiLogRebuildWanted_) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    const uint16_t wire = wireOpcode(Opcode::CMSG_QUEST_POI_QUERY);
-    if (wire == 0xFFFF) { pendingPoiQuests_.clear(); return; }
-    constexpr size_t kMaxPerQuery = 25;
-    for (size_t at = 0; at < pendingPoiQuests_.size(); at += kMaxPerQuery) {
-        const size_t n = std::min(kMaxPerQuery, pendingPoiQuests_.size() - at);
-        network::Packet pkt(wire);
-        pkt.writeUInt32(static_cast<uint32_t>(n));
-        for (size_t i = 0; i < n; ++i) pkt.writeUInt32(pendingPoiQuests_[at + i]);
-        owner_.getSocket()->send(pkt);
+    if (!owner_.getPacketParsers() || owner_.getPacketParsers()->questLogStride() != 5) {
+        poiLogRebuildWanted_ = false;
+        return;
     }
-    pendingPoiQuests_.clear();
+    std::vector<uint32_t> inLog;
+    for (const uint32_t id : slotQuestIds_)
+        if (id != 0) inLog.push_back(id);
+    if (inLog.empty())
+        for (const auto& q : questLog_)
+            if (q.questId != 0) inLog.push_back(q.questId);
+    poiLogRebuildWanted_ = false;
+    if (!poiAwaitedQuests_.empty()) return;
+    std::vector<uint32_t> ask;
+    for (const uint32_t id : inLog) {
+        if (!questCacheRecord(id)) {
+            poiAwaitedQuests_.insert(id);   // 0x0067de90 with 0x005de8f0 to call
+            continue;
+        }
+        if (!questPoiIcons_.contains(static_cast<int32_t>(id)) &&
+            std::find(ask.begin(), ask.end(), id) == ask.end())
+            ask.push_back(id);
+    }
+    const uint16_t wire = wireOpcode(Opcode::CMSG_QUEST_POI_QUERY);
+    if (wire == 0xFFFF || ask.empty()) return;
+    if (ask.size() > 25) ask.resize(25);
+    network::Packet pkt(wire);
+    pkt.writeUInt32(static_cast<uint32_t>(ask.size()));
+    for (const uint32_t id : ask) pkt.writeUInt32(id);
+    owner_.getSocket()->send(pkt);
 }
 
 void QuestHandler::acceptQuest() {
@@ -2210,6 +2224,7 @@ void QuestHandler::syncQuestLogMembershipFromSlots(const FlatFieldMap& fields, u
     slotQuestStates_ = states;
     if (ids != slotQuestIds_) {
         slotQuestIds_ = ids;
+        poiLogRebuildWanted_ = true;   // 0x006df370 -> 0x005e6940(1)
         std::unordered_set<uint32_t> before;
         for (const auto& q : questLog_) before.insert(q.questId);
         if (resyncQuestLogFromServerSlots(false)) {
