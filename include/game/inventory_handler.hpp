@@ -219,7 +219,11 @@ public:
 
     // Master loot candidates (from SMSG_LOOT_MASTER_LIST)
     const std::vector<uint64_t>& getMasterLootCandidates() const { return masterLootCandidates_; }
-    bool hasMasterLootCandidates() const { return !masterLootCandidates_.empty(); }
+    bool hasMasterLootCandidates() const {
+        for (const uint64_t guid : masterLootCandidates_)
+            if (guid != 0) return true;
+        return false;
+    }
     void lootMasterGive(uint8_t lootSlot, uint64_t targetGuid);
 
     // Group loot roll (aliased from handler_types.hpp)
@@ -1097,6 +1101,9 @@ private:
     LootRollEntry& beginLootRoll(uint64_t objectGuid, uint32_t slot);
     LootRollEntry* findLootRoll(uint64_t objectGuid, uint32_t slot);
     void endLootRoll(uint64_t objectGuid, uint32_t slot);
+    /// A roll decided (all passed, won): the open loot's slot is no longer
+    /// rolled for (0x006dc770).
+    void lootSlotRollDecided(uint64_t lootGuid, uint32_t slot);
     void handleShowBank(network::Packet& packet);
     void handleBuyBankSlotResult(network::Packet& packet);
     void handleGuildBankList(network::Packet& packet);

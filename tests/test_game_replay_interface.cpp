@@ -400,7 +400,8 @@ TEST_CASE("a letter's attachment is named and read with what it rolled", "[repla
     // All passed: the line's link carries the property and the seed (0x006fb470), and the roll is gone.
     wowee::network::Packet passed(wowee::game::wireOpcode(Opcode::SMSG_LOOT_ALL_PASSED));
     passed.writeUInt64(0xF130000BEC00150Eull);
-    for (uint32_t v : {0u, 12047u, 35u, static_cast<uint32_t>(-24)}) passed.writeUInt32(v);
+    // The property before the seed here (0x006fb600), unlike START_ROLL.
+    for (uint32_t v : {0u, 12047u, static_cast<uint32_t>(-24), 35u}) passed.writeUInt32(v);
     s.receive(passed);
     CHECK(ui.is("#looted == 1 and strfind(looted[1], 'item:12047:0:0:0:0:0:%-24:35:') ~= nil "
                 "and strfind(looted[1], 'Gorilla') ~= nil"));
@@ -3967,6 +3968,102 @@ TEST_CASE("a loot slot answers five values and the coin goes at once (0x00588570
     CHECK(ui.is("select('#', GetLootSlotInfo(1)) == 5 and GetNumLootItems() == 2"));
     ui.run("LootSlot(1)");
     CHECK(s.sent().of(Opcode::CMSG_LOOT_MONEY).size() == 1);
+}
+
+// FIXER CL: a decided roll frees the open loot's slot (0x006fb600 /
+// 0x006fbb10 -> 0x006dc770: slot type 0), so LootSlot takes it instead of
+// ERR_LOOT_ROLL_PENDING.
+TEST_CASE("a decided roll frees the open loot's slot (0x006dc770)", "[replay][interface]") {
+    constexpr uint64_t kCorpse = 0xF130000BEC001511ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    auto& info = s.handler().itemInfoCacheRef()[6256];
+    info.valid = true;
+    info.name = "Fishing Pole";
+    info.quality = 2;
+    s.receive(UpdateObject().create(kCorpse, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 0}, {UF::UNIT_FIELD_MAXHEALTH, 100}}, false));
+    s.handler().lootTarget(kCorpse);
+    wowee::network::Packet loot(wowee::game::wireOpcode(Opcode::SMSG_LOOT_RESPONSE));
+    loot.writeUInt64(kCorpse);
+    loot.writeUInt8(1);
+    loot.writeUInt32(0);
+    loot.writeUInt8(2);
+    for (uint8_t slot : {0, 1}) {
+        loot.writeUInt8(slot);
+        for (uint32_t v : {6256u, 1u, 0u, 0u, 0u}) loot.writeUInt32(v);
+        loot.writeUInt8(1);  // a roll pending
+    }
+    s.receive(loot);
+    REQUIRE(s.handler().isLootWindowOpen());
+    ui.run("LootSlot(1)");
+    CHECK(s.sent().of(Opcode::CMSG_AUTOSTORE_LOOT_ITEM).empty());
+    // All passed on slot 0: it is free; slot 1 still rolled for.
+    wowee::network::Packet passed(wowee::game::wireOpcode(Opcode::SMSG_LOOT_ALL_PASSED));
+    passed.writeUInt64(kCorpse);
+    for (uint32_t v : {0u, 6256u, 0u, 0u}) passed.writeUInt32(v);
+    s.receive(passed);
+    ui.run("LootSlot(2)");
+    CHECK(s.sent().of(Opcode::CMSG_AUTOSTORE_LOOT_ITEM).empty());
+    ui.run("LootSlot(1)");
+    CHECK(s.sent().of(Opcode::CMSG_AUTOSTORE_LOOT_ITEM).size() == 1);
+    // Won on slot 1 (the winner's line aside): free as well.
+    wowee::network::Packet won(wowee::game::wireOpcode(Opcode::SMSG_LOOT_ROLL_WON));
+    won.writeUInt64(kCorpse);
+    for (uint32_t v : {1u, 6256u, 0u, 0u}) won.writeUInt32(v);
+    won.writeUInt64(Session::kPlayerGuid);
+    won.writeUInt8(77);
+    won.writeUInt8(2);
+    s.receive(won);
+    ui.run("LootSlot(2)");
+    CHECK(s.sent().of(Opcode::CMSG_AUTOSTORE_LOOT_ITEM).size() == 2);
+}
+
+// FIXER CL: SMSG_LOOT_MASTER_LIST in a raid puts each candidate in its
+// subgroup's five places (0x006fa690); a party's in the order sent.
+TEST_CASE("the master loot list keeps raid candidates by subgroup (0x006fa690)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    for (const auto& [guid, name] : {std::pair<uint64_t, const char*>{0x1001, "Achiles"}, {0x1002, "Bea"}}) {
+        wowee::network::Packet answer(wowee::game::wireOpcode(Opcode::SMSG_NAME_QUERY_RESPONSE));
+        answer.writePackedGuid(guid);
+        answer.writeUInt8(0);
+        answer.writeString(name);
+        answer.writeString("");
+        for (int i = 0; i < 4; ++i) answer.writeUInt8(i == 0 ? 2 : 0);
+        s.receive(answer);
+    }
+    wowee::network::Packet g(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+    g.writeUInt8(2);   // a raid
+    for (int i = 0; i < 3; ++i) g.writeUInt8(0);
+    g.writeUInt64(0x1234);
+    g.writeUInt32(1);
+    g.writeUInt32(2);
+    const std::tuple<const char*, uint64_t, uint8_t> members[] = {{"Achiles", 0x1001, 0}, {"Bea", 0x1002, 2}};
+    for (const auto& [name, guid, group] : members) {
+        g.writeString(name);
+        g.writeUInt64(guid);
+        g.writeUInt8(1);
+        g.writeUInt8(group);
+        g.writeUInt8(0);
+        g.writeUInt8(0);
+    }
+    g.writeUInt64(Session::kPlayerGuid);
+    for (int i = 0; i < 12; ++i) g.writeUInt8(0);
+    s.receive(g);
+    wowee::network::Packet list(wowee::game::wireOpcode(Opcode::SMSG_LOOT_MASTER_LIST));
+    list.writeUInt8(3);
+    list.writeUInt64(0x1002);
+    list.writeUInt64(0x1001);
+    list.writeUInt64(0x9999);  // not in the raid: no place
+    s.receive(list);
+    CHECK(ui.is("GetMasterLootCandidate(1) == 'Achiles'"));
+    CHECK(ui.is("GetMasterLootCandidate(2) == nil"));
+    CHECK(ui.is("GetMasterLootCandidate(11) == 'Bea'"));
+    CHECK(ui.is("GetMasterLootCandidate(3) == nil and GetMasterLootCandidate(12) == nil"));
 }
 
 // FIXER AT: IsFishingLoot (0x005888e0) is the loot type SMSG_LOOT_RESPONSE

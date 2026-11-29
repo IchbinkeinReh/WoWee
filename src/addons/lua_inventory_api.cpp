@@ -6571,7 +6571,9 @@ static int lua_GiveMasterLoot(lua_State* L) {
     if (!gh || slot < 1 || candidate < 1) return 0;
 
     const auto& candidates = gh->getMasterLootCandidates();
-    if (candidate > static_cast<int>(candidates.size())) return 0;
+    // 0x006fa770: an empty place of the table names nobody.
+    if (candidate > static_cast<int>(candidates.size()) || candidates[static_cast<size_t>(candidate - 1)] == 0)
+        return 0;
     // 0x005893a0: only a slot holding an item, one of the first eighteen
     // after the coin, whose loot slot type is 2 - the master looter's to
     // hand out - and by the server's own slot number, not the display's.
@@ -6694,6 +6696,7 @@ static int lua_GetMasterLootCandidate(lua_State* L) {
     if (index > static_cast<int>(candidates.size())) return luaReturnNil(L);
 
     const uint64_t guid = candidates[static_cast<size_t>(index) - 1];
+    if (guid == 0) return luaReturnNil(L);  // an empty place (0x006fa770)
     // A name this client has not learned yet answers nil, and is asked for:
     // the answer raises UPDATE_MASTER_LOOT_LIST when it found the name
     // (0x00588920 -> 0x00588150), which redraws the menu with it.

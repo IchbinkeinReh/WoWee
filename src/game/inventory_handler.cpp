@@ -463,13 +463,37 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
     table[Opcode::SMSG_LOOT_ROLL] = [this](network::Packet& packet) { handleLootRoll(packet); };
     table[Opcode::SMSG_LOOT_ROLL_WON] = [this](network::Packet& packet) { handleLootRollWon(packet); };
     table[Opcode::SMSG_LOOT_MASTER_LIST] = [this](network::Packet& packet) {
-        masterLootCandidates_.clear();
+        // 0x006fa690: a table of 40 (0x00ca0550), emptied, then filled. In a
+        // party in the order sent; in a raid each candidate takes the first
+        // free place of its subgroup's five (0x00549670 +0x8, places 5g..5g+4),
+        // one not in the raid none - the menu walks the raid by groups of
+        // five (GroupLootDropDown_Initialize), GetMasterLootCandidate answers
+        // nil for an empty place.
+        masterLootCandidates_.assign(40, 0);
         if (!packet.hasRemaining(1)) return;
         uint8_t mlCount = packet.readUInt8();
-        masterLootCandidates_.reserve(mlCount);
+        const auto& party = owner_.getPartyData();
+        const bool raid = groupIsRaid(party.groupType);
         for (uint8_t i = 0; i < mlCount; ++i) {
             if (!packet.hasRemaining(8)) break;
-            masterLootCandidates_.push_back(packet.readUInt64());
+            const uint64_t guid = packet.readUInt64();
+            if (!raid) {
+                if (i < masterLootCandidates_.size()) masterLootCandidates_[i] = guid;
+                continue;
+            }
+            std::optional<uint8_t> subGroup;
+            if (guid == owner_.getPlayerGuid()) {
+                subGroup = party.subGroup;
+            } else {
+                for (const auto& m : party.members)
+                    if (m.guid == guid) { subGroup = m.subGroup; break; }
+            }
+            if (!subGroup) continue;
+            for (size_t place = *subGroup * 5u; place < *subGroup * 5u + 5u && place < 40u; ++place) {
+                if (masterLootCandidates_[place] != 0) continue;
+                masterLootCandidates_[place] = guid;
+                break;
+            }
         }
         // Kept and nothing more (0x006fa690). The menu that assigns an item
         // is opened by LootSlot on a master looter's slot (0x00589140); a
@@ -639,18 +663,31 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
     };
 
     table[Opcode::SMSG_LOOT_ALL_PASSED] = [this](network::Packet& packet) {
-        // objectGuid(8) + lootSlot(4) + itemId(4) + randSuffix(4) + randProp(4)
+        // objectGuid(8) + lootSlot(4) + itemId(4) + randProp(4) + randSuffix(4):
+        // 0x006fb600 reads the property before the seed (record +0x20, then
+        // +0x24), the other way round from START_ROLL, ROLL and ROLL_WON.
         if (!packet.hasRemaining(24)) return;
         const uint64_t passedGuid = packet.readUInt64();
         const uint32_t passedSlot = packet.readUInt32();
         uint32_t itemId     = packet.readUInt32();
-        const uint32_t randSuffix = packet.readUInt32();
         const int32_t randProp = static_cast<int32_t>(packet.readUInt32());
+        const uint32_t randSuffix = packet.readUInt32();
         // LOOT_ROLL_ALL_PASSED as CHAT_MSG_LOOT (0x006fb470), its link with
-        // the item's random property and seed (0x0061e360).
-        owner_.addLocalChatLine(ChatType::LOOT, interfaceFormat("LOOT_ROLL_ALL_PASSED", "Everyone passed on: %s",
-            {rollItemLink(itemId, randProp, randSuffix)}));
+        // the item's random property and seed (0x0061e360) - once the item is
+        // known (0x0067ca30 with 0x006fb560; nothing for one not found).
+        const auto print = [this, itemId, randProp, randSuffix]() {
+            owner_.addLocalChatLine(ChatType::LOOT, interfaceFormat("LOOT_ROLL_ALL_PASSED", "Everyone passed on: %s",
+                {rollItemLink(itemId, randProp, randSuffix)}));
+        };
+        if (owner_.getItemInfo(itemId) && owner_.getItemInfo(itemId)->valid) {
+            print();
+        } else {
+            owner_.askItemThen(itemId, "loot all passed " + std::to_string(passedGuid) + ":" + std::to_string(passedSlot),
+                               [print](bool found) { if (found) print(); });
+        }
         endLootRoll(passedGuid, passedSlot);
+        // The open loot's slot is free to take (0x006dc770).
+        lootSlotRollDecided(passedGuid, passedSlot);
     };
 
     table[Opcode::SMSG_LOOT_ITEM_NOTIFY] = [](network::Packet& packet) {
@@ -1983,6 +2020,17 @@ void InventoryHandler::handleLootRollWon(network::Packet& packet) {
         });
     }
     endLootRoll(wonGuid, wonSlot);
+    // The open loot's slot is no longer rolled for (0x006dc770).
+    lootSlotRollDecided(wonGuid, wonSlot);
+}
+
+void InventoryHandler::lootSlotRollDecided(uint64_t lootGuid, uint32_t slot) {
+    // 0x006dc770: for the loot the player asked for (+0x18e0), the slot's
+    // type in the loot table (0x00c9d354 + slot * 0x18) becomes 0 - no roll
+    // pending, LootSlot takes it (0x00589140). Nothing is raised.
+    if (slot >= 0x12 || lootGuid == 0 || currentLoot_.lootGuid != lootGuid) return;
+    for (auto& item : currentLoot_.items)
+        if (item.slotIndex == slot) item.lootSlotType = 0;
 }
 
 // ============================================================
