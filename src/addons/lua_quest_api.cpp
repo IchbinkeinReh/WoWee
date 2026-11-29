@@ -7064,7 +7064,20 @@ void registerQuestLuaAPI(lua_State* L) {
                 // were stubs, so the button never latched and the per-item
                 // repair the bags and the paperdoll gate on it was dead.
                 {"ShowRepairCursor",       [](lua_State* L) -> int {
-            (void)L; repairCursorUp() = true; return 0; }},
+            // 0x00584a60: not while a spell waits for its target (0x007fd620),
+            // and only at a merchant (0xbfa3e8) whose UNIT_NPC_FLAGS carry
+            // 0x1000, the repairer; then the cursor is put down first.
+            auto* gh = getGameHandler(L);
+            if (!gh || gh->isGroundTargeting() || gh->isUnitTargeting() || gh->isAwaitingItemTarget() ||
+                gh->isAwaitingGlyphTarget())
+                return 0;
+            const uint64_t vendor = gh->getVendorGuid();
+            const auto npc = vendor ? gh->getEntityManager().getEntity(vendor) : nullptr;
+            const uint16_t flags = game::fieldIndex(game::UF::UNIT_NPC_FLAGS);
+            if (!npc || flags == 0xFFFF || (npc->getField(flags) & 0x1000u) == 0) return 0;
+            clearCursor(L);
+            repairCursorUp() = true;
+            return 0; }},
                 {"HideRepairCursor",       [](lua_State* L) -> int {
             (void)L; repairCursorUp() = false; return 0; }},
                 // GetNumCompletedAchievements() → total, completed.

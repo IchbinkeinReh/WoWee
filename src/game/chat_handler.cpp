@@ -2888,6 +2888,8 @@ void ChatHandler::handleUserlistRemove(network::Packet& packet) {
 
 void ChatHandler::updateGmTicket(const std::string& text) {
     if (!owner_.isInWorld() || !owner_.getSocket()) return;
+    // 0x005acb50 (UpdateGMTicket): an open ticket with no GM response yet.
+    if (owner_.gmTicketId() == 0 || owner_.gmResponseId() != 0) return;
     // CMSG_GMTICKET_UPDATETEXT (WotLK 3.3.5a): the new text and nothing else.
     // Creating carries the player's position because a new ticket records where
     // it was raised; editing one does not move it.
@@ -2899,6 +2901,9 @@ void ChatHandler::updateGmTicket(const std::string& text) {
 
 void ChatHandler::submitGmTicket(const std::string& text, bool needResponse, bool needMoreHelp) {
     if (!owner_.isInWorld()) return;
+    // 0x005ac8f0: a new ticket only while none is open (0x00c1e8d0), the
+    // more-help one only with a GM response in hand (0x00c1e8d4).
+    if (needMoreHelp ? owner_.gmResponseId() == 0 : owner_.gmTicketId() != 0) return;
 
     // CMSG_GMTICKET_CREATE, as 0x005ac8f0 writes it:
     //   uint32  mapId
@@ -2928,16 +2933,10 @@ void ChatHandler::submitGmTicket(const std::string& text, bool needResponse, boo
     // cost the ticket. So there is nothing to gate on the expansion here, and
     // a gate would be a second thing to keep right.
     //
-    // Two things the reference gates on its own ticket state, which this client
-    // does not carry: creating one is refused while one is open (DAT_00c1e8d0),
-    // and the more-help variant is refused unless a GM answer is in hand
-    // (DAT_00c1e8d4).  SMSG_GMRESPONSE_RECEIVED (0x4ef) writes both of those
-    // bytes, and SMSG_GMTICKET_DELETETICKET (0x218) and
+    // The ticket state gates (0x00c1e8d0, 0x00c1e8d4) are applied above:
+    // SMSG_GMTICKET_GETTICKET 6 and SMSG_GMRESPONSE_RECEIVED (0x4ef) write
+    // them, SMSG_GMTICKET_DELETETICKET (0x218) and
     // SMSG_GMRESPONSE_STATUS_UPDATE (0x4f1) clear them.
-    // hasActiveGmTicket() is only the first of those half, and only as fresh as
-    // the last SMSG_GMTICKET_GETTICKET, so neither gate is applied here: the
-    // realm decides instead, and a ticket raised twice is a server-side miss
-    // rather than a request that silently never went out.
     //
     // The place is the player's on the wire (0x005ac8f0): the canonical one
     // went out as it was, X and Y the wrong way round.

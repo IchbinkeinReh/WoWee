@@ -1082,6 +1082,10 @@ public:
     // GM ticket status accessors
     bool hasActiveGmTicket() const { return gmTicketActive_; }
     const std::string& getGmTicketText() const { return gmTicketText_; }
+    /// The open ticket's id (0x00c1e8d0) and the GM response's (0x00c1e8d4),
+    /// 0 for none: what the ticket calls are gated on.
+    uint32_t gmTicketId() const { return gmTicketId_; }
+    uint32_t gmResponseId() const { return gmResponseId_; }
     bool isGmSupportAvailable() const { return gmSupportAvailable_; }
 
     // Battlefield Manager (Wintergrasp)
@@ -1223,7 +1227,13 @@ public:
     /// Edit an existing event, and delete one.
     void updateCalendarEvent(uint64_t eventId, uint64_t inviteId,
                              const CalendarEventDraft& draft);
-    void removeCalendarEvent(uint64_t eventId, uint64_t inviteId);
+    /// CalendarRemoveEvent (0x005b96a0): the open event deleted by one who
+    /// may edit it (0x005f1e30), else the player's own invitation removed
+    /// (0x005f23b0 -> 0x005f2220).
+    void removeOpenCalendarEvent();
+    /// 0x005bc6d0: a calendar row's event deleted - its id, the row's invite
+    /// id and its flags - while nothing is pending.
+    void removeCalendarEventRow(uint64_t eventId, uint64_t inviteId, uint32_t flags);
     /// Invite the guild by level and rank filter.
     void massInviteGuildToCalendarEvent(uint32_t minLevel, uint32_t maxLevel,
                                         uint32_t minRank);
@@ -8249,6 +8259,8 @@ private:
     // ---- GM Ticket state (SMSG_GMTICKET_GETTICKET / SMSG_GMTICKET_SYSTEMSTATUS) ----
     bool        gmTicketActive_    = false;  ///< True when an open ticket exists on the server
     std::string gmTicketText_;               ///< Text of the open ticket (from SMSG_GMTICKET_GETTICKET)
+    uint32_t    gmTicketId_        = 0;      ///< 0x00c1e8d0: GETTICKET 6 / GMRESPONSE_RECEIVED set it
+    uint32_t    gmResponseId_      = 0;      ///< 0x00c1e8d4: GMRESPONSE_RECEIVED sets it
     bool        gmSupportAvailable_ = true; ///< GM support system online (SMSG_GMTICKET_SYSTEMSTATUS)
 
     // ---- Battlefield Manager state (WotLK Wintergrasp / outdoor battlefields) ----

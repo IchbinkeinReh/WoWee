@@ -2708,6 +2708,8 @@ void GameHandler::registerRemainingOpcodes() {
         if (packet.hasRemaining(4)) {
             const uint32_t res = packet.readUInt32();
             if (res == kTicketDeleted) {
+                gmTicketId_ = 0;     // 0x005ad240 case 0x218, 9
+                gmResponseId_ = 0;
                 gmTicketActive_ = false;
                 gmTicketText_.clear();
                 fireAddonEvent("UPDATE_TICKET", {});
@@ -2744,7 +2746,9 @@ void GameHandler::registerRemainingOpcodes() {
         const uint32_t gmStatus = packet.readUInt32();
         // Status 6 = GMTICKET_STATUS_HASTEXT - open ticket with text
         if (gmStatus == 6 && packet.hasRemaining(4)) {
-            /*uint32_t stamp =*/ packet.readUInt32();
+            // The ticket's id (0x00c1e8d0), no GM response (0x00c1e8d4).
+            gmTicketId_ = packet.readUInt32();
+            gmResponseId_ = 0;
             gmTicketText_ = packet.readString();
             const uint32_t category =
                 (packet.hasRemaining(1)) ? packet.readUInt8() : 0;
@@ -3927,28 +3931,23 @@ void GameHandler::registerRemainingOpcodes() {
     // WotLK 3.3.5a: uint32 ticketId + string subject + string body + uint32 count
     //   per count: string responseText
     dispatchTable_[Opcode::SMSG_GMRESPONSE_RECEIVED] = [this](network::Packet& packet) {
-        // WotLK 3.3.5a: uint32 ticketId + string subject + string body + uint32 count
-        //   per count: string responseText
-        if (!packet.hasRemaining(4)) {
+        // 0x005ad240 case 0x4ef reads the response id (0x00c1e8d4), the
+        // ticket id (0x00c1e8d0), the ticket's text and then four strings it
+        // joins into one response (each piece at most 3999 bytes on the
+        // server's side). This read a ticket id, a subject, a body and a
+        // count, so the panel got the ticket id's bytes as its caption and
+        // the reply was lost.
+        if (!packet.hasRemaining(8)) {
             packet.skipAll();
             return;
         }
-        uint32_t ticketId = packet.readUInt32();
+        gmResponseId_ = packet.readUInt32();
+        gmTicketId_ = packet.readUInt32();
+        const uint32_t ticketId = gmTicketId_;
         std::string subject;
-        std::string body;
         if (packet.hasData()) subject = packet.readString();
-        if (packet.hasData()) body    = packet.readString();
-        uint32_t responseCount = 0;
-        if (packet.hasRemaining(4))
-            responseCount = packet.readUInt32();
         std::string responseText;
-        for (uint32_t i = 0; i < responseCount && i < 10; ++i) {
-            if (packet.hasData()) {
-                std::string t = packet.readString();
-                if (i == 0) responseText = t;
-            }
-        }
-        (void)ticketId;
+        for (int i = 0; i < 4 && packet.hasData(); ++i) responseText += packet.readString();
         // GMRESPONSE_RECEIVED alone (0x005ad240 case 0x4ef); this also
         // printed "[GM Response] ..." to chat and to the error line.
         // The help frame takes the ticket's own text and the reply, and opens
@@ -3956,11 +3955,8 @@ void GameHandler::registerRemainingOpcodes() {
         // Both strings are parsed right here and were only ever said in chat,
         // so the reply arrived and the frame that deals with it never opened.
         //
-        // The description first, then the response - the order it unpacks them
-        // - and the body stands in for a description the server did not send,
-        // since an empty first argument leaves the panel captionless.
-        fireAddonEvent("GMRESPONSE_RECEIVED",
-                       {subject.empty() ? body : subject, responseText});
+        // The ticket's text first, then the response - the order it unpacks them.
+        fireAddonEvent("GMRESPONSE_RECEIVED", {subject, responseText});
         LOG_INFO("SMSG_GMRESPONSE_RECEIVED: ticketId=", ticketId,
                  " subject='", subject, "'");
     };
@@ -3974,6 +3970,8 @@ void GameHandler::registerRemainingOpcodes() {
         // printed English "[GM Ticket #0] Status: answered."
         if (packet.hasRemaining(1)) {
             const bool survey = packet.readUInt8() != 0;
+            gmTicketId_ = 0;     // 0x4f1 clears both
+            gmResponseId_ = 0;
             gmTicketActive_ = false;
             gmTicketText_.clear();
             fireAddonEvent(survey ? "GMSURVEY_DISPLAY" : "UPDATE_TICKET", {});
@@ -3994,6 +3992,7 @@ void GameHandler::registerRemainingOpcodes() {
                 break;
             case TicketStatusAction::Closed:
             case TicketStatusAction::ClosedSurvey:
+                gmTicketId_ = 0;   // 0xc1e8d0 = 0
                 gmTicketActive_ = false;
                 gmTicketText_.clear();
                 fireAddonEvent(action == TicketStatusAction::ClosedSurvey ? "GMSURVEY_DISPLAY" : "UPDATE_TICKET", {});

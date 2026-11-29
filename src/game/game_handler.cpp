@@ -5228,9 +5228,35 @@ void GameHandler::updateCalendarEvent(uint64_t eventId, uint64_t inviteId,
     setCalendarActionPending(true);
 }
 
-void GameHandler::removeCalendarEvent(uint64_t eventId, uint64_t inviteId) {
-    if (!calendarActionAllowed()) return;
-    socialHandler_->removeCalendarEvent(eventId, inviteId);
+void GameHandler::removeOpenCalendarEvent() {
+    // 0x005b96a0: nothing pending, an event open and not a new one (+0x500).
+    if (!calendarActionAllowed() || !isCalendarEventOpen() || calendarDraftOpen_) return;
+    const CalendarEventDetail& open = calendarEventDetail_;
+    if (!calendarCanEditOpenEvent()) {
+        // 0x005f23b0: the player's own row of the list, removed as
+        // CalendarEventRemoveInvite removes one (0x005f2220).
+        for (size_t i = 0; i < open.invitees.size(); ++i) {
+            if (playerGuid != 0 && open.invitees[i].guid == playerGuid) {
+                calendarRemoveOpenInvite(i);
+                return;
+            }
+        }
+        return;
+    }
+    // 0x005f1e30: only one who may invite to it (0x005f1b30).
+    const uint64_t ownInviteId = calendarOwnInviteId(open, playerGuid);
+    if (!calendarMayInvite(ownInviteId, open.creatorGuid, playerGuid)) {
+        calendarErrorDialog("CALENDAR_ERROR_PERMISSIONS", "You don't have permission to do that.");
+        return;
+    }
+    const bool guild = (open.flags & (calendar_flag::kAnnouncement | calendar_flag::kGuildEvent)) != 0;
+    socialHandler_->removeCalendarEvent(open.eventId, ownInviteId, guild ? 1u : 0u, true);
+    setCalendarActionPending(true);
+}
+
+void GameHandler::removeCalendarEventRow(uint64_t eventId, uint64_t inviteId, uint32_t flags) {
+    if (!calendarActionAllowed() || !entityController_->getEntityManager().getEntity(playerGuid)) return;
+    socialHandler_->removeCalendarEvent(eventId, inviteId, flags, false);
     setCalendarActionPending(true);
 }
 
@@ -5695,6 +5721,7 @@ void GameHandler::refundItem(uint64_t itemGuid) {
 
 void GameHandler::resolveGMResponse() {
     if (getState() != WorldState::IN_WORLD || !getSocket()) return;
+    if (gmResponseId_ == 0) return;   // 0x005acce0: only with a GM response in hand
     network::Packet packet(wireOpcode(Opcode::CMSG_GMRESPONSE_RESOLVE));
     getSocket()->send(packet);
 }

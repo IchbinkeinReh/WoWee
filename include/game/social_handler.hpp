@@ -550,8 +550,10 @@ public:
     /// Edit an existing event: CMSG_CALENDAR_UPDATE_EVENT.
     void updateCalendarEvent(uint64_t eventId, uint64_t inviteId,
                              const CalendarEventDraft& draft);
-    /// Delete one: CMSG_CALENDAR_REMOVE_EVENT.
-    void removeCalendarEvent(uint64_t eventId, uint64_t inviteId);
+    /// Delete one: CMSG_CALENDAR_REMOVE_EVENT - the event, an invite id and
+    /// a trailer: the open event's guild byte (0x005f1e30) or a calendar
+    /// row's flags as a uint32 (0x005bc6d0).
+    void removeCalendarEvent(uint64_t eventId, uint64_t inviteId, uint32_t trailer, bool trailerIsByte);
     /// Invite the guild by filter: CMSG_CALENDAR_GUILD_FILTER.
     void massInviteGuildToCalendarEvent(uint32_t minLevel, uint32_t maxLevel,
                                         uint32_t minRank);
@@ -995,6 +997,8 @@ private:
 
     // Inspect
     InspectResult inspectResult_;
+    /// 0x00c2422c: the unit whose honour was asked for and has not answered.
+    uint64_t inspectHonorAskedFor_ = 0;
 
     // Logout
     bool  loggingOut_        = false;

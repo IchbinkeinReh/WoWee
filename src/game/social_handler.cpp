@@ -562,6 +562,7 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
         inspectResult_.honorYesterdayContribution = packet.readUInt32();
         inspectResult_.honorLifetimeKills         = packet.readUInt32();
         inspectResult_.hasHonorData = true;
+        inspectHonorAskedFor_ = 0;
         if (owner_.addonEventCallbackRef())
             owner_.addonEventCallbackRef()("INSPECT_HONOR_UPDATE", {});
     };
@@ -1392,11 +1393,20 @@ void SocialHandler::inspectTarget() { inspectUnit(owner_.getTargetGuid()); }
 void SocialHandler::requestInspectHonorData(uint64_t guid) {
     if (guid == 0) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    // 0x005e9140: not once the honour is in (0x00c24228) nor while it is
+    // asked for (0x00c2422c); then both the honour and the arena teams.
+    if (inspectResult_.hasHonorData || inspectHonorAskedFor_ == guid) return;
     const uint32_t wire = wireOpcode(Opcode::MSG_INSPECT_HONOR_STATS);
     if (wire == 0xFFFF) return;
     network::Packet pkt(static_cast<uint16_t>(wire));
     pkt.writeUInt64(guid);
     owner_.getSocket()->send(pkt);
+    if (const uint32_t teams = wireOpcode(Opcode::MSG_INSPECT_ARENA_TEAMS); teams != 0xFFFF) {
+        network::Packet arena(static_cast<uint16_t>(teams));
+        arena.writeUInt64(guid);
+        owner_.getSocket()->send(arena);
+    }
+    inspectHonorAskedFor_ = guid;
 }
 
 void SocialHandler::inspectUnit(uint64_t guid) {
@@ -7521,15 +7531,17 @@ void SocialHandler::updateCalendarEvent(uint64_t eventId, uint64_t inviteId,
     LOG_INFO("updateCalendarEvent: ", eventId, " '", draft.title, "'");
 }
 
-void SocialHandler::removeCalendarEvent(uint64_t eventId, uint64_t inviteId) {
+void SocialHandler::removeCalendarEvent(uint64_t eventId, uint64_t inviteId, uint32_t trailer,
+                                        bool trailerIsByte) {
     if (!owner_.isInWorld()) return;
-    // The server reads the id and discards the rest, but the rest is still
-    // written: it calls rfinish() rather than stopping, so a short packet is
-    // a short read on its side rather than a tidy one.
+    // The server reads the id and discards the rest. The client writes the
+    // rest as it has it: the open event's removal a byte, whether it is a
+    // guild's (0x005f1e30), a calendar row's the row's flags (0x005bc6d0).
     network::Packet pkt(wireOpcode(Opcode::CMSG_CALENDAR_REMOVE_EVENT));
     pkt.writeUInt64(eventId);
     pkt.writeUInt64(inviteId);
-    pkt.writeUInt32(0);   // flags
+    if (trailerIsByte) pkt.writeUInt8(static_cast<uint8_t>(trailer));
+    else pkt.writeUInt32(trailer);
     owner_.getSocket()->send(pkt);
     LOG_INFO("removeCalendarEvent: ", eventId);
 }
@@ -7717,10 +7729,11 @@ void SocialHandler::sendAlterAppearance(uint32_t hairStyleEntry, uint32_t hairCo
 
 void SocialHandler::deleteGmTicket() {
     if (!owner_.isInWorld()) return;
+    // 0x005acc60: only for an open ticket with no GM response yet; the
+    // ticket goes when SMSG_GMTICKET_DELETETICKET says so (0x218, 9).
+    if (owner_.gmTicketId() == 0 || owner_.gmResponseId() != 0) return;
     network::Packet pkt(wireOpcode(Opcode::CMSG_GMTICKET_DELETETICKET));
     owner_.getSocket()->send(pkt);
-    owner_.gmTicketActiveRef() = false;
-    owner_.gmTicketTextRef().clear();
     LOG_INFO("Deleting GM ticket");
 }
 

@@ -9267,3 +9267,98 @@ TEST_CASE("empty names reach the checks and the realm as in 12340 (T506-T508)", 
     ui.run("DelIgnore('') RemoveFriend('') DelMute('')");
     CHECK(ui.is("says == 3"));
 }
+
+// Review: CalendarRemoveEvent (0x005ba5a0 -> 0x005b96a0). One who may edit the
+// open event deletes it (0x005f1e30: event, own invite id, a guild byte);
+// anyone else has their own invitation removed (0x005f23b0 -> 0x005f2220).
+TEST_CASE("CalendarRemoveEvent deletes an own event, else removes the own invitation (0x005b96a0)",
+          "[replay][interface]") {
+    const auto event = [](Session& s, uint64_t creator, uint8_t rank) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_CALENDAR_SEND_EVENT));
+        p.writeUInt8(0);
+        p.writePackedGuid(creator);
+        p.writeUInt64(4444);
+        p.writeString("Raid");
+        p.writeString("");
+        p.writeUInt8(1);
+        p.writeUInt8(0);
+        p.writeUInt32(25);
+        p.writeUInt32(static_cast<uint32_t>(-1));
+        p.writeUInt32(0);
+        p.writeUInt32((15u) | (20u << 6) | (4u << 11) | (23u << 14) | (11u << 20) | (26u << 24));
+        p.writeUInt32(0x1FFFFFFFu);
+        p.writeUInt32(0);
+        p.writeUInt32(1);
+        p.writePackedGuid(Session::kPlayerGuid);
+        p.writeUInt8(80);
+        p.writeUInt8(1);
+        p.writeUInt8(rank);
+        p.writeUInt8(0);
+        p.writeUInt64(888);
+        p.writeUInt32(0);
+        p.writeString("");
+        s.receive(p);
+    };
+    {
+        Session s;
+        s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+        wowee::game::GameHandlerTestAccess::setCharacter(s.handler(), "A", "Locki", Session::kPlayerGuid);
+        s.setConnected(true);
+        Interface ui(s);
+        event(s, Session::kPlayerGuid, 2);
+        ui.run("CalendarRemoveEvent()");
+        REQUIRE(s.sent().of(Opcode::CMSG_CALENDAR_REMOVE_EVENT).size() == 1);
+        auto sent = s.sent().of(Opcode::CMSG_CALENDAR_REMOVE_EVENT).at(0);
+        CHECK(sent.readUInt64() == 4444);
+        CHECK(sent.readUInt64() == 888);
+        CHECK(sent.readUInt8() == 0);
+        CHECK_FALSE(sent.hasRemaining(1));
+    }
+    {
+        Session s;
+        s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+        wowee::game::GameHandlerTestAccess::setCharacter(s.handler(), "A", "Locki", Session::kPlayerGuid);
+        s.setConnected(true);
+        Interface ui(s);
+        event(s, 0x99, 0);
+        ui.run("CalendarRemoveEvent()");
+        CHECK(s.sent().of(Opcode::CMSG_CALENDAR_REMOVE_EVENT).empty());
+        CHECK(s.sent().of(Opcode::CMSG_CALENDAR_EVENT_REMOVE_INVITE).size() == 1);
+    }
+}
+
+// Reviews: the GM ticket calls are gated on the ticket id (0x00c1e8d0) and the
+// GM response id (0x00c1e8d4): DeleteGMTicket only for an open ticket with no
+// response (0x005acc60), GMResponseResolve only with one (0x005acce0).
+// SMSG_GMRESPONSE_RECEIVED is response id, ticket id, the ticket's text and
+// four response pieces (0x005ad240 case 0x4ef). CancelSell (0x0059b040) does
+// nothing without a multisell; DropCursorMoney (0x00522950) only drops money.
+TEST_CASE("GM ticket state gates its calls, CancelSell and DropCursorMoney as 12340", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    ui.run("ClearCursor()");
+    ui.run("DeleteGMTicket() GMResponseResolve()");
+    CHECK(s.sent().of(Opcode::CMSG_GMTICKET_DELETETICKET).empty());
+    CHECK(s.sent().of(Opcode::CMSG_GMRESPONSE_RESOLVE).empty());
+    ui.run("got = nil local f = CreateFrame('Frame') f:RegisterEvent('GMRESPONSE_RECEIVED') "
+           "f:SetScript('OnEvent', function(self, e, a, b) got = a .. '|' .. b end)");
+    wowee::network::Packet r(wowee::game::wireOpcode(Opcode::SMSG_GMRESPONSE_RECEIVED));
+    r.writeUInt32(1);
+    r.writeUInt32(55);
+    r.writeString("Stuck");
+    r.writeString("Try ");
+    r.writeString("this");
+    r.writeString("");
+    r.writeString("");
+    s.receive(r);
+    CHECK(ui.is("got == 'Stuck|Try this'"));
+    CHECK(s.handler().gmTicketId() == 55);
+    CHECK(s.handler().gmResponseId() == 1);
+    ui.run("DeleteGMTicket() GMResponseResolve()");
+    CHECK(s.sent().of(Opcode::CMSG_GMTICKET_DELETETICKET).empty());
+    CHECK(s.sent().of(Opcode::CMSG_GMRESPONSE_RESOLVE).size() == 1);
+    ui.run("DropCursorMoney() CancelSell()");
+    CHECK(ui.is("not CursorHasItem()"));
+}

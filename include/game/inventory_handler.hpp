@@ -900,6 +900,9 @@ public:
     void auctionMultisellStart(std::vector<std::pair<uint64_t, uint32_t>> sources, uint32_t stackSize,
                                uint32_t stacks, uint32_t bid, uint32_t buyout, uint32_t duration);
     [[nodiscard]] bool auctionMultisellActive() const { return multisell_.active; }
+    /// CancelSell (0x0059b040): a multisell running is given up (0x0059aae0,
+    /// the box let go, AUCTION_MULTISELL_FAILURE); nothing otherwise.
+    void cancelAuctionMultisell() { if (multisell_.active) auctionMultisellGiveUp(); }
     /// The bag items a multisell still draws from, locked while it runs
     /// (0x0059aaa0 -> 0x00513740 at its start, 0x0059aae0 at its end or
     /// give-up; 0x0059aa50 asks the list while 0x00c0f434 is set).

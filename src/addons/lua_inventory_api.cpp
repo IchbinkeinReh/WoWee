@@ -6750,6 +6750,10 @@ void registerInventoryLuaAPI(lua_State* L) {
             return 1;
         }},
                 {"DropCursorMoney", [](lua_State* L) -> int {
+            // 0x00522950: money on the cursor (0xbd079c, kind 2) and the
+            // player in control (0xbcfb8c) - the cursor put down.
+            auto* gh = getGameHandler(L);
+            if (cursorMoney() == 0 || !gh || !gh->playerInControl()) return 0;
             setCursorMoney(L, 0);
             return 0;
         }},
@@ -8318,8 +8322,10 @@ void registerInventoryLuaAPI(lua_State* L) {
             return 0;
         }},
                 {"CancelSell", [](lua_State* L) -> int {
-            auctionSellSlot() = AuctionSellSlot{};
-            fireAuctionSellUpdate(getGameHandler(L));
+            // 0x0059b040: only a multisell under way (0x00c0f434) is ended;
+            // with none, the sell box keeps its item.
+            auto* gh = getGameHandler(L);
+            if (auto* inv = gh ? gh->getInventoryHandler() : nullptr) inv->cancelAuctionMultisell();
             return 0;
         }},
                 {"GetAuctionSellItemInfo", [](lua_State* L) -> int {

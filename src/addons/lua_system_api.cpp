@@ -12855,11 +12855,7 @@ void registerSystemLuaAPI(lua_State* L) {
             return 0;
         }},
                 {"CalendarRemoveEvent", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            if (!gh) return 0;
-            const auto& open = gh->getCalendarEventDetail();
-            if (open.eventId == 0) return 0;
-            gh->removeCalendarEvent(open.eventId, 0);
+            if (auto* gh = getGameHandler(L)) gh->removeOpenCalendarEvent();   // 0x005ba5a0 -> 0x005b96a0
             return 0;
         }},
                 // Whether the edit form has anything to commit. The interface
@@ -13253,11 +13249,27 @@ void registerSystemLuaAPI(lua_State* L) {
                 {"CalendarContextEventRemove", [](lua_State* L) -> int {
             // 0x005bd220: three numbers naming a row, or the row the menu
             // is about; with neither, the usage error.
-            uint64_t named = 0;
-            if (!calendarNamedOrContextEvent(L, named))
+            std::optional<CalendarRecord> rec;
+            if (!calendarRecordArg(L, rec))
                 return luaL_error(L, "Usage: Script_CalendarContextEventRemove([-1.0.1], monthDay, index)");
-            // The event the numbers name, else the menu's.
-            if (auto* gh = getGameHandler(L); gh && named) gh->removeCalendarEvent(named, 0);
+            auto* gh = getGameHandler(L);
+            if (!gh || !rec) return 0;
+            // A guild event or announcement (0x440) asks the rank's calendar
+            // right (0x005cbca0), anything else the row's creator or
+            // moderator bits (+0x9c & 6); refused, CALENDAR_ERROR_PERMISSIONS.
+            const bool may = (rec->flags & 0x440u)
+                ? gh->isInGuild() && (gh->getPlayerGuildRankRights() & 0x00100000u) != 0
+                : (rec->invite.flags & 0x6u) != 0;
+            if (!may) {
+                gh->calendarSayError("CALENDAR_ERROR_PERMISSIONS", "You do not have permission to do that.");
+                return 0;
+            }
+            if (!rec->event) return 0;
+            // 0x005bc6d0: the event, the row's invite id (+0xb0) and its flags.
+            uint64_t inviteId = 0;
+            for (const auto& inv : gh->getCalendarData().invites)
+                if (inv.eventId == rec->event->eventId) { inviteId = inv.inviteId; break; }
+            gh->removeCalendarEventRow(rec->event->eventId, inviteId, rec->flags);
             return 0;
         }},
                 // CalendarContextEventCopy([monthOffset, day, index]) - keep
