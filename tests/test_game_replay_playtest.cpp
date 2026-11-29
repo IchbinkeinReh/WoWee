@@ -3244,6 +3244,49 @@ TEST_CASE("a duel's end without a duel says nothing", "[replay][playtest]") {
     CHECK(finished == 1);
 }
 
+// FIXER CK, 0x005cfcd0: the challenger answers its own SMSG_DUEL_REQUESTED
+// with CMSG_DUEL_ACCEPTED (0x005cfbd0); a challenger on the ignore list is
+// turned down with CMSG_DUEL_CANCELLED (0x005cfc50) and nothing shown; the
+// popup's event goes only for a challenger in sight as a player.
+TEST_CASE("SMSG_DUEL_REQUESTED answers as 12340 does (0x005cfcd0)", "[replay][playtest]") {
+    constexpr uint64_t kFlag = 0xF110000000000778ull;
+    constexpr uint64_t kRival = 0x0000000000000556ull;
+    Session s;
+    s.setConnected(true);
+    spawnPlayer(s);
+    int requested = 0;
+    s.handler().setAddonEventCallback([&](const std::string& e, const std::vector<std::string>&) {
+        if (e == "DUEL_REQUESTED") ++requested;
+    });
+    const auto request = [&](uint64_t challenger) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_DUEL_REQUESTED));
+        p.writeUInt64(kFlag);
+        p.writeUInt64(challenger);
+        s.receive(p);
+    };
+    request(Session::kPlayerGuid);
+    auto accepted = s.sent().of(Opcode::CMSG_DUEL_ACCEPTED);
+    REQUIRE(accepted.size() == 1);
+    CHECK(accepted.front().readUInt64() == kFlag);
+    CHECK(requested == 0);
+
+    // Not in sight: kept, no popup.
+    request(kRival);
+    CHECK(requested == 0);
+    s.receive(UpdateObject().create(kRival, wowee::game::ObjectType::PLAYER,
+                                    {{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}}));
+    request(kRival);
+    CHECK(requested == 1);
+    CHECK(s.sent().of(Opcode::CMSG_DUEL_CANCELLED).empty());
+
+    s.handler().ignoreListGuidsRef().insert(kRival);
+    request(kRival);
+    CHECK(requested == 1);
+    auto cancelled = s.sent().of(Opcode::CMSG_DUEL_CANCELLED);
+    REQUIRE(cancelled.size() == 1);
+    CHECK(cancelled.front().readUInt64() == kFlag);
+}
+
 // 0x00741a40: SMSG_DISMOUNT clears the mount at once, before the values
 // update that zeroes UNIT_FIELD_MOUNTDISPLAYID; the field's watcher
 // (0x00740450) then has no change to act on.

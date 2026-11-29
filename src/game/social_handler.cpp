@@ -2359,29 +2359,40 @@ void SocialHandler::handleDuelRequested(network::Packet& packet) {
     duelChallengerGuid_ = packet.readUInt64();
     // The server sends this to both players. The one who issued the challenge
     // keeps the flag, to be able to call it off, and is not asked to accept it
-    // - but is told ERR_DUEL_REQUESTED, a system line (0x005cfcd0).
+    // - but is told ERR_DUEL_REQUESTED, a system line, and answers with its
+    // own CMSG_DUEL_ACCEPTED naming the flag (0x005cfcd0 -> 0x005cfbd0, opcode
+    // 0x16c), which the realm takes as nothing from the challenger.
+    const bool canSend = owner_.getState() == WorldState::IN_WORLD && owner_.getSocket();
     if (duelChallengerGuid_ == owner_.getPlayerGuid()) {
         pendingDuelRequest_ = false;
         gameError(owner_, ErrTo::Chat, "ERR_DUEL_REQUESTED", "You have requested a duel.");
+        if (canSend) owner_.getSocket()->send(DuelAcceptPacket::build(duelArbiterGuid_));
+        return;
+    }
+    // A challenger on the ignore list (0x006b52e0) is turned down at once:
+    // CMSG_DUEL_CANCELLED with the flag (0x005cfc50, 0x16d), the flag
+    // forgotten, nothing shown.
+    if (owner_.ignoreListGuidsRef().count(duelChallengerGuid_) != 0) {
+        pendingDuelRequest_ = false;
+        if (canSend) owner_.getSocket()->send(DuelCancelPacket::build(duelArbiterGuid_));
+        duelArbiterGuid_ = 0;
         return;
     }
     duelOpponentGuid_ = duelChallengerGuid_;
+    pendingDuelRequest_ = true;
+    // The DUEL_REQUESTED popup says it; no chat line (0x005cfcd0). This
+    // printed "X challenges you to a duel!" The event goes only for a
+    // challenger the client has as a player object (0x004d4db0 type 0x10),
+    // with its name (0x0072a000); the challenge is kept either way.
     duelChallengerName_.clear();
     auto entity = owner_.getEntityManager().getEntity(duelChallengerGuid_);
+    if (!entity || entity->getType() != ObjectType::PLAYER) return;
     if (auto* unit = dynamic_cast<Unit*>(entity.get()))
         duelChallengerName_ = unit->getName();
     if (duelChallengerName_.empty()) {
         auto nit = owner_.getPlayerNameCache().find(duelChallengerGuid_);
         if (nit != owner_.getPlayerNameCache().end()) duelChallengerName_ = nit->second;
     }
-    if (duelChallengerName_.empty()) {
-        char tmp[32];
-        std::snprintf(tmp, sizeof(tmp), "0x%llX", static_cast<unsigned long long>(duelChallengerGuid_));
-        duelChallengerName_ = tmp;
-    }
-    pendingDuelRequest_ = true;
-    // The DUEL_REQUESTED popup says it; no chat line (0x005cfcd0). This
-    // printed "X challenges you to a duel!"
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("DUEL_REQUESTED", {duelChallengerName_});
 }
 
