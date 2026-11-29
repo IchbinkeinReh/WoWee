@@ -261,6 +261,8 @@ void GameHandler::leaveWorldState(bool wasInWorld, const char* why) {
     activeCharacterGuid_ = 0;
     guildNameCache_.clear();
     pendingGuildNameQueries_.clear();
+    // The calendar is asked for again in the next session (0x005c4240).
+    if (socialHandler_) socialHandler_->forgetCalendarAsked();
     friendGuids_.clear();
     contacts_.clear();
     transportAttachments_.clear();

@@ -847,16 +847,14 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
 
         // Auto-join default chat channels only on first world entry.
         autoJoinDefaultChannels();
+        // The calendar's pending invites, asked at the first world entry
+        // (0x00528010 -> 0x005be2a0 -> 0x005bbbb0, T495).
+        if (socialHandler_) socialHandler_->requestCalendarPendingCount();
 
-        // Auto-query guild info on login.
-        const Character* activeChar = getActiveCharacter();
-        if (activeChar && activeChar->hasGuild() && socket) {
-            auto gqPacket = GuildQueryPacket::build(activeChar->guildId);
-            socket->send(gqPacket);
-            auto grPacket = GuildRosterPacket::build();
-            socket->send(grPacket);
-            LOG_INFO("Auto-queried guild info (guildId=", activeChar->guildId, ")");
-        }
+        // No guild request of its own here (T492): 12340 sends a roster only
+        // from GuildRoster() (0x005ca9b0, which FrameXML calls after load) and
+        // 0x005caaf0, and asks a guild's name only where its cache has none -
+        // the character list's queries have it by now.
 
         if (questHandler_) {
             questHandler_->pendingQuestAcceptTimeoutsRef().clear();

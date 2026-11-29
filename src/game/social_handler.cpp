@@ -3560,7 +3560,8 @@ void SocialHandler::handleGuildRoster(network::Packet& packet) {
     if (guildName_.empty()) {
         // The name comes from the guild's own query, which needs the id - and
         // the id is on the player now that the server has moved them.
-        if (const uint32_t id = ownGuildId()) queryGuildInfo(id);
+        // Asked only where no answer is cached or on its way (T492).
+        if (const uint32_t id = ownGuildId()) (void)lookupGuildName(id);
     }
     if (newlyIn && owner_.addonEventCallbackRef()) {
         // What the social window listens for to rebuild its guild tab. Without
@@ -7601,13 +7602,19 @@ void SocialHandler::respondToCalendarInvite(uint64_t eventId, uint64_t inviteId,
              " status ", status);
 }
 
+// OpenCalendar (0x005bd7e0): CMSG_CALENDAR_GET_CALENDAR once a session
+// (0x005bbb40 sets 0x00c207f1, which only 0x005c4240 clears) - and no
+// pending count here (T495): that goes at the first world entry.
 void SocialHandler::requestCalendar() {
-    if (!owner_.isInWorld()) return;
-    // CMSG_CALENDAR_GET_CALENDAR has no payload
+    if (!owner_.isInWorld() || !owner_.getSocket() || calendarAsked_) return;
     network::Packet pkt(wireOpcode(Opcode::CMSG_CALENDAR_GET_CALENDAR));
     owner_.getSocket()->send(pkt);
+    calendarAsked_ = true;
     LOG_INFO("requestCalendar: sent CMSG_CALENDAR_GET_CALENDAR");
-    // Also request pending invite count
+}
+
+void SocialHandler::requestCalendarPendingCount() {
+    if (!owner_.getSocket()) return;
     network::Packet numPkt(wireOpcode(Opcode::CMSG_CALENDAR_GET_NUM_PENDING));
     owner_.getSocket()->send(numPkt);
 }

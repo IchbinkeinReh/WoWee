@@ -528,6 +528,12 @@ public:
 
     // Calendar
     void requestCalendar();
+    /// CMSG_CALENDAR_GET_NUM_PENDING, which 12340 sends at the first world
+    /// entry (0x00528010 -> 0x005be2a0 -> 0x005bbbb0) and nowhere else.
+    void requestCalendarPendingCount();
+    /// The session's calendar state starts again (0x005c4240): the next
+    /// OpenCalendar asks for the calendar once more.
+    void forgetCalendarAsked() { calendarAsked_ = false; }
     /// Invite someone: CMSG_CALENDAR_EVENT_INVITE. A pre-invite belongs to an
     /// event that has not been created yet, and carries no event id.
     void inviteToCalendarEvent(uint64_t eventId, uint64_t inviteId,
@@ -1057,6 +1063,8 @@ private:
     std::unordered_map<uint32_t, std::string> guildNameCache_;
     std::unordered_map<uint32_t, std::vector<std::string>> guildRankNamesById_;
     std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> pendingGuildNameQueries_;
+    /// 0x00c207f1: the calendar asked for this session (0x005bbb40 sets it).
+    bool calendarAsked_ = false;
     std::unordered_map<uint32_t, GuildEmblem> guildEmblems_;
     uint32_t guildEmblemGeneration_ = 0;
     std::unordered_map<uint32_t, uint32_t> guildTimestamps_;

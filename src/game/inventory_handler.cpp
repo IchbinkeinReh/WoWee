@@ -4101,7 +4101,8 @@ void InventoryHandler::openMailbox(uint64_t guid) {
     clearMailAttachments();
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_SHOW", {});
     selectDefaultStationery();
-    refreshMailList();
+    // No list asked for here (T493): 0x0056da60 sends nothing, and the
+    // interface's MAIL_SHOW handler asks through CheckInbox (0x0056e440).
 }
 
 void InventoryHandler::selectDefaultStationery() {
@@ -4736,7 +4737,8 @@ void InventoryHandler::handleShowMailbox(network::Packet& packet) {
     selectedMailIndex_ = -1;
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_SHOW", {});
     selectDefaultStationery();
-    refreshMailList();
+    // No list asked for here (T493): 0x0056da60 sends nothing, and the
+    // interface's MAIL_SHOW handler asks through CheckInbox (0x0056e440).
 }
 
 void InventoryHandler::handleMailListResult(network::Packet& packet) {
