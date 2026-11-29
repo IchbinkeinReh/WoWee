@@ -87,20 +87,49 @@ TEST_CASE("the camera sweep holds the near plane at 1.75 times its size", "[came
     const glm::vec2 h = camera_sweep::nearHalfExtents(0.2f, 54.0f, 16.0f / 9.0f);
     CHECK(h.y == Catch::Approx(0.2f * std::tan(glm::radians(27.0f))));
     CHECK(h.x == Catch::Approx(h.y * 16.0f / 9.0f));
-    const auto offsets = camera_sweep::sweepOffsets(0.2f, 54.0f, 16.0f / 9.0f);
+    // Camera 5 yards south of the pivot, looking north (+y) level.
+    const glm::vec3 pivot(0.0f, 0.0f, 10.0f), eye(0.0f, -5.0f, 10.0f);
+    const auto b = camera_sweep::box(eye, pivot, 0.2f, 54.0f, 16.0f / 9.0f, camera_sweep::kNearRectScale);
+    CHECK(b.halfW == Catch::Approx(h.x * 1.75f));
+    CHECK(b.halfH == Catch::Approx(h.y * 1.75f));
+    CHECK(b.length == Catch::Approx(4.8f));
+    CHECK(b.origin.y == Catch::Approx(-4.8f));
+    // Level: the rectangle's width lies level, its height upright.
+    CHECK(std::abs(b.side.z) < 1e-5f);
+    CHECK(std::abs(std::abs(b.up.z) - 1.0f) < 1e-5f);
     // The near clip's own, which the liquids are swept with (0x006059e0).
-    const auto own = camera_sweep::sweepOffsets(0.2f, 54.0f, 16.0f / 9.0f, 1.0f);
-    for (size_t i = 0; i < own.size(); ++i) {
-        CHECK(std::abs(own[i].x * camera_sweep::kNearRectScale - offsets[i].x) < 1e-6f);
-        CHECK(std::abs(own[i].y * camera_sweep::kNearRectScale - offsets[i].y) < 1e-6f);
-    }
-    float maxX = 0.0f, maxY = 0.0f;
-    for (const auto& o : offsets) {
-        maxX = std::max(maxX, std::abs(o.x));
-        maxY = std::max(maxY, std::abs(o.y));
-    }
-    CHECK(maxX == Catch::Approx(h.x * 1.75f));
-    CHECK(maxY == Catch::Approx(h.y * 1.75f));
+    const auto own = camera_sweep::box(eye, pivot, 0.2f, 54.0f, 16.0f / 9.0f, 1.0f);
+    CHECK(own.halfW * camera_sweep::kNearRectScale == Catch::Approx(b.halfW));
+    // Not beyond the near clip: no box.
+    CHECK(camera_sweep::box(pivot - glm::vec3(0, 0.1f, 0), pivot, 0.2f, 54.0f, 1.0f, 1.0f).length == 0.0f);
+}
+
+TEST_CASE("the camera box sweep takes every triangle inside it (0x006057b0)", "[camera]") {
+    const glm::vec3 pivot(0.0f, 0.0f, 10.0f), eye(0.0f, -5.0f, 10.0f);
+    const auto b = camera_sweep::box(eye, pivot, 0.2f, 54.0f, 16.0f / 9.0f, camera_sweep::kNearRectScale);
+    // A wall across the whole line 2 yards in front of the camera's rectangle.
+    const float y = -4.8f + 2.0f;
+    const float wall = camera_sweep::reach(b, {-5.0f, y, 0.0f}, {5.0f, y, 0.0f}, {0.0f, y, 20.0f});
+    CHECK(wall == Catch::Approx(2.0f / 4.8f).margin(1e-4));
+    // The camera comes in until its rectangle lies past it.
+    CHECK(camera_sweep::boxDistance(5.0f, 0.2f, wall) == Catch::Approx(5.0f - 2.0f).margin(1e-4));
+    // A slab edge poking a little into the box between the corners and the
+    // side middles, near the pivot - which eight rays passed by.
+    const float sx = b.halfW * 0.5f, sz = 10.0f - b.halfH * 0.8f;
+    const float slab = camera_sweep::reach(b, {sx - 0.05f, -1.0f, sz - 1.0f}, {sx + 0.05f, -1.0f, sz - 1.0f},
+                                           {sx, -0.5f, sz + 0.02f});
+    CHECK(slab > 0.85f);
+    CHECK(slab < 1.0f);
+    // Beside the box: nothing.
+    CHECK(camera_sweep::reach(b, {3.0f, -3.0f, 0.0f}, {4.0f, -3.0f, 0.0f}, {3.5f, -2.0f, 20.0f}) < 0.0f);
+    // Behind the camera: nothing.
+    CHECK(camera_sweep::reach(b, {-5.0f, -6.0f, 0.0f}, {5.0f, -6.0f, 0.0f}, {0.0f, -6.0f, 20.0f}) < 0.0f);
+    // Nothing found: the distance stays.
+    CHECK(camera_sweep::boxDistance(5.0f, 0.2f, -1.0f) == 5.0f);
+    glm::vec3 lo, hi;
+    camera_sweep::bounds(b, lo, hi);
+    CHECK(lo.y == Catch::Approx(-4.8f));
+    CHECK(hi.y == Catch::Approx(0.0f).margin(1e-5));
 }
 
 TEST_CASE("the sweep draws a shortened camera a ninth of a yard further in", "[camera]") {

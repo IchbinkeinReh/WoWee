@@ -1083,9 +1083,17 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
         // around the lines below.
         static thread_local std::vector<glm::vec3> doodadTris;
         doodadTris.clear();
+        // Wide enough for the swept box below (its larger rectangle about the
+        // line).
+        const float boxPad =
+            camera ? std::max(1.5f, glm::length(camera_sweep::nearHalfExtents(camera->getNearPlane(),
+                                                                              camera->getFovDegrees(),
+                                                                              camera->getAspectRatio()) *
+                                                camera_sweep::kNearRectScale) + 0.1f)
+                   : 1.5f;
         if (m2Renderer) {
             const glm::vec3 tip = pivot + camDir * probeDistance;
-            const glm::vec3 pad(1.5f);
+            const glm::vec3 pad(boxPad);
             m2Renderer->gatherCollisionTriangles(glm::min(pivot, tip) - pad, glm::max(pivot, tip) + pad,
                                                  doodadTris, false, /*includeGameObjects=*/true);
         }
@@ -1116,38 +1124,40 @@ void CameraController::updateOrbitCamera(float deltaTime, FrameInput& f,
                                         : probeDistance;
             nearest = std::min(nearest, doodadHit(pivot, dir, nearest));
             nearest = hitOf(waterTris, pivot, dir, nearest);
-            glm::vec3 right = glm::cross(dir, glm::vec3(0.0f, 0.0f, 1.0f));
-            const float rightLen = glm::length(right);
-            right = rightLen > 1e-4f ? right / rightLen : glm::vec3(1.0f, 0.0f, 0.0f);
-            const glm::vec3 up = glm::cross(right, dir);
-            for (const glm::vec2& o : camera_sweep::sweepOffsets(
-                     camera->getNearPlane(), camera->getFovDegrees(), camera->getAspectRatio())) {
-                glm::vec3 offset = right * o.x + up * o.y;
-                const float offsetLen = glm::length(offset);
-                if (offsetLen < 1e-4f) continue;
-                // The rectangle starts about the pivot; where a wall stands
-                // closer beside the pivot than its edge, it starts inside it.
-                float side = wmoRenderer ? wmoRenderer->raycastBoundingBoxes(
-                    pivot, offset / offsetLen, offsetLen) : offsetLen;
-                side = std::min(side, doodadHit(pivot, offset / offsetLen, side));
-                if (side < offsetLen) offset *= std::max(0.0f, side - 0.02f) / offsetLen;
-                if (wmoRenderer)
-                    nearest = std::min(nearest, wmoRenderer->raycastBoundingBoxes(
-                                                    pivot + offset, dir, nearest));
-                nearest = std::min(nearest, doodadHit(pivot + offset, dir, nearest));
-            }
-            // The liquids with the near clip's own rectangle: the larger one, at a
-            // pivot two ninths over the water, would lie in it wherever it looks.
-            if (!waterTris.empty()) {
-                for (const glm::vec2& o : camera_sweep::sweepOffsets(camera->getNearPlane(), camera->getFovDegrees(),
-                                                                     camera->getAspectRatio(), 1.0f)) {
-                    glm::vec3 offset = right * o.x + up * o.y;
-                    const float offsetLen = glm::length(offset);
-                    if (offsetLen < 1e-4f) continue;
-                    if (const float side = hitOf(waterTris, pivot, offset / offsetLen, offsetLen); side < offsetLen)
-                        offset *= std::max(0.0f, side - 0.02f) / offsetLen;
-                    nearest = hitOf(waterTris, pivot + offset, dir, nearest);
+            // 0x006059e0: from where the line left the camera, the near clip's
+            // rectangle swept as a box back to the pivot - every triangle in it,
+            // not eight rays past them - and the camera drawn in until its near
+            // rectangle lies past the one reaching nearest the pivot. The
+            // larger box (1.75) against the building and the doodads, the near
+            // clip's own against the liquids; one largest reach for both.
+            const float nearClip = camera->getNearPlane();
+            if (nearest - nearClip > 9.536743e-07f) {
+                const glm::vec3 eye = pivot + dir * nearest;
+                const float fov = camera->getFovDegrees();
+                const float aspect = camera->getAspectRatio();
+                float reached = -1.0f;
+                const camera_sweep::Box solid =
+                    camera_sweep::box(eye, pivot, nearClip, fov, aspect, camera_sweep::kNearRectScale);
+                if (solid.length > 0.0f) {
+                    static thread_local std::vector<glm::vec3> buildingTris;
+                    buildingTris.clear();
+                    if (wmoRenderer) {
+                        glm::vec3 lo, hi;
+                        camera_sweep::bounds(solid, lo, hi);
+                        wmoRenderer->gatherCameraTriangles(lo, hi, buildingTris);
+                    }
+                    for (const auto* tris : {&buildingTris, &doodadTris})
+                        for (size_t i = 0; i + 2 < tris->size(); i += 3)
+                            reached = std::max(reached, camera_sweep::reach(solid, (*tris)[i], (*tris)[i + 1],
+                                                                            (*tris)[i + 2]));
                 }
+                if (!waterTris.empty()) {
+                    const camera_sweep::Box own = camera_sweep::box(eye, pivot, nearClip, fov, aspect, 1.0f);
+                    for (size_t i = 0; i + 2 < waterTris.size(); i += 3)
+                        reached = std::max(reached, camera_sweep::reach(own, waterTris[i], waterTris[i + 1],
+                                                                        waterTris[i + 2]));
+                }
+                nearest = camera_sweep::boxDistance(nearest, nearClip, reached);
             }
             return camera_sweep::sweptDistance(probeDistance, nearest, MIN_DISTANCE);
         };

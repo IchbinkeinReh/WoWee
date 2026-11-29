@@ -4,19 +4,21 @@
 /// (Camera.cpp 0x00605d60).
 ///
 /// The line from the pivot to the camera is cut where it first meets the world
-/// (0x0077f310). Then the near clip's rectangle - at its own size and at 1.75
-/// times it, about its centre (0x005ff670) - is swept from the pivot along the
-/// same line, and the camera comes in to where the rectangle first touches
-/// anything (0x006059e0 -> 0x006057b0). Whatever shortened the line, the camera
-/// is drawn in a further ninth of a yard. So the near plane, which lies between
-/// the camera and the pivot inside the swept volume, never reaches into a wall:
-/// a single ray kept the camera's centre off the wall it looked along, but
-/// a wall it slid past at an angle cut through the near plane's corners and the
-/// building's inside showed.
+/// (0x0077f310). Then the near clip's rectangle of the camera standing there -
+/// at its own size and at 1.75 times it, about its centre (0x005ff670) - is
+/// swept as a whole box from the camera to the pivot, every triangle in it
+/// clipped to it, and the camera comes in until its near rectangle lies past
+/// the triangle reaching nearest the pivot (0x006059e0 -> 0x006057b0).
+/// Whatever shortened the distance, the camera is drawn in a further ninth of
+/// a yard. So the near plane never reaches into anything: eight rays from the
+/// rectangle's corners and sides, starting a fifth of a yard clear, let a
+/// slab edge between them into the near plane and the world outside the
+/// building showed (T529).
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 
 #include <glm/glm.hpp>
 
@@ -34,15 +36,106 @@ inline glm::vec2 nearHalfExtents(float nearClip, float fovYDegrees, float aspect
     return {halfH * aspect, halfH};
 }
 
-/// The points of the swept rectangle the sweep is sampled at, as (right, up)
-/// offsets from the line: its corners and the middles of its sides. The larger size
-/// is swept against all but the liquids, the near clip's own against them alone
-/// (0x006059e0: flags & ~0x30000 and & 0x30000).
-inline std::array<glm::vec2, 8> sweepOffsets(float nearClip, float fovYDegrees, float aspect,
-                                             float scale = kNearRectScale) {
+/// The box 0x006059e0 sweeps: the near clip's rectangle of a camera standing
+/// where the line left it and looking at the pivot (0x006bfe60, 0x006bf6d0),
+/// scaled about its centre (0x005ff670), and that rectangle moved on by the
+/// distance less the near clip (param_1[0xe]) - so its far face lies at the
+/// pivot. The larger size is swept against all but the liquids, the near
+/// clip's own against them alone (flags & ~0x30000 and & 0x30000).
+struct Box {
+    glm::vec3 origin{0.0f};      ///< the near rectangle's centre at the camera
+    glm::vec3 side{1.0f, 0, 0};  ///< the rectangle's width (view x)
+    glm::vec3 up{0, 0, 1.0f};    ///< its height (view y)
+    glm::vec3 along{0, 1.0f, 0}; ///< toward the pivot
+    float halfW = 0.0f, halfH = 0.0f, length = 0.0f;
+};
+
+/// The box for a camera at `camera` looking at `pivot`. 0x006059e0 gives the
+/// look-at its "up" as along x (1,0,0), or along x (0,1,0) where that is
+/// under 0.001 long; the look-at takes side = along x up, up = side x along.
+/// No box (length 0) where the camera is not beyond the near clip.
+inline Box box(const glm::vec3& camera, const glm::vec3& pivot, float nearClip, float fovYDegrees,
+               float aspect, float scale) {
+    Box b;
+    const glm::vec3 way = pivot - camera;
+    const float d = std::sqrt(glm::dot(way, way));
+    if (d - nearClip < 0.001f || d < 1e-4f) return b;
+    b.along = way / d;
+    glm::vec3 hint = glm::cross(b.along, glm::vec3(1.0f, 0.0f, 0.0f));
+    if (glm::dot(hint, hint) < 0.001f) hint = glm::cross(b.along, glm::vec3(0.0f, 1.0f, 0.0f));
+    hint = glm::normalize(hint);
+    b.side = glm::normalize(glm::cross(b.along, hint));
+    b.up = glm::cross(b.side, b.along);
     const glm::vec2 h = nearHalfExtents(nearClip, fovYDegrees, aspect) * scale;
-    return {{{-h.x, -h.y}, {h.x, -h.y}, {h.x, h.y}, {-h.x, h.y},
-             {0.0f, -h.y}, {h.x, 0.0f}, {0.0f, h.y}, {-h.x, 0.0f}}};
+    b.halfW = h.x;
+    b.halfH = h.y;
+    b.origin = camera + b.along * nearClip;
+    b.length = d - nearClip;
+    return b;
+}
+
+/// The world-space bounds of a box, for gathering its triangles.
+inline void bounds(const Box& b, glm::vec3& lo, glm::vec3& hi) {
+    const glm::vec3 ext = glm::abs(b.side) * b.halfW + glm::abs(b.up) * b.halfH;
+    const glm::vec3 tip = b.origin + b.along * b.length;
+    lo = glm::min(b.origin, tip) - ext;
+    hi = glm::max(b.origin, tip) + ext;
+}
+
+/// How far toward the pivot (0 at the camera's rectangle, 1 at the pivot) a
+/// triangle reaches inside the box, or a negative number where none of it is
+/// in the box: the triangle, put in the box's own frame (0x00791640), clipped
+/// to it plane by plane (0x00791380), and the largest of what is left along
+/// the sweep (0x006057b0 keeps the largest +8 of the clipped points). Both
+/// sides of a face count.
+inline float reach(const Box& b, const glm::vec3& p0, const glm::vec3& p1, const glm::vec3& p2) {
+    if (b.length <= 0.0f || b.halfW <= 0.0f || b.halfH <= 0.0f) return -1.0f;
+    const auto local = [&](const glm::vec3& p) {
+        const glm::vec3 r = p - b.origin;
+        return glm::vec3(glm::dot(r, b.side) / b.halfW, glm::dot(r, b.up) / b.halfH, glm::dot(r, b.along) / b.length);
+    };
+    // Up to 3 + 6 points after six planes.
+    std::array<glm::vec3, 12> poly{local(p0), local(p1), local(p2)};
+    std::array<glm::vec3, 12> next{};
+    size_t n = 3;
+    // Quick reject: all three beyond one plane.
+    for (int axis = 0; axis < 3; ++axis) {
+        const float lo = axis == 2 ? 0.0f : -1.0f;
+        if (poly[0][axis] < lo && poly[1][axis] < lo && poly[2][axis] < lo) return -1.0f;
+        if (poly[0][axis] > 1.0f && poly[1][axis] > 1.0f && poly[2][axis] > 1.0f) return -1.0f;
+    }
+    for (int plane = 0; plane < 6 && n > 0; ++plane) {
+        const int axis = plane >> 1;
+        const bool upper = (plane & 1) != 0;
+        const float limit = upper ? 1.0f : (axis == 2 ? 0.0f : -1.0f);
+        // Inside where dist >= 0.
+        const auto dist = [&](const glm::vec3& v) { return upper ? limit - v[axis] : v[axis] - limit; };
+        size_t m = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const glm::vec3& a = poly[i];
+            const glm::vec3& c = poly[(i + 1) % n];
+            const float da = dist(a), dc = dist(c);
+            if (da >= 0.0f && m < next.size()) next[m++] = a;
+            if ((da >= 0.0f) != (dc >= 0.0f) && m < next.size()) {
+                const float t = da / (da - dc);
+                next[m++] = a + (c - a) * t;
+            }
+        }
+        poly = next;
+        n = m;
+    }
+    if (n == 0) return -1.0f;
+    float best = 0.0f;
+    for (size_t i = 0; i < n; ++i) best = std::max(best, poly[i].z);
+    return std::min(best, 1.0f);
+}
+
+/// The distance once the box found something `reached` of the way toward
+/// the pivot: the distance less that share of distance-minus-near-clip
+/// (0x006059e0), never under 0.
+inline float boxDistance(float distance, float nearClip, float reached) {
+    if (reached <= 0.0f) return distance;
+    return std::max(0.0f, distance - reached * (distance - nearClip));
 }
 
 /// The camera's distance once the sweep is done: the nearest of what the line

@@ -5362,6 +5362,63 @@ float WMORenderer::raycastBoundingBoxes(const glm::vec3& origin, const glm::vec3
     return closestHit;
 }
 
+void WMORenderer::gatherCameraTriangles(const glm::vec3& boxMin, const glm::vec3& boxMax,
+                                        std::vector<glm::vec3>& out) const {
+    gatherCandidates(boxMin, boxMax, tl_candidateScratch);
+    for (size_t idx : tl_candidateScratch) {
+        const auto& instance = instances[idx];
+        if (instance.hidden) continue;
+        if (outsideCollisionFocus(instance)) continue;
+        if (boxMax.x < instance.worldBoundsMin.x || boxMin.x > instance.worldBoundsMax.x ||
+            boxMax.y < instance.worldBoundsMin.y || boxMin.y > instance.worldBoundsMax.y ||
+            boxMax.z < instance.worldBoundsMin.z || boxMin.z > instance.worldBoundsMax.z) {
+            continue;
+        }
+        auto it = loadedModels.find(instance.modelId);
+        if (it == loadedModels.end()) continue;
+        const ModelData& model = it->second;
+
+        glm::vec3 lo(std::numeric_limits<float>::max()), hi(std::numeric_limits<float>::lowest());
+        for (int c = 0; c < 8; ++c) {
+            const glm::vec3 corner((c & 1) ? boxMax.x : boxMin.x, (c & 2) ? boxMax.y : boxMin.y,
+                                   (c & 4) ? boxMax.z : boxMin.z);
+            const glm::vec3 local(instance.invModelMatrix * glm::vec4(corner, 1.0f));
+            lo = glm::min(lo, local);
+            hi = glm::max(hi, local);
+        }
+        for (size_t gi = 0; gi < model.groups.size(); ++gi) {
+            if (gi < instance.worldGroupBounds.size()) {
+                const auto& [gMin, gMax] = instance.worldGroupBounds[gi];
+                if (boxMax.x < gMin.x || boxMin.x > gMax.x || boxMax.y < gMin.y ||
+                    boxMin.y > gMax.y || boxMax.z < gMin.z || boxMin.z > gMax.z) {
+                    continue;
+                }
+            }
+            const auto& group = model.groups[gi];
+            const auto& verts = group.collisionVertices;
+            const auto& indices = group.collisionIndices;
+            group.getTrianglesInRange(lo.x, lo.y, hi.x, hi.y, tl_triScratch);
+            for (uint32_t triStart : tl_triScratch) {
+                if (triStart + 2 >= indices.size()) continue;
+                const uint32_t tri = triStart / 3;
+                // The camera's mask 0x82 (0x007ae140), as raycastBoundingBoxes.
+                if (tri < group.triMopyFlags.size() && (group.triMopyFlags[tri] & 0x02) != 0) continue;
+                if (tri < group.triNormals.size()) {
+                    const glm::vec3& n = group.triNormals[tri];
+                    if (glm::dot(n, n) < 0.5f) continue;  // degenerate
+                }
+                const glm::vec3& a = verts[indices[triStart]];
+                const glm::vec3& b = verts[indices[triStart + 1]];
+                const glm::vec3& c = verts[indices[triStart + 2]];
+                if (std::max({a.z, b.z, c.z}) < lo.z || std::min({a.z, b.z, c.z}) > hi.z) continue;
+                out.emplace_back(instance.modelMatrix * glm::vec4(a, 1.0f));
+                out.emplace_back(instance.modelMatrix * glm::vec4(b, 1.0f));
+                out.emplace_back(instance.modelMatrix * glm::vec4(c, 1.0f));
+            }
+        }
+    }
+}
+
 std::string WMORenderer::describeRay(const glm::vec3& origin, const glm::vec3& direction, float maxDistance) const {
     struct Hit { float dist; uint32_t wmoId, group, mopy, mat; std::string tex; float align; };
     std::vector<Hit> hits;

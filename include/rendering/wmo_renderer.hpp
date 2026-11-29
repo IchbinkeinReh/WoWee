@@ -674,6 +674,13 @@ public:
      * @return Distance to first intersection, or maxDistance if no hit
      */
     float raycastBoundingBoxes(const glm::vec3& origin, const glm::vec3& direction, float maxDistance) const;
+    /// The building faces the camera collides with (the same as
+    /// raycastBoundingBoxes takes: not hidden, in the collision focus, MOPY
+    /// 0x02 clear, not degenerate) whose bounds touch the box, appended as
+    /// world-space triangles (three points each) - for the camera's box sweep
+    /// (0x006057b0 gathers the world's triangles in the swept volume).
+    void gatherCameraTriangles(const glm::vec3& boxMin, const glm::vec3& boxMax,
+                               std::vector<glm::vec3>& out) const;
     /// WOWEE_CAMCOL_DIAG: every building face the segment crosses, nearest
     /// first, unfiltered, as "dist:wmoId/group/MOPY/mat/texture".
     [[nodiscard]] std::string describeRay(const glm::vec3& origin, const glm::vec3& direction, float maxDistance) const;
