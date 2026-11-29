@@ -4087,7 +4087,17 @@ void MovementHandler::handleActivateTaxiReply(network::Packet& packet) {
                 " pending=", taxiActivatePending_);
 
     if (!taxiActivatePending_) {
-        LOG_DEBUG("Ignoring stray taxi reply: result=", data.result);
+        // 0x006cee90 keeps no pending state: a 0 lets an open flight map go
+        // (0x00590ba0: only while one is open, TAXIMAP_CLOSED), 1..12 says
+        // the result's error, anything else nothing - asked for or not. Only
+        // WoWee's own flight start below waits on a request.
+        if (data.result == 0) {
+            const bool taxiWasOpen = taxiWindowOpen_;
+            taxiWindowOpen_ = false;
+            if (taxiWasOpen && owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("TAXIMAP_CLOSED", {});
+        } else if (const TaxiError* e = taxiReplyError(data.result)) {
+            showTaxiError(owner_, *e);
+        }
         return;
     }
 
@@ -4128,7 +4138,9 @@ void MovementHandler::handleActivateTaxiReply(network::Packet& packet) {
         LOG_INFO("Taxi flight started!");
     } else {
         if (onTaxiFlight_ || taxiClientActive_) {
-            LOG_WARNING("Ignoring stale taxi failure reply while flight is active: result=", data.result);
+            LOG_WARNING("Taxi failure reply while flight is active: result=", data.result);
+            // Said all the same (0x006cee90); the flight goes on.
+            if (const TaxiError* e = taxiReplyError(data.result)) showTaxiError(owner_, *e);
             taxiActivatePending_ = false;
             taxiActivateTimer_ = 0.0f;
             return;

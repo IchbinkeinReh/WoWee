@@ -10268,3 +10268,25 @@ TEST_CASE("toggling a faction's at war judges the units again (T520)", "[replay]
     CHECK(s.sent().of(Opcode::CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY).size() == asked + 2);
     CHECK(ui.is("byF == 2"));
 }
+
+// 0x006cee90 keeps no pending state: a taxi reply nobody waited for still
+// says its error (1..12), and nothing past 12.
+TEST_CASE("a taxi reply says its error unasked (0x006cee90)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("errs = {} local g = CreateFrame('Frame') g:RegisterEvent('UI_ERROR_MESSAGE') "
+           "g:SetScript('OnEvent', function(_, _, m) errs[#errs + 1] = m end)");
+    const auto reply = [&](uint32_t result) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_ACTIVATETAXIREPLY));
+        p.writeUInt32(result);
+        s.receive(p);
+    };
+    reply(13);
+    CHECK(ui.is("#errs == 0"));
+    reply(7);
+    REQUIRE(ui.is("#errs == 1"));
+    CHECK(ui.is("errs[1] == (ERR_TAXIPLAYERBUSY or \"You are busy and can't use the taxi service now.\")"));
+    reply(0);
+    CHECK(ui.is("#errs == 1"));
+}
