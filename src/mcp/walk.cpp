@@ -102,6 +102,19 @@ public:
             steer(me, *goal, false, false, dz);
             return Script::Step::Again;
         }
+        // The plans gave up a short way off (tester b5, V720 (c): wading off
+        // the Booty Bay dock, the planner read the seabed and gave up 13 yd
+        // from open water): straight at it once, for a while, before that is
+        // the answer; watch() still says when it is held.
+        if (planGaveUp_ && !gaveUp_ && !straightTried_ && away < 30.0f) {
+            straightTried_ = true;
+            straightUntil_ = s.now() + 8.0;
+        }
+        if (straightUntil_ > s.now() && !gaveUp_) {
+            steer(me, *goal, true, false, 0.0f);
+            watch(s, me, *cc);
+            return Script::Step::Again;
+        }
         if (gaveUp_ || planGaveUp_) return over(s, "no way there was found", false);
 
         glm::vec3 next = *goal;
@@ -379,6 +392,8 @@ private:
     int detours_ = 0;
     int stuck_ = 0;
     int stuckRun_ = 0;
+    bool straightTried_ = false;  ///< the one straight go after the plans gave up
+    double straightUntil_ = 0.0;
     bool nearGoal_ = false;  ///< a step or two from the goal, this step
     int nearStucks_ = 0;     ///< held there
     std::vector<glm::vec3> stuckAt_;
