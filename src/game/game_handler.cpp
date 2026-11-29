@@ -5719,12 +5719,12 @@ void GameHandler::itemTemplateArrivedForRefund(uint32_t entry) {
 uint32_t GameHandler::itemRefundLeft(uint64_t itemGuid) const {
     const ItemRefundInfo* info = getItemRefundInfo(itemGuid);
     if (!info) return 0;
-    int64_t since = info->playedSincePurchase;
-    // It runs on (0x006cf440).
-    if (const int64_t now = playedTimeNow(); info->playedAtAnswer >= 0 && now > info->playedAtAnswer)
-        since += now - info->playedAtAnswer;
-    constexpr int64_t kWindow = 0x1c20;
-    return since >= kWindow ? 0u : static_cast<uint32_t>(kWindow - since);
+    // 0x005d8d80: record +0x38 less the played time now (0x006cf440, 0 while
+    // unknown) plus 0x1c20 - the field is the played time AT the purchase
+    // (T522; read as the time since it, every bought item showed none left).
+    const int64_t now = std::max<int64_t>(playedTimeNow(), 0);
+    const int64_t left = static_cast<int64_t>(info->playedAtPurchase) - now + 0x1c20;
+    return left > 0 ? static_cast<uint32_t>(left) : 0u;
 }
 
 void GameHandler::refundItem(uint64_t itemGuid) {

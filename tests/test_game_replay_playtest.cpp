@@ -493,27 +493,37 @@ TEST_CASE("a channel is ended by its update", "[replay][playtest]") {
     CHECK_FALSE(s.handler().isChanneling());
 }
 
-// T161: the two hours (0x1c20) to hand a thing back run on.
+// T161/T522: the two hours (0x1c20) to hand a thing back run on from the
+// played time at the purchase, the answer's last field (0x005d8d80).
 TEST_CASE("how long a thing can be handed back", "[replay][playtest]") {
     Session s;
     spawnPlayer(s);
     constexpr uint64_t kItem = 0x4000000000000123ull;
     CHECK(s.handler().itemRefundLeft(kItem) == 0);
-    const auto answer = [&](uint32_t since) {
+    const auto answer = [&](uint32_t atPurchase) {
         wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_ITEM_REFUND_INFO_RESPONSE));
         p.writeUInt64(kItem);
         for (int i = 0; i < 3 + 10; ++i) p.writeUInt32(0);
         p.writeUInt32(0);
-        p.writeUInt32(since);
+        p.writeUInt32(atPurchase);
         s.receive(p);
     };
     // 0x006d1650 keeps it on the item object: none, nothing kept.
     answer(100);
     CHECK(s.handler().itemRefundLeft(kItem) == 0);
     s.handler().onlineItemsRef()[kItem] = {};
+    // The played time not known yet counts as 0 (0x006cf440).
     answer(100);
-    CHECK(s.handler().itemRefundLeft(kItem) == 7100);
-    answer(7200);
+    CHECK(s.handler().itemRefundLeft(kItem) == 7300);
+    wowee::network::Packet played(wowee::game::wireOpcode(Opcode::SMSG_PLAYED_TIME));
+    played.writeUInt32(1250000);
+    played.writeUInt32(1000);
+    played.writeUInt8(0);
+    s.receive(played);
+    answer(1250000 - 100);
+    CHECK(s.handler().itemRefundLeft(kItem) >= 7098);
+    CHECK(s.handler().itemRefundLeft(kItem) <= 7100);
+    answer(1250000 - 7200);
     CHECK(s.handler().itemRefundLeft(kItem) == 0);
 }
 

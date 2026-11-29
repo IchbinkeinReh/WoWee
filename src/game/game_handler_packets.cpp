@@ -4076,10 +4076,9 @@ void GameHandler::registerRemainingOpcodes() {
         }
         if (packet.hasRemaining(8)) {
             packet.readUInt32();                       // always zero
-            info.playedSincePurchase = packet.readUInt32();
+            info.playedAtPurchase = packet.readUInt32();
         }
         packet.skipAll();
-        info.playedAtAnswer = playedTimeNow();
         itemRefundInfo_[itemGuid] = info;
     };
     // A corpse's looters (0x0071ca50 -> 0x0071bc00): the unit, then the master
