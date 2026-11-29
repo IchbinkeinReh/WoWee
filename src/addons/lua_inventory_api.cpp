@@ -3395,6 +3395,39 @@ static int lua_CloseBankFrame(lua_State* L) {
 }
 
 // UseContainerItem(bag, slot) - use/equip an item from a bag
+/// 0x00707c60 asked with each of 0x35 (enchant), 0x36 (temporary enchant),
+/// 0x9c (prismatic socket) and 0x21 (open lock), as 0x005d8650 does: an
+/// on-use template spell (trigger 0) with such an effect - else, for any of
+/// them, the spell of an on-use enchantment (SpellItemEnchantment Effect 7)
+/// in the item's twelve slots.
+static bool tradeEnchantingItem(game::GameHandler* gh, uint64_t itemGuid, uint32_t itemId) {
+    if (const auto* info = gh->getItemInfo(itemId); info && info->valid) {
+        gh->loadSpellNameCache();
+        const auto& cache = gh->spellNameCacheRef();
+        for (const auto& spell : info->spells) {
+            if (spell.spellId == 0 || spell.spellTrigger != 0) continue;
+            const auto it = cache.find(spell.spellId);
+            if (it == cache.end()) continue;
+            for (const uint32_t effect : it->second.effectIds)
+                if (effect == 0x35 || effect == 0x36 || effect == 0x9c || effect == 0x21) return true;
+        }
+    }
+    const auto item = gh->onlineItemsRef().find(itemGuid);
+    if (itemGuid == 0 || item == gh->onlineItemsRef().end()) return false;
+    auto* am = gh->services().assetManager;
+    auto ench = am && am->isInitialized() ? am->loadDBCOptional("SpellItemEnchantment.dbc") : nullptr;
+    if (!ench || !ench->isLoaded() || ench->getFieldCount() < 14) return false;
+    for (const uint32_t id : item->second.enchantIds) {
+        const int32_t row = id != 0 ? ench->findRecordById(id) : -1;
+        if (row < 0) continue;
+        for (uint32_t k = 0; k < 3; ++k)
+            if (ench->getUInt32(static_cast<uint32_t>(row), 2 + k) == 7 &&
+                ench->getUInt32(static_cast<uint32_t>(row), 11 + k) != 0)
+                return true;
+    }
+    return false;
+}
+
 static int lua_UseContainerItem(lua_State* L) {
     if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2)) return luaL_error(L, "Usage: UseContainerItem(index, slot[, target])");   // 0x005d8650
     auto* gh = getGameHandler(L);
@@ -3493,14 +3526,29 @@ static int lua_UseContainerItem(lua_State* L) {
         return 0;
     }
 
-    // T504: with a trade going, 0x005877b0 offers the item: one not bound goes
-    // into the first free of the six own slots (none free: nothing); a bound
-    // one into the seventh, the slot that is not traded, while it is free - a
-    // quest item (bonding 4) refused with ERR_TRADE_QUEST_ITEM.
+    // T504: with a trade going, 0x005d8650 first asks whether the partner has
+    // an item in the slot that is not traded (its entry, 0xbfa5d8) and this
+    // one enchants or unlocks (0x00707c60 for effects 0x35, 0x36, 0x9c,
+    // 0x21): then it is used, with no target, so its spell waits for the
+    // partner's item, and it stays locked (0x00586c00). Otherwise 0x005877b0
+    // offers it: one not bound (0x00708520) goes into the first free of the
+    // six own slots (none free: nothing); a bound one into the seventh while
+    // it is free - a quest item (bonding 4) refused with ERR_TRADE_QUEST_ITEM;
+    // then the bag refusals (setTradeItem).
     if (gh->isTradeOpen()) {
+        auto* inv = gh->getInventoryHandler();
+        const uint64_t itemGuid = containerSlotGuid(gh, bag, slot);
+        if (inv && gh->getPeerTradeSlots()[6].itemId != 0 &&
+            tradeEnchantingItem(gh, itemGuid, itemSlot->item.itemId)) {
+            inv->setTradeEnchantItem(0);
+            if (bag == 0) gh->useItemBySlot(slot - 1);
+            else          gh->useItemInBag(bag - 1, slot - 1);
+            inv->setTradeEnchantItem(itemGuid);
+            return 0;
+        }
         const auto& mine = gh->getMyTradeSlots();
         int tradeSlot = -1;
-        if (!itemSlot->item.soulbound) {
+        if (!(inv ? inv->itemBound(itemGuid) : itemSlot->item.soulbound)) {
             for (int t = 0; t < 6 && tradeSlot < 0; ++t)
                 if (!mine[static_cast<size_t>(t)].occupied) tradeSlot = t;
         } else if (itemSlot->item.bindType == 4) {
@@ -5368,6 +5416,8 @@ std::vector<uint64_t> lockedItems(game::GameHandler* gh) {
     // T411: a multisell's sources, from its start to its end (0x0059aaa0).
     if (const auto* inv = gh->getInventoryHandler()) {
         for (const uint64_t guid : inv->auctionMultisellSourceGuids()) add(guid);
+        // The item used on the partner's non-traded slot (0x00586c00).
+        add(inv->tradeEnchantItem());
         // Put down by a move the realm has not answered (0x006df890).
         for (const uint64_t guid : inv->itemsAwaitingRealm())
             if (placeOfItem(gh, guid)) add(guid);

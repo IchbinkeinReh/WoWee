@@ -6306,16 +6306,14 @@ void InventoryHandler::closeTrade() {
 void InventoryHandler::setTradeItem(uint8_t tradeSlot, uint8_t srcBag, uint8_t srcSlot) {
     if (tradeStatus_ != TradeStatus::Open) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    // A bag with anything in it is not traded (0x005877b0): ERR_TRADE_BAG.
-    if (const uint64_t guid = itemGuidAtWire(srcBag, srcSlot); guid != 0) {
-        if (const auto bag = owner_.containerContentsRef().find(guid); bag != owner_.containerContentsRef().end()) {
-            for (uint32_t i = 0; i < bag->second.numSlots && i < bag->second.slotGuids.size(); ++i) {
-                if (bag->second.slotGuids[i] != 0) {
-                    owner_.addUIError(interfaceString("ERR_TRADE_BAG", "You can't trade non-empty bags."));
-                    return;
-                }
-            }
-        }
+    // A bag with anything in it, or one worn in a bag slot, is not traded
+    // (0x005877b0, 0x005879d0): ERR_TRADE_BAG / ERR_TRADE_EQUIPPED_BAG.
+    if (const char* key = tradeBagRefusal(srcBag, srcSlot)) {
+        const bool full = std::string_view(key) == "ERR_TRADE_BAG";
+        owner_.addUIError(interfaceString(key, full ? "You can't trade non-empty bags."
+                                                    : "You can't trade equipped bags."));
+        owner_.playGameErrorSound(key);
+        return;
     }
     auto packet = SetTradeItemPacket::build(tradeSlot, srcBag, srcSlot);
     owner_.getSocket()->send(packet);
@@ -6325,6 +6323,46 @@ void InventoryHandler::setTradeItem(uint8_t tradeSlot, uint8_t srcBag, uint8_t s
     if (tradeSlot == TRADE_SLOT_NONTRADED)
         owner_.fireAddonEvent("TRADE_POTENTIAL_BIND_ENCHANT",
                               {eventBool(enchantWouldBind(myTradeItemGuids_[tradeSlot]))});
+}
+
+const char* InventoryHandler::tradeBagRefusal(uint8_t bag, uint8_t slot) const {
+    const uint64_t guid = itemGuidAtWire(bag, slot);
+    if (guid == 0) return nullptr;
+    const auto it = owner_.containerContentsRef().find(guid);
+    if (it == owner_.containerContentsRef().end()) return nullptr;   // not a container
+    for (uint32_t i = 0; i < it->second.numSlots && i < it->second.slotGuids.size(); ++i)
+        if (it->second.slotGuids[i] != 0) return "ERR_TRADE_BAG";
+    if (bag == 0xFF && slot >= Inventory::FIRST_BAG_EQUIP_SLOT && slot < Inventory::FIRST_BAG_EQUIP_SLOT + 4)
+        return "ERR_TRADE_EQUIPPED_BAG";
+    return nullptr;
+}
+
+bool InventoryHandler::itemBoundByEnchant(uint64_t itemGuid) const {
+    const auto& online = owner_.onlineItemsRef();
+    const auto it = online.find(itemGuid);
+    if (itemGuid == 0 || it == online.end()) return false;
+    const auto info = owner_.itemInfoCacheRef().find(it->second.entry);
+    if (info != owner_.itemInfoCacheRef().end() && (info->second.itemFlags & 0x2000u) != 0) return false;
+    for (uint32_t enchant : it->second.enchantIds)
+        if (enchant != 0 && owner_.enchantSoulbinds(enchant)) return true;
+    return false;
+}
+
+bool InventoryHandler::itemBound(uint64_t itemGuid) const {
+    const auto& online = owner_.onlineItemsRef();
+    const auto it = online.find(itemGuid);
+    if (itemGuid == 0 || it == online.end()) return false;
+    return (it->second.flags & 0x1u) != 0 || itemBoundByEnchant(itemGuid);
+}
+
+bool InventoryHandler::itemBoundForTrade(uint64_t itemGuid) const {
+    if (!itemBound(itemGuid)) return false;
+    const auto& item = owner_.onlineItemsRef().find(itemGuid)->second;
+    if ((item.flags & 0x100u) == 0) return true;
+    // Still tradeable while fewer than two hours of the player's played
+    // time have passed since it was made (0x006cf440, 0 before any came).
+    const int64_t played = std::max<int64_t>(owner_.playedTimeNow(), 0);
+    return static_cast<int64_t>(item.createPlayedTime) - played <= -7200;
 }
 
 bool InventoryHandler::enchantWouldBind(uint64_t itemGuid) const {
@@ -6381,6 +6419,9 @@ void InventoryHandler::resetTradeState() {
     peerTradeSlots_ = {};
     myTradeGold_ = 0;
     peerTradeGold_ = 0;
+    // The item used on the partner's slot 7 is let go with the window
+    // (0x005870a0 on a close, 0x00587940, 0x005880c0).
+    tradeEnchantItemGuid_ = 0;
     // The client zeroes both enchant spells where it opens the window (0x007044a0
     // case 2, alongside the memset of the seven slots); either way the next
     // offer brings its own.
@@ -6901,6 +6942,9 @@ void InventoryHandler::handleTradeStatusExtended(network::Packet& packet) {
             const auto& live = slots[static_cast<size_t>(slot)];
             if (live.sameOffer(last)) continue;
             last = live;
+            // The partner's slot 7 moved: the item used on it is let go
+            // (0x00586dc0, row 6 -> 0x00513770 on 0xbfa680).
+            if (!ownSide && slot == TRADE_SLOT_NONTRADED) tradeEnchantItemGuid_ = 0;
             owner_.addonEventCallbackRef()(
                 ownSide ? "TRADE_PLAYER_ITEM_CHANGED" : "TRADE_TARGET_ITEM_CHANGED",
                 {std::to_string(slot + 1)});

@@ -9065,8 +9065,9 @@ TEST_CASE("an opened event's settings count as changed only when a setter change
 TEST_CASE("a right-click offers a bag item to the trade, a bound one is refused (T504)", "[replay][interface]") {
     Session s;
     s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
-    s.setConnected(true);
     Interface ui(s);
+    s.setConnected(true);
+    ui.run("ClearCursor()");
     carryForAuction(s, 0, 0x4000000000000B01ull, 2589, 1);
     {
         wowee::game::ItemDef def;
@@ -9078,6 +9079,13 @@ TEST_CASE("a right-click offers a bag item to the trade, a bound one is refused 
         def.bindType = 4;
         REQUIRE(s.handler().inventoryRef().setBackpackSlot(1, def));
         s.handler().backpackSlotGuidsRef()[1] = def.guid;
+        auto& held = s.handler().onlineItemsRef()[def.guid];
+        held.entry = 2592;
+        held.flags = 0x1;
+        auto& info = s.handler().itemInfoCacheRef()[2592];
+        info.entry = 2592;
+        info.valid = true;
+        info.bindType = 4;
     }
     wowee::network::Packet open(wowee::game::wireOpcode(Opcode::SMSG_TRADE_STATUS));
     open.writeUInt32(2);
@@ -9092,6 +9100,71 @@ TEST_CASE("a right-click offers a bag item to the trade, a bound one is refused 
     CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).empty());
     ui.run("UseContainerItem(0, 2)");
     CHECK(offers().size() == 1);
-    ui.run("PickupContainerItem(0, 2) ClickTradeButton(2)");
+    ui.run("PickupContainerItem(0, 2)");
+    REQUIRE(ui.is("CursorHasItem()"));
+    ui.run("ClickTradeButton(2)");
     CHECK(offers().size() == 1);
+}
+
+// T504 rest: ClickTradeButton lets a soulbound item still tradeable (0x100,
+// made within two hours of played time) into slots 1-6 (0x00708b40); with
+// the partner's slot 7 filled, a right-click on an item whose use spell
+// enchants is used and locked instead of offered (0x005d8650 -> 0x00586c00),
+// and let go when the partner's slot 7 changes (0x00586dc0).
+TEST_CASE("a tradeable bound item is offered, an enchanting one is used on the partner's slot 7 (T504)",
+          "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    ui.run("ClearCursor()");
+    carryForAuction(s, 0, 0x4000000000000C01ull, 2589, 1, 0, 0x101);   // bound, still tradeable
+    carryForAuction(s, 1, 0x4000000000000C02ull, 2590, 1);
+    auto& stone = s.handler().itemInfoCacheRef()[2590];
+    stone.spells[0].spellId = 77001;
+    stone.spells[0].spellTrigger = 0;
+    s.handler().spellNameCacheRef()[77001].effectIds[0] = 0x36;
+    wowee::network::Packet open(wowee::game::wireOpcode(Opcode::SMSG_TRADE_STATUS));
+    open.writeUInt32(2);
+    open.writeUInt32(0);
+    s.receive(open);
+    REQUIRE(s.handler().isTradeOpen());
+    const auto offers = [&] { return s.sent().of(Opcode::CMSG_SET_TRADE_ITEM); };
+    ui.run("PickupContainerItem(0, 1)");
+    REQUIRE(ui.is("CursorHasItem()"));
+    ui.run("ClickTradeButton(1)");
+    REQUIRE(offers().size() == 1);
+    // The partner's offer with an item in its slot 7.
+    const auto partner = [&](uint32_t slot7) {
+        wowee::network::Packet ext(wowee::game::wireOpcode(Opcode::SMSG_TRADE_STATUS_EXTENDED));
+        ext.writeUInt8(1);
+        ext.writeUInt32(0);
+        ext.writeUInt32(7);
+        ext.writeUInt32(7);
+        ext.writeUInt32(0);
+        ext.writeUInt32(0);
+        for (uint8_t slot = 0; slot < 7; ++slot) {
+            ext.writeUInt8(slot);
+            ext.writeUInt32(slot == 6 ? slot7 : 0u);
+            for (int i = 0; i < 3; ++i) ext.writeUInt32(slot == 6 && slot7 ? 1u : 0u);
+            ext.writeUInt64(0);
+            for (int i = 0; i < 4; ++i) ext.writeUInt32(0);
+            ext.writeUInt64(0);
+            for (int i = 0; i < 6; ++i) ext.writeUInt32(0);
+        }
+        s.receive(ext);
+    };
+    partner(6948);
+    REQUIRE(s.handler().getPeerTradeSlots()[6].itemId == 6948);
+    ui.run("UseContainerItem(0, 2)");
+    CHECK(offers().size() == 1);
+    auto* inv = s.handler().getInventoryHandler();
+    REQUIRE(inv);
+    CHECK(inv->tradeEnchantItem() == 0x4000000000000C02ull);
+    CHECK(ui.is("select(3, GetContainerItemInfo(0, 2))"));
+    partner(0);
+    CHECK(inv->tradeEnchantItem() == 0);
+    // With the partner's slot 7 empty it is offered like any other.
+    ui.run("UseContainerItem(0, 2)");
+    CHECK(offers().size() == 2);
 }

@@ -3775,16 +3775,30 @@ static int lua_ClickTradeButton(lua_State* L) {
     }
     if (s_cursorType == CursorType::ITEM && s_cursorBag >= 0 &&
         cursorWireSlot(srcBag, srcSlot)) {
-        // T504: 0x005879d0 refuses a bound item for the six traded slots -
-        // ERR_TRADE_QUEST_ITEM for a quest item (bonding 4), else
-        // ERR_TRADE_BOUND_ITEM - and sends nothing.
-        if (i <= 6) {
-            const auto* held = containerItemSlot(gh->getInventory(), s_cursorBag, s_cursorSlot);
-            if (held && !held->empty() && held->item.soulbound) {
-                const bool quest = held->item.bindType == 4;
-                const char* key = quest ? "ERR_TRADE_QUEST_ITEM" : "ERR_TRADE_BOUND_ITEM";
-                gh->addUIError(game::interfaceString(key, quest ? "You can't trade a quest item."
-                                                                : "You can't trade a soulbound item."));
+        // T504: 0x005879d0's refusals for the six traded slots, in its order,
+        // each sending nothing: bound and not still tradeable (0x00708b40) -
+        // ERR_TRADE_QUEST_ITEM for a quest item (bonding 4, template +0x178),
+        // else ERR_TRADE_BOUND_ITEM; bound by an enchantment while still
+        // tradeable (0x007073e0) - ERR_TRADE_TEMP_ENCHANT_BOUND; then a bag
+        // with anything in it (0x2f) or one worn in a bag slot (0x10), which
+        // setTradeItem refuses (InventoryHandler::tradeBagRefusal).
+        auto* inv = gh->getInventoryHandler();
+        const uint64_t heldGuid = inv ? inv->itemGuidAtWire(srcBag, srcSlot) : 0;
+        if (i <= 6 && heldGuid != 0) {
+            const char* key = nullptr;
+            const char* enUS = nullptr;
+            if (inv->itemBoundForTrade(heldGuid)) {
+                const auto it = gh->onlineItemsRef().find(heldGuid);
+                const auto* info = it != gh->onlineItemsRef().end() ? gh->getItemInfo(it->second.entry) : nullptr;
+                const bool quest = info && info->valid && info->bindType == 4;
+                key = quest ? "ERR_TRADE_QUEST_ITEM" : "ERR_TRADE_BOUND_ITEM";
+                enUS = quest ? "You can't trade a quest item." : "You can't trade a soulbound item.";
+            } else if (inv->itemBoundByEnchant(heldGuid)) {
+                key = "ERR_TRADE_TEMP_ENCHANT_BOUND";
+                enUS = "You can't trade items with a temporary enchantment.";
+            }
+            if (key) {
+                gh->addUIError(game::interfaceString(key, enUS));
                 gh->playGameErrorSound(key);
                 return 0;
             }

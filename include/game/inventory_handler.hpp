@@ -802,6 +802,24 @@ public:
     void slotItemChanged(uint64_t before, uint64_t after);
     /// One of the player's own items put on the trade table (0x005864d0).
     [[nodiscard]] bool itemInTrade(uint64_t itemGuid) const;
+    /// 0x007073e0: an enchantment in any of the item's twelve slots binds
+    /// (SpellItemEnchantment Flags 1), unless its template carries 0x2000.
+    [[nodiscard]] bool itemBoundByEnchant(uint64_t itemGuid) const;
+    /// 0x00708520: soulbound (ITEM_FIELD_FLAGS 0x1) or bound by an enchantment.
+    [[nodiscard]] bool itemBound(uint64_t itemGuid) const;
+    /// 0x00708b40: bound, and not one still tradeable (flag 0x100, made less
+    /// than two hours of played time ago).
+    [[nodiscard]] bool itemBoundForTrade(uint64_t itemGuid) const;
+    /// The bag refusals of 0x005879d0 / 0x005877b0 for the item at the wire's
+    /// bag and slot: a container with anything in it (0x005125b0) is
+    /// ERR_TRADE_BAG, one worn in a bag slot 19-22 (0x00754040) is
+    /// ERR_TRADE_EQUIPPED_BAG; null for neither.
+    [[nodiscard]] const char* tradeBagRefusal(uint8_t bag, uint8_t slot) const;
+    /// The item used on the partner's non-traded slot from the bags
+    /// (0x00586c00, 0xbfa680): locked until another is, the partner's slot 7
+    /// changes or the trade ends.
+    void setTradeEnchantItem(uint64_t itemGuid) { tradeEnchantItemGuid_ = itemGuid; }
+    [[nodiscard]] uint64_t tradeEnchantItem() const { return tradeEnchantItemGuid_; }
     /// TRADE_POTENTIAL_BIND_ENCHANT's answer for an item (0x005869a0).
     [[nodiscard]] bool enchantWouldBind(uint64_t itemGuid) const;
     /// False where it was refused and nothing was sent (0x005a50c0).
@@ -1173,6 +1191,8 @@ private:
     /// the offer packet names the entry, not the copy.
     std::array<uint64_t, TRADE_SLOT_COUNT> myTradeItemGuids_{};
     std::array<TradeSlot, TRADE_SLOT_COUNT> peerTradeSlots_{};
+    /// 0xbfa680: the item 0x00586c00 used on the partner's slot 7.
+    uint64_t tradeEnchantItemGuid_ = 0;
     uint64_t myTradeGold_   = 0;
     uint64_t peerTradeGold_ = 0;
     /// 0xca0ff0 and 0xca0ff4: the enchant spell each side's offer names.
