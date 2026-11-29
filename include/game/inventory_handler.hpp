@@ -720,6 +720,10 @@ public:
     /// An item object gone (0x005c4f40, from the item's destructor): the
     /// socketed item closes the window, a placed gem leaves its socket.
     void socketObjectGone(uint64_t guid);
+    /// SMSG_SOCKET_GEMS_RESULT (0x007081b0): the four enchantment ids now in
+    /// the item's sockets and bonus slot go into its ENCHANTMENT_3_1..6_1 fields
+    /// at once (a zero leaves its field), then the item is redrawn (0x00707f50).
+    void socketGemsResult(uint64_t itemGuid, const std::array<uint32_t, 4>& enchantIds);
 
     // ---- Bank ----
     void openBank(uint64_t guid);

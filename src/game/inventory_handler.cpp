@@ -4282,6 +4282,33 @@ void InventoryHandler::socketObjectGone(uint64_t guid) {
     }
 }
 
+// 0x006e6330 case 0x50b reads the guid and four u32 and calls 0x007081b0 on the
+// item: each id that is not zero is written into the item's descriptor at
+// +0x58/+0x64/+0x70/+0x7c (enchantment slots 2-5: the three sockets and the
+// bonus), then 0x00707f50 redraws what shows the item - the bags, the character
+// sheet, the socketing window (0x005c4ef0). The realm's field update with the
+// same ids comes later and then changes nothing.
+void InventoryHandler::socketGemsResult(uint64_t itemGuid, const std::array<uint32_t, 4>& enchantIds) {
+    auto& items = owner_.onlineItemsRef();
+    const auto it = items.find(itemGuid);
+    if (it == items.end()) return;
+    const uint16_t stackField = fieldIndex(UF::ITEM_FIELD_STACK_COUNT);
+    const auto entity = owner_.getEntityManager().getEntity(itemGuid);
+    for (size_t i = 0; i < enchantIds.size(); ++i) {
+        const uint32_t id = enchantIds[i];
+        if (id == 0) continue;
+        const size_t slot = 2 + i;
+        it->second.enchantIds[slot] = id;
+        if (i < it->second.socketEnchantIds.size()) it->second.socketEnchantIds[i] = id;
+        if (entity && stackField != 0xFFFF)
+            entity->setField(static_cast<uint16_t>(stackField + 8u + 3u * slot), id);
+    }
+    owner_.rebuildOnlineInventory();
+    announceItemChanged(itemGuid);
+    if (socketSession_.open && socketSession_.itemGuid == itemGuid && owner_.addonEventCallbackRef())
+        owner_.addonEventCallbackRef()("SOCKET_INFO_UPDATE", {});
+}
+
 // ============================================================
 // Mail
 // ============================================================

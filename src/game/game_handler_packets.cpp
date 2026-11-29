@@ -1836,7 +1836,7 @@ void GameHandler::registerCoreOpcodes() {
             if (info && info->valid) addSystemChatMessage(currency(itemCounts[i], info->name));
         }
     };
-    dispatchTable_[Opcode::SMSG_SOCKET_GEMS_RESULT] = [](network::Packet& packet) {
+    dispatchTable_[Opcode::SMSG_SOCKET_GEMS_RESULT] = [this](network::Packet& packet) {
         // There is no result field. Item::SendUpdateSockets writes the item's
         // guid and then the four enchantment ids now in its sockets, and sends
         // it only when the sockets were actually changed - so arriving *is* the
@@ -1845,9 +1845,12 @@ void GameHandler::registerCoreOpcodes() {
         // gem always reported that it had failed.
         if (!packet.hasRemaining(8)) return;
         const uint64_t itemGuid = packet.readUInt64();
-        // The new gems go on the item and nothing is said (0x006e6330 ->
-        // 0x007081b0); this printed English "Gems socketed successfully."
+        // The new gems go on the item at once and nothing is said (0x006e6330
+        // -> 0x007081b0); this printed English "Gems socketed successfully."
+        std::array<uint32_t, 4> enchantIds{};
+        for (auto& id : enchantIds) id = packet.hasRemaining(4) ? packet.readUInt32() : 0;
         LOG_DEBUG("SMSG_SOCKET_GEMS_RESULT: itemGuid=0x", std::hex, itemGuid, std::dec);
+        if (inventoryHandler_) inventoryHandler_->socketGemsResult(itemGuid, enchantIds);
     };
     // 0x006e6330: the item (a plain guid) and the seconds it has left, kept
     // as the wall-clock time it runs out (0x00707070) for its tooltip.

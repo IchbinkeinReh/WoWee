@@ -2359,6 +2359,54 @@ TEST_CASE("the socketing window hears of the gems that went in", "[replay][field
     s.handler().setAddonEventCallback({});
 }
 
+// 0x006e6330 case 0x50b -> 0x007081b0: the ids go into the item at once, a zero
+// leaves its slot; 0x00707f50 redraws.
+TEST_CASE("a socketing answer puts its gems into the item at once (0x007081b0)", "[replay][fieldevents]") {
+    constexpr uint64_t kHelm = 0x4000000000000777ull;
+    Session s;
+    spawnPlayer(s);
+    const auto base = static_cast<uint16_t>(wowee::game::fieldIndex(UF::ITEM_FIELD_STACK_COUNT) + 8);
+    s.receive(UpdateObject().create(kHelm, wowee::game::ObjectType::ITEM,
+                                    {{UF::OBJECT_FIELD_ENTRY, 39496}, {UF::ITEM_FIELD_STACK_COUNT, 1}}));
+    s.receive(UpdateObject().valuesAt(kHelm, {{static_cast<uint16_t>(base + 9), 3621}}));
+    REQUIRE(s.handler().onlineItemsRef().count(kHelm) == 1);
+    s.handler().openSocketing(kHelm);
+    int updates = 0;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>&) {
+        if (name == "SOCKET_INFO_UPDATE") ++updates;
+    });
+    wowee::network::Packet result(wowee::game::wireOpcode(Opcode::SMSG_SOCKET_GEMS_RESULT));
+    result.writeUInt64(kHelm);
+    result.writeUInt32(3448);
+    result.writeUInt32(0);
+    result.writeUInt32(3520);
+    result.writeUInt32(2900);
+    s.receive(result);
+    const auto& item = s.handler().onlineItemsRef().at(kHelm);
+    CHECK(item.socketEnchantIds[0] == 3448);
+    CHECK(item.socketEnchantIds[1] == 3621);
+    CHECK(item.socketEnchantIds[2] == 3520);
+    CHECK(item.enchantIds[2] == 3448);
+    CHECK(item.enchantIds[3] == 3621);
+    CHECK(item.enchantIds[4] == 3520);
+    CHECK(item.enchantIds[5] == 2900);
+    const auto entity = s.handler().getEntityManager().getEntity(kHelm);
+    REQUIRE(entity);
+    CHECK(entity->getField(static_cast<uint16_t>(base + 6)) == 3448);
+    CHECK(entity->getField(static_cast<uint16_t>(base + 15)) == 2900);
+    CHECK(updates == 1);
+    // The realm's own field update with the same id changes nothing more.
+    s.receive(UpdateObject().valuesAt(kHelm, {{static_cast<uint16_t>(base + 6), 3448}}));
+    CHECK(updates == 1);
+    // An item the client does not hold: nothing.
+    wowee::network::Packet other(wowee::game::wireOpcode(Opcode::SMSG_SOCKET_GEMS_RESULT));
+    other.writeUInt64(0x4000000000000999ull);
+    for (int i = 0; i < 4; ++i) other.writeUInt32(1);
+    s.receive(other);
+    CHECK(updates == 1);
+    s.handler().setAddonEventCallback({});
+}
+
 // AcceptSockets (0x005c4ff0) only sends; a placed gem leaves its socket when
 // its object goes (0x005c4f40), the item's end closes the window.
 TEST_CASE("AcceptSockets only sends; the gems go with their objects (0x005c4f40)", "[replay][fieldevents]") {
