@@ -257,6 +257,34 @@ TEST_CASE("an attack is asked for at any distance and said too far by the server
     s.handler().setAddonEventCallback({});
 }
 
+// WoWee turned attacker and victim toward each other at ATTACKSTART and kept
+// every hostile attacker facing the player each frame.
+TEST_CASE("an attack start turns no one (0x00756800 case 0x143)", "[replay][playtest]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181}});
+    s.handler().setPosition(-356.4f, -2337.2f, -8.7f);
+    constexpr uint64_t kBoar = 0xF130005D7C000002ull;
+    s.receive(UpdateObject().create(kBoar, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 100},
+                                     {UF::UNIT_FIELD_MAXHEALTH, 100},
+                                     {UF::UNIT_FIELD_FACTIONTEMPLATE, 14}}));
+    auto boar = s.handler().getEntityManager().getEntity(kBoar);
+    auto me = s.handler().getEntityManager().getEntity(Session::kPlayerGuid);
+    REQUIRE(boar);
+    REQUIRE(me);
+    const float boarFacing = boar->getOrientation();
+    const float myFacing = me->getOrientation();
+
+    wowee::network::Packet start(wowee::game::wireOpcode(Opcode::SMSG_ATTACKSTART));
+    start.writeUInt64(kBoar);
+    start.writeUInt64(Session::kPlayerGuid);
+    s.receive(start);
+    s.handler().getCombatHandler()->updateAutoAttack();
+    CHECK(s.handler().getUnitMeleeTarget(kBoar) == Session::kPlayerGuid);
+    CHECK(boar->getOrientation() == boarFacing);
+    CHECK(me->getOrientation() == myFacing);
+}
+
 // The ghost flag going raised PLAYER_ALIVE again, and PLAYER_UNGHOST never came.
 TEST_CASE("a ghost's return to life is told of as one", "[replay][playtest]") {
     Session s;

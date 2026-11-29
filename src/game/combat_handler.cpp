@@ -908,20 +908,9 @@ void CombatHandler::handleAttackStart(network::Packet& packet) {
         // for the target before it has swung.
         hostileAttackers_.insert(data.attackerGuid);
     }
-
-    // Force both participants to face each other at combat start.
-    // Uses atan2(-dy, dx): canonical orientation convention where the West/Y
-    // component is negated (renderYaw = orientation + 90°, model-forward = render+X).
-    auto attackerEnt = owner_.getEntityManager().getEntity(data.attackerGuid);
-    auto victimEnt   = owner_.getEntityManager().getEntity(data.victimGuid);
-    if (attackerEnt && victimEnt) {
-        float dx = victimEnt->getX() - attackerEnt->getX();
-        float dy = victimEnt->getY() - attackerEnt->getY();
-        if (std::abs(dx) > 0.01f || std::abs(dy) > 0.01f) {
-            attackerEnt->setOrientation(std::atan2(-dy,  dx));   // attacker → victim
-            victimEnt->setOrientation  (std::atan2( dy, -dx));   // victim   → attacker
-        }
-    }
+    // Neither unit is turned: 0x00756800 case 0x143 only sets the melee target
+    // (0x00754ff0); a unit's facing comes from its movement (MONSTER_MOVE
+    // facing, the realm turns a creature at each swing).
 }
 
 void CombatHandler::handleAttackStop(network::Packet& packet) {
@@ -1133,18 +1122,9 @@ void CombatHandler::updateAutoAttack() {
         case SwingRefusal::Why::None:
             break;
     }
-
-    // Keep active melee attackers visually facing the player as positions change.
-    if (!hostileAttackers_.empty()) {
-        for (uint64_t attackerGuid : hostileAttackers_) {
-            auto attacker = owner_.getEntityManager().getEntity(attackerGuid);
-            if (!attacker) continue;
-            float dx = owner_.movementInfoRef().x - attacker->getX();
-            float dy = owner_.movementInfoRef().y - attacker->getY();
-            if (std::abs(dx) < 0.01f && std::abs(dy) < 0.01f) continue;
-            attacker->setOrientation(std::atan2(-dy, dx));
-        }
-    }
+    // Attackers are not turned toward the player here either: the client has
+    // no facing of its own for a unit's melee target (+0xa20 is read only for
+    // stance/animation, 0x00736640 / 0x00738180).
 }
 
 // ============================================================
