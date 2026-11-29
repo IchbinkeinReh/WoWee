@@ -7345,10 +7345,7 @@ void SocialHandler::handleSetFactionVisible(network::Packet& packet) {
 void SocialHandler::handleGroupSetLeader(network::Packet& packet) {
     if (!packet.hasData()) return;
     std::string leaderName = packet.readString();
-    auto& pd = mutablePartyData();
-    for (const auto& m : pd.members) {
-        if (m.name == leaderName) { pd.leaderGuid = m.guid; break; }
-    }
+    const auto& pd = mutablePartyData();
     // 0x006cbd70: the name against the player's own (0x0076ea40, without
     // case) picks ERR_NEW_LEADER_YOU or ERR_NEW_LEADER_S naming them, system
     // lines - and in a dungeon-finder group (the restriction flag at

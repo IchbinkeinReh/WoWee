@@ -975,6 +975,7 @@ public:
     /// coordinates.
     void sendProjectilePosition(uint64_t casterGuid, uint32_t spellId, uint8_t castCount, const glm::vec3& point);
 private:
+    std::vector<uint32_t> unlearnSpells_;  ///< SMSG_SEND_UNLEARN_SPELLS (DAT_00be8e94)
     /// The next-swing cast sent and not yet resolved (an entry of 0x00af5254).
     struct PendingSwing {
         uint32_t spellId = 0;

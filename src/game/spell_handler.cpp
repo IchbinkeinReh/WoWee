@@ -6444,27 +6444,14 @@ void SpellHandler::handleSupercededSpell(network::Packet& packet) {
 void SpellHandler::handleUnlearnSpells(network::Packet& packet) {
     if (!packet.hasRemaining(4)) return;
     uint32_t spellCount = packet.readUInt32();
-    LOG_INFO("Unlearning ", spellCount, " spells");
-
-    bool barChanged = false, stanceBarChanged = false;
-    for (uint32_t i = 0; i < spellCount && packet.getRemainingSize() >= 4; ++i) {
-        uint32_t spellId = packet.readUInt32();
-        knownSpells_.erase(spellId);
-        markInterruptMasksDirty();
-        stanceBarChanged |= noteBookRemoved(spellId);  // 0x0053fad0
-        LOG_INFO("  Unlearned spell: ", spellId);
-        for (auto& slot : owner_.actionBarRef()) {
-            if (slot.type == ActionBarSlot::SPELL && slot.id == spellId) {
-                slot = ActionBarSlot{};
-                barChanged = true;
-            }
-        }
-    }
-    if (barChanged) owner_.saveCharacterConfig();
-    if (stanceBarChanged && owner_.addonEventCallbackRef())
-        owner_.addonEventCallbackRef()("UPDATE_SHAPESHIFT_FORMS", {});
-    // No line: 0x006e2240 only keeps the list. This printed "Unlearned N
-    // spells" in English.
+    // 0x006e2240 only keeps the list (DAT_00be8e94, count DAT_00be8e90),
+    // which the trainer window asks of its rows (0x0053be30 from 0x00596b00);
+    // nothing leaves the spell book or the action bars. This took every spell
+    // named off both.
+    unlearnSpells_.clear();
+    for (uint32_t i = 0; i < spellCount && packet.getRemainingSize() >= 4; ++i)
+        unlearnSpells_.push_back(packet.readUInt32());
+    LOG_INFO("SMSG_SEND_UNLEARN_SPELLS: ", unlearnSpells_.size(), " spells");
 }
 
 void SpellHandler::handleTalentsInfo(network::Packet& packet) {

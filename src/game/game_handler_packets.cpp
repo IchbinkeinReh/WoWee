@@ -3138,23 +3138,11 @@ void GameHandler::registerRemainingOpcodes() {
             "The party leader has attempted to reset the instance you are in. "
             "Please zone out to allow the instance to reset."));
     };
-    // uint32 splitType + uint32 deferTime + string realmName
-    // Client must respond with CMSG_REALM_SPLIT to avoid session timeout on some servers.
-    dispatchTable_[Opcode::SMSG_REALM_SPLIT] = [this](network::Packet& packet) {
-        // uint32 splitType + uint32 deferTime + string realmName
-        // Client must respond with CMSG_REALM_SPLIT to avoid session timeout on some servers.
-        uint32_t splitType = 0;
-        if (packet.hasRemaining(4))
-            splitType = packet.readUInt32();
-        packet.skipAll();
-        if (socket) {
-            network::Packet resp(wireOpcode(Opcode::CMSG_REALM_SPLIT));
-            resp.writeUInt32(splitType);
-            resp.writeString("3.3.5");
-            socket->send(resp);
-            LOG_DEBUG("SMSG_REALM_SPLIT splitType=", splitType, " - sent CMSG_REALM_SPLIT ack");
-        }
-    };
+    // uint32 + uint32 + string: the answer to the glue screen's
+    // RequestRealmSplitInfo. 0x004d8200 only hands the three to the glue
+    // event (0x0081b530(0x20, "%d%d%s")) and sends nothing back; this
+    // answered every one with a CMSG_REALM_SPLIT of its own.
+    dispatchTable_[Opcode::SMSG_REALM_SPLIT] = [](network::Packet& packet) { packet.skipAll(); };
     dispatchTable_[Opcode::SMSG_REAL_GROUP_UPDATE] = [this](network::Packet& packet) {
         // Wire 0x397 for this client; 0x4b3 is 1.12's number for the same packet.
         // The handler is 0x006cc300: the group-type byte, a count, and a guid -
