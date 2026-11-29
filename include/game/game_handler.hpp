@@ -870,6 +870,15 @@ public:
     void inspectUnit(uint64_t guid);
     /// See SocialHandler: the honour tab asks for these separately.
     void requestInspectHonorData(uint64_t guid);
+    /// 0x00c24220, see SocialHandler::inspectTarget.
+    [[nodiscard]] uint64_t inspectTargetGuid() const;
+    /// ClearInspectPlayer (0x005e7890).
+    void clearInspectPlayer();
+    /// 0x005e7a00: the player or the inspect target - the only units whose
+    /// worn items GetInventoryItem* and SetInventoryItem answer for.
+    [[nodiscard]] bool inventoryReadableFor(uint64_t guid) const {
+        return guid != 0 && (guid == playerGuid || guid == inspectTargetGuid());
+    }
 
     using InspectArenaTeam = game::InspectArenaTeam;
     using InspectResult = game::InspectResult;

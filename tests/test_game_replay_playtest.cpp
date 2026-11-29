@@ -3550,3 +3550,58 @@ TEST_CASE("a ghost takes no release place (0x006e2e90 case 0x378)", "[replay][pl
     releaseAt(1);
     CHECK_FALSE(s.handler().getDeathReleaseLocation(map, at));
 }
+
+// 0x006ce0c0 / 0x005e7a50 take an inspect answer only for the inspect target
+// NotifyInspect set (0x005e76b0, DAT_00c24220); ClearInspectPlayer (0x005e7890)
+// empties it; 0x005e7a00 lets only it and the player be read.
+TEST_CASE("inspect answers count only for the inspect target (0x006ce0c0)", "[replay][inspect]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    constexpr uint64_t kAsked = 0x51, kOther = 0x52;
+    for (uint64_t g : {kAsked, kOther})
+        s.receive(UpdateObject().create(g, wowee::game::ObjectType::PLAYER,
+                                        {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10}}));
+    const auto talents = [&](uint64_t guid, uint32_t unspent) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_INSPECT_TALENT));
+        p.writePackedGuid(guid);
+        p.writeUInt32(unspent);
+        p.writeUInt8(1);  // groups
+        p.writeUInt8(0);  // active
+        p.writeUInt8(0);  // talents
+        p.writeUInt8(0);  // glyphs
+        p.writeUInt32(0); // no enchantment slots
+        s.receive(p);
+    };
+    const auto honor = [&](uint64_t guid) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::MSG_INSPECT_HONOR_STATS));
+        p.writeUInt64(guid);
+        p.writeUInt8(3);
+        for (int i = 0; i < 4; ++i) p.writeUInt32(7);
+        s.receive(p);
+    };
+    talents(kAsked, 5);
+    CHECK(s.handler().getInspectResult() == nullptr);  // nobody inspected yet
+    CHECK_FALSE(s.handler().inventoryReadableFor(kAsked));
+    CHECK(s.handler().inventoryReadableFor(Session::kPlayerGuid));
+
+    s.handler().inspectUnit(kAsked);
+    CHECK(s.handler().inspectTargetGuid() == kAsked);
+    CHECK(s.handler().inventoryReadableFor(kAsked));
+    CHECK_FALSE(s.handler().inventoryReadableFor(kOther));
+    talents(kOther, 9);
+    honor(kOther);
+    CHECK(s.handler().getInspectResult() == nullptr);
+    talents(kAsked, 5);
+    REQUIRE(s.handler().getInspectResult() != nullptr);
+    CHECK(s.handler().getInspectResult()->guid == kAsked);
+    CHECK(s.handler().getInspectResult()->unspentTalents == 5);
+    honor(kAsked);
+    CHECK(s.handler().getInspectResult()->hasHonorData);
+
+    s.handler().clearInspectPlayer();
+    CHECK(s.handler().inspectTargetGuid() == 0);
+    CHECK_FALSE(s.handler().inventoryReadableFor(kAsked));
+    CHECK_FALSE(s.handler().getInspectResult()->hasHonorData);
+    talents(kAsked, 1);
+    CHECK(s.handler().getInspectResult()->unspentTalents == 5);
+}

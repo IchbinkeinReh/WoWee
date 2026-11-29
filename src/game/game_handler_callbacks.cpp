@@ -2180,6 +2180,12 @@ void GameHandler::requestInspectHonorData(uint64_t guid) {
     if (socialHandler_) socialHandler_->requestInspectHonorData(guid);
 }
 
+uint64_t GameHandler::inspectTargetGuid() const { return socialHandler_ ? socialHandler_->inspectTargetGuid() : 0; }
+
+void GameHandler::clearInspectPlayer() {
+    if (socialHandler_) socialHandler_->clearInspectPlayer();
+}
+
 const GameHandler::InspectResult* GameHandler::getInspectResult() const {
     return socialHandler_ ? socialHandler_->getInspectResult() : nullptr;
 }

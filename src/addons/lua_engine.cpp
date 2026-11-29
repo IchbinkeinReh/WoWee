@@ -7348,13 +7348,11 @@ int lua_Tooltip_SetInventoryItem(lua_State* L) {
     if (uid != "player" && slot > 19) return nothing();
     if (uid != "player") {
         // 0x0062e050's other-unit leg reads the same record GetInventoryItemLink
-        // reads, so which row answers depends on which unit this is: the one in
-        // the inspect window has the row the inspect block wrote, and any other
-        // player in range gets the row built out of the visible-item fields.
-        // Asking the inspect cache alone - which is what this did - answered
-        // false for every player but the inspected one, so hovering the gear of
-        // someone walking past produced nothing at all.
+        // reads, and only for the inspect target (0x005e7a00, DAT_00c24220):
+        // the row the inspect block wrote, or the one built out of its
+        // visible-item fields (0x006de360). Any other unit has no tooltip.
         const uint64_t guid = wowee::addons::resolveUnitGuid(gh, uid);
+        if (!gh->inventoryReadableFor(guid)) return nothing();
         game::ItemLinkInstance record;
         uint32_t entry = gh->inspectedItemRecord(guid, slot - 1, record);
         if (entry == 0) gh->visibleItemRecord(guid, slot - 1, entry, record);

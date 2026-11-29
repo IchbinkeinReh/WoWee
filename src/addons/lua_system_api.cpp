@@ -11902,35 +11902,14 @@ void registerSystemLuaAPI(lua_State* L) {
             if (guid) gh->inspectUnit(guid);
             return 0;
         }},
-                // ClearInspectPlayer() (0x005e7890) drops the client's inspect
-                // record: a guid pair at DAT_00c24220, six more fields behind
-                // it, and a call out to the talent code with the emptied pair -
-                // 0x005c9f70, which checks that pair as a talent record
-                // (TalentInfo.cpp line 0x4b3) and refreshes the inspected
-                // talents only when it names someone. It has to clear, because
-                // that store is one slot wide - the inspect frame's whole state
-                // is "whatever is in it", so leaving it filled would leave the
-                // next player's window showing the last player's gear.
-                //
-                // Nothing here is one slot wide. The inspected gear and the
-                // inspected achievements are both maps keyed by the player's
-                // guid, and the readers go through the unit they are asked
-                // about, which is also how a hover tooltip over a bystander
-                // gets the gear that player is wearing. Clearing on window
-                // close would therefore not reset a stale window; it would
-                // delete data that is still being read, and the next hover
-                // would need a fresh inspect request for a player who is
-                // standing right there. So there is nothing to clear, and the
-                // no-op is the answer rather than a gap.
-                //
-                // Nor is there an event to raise in its place. The guid pair the
-                // reference hands its talent code is the one it has just zeroed,
-                // so that call fails its own checked cast and never reaches the
-                // panel or the interface: ClearInspectPlayer raises no script
-                // event at all, which was the other half of the gap it looked
-                // like.
+                // ClearInspectPlayer() (0x005e7890) zeroes the inspect target
+                // (DAT_00c24220) and the honour state behind it, then hands the
+                // emptied pair to the talent code (0x005c9f70), which finds no
+                // record for it and raises nothing. From then on only the player
+                // answers GetInventoryItem* (0x005e7a00) and the inspect answers
+                // still on their way are dropped (0x006ce0c0).
                 {"ClearInspectPlayer", [](lua_State* L) -> int {
-            (void)L;
+            if (auto* gh = getGameHandler(L)) gh->clearInspectPlayer();
             return 0;
         }},
                 // Both answer the amount held *and the cap*. staticpopup.lua

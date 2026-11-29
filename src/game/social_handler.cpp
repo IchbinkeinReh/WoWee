@@ -549,9 +549,8 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
     table[Opcode::MSG_INSPECT_HONOR_STATS] = [this](network::Packet& packet) {
         if (!packet.hasRemaining(8 + 1 + 16)) return;
         const uint64_t guid = packet.readUInt64();
-        // Only for whoever is being inspected. The window reads one result and
-        // a stale answer for someone else would be attributed to them.
-        if (inspectResult_.guid != 0 && guid != inspectResult_.guid) return;
+        // Only for the inspect target (0x005e7a50 against 0x00c24220).
+        if (guid == 0 || guid != inspectTarget_) return;
         inspectResult_.honorRank = packet.readUInt8();
         // One field holds both days: PAIR32_LOPART is today and the high half
         // is yesterday, which is how the server rolls the counter over -
@@ -1413,8 +1412,23 @@ void SocialHandler::inspectUnit(uint64_t guid) {
         auto achPkt = QueryInspectAchievementsPacket::build(guid);
         owner_.getSocket()->send(achPkt);
     }
+    // 0x005e76b0: a new inspect target forgets the honour figures and asks.
+    if (guid != inspectTarget_) {
+        inspectResult_.hasHonorData = false;
+        inspectHonorAskedFor_ = 0;
+        inspectTarget_ = guid;
+    }
     auto player = std::static_pointer_cast<Player>(entity);
     LOG_INFO("Sent inspect request for player: ", player->getName(), " (GUID: 0x", std::hex, guid, std::dec, ")");
+}
+
+void SocialHandler::clearInspectPlayer() {
+    // 0x005e7890: the target pair and the honour state zeroed; its call to
+    // the talent code with the emptied pair (0x005c9f70) reaches nothing.
+    if (inspectTarget_ == 0) return;
+    inspectTarget_ = 0;
+    inspectResult_.hasHonorData = false;
+    inspectHonorAskedFor_ = 0;
 }
 
 void SocialHandler::handleInspectResults(network::Packet& packet) {
@@ -1547,6 +1561,12 @@ void SocialHandler::handleInspectResults(network::Packet& packet) {
     uint64_t guid = talentTbc
         ? packet.readUInt64() : packet.readPackedGuid();
     if (guid == 0) return;
+    // 0x006ce0c0: an answer for anyone but the inspect target (0x00c24220,
+    // NotifyInspect) is dropped whole - no talents, no gear record, no event.
+    if (!talentTbc && guid != inspectTarget_) {
+        packet.skipAll();
+        return;
+    }
 
     size_t bytesLeft = packet.getRemainingSize();
     if (bytesLeft < 6) {

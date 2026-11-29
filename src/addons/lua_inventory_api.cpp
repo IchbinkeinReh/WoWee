@@ -5555,16 +5555,22 @@ static int lua_GetInventoryItemCount(lua_State* L) {
 /// interface reads as an empty slot - so the inspect paperdoll drew every
 /// square blank however well equipped the target was.
 ///
-/// Zero when there is nothing cached for that unit, which is the honest answer
-/// before the inspect response arrives.
+/// Only the inspect target answers (0x005e7a00, DAT_00c24220): its inspect
+/// record where one came for it, else its visible-item fields (0x006de360).
+/// Zero for anyone else, as 12340 has no gear for a unit not inspected.
 static uint32_t inspectedItemEntry(game::GameHandler* gh, const std::string& uid, int slotId) {
     if (!gh || slotId < 1 || slotId > 19) return 0;
     const uint64_t guid = resolveUnitGuid(gh, uid);
-    if (!guid) return 0;
+    if (!guid || !gh->inventoryReadableFor(guid)) return 0;
     auto& cache = gh->inspectedPlayerItemEntriesRef();
     auto it = cache.find(guid);
-    if (it == cache.end()) return 0;
-    const uint32_t entry = it->second[static_cast<size_t>(slotId - 1)];
+    uint32_t entry = 0;
+    if (it != cache.end()) {
+        entry = it->second[static_cast<size_t>(slotId - 1)];
+    } else {
+        game::ItemLinkInstance row;
+        if (!gh->visibleItemRecord(guid, slotId - 1, entry, row)) entry = 0;
+    }
     // The name and icon come from the item cache, which will not have an entry
     // this client has never seen; asking queues the query.
     if (entry) gh->ensureItemInfo(entry);
@@ -5659,6 +5665,8 @@ static int lua_GetInventoryItemLink(lua_State* L) {
         // has no slot for it.
     } else {
         const uint64_t guid = resolveUnitGuid(gh, uidStr);
+        // 0x005e7a00: the inspect target only.
+        if (!gh->inventoryReadableFor(guid)) return luaReturnNil(L);
         itemId = gh->inspectedItemRecord(guid, slotId - 1, record);
         if (itemId) {
             // The name and the colour come from the item cache, which will not

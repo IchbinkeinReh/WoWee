@@ -85,6 +85,13 @@ public:
     /// separate request from the inspect itself, and answered on its own
     /// opcode, which is why the tab asks for it when it opens.
     void requestInspectHonorData(uint64_t guid);
+    /// 0x00c24220: the player the inspect answers are for (NotifyInspect,
+    /// 0x005e76b0); the inspect answers for anyone else are dropped
+    /// (0x006ce0c0, 0x005e7a50) and only it and the player answer
+    /// GetInventoryItem* / SetInventoryItem (0x005e7a00).
+    [[nodiscard]] uint64_t inspectTargetGuid() const { return inspectTarget_; }
+    /// ClearInspectPlayer (0x005e7890): no inspect target, no honour.
+    void clearInspectPlayer();
     [[nodiscard]] const InspectResult* getInspectResult() const {
         return inspectResult_.guid ? &inspectResult_ : nullptr;
     }
@@ -1026,6 +1033,9 @@ private:
     InspectResult inspectResult_;
     /// 0x00c2422c: the unit whose honour was asked for and has not answered.
     uint64_t inspectHonorAskedFor_ = 0;
+    /// 0x00c24220: the unit NotifyInspect named (0x005e76b0), 0 after
+    /// ClearInspectPlayer (0x005e7890).
+    uint64_t inspectTarget_ = 0;
 
     // Logout
     bool  loggingOut_        = false;
