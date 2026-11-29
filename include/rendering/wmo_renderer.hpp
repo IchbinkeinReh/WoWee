@@ -296,6 +296,7 @@ public:
     /// The ground under the camera, where there is some (no hole), for
     /// whether the camera is in a room or on the ground over one.
     void setCameraGround(std::optional<float> z) { cameraGround_ = z; }
+    [[nodiscard]] const std::optional<float>& cameraGround() const { return cameraGround_; }
     /// For scripted runs (__WoweeTestWmoExterior): whether a camera in a room
     /// hides the outside at all, and what that came to in the last frame, one
     /// entry per building it was in a room of.

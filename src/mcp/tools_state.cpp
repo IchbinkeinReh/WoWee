@@ -31,6 +31,7 @@
 #include "rendering/m2_renderer.hpp"
 #include "rendering/renderer.hpp"
 #include "rendering/water_renderer.hpp"
+#include "rendering/wmo_renderer.hpp"
 #include "ui/ui_manager.hpp"
 
 namespace wowee::mcp {
@@ -295,7 +296,32 @@ json stateOf(ToolContext& context, const json& args) {
                          {"pitch", rounded(pose.pitch, 1)},
                          {"yaw_from_facing", rounded(pose.yaw, 1)},
                          {"first_person", cc->isFirstPersonView()}};
-        if (const auto* camera = renderer->getCamera()) out["camera"]["pos"] = vec3Json(camera->getPosition());
+        if (const auto* camera = renderer->getCamera()) {
+            const glm::vec3 eye = camera->getPosition();
+            out["camera"]["pos"] = vec3Json(eye);
+            // The camera's own building group (0x00795d40: the room the first
+            // face below the eye belongs to, none outside or in an exterior
+            // group) and whether the eye is in a group of the interior pass
+            // (tester's wish, T529): the character's place can differ.
+            if (const auto* wmo = renderer->getWMORenderer()) {
+                json cameraPlace = {{"in_group", false}, {"indoors", false},
+                                    {"interior_pass", wmo->inInteriorPass(eye)}};
+                if (const auto ref = wmo->cameraGroupAt(eye, wmo->cameraGround())) {
+                    cameraPlace["in_group"] = true;
+                    cameraPlace["instance"] = ref->instanceId;
+                    cameraPlace["group"] = ref->group;
+                    if (const auto area = wmo->groupArea(*ref)) {
+                        char flags[16];
+                        std::snprintf(flags, sizeof(flags), "0x%x", area->flags);
+                        cameraPlace["wmo"] = area->wmoId;
+                        cameraPlace["group_flags"] = flags;
+                        // 0x2000 interior, as the player's place reads it.
+                        cameraPlace["indoors"] = (area->flags & 0x2000u) != 0;
+                    }
+                }
+                out["camera"]["place"] = std::move(cameraPlace);
+            }
+        }
     }
     out["movement"] = std::move(movement);
 
