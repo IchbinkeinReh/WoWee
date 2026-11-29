@@ -2466,6 +2466,12 @@ void CameraController::update(float deltaTime) {
     if (moverHeld_) nowTurnLeft = nowTurnRight = nowJump = false;
     if (!moverKeysTurn_) nowTurnLeft = nowTurnRight = false;
     if (!moverKeysMove_) nowJump = false;
+    // Rising and sinking are the turn keys' gate's (0x005fbbc0: 0x005fb1a0
+    // only while 0x005fa0d0 holds - alive, not stunned, not held - else a
+    // rise under way stops, 0x0072e9b0): a dead swimmer's Space and X move
+    // nothing (T541). A root does not hold them there.
+    const bool verticalKeys = !moverHeld_ && moverKeysTurn_;
+    if (!verticalKeys) spaceHeld = false;
     if (nowJump && thirdPerson && followTarget && moverState_.jumpPressed) {
         const auto liquid = portLiquidLevelAt(*followTarget);
         nowJump = moverState_.jumpPressed(liquid ? *liquid - followTarget->z : 0.0f);
@@ -2692,7 +2698,7 @@ void CameraController::update(float deltaTime) {
     // falling (0x006dcb40, flags 0x2e0100f); mounted, as before.
     bool prevSitting = sitting;
     const bool xKey = !uiWantsKeyboard && input.isKeyPressed(SDL_SCANCODE_X);
-    const bool xDown = descendDown;
+    const bool xDown = descendDown && verticalKeys;
     const bool sitStandPress = (xKey && !xKeyWasDown) || std::exchange(bindingSitStand_, false);
     const bool idleSit = std::exchange(sitDownAsked_, false) && !sitting;
     if ((sitStandPress || idleSit) && !isFlightAirborne()) {
