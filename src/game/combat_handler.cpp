@@ -859,7 +859,7 @@ void CombatHandler::autoTargetAttacker(uint64_t attackerGuid) {
     if (owner_.getTargetGuid() != 0) return;
     if (!owner_.getEntityManager().hasEntity(attackerGuid)) return;
     // 0x00755020, at a swing at the player (0x00756800 case 0x14a) and a
-    // harmful spell's hit (0x008063a0).
+    // cast begun at the player (SMSG_SPELL_START, 0x00806700).
     targetUnit(attackerGuid);
 }
 
@@ -1043,10 +1043,10 @@ void CombatHandler::handleSpellDamageLog(network::Packet& packet) {
 
     bool isPlayerSource = (data.attackerGuid == owner_.getPlayerGuid());
     bool isPlayerTarget = (data.targetGuid == owner_.getPlayerGuid());
-    if (isPlayerTarget && data.attackerGuid != 0) {
-        hostileAttackers_.insert(data.attackerGuid);
-        autoTargetAttacker(data.attackerGuid);
-    }
+    // Not taken for the target here: 0x006d3840 selects nothing - the
+    // caster becomes the target as its cast at the player begins
+    // (SMSG_SPELL_START, 0x00806700 -> 0x00755020).
+    if (isPlayerTarget && data.attackerGuid != 0) hostileAttackers_.insert(data.attackerGuid);
 
     // One text over the target, the damage or why there was none; none of a
     // share of split damage, nor of a spell the log hides (0x006d3840).

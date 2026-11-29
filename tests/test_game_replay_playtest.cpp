@@ -3223,3 +3223,50 @@ TEST_CASE("SMSG_DISMOUNT dismounts before the mount field follows (0x00741a40)",
     s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_MOUNTDISPLAYID, 2404}}));
     CHECK(gh.isMounted());
 }
+
+// 0x00806700 -> 0x00755020: a unit's cast begun at the player takes the
+// caster for the target where there is none; the damage log (0x006d3840)
+// selects nothing.
+TEST_CASE("a cast begun at the player takes its caster for the target (0x00806700)", "[replay][playtest]") {
+    constexpr uint64_t kCaster = 0xF130000BEC00150Full;
+    constexpr uint32_t kBolt = 9053;
+    Session s;
+    spawnPlayer(s);
+    auto& gh = s.handler();
+    gh.spellNameCacheRef()[kBolt].name = "Fireball";
+    s.receive(UpdateObject().create(kCaster, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10}}));
+    s.receive(UpdateObject().create(kGiver, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10}}));
+    REQUIRE_FALSE(gh.unitMayAssist(kCaster, Session::kPlayerGuid));
+    const auto start = [&](uint64_t caster, uint32_t targetFlags, uint64_t target) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_SPELL_START));
+        p.writePackedGuid(caster);
+        p.writePackedGuid(caster);
+        p.writeUInt8(0);
+        p.writeUInt32(kBolt);
+        p.writeUInt32(0);
+        p.writeUInt32(3000);
+        p.writeUInt32(targetFlags);
+        if (targetFlags & 0x2u) p.writePackedGuid(target);
+        s.receive(p);
+    };
+    // Its damage on the player selects nothing.
+    s.receive(spellHit(kCaster, Session::kPlayerGuid, kBolt, 20, 0, 0, 0, 0));
+    CHECK(gh.getTargetGuid() == 0);
+    // A cast at another unit, or with no unit, neither.
+    start(kCaster, 0x2u, kGiver);
+    start(kCaster, 0x0u, 0);
+    CHECK(gh.getTargetGuid() == 0);
+    // A spell the client does not have, neither.
+    gh.spellNameCacheRef().erase(kBolt);
+    start(kCaster, 0x2u, Session::kPlayerGuid);
+    CHECK(gh.getTargetGuid() == 0);
+    gh.spellNameCacheRef()[kBolt].name = "Fireball";
+    start(kCaster, 0x2u, Session::kPlayerGuid);
+    CHECK(gh.getTargetGuid() == kCaster);
+    // Only where there is no target.
+    gh.setTarget(kGiver);
+    start(kCaster, 0x2u, Session::kPlayerGuid);
+    CHECK(gh.getTargetGuid() == kGiver);
+}

@@ -1,6 +1,7 @@
 #include "game/name_rules.hpp"
 #include "game/spell_handler.hpp"
 #include "game/removed_spell.hpp"
+#include "game/combat_handler.hpp"
 #include "game/combat_text_filter.hpp"
 #include "game/spell_book_tabs.hpp"
 #include "game/unit_combat.hpp"
@@ -5277,6 +5278,20 @@ void SpellHandler::handleSpellStart(network::Packet& packet) {
     if (shown)
         for (const auto& unitId : owner_.unitTokensForGuid(data.casterUnit))
             owner_.fireAddonEvent("UNIT_SPELLCAST_START", spellcastArgs(unitId, data.spellId, data.castCount));
+
+    // 0x00806700, for a caster in sight that is not the player and a spell
+    // the client has: a cast at a unit (target flag 0x2) that is the player,
+    // by one that may not help the player (0x007293d0), takes the caster for
+    // the target where there is none (0x00755020).
+    {
+        const uint64_t player = owner_.getPlayerGuid();
+        owner_.loadSpellNameCache();
+        if (data.casterUnit != player && data.targetFlags && (*data.targetFlags & 0x2u) != 0 &&
+            data.targetGuid == player && owner_.getEntityManager().hasEntity(data.casterUnit) &&
+            owner_.spellNameCacheRef().count(data.spellId) != 0 && !owner_.unitMayAssist(data.casterUnit, player)) {
+            if (auto* combat = owner_.getCombatHandler()) combat->autoTargetAttacker(data.casterUnit);
+        }
+    }
 
     // Trigger cast visual effect (precast/cast kit M2) at the caster's position:
     // every spell's, a profession's too - its kit hangs the tool in the hand

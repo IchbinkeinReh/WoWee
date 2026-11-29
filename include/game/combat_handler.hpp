@@ -197,6 +197,11 @@ public:
     void clearCombatText();
     void removeCombatTextForGuid(uint64_t guid);
 
+    /// 0x00755020: the unit becomes the target where the player has none -
+    /// at a swing at the player (0x00756800 case 0x14a) and at a cast begun
+    /// at the player (SMSG_SPELL_START, 0x00806700).
+    void autoTargetAttacker(uint64_t attackerGuid);
+
 private:
     /// What can be cast now and could not before (0x0053cf10), said as combat text.
     void announceReactiveSpells();
@@ -251,7 +256,6 @@ private:
     void handlePetMode(network::Packet& packet);
     void handleResurrectFailed(network::Packet& packet);
 
-    void autoTargetAttacker(uint64_t attackerGuid);
     /// CMSG_ATTACKSTOP (0x007559e0), where there is an attack to stop.
     void sendAttackStop();
 
