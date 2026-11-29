@@ -255,6 +255,14 @@ std::string whyNoStep(const FacetIndex& world, const glm::vec3& a, const glm::ve
     return world.blockedBy(feet, glm::vec3(b, feet.z), limits.bodyRadius, limits.bodyHeight);
 }
 
+WalkLimits wideWalkLimits() {
+    WalkLimits limits;
+    limits.cell = 3.0f;
+    limits.nodes = 15000;
+    limits.arrive = 3.0f;
+    return limits;
+}
+
 WalkPlan planWalk(const FacetIndex& world, const glm::vec3& from, const glm::vec3& to, const WalkLimits& limits) {
     WalkPlan plan;
     plan.left = leftTo(from, to);

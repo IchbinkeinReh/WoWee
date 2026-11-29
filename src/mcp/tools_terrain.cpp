@@ -32,11 +32,11 @@ std::vector<probe::Facet> facetsAround(ToolContext& context, const glm::vec3& mi
                           middle - reach - glm::vec3(0.0f, 0.0f, below), middle + reach + glm::vec3(0.0f, 0.0f, above));
 }
 
-std::vector<probe::Facet> facetsForWalk(ToolContext& context, const glm::vec3& from, const glm::vec3& to) {
-    constexpr float kMost = 45.0f;
+std::vector<probe::Facet> facetsForWalk(ToolContext& context, const glm::vec3& from, const glm::vec3& to, float most,
+                                        float ahead) {
     const float length = glm::length(glm::vec2(from) - glm::vec2(to));
-    const float radius = std::min(length * 0.5f + 15.0f, kMost);
-    const glm::vec3 middle = from + (to - from) * (length > 1e-3f ? std::min(0.5f, 25.0f / length) : 0.0f);
+    const float radius = std::min(length * 0.5f + 15.0f, most);
+    const glm::vec3 middle = from + (to - from) * (length > 1e-3f ? std::min(0.5f, ahead / length) : 0.0f);
     return facetsAround(context, glm::vec3(glm::vec2(middle), from.z), radius, 45.0f, 45.0f);
 }
 

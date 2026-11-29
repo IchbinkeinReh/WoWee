@@ -123,10 +123,16 @@ private:
             points_ = made.points;
             leg_ = me;
             reaches_ = made.reaches;
-            // Nothing to walk and no nearer to it: twice over, and it is
+            // Nothing to walk and no nearer to it: looked at wider first (a
+            // pocket the near look led into), then twice over, and it is
             // given up.
             if (points_.empty() && !reaches_) {
-                if (++blank_ >= 2) gaveUp_ = true;
+                if (!planningWide_ && wides_ < kMostWideLooks) {
+                    wide_ = true;
+                    replan_ = true;
+                } else if (++blank_ >= 2) {
+                    gaveUp_ = true;
+                }
             } else {
                 blank_ = 0;
             }
@@ -138,8 +144,12 @@ private:
         lastPlan_ = s.now();
         replan_ = false;
         plannedGoal_ = goal;
-        auto facets = facetsForWalk(context_, me, goal);
-        WalkLimits limits;
+        planningWide_ = wide_;
+        if (wide_) ++wides_;
+        wide_ = false;
+        auto facets = planningWide_ ? facetsForWalk(context_, me, goal, kWideWalkRadius, kWideWalkAhead)
+                                    : facetsForWalk(context_, me, goal);
+        WalkLimits limits = planningWide_ ? wideWalkLimits() : WalkLimits{};
         limits.avoid = avoid_;
         if (auto* renderer = context_.app.getRenderer()) {
             if (const auto* cc = renderer->getCameraController()) {
@@ -238,6 +248,7 @@ private:
             out["stuck_at"] = std::move(at);
         }
         if (jumps_ > 0) out["jumps"] = jumps_;
+        if (wides_ > 0) out["wide_looks"] = wides_;
         // What held the character's keys as it ended, where anything did (T402).
         if (!arrived && !context_.app.movementHolds().empty()) out["held_by"] = context_.app.movementHolds();
         if (told_) *told_ = std::move(out);
@@ -263,6 +274,12 @@ private:
     bool reaches_ = false;
     bool replan_ = false;
     bool gaveUp_ = false;
+    /// The next plan looks wider (wideWalkLimits), the one under way does,
+    /// and how many have.
+    static constexpr int kMostWideLooks = 4;
+    bool wide_ = false;
+    bool planningWide_ = false;
+    int wides_ = 0;
     int plans_ = 0;
     int blank_ = 0;
     double lastPlan_ = -10.0;

@@ -126,7 +126,8 @@ by keys is six degrees a frame, which is why `turn` finishes with the mouse. Min
 works: it is not laid out then, so there is nothing to click in it, and no picture to take.
 
 `walk_to` knows the ground the client has loaded, up to 45 yards ahead at a time, and neither water's depth nor
-creatures. In water it swims straight at its goal.
+creatures. Where that near look finds no way on, it looks once more over up to 140 yards round on a three-yard grid
+(at most four times a walk; the answer's `wide_looks`) before it gives up. In water it swims straight at its goal.
 
 ## Security
 

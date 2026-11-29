@@ -70,6 +70,15 @@ private:
 
 WalkPlan planWalk(const FacetIndex& world, const glm::vec3& from, const glm::vec3& to, const WalkLimits& limits = {});
 
+/// For a walk the near plan left in a pocket (tester z4: Orgrimmar gate to
+/// the Valley of Honor ended in a house, 'no way there was found'): a coarser
+/// grid over a wider box, which finds the way round a quarter of a town.
+/// Its corners are joined by lines walked a yard at a time all the same.
+WalkLimits wideWalkLimits();
+/// How far round and ahead the faces are gathered for that wider look.
+inline constexpr float kWideWalkRadius = 140.0f;
+inline constexpr float kWideWalkAhead = 100.0f;
+
 /// Why one step of the planner from `a` to the ground at `b` is not taken -
 /// no ground, a rise or drop past the limits, too steep, a place to avoid,
 /// blocked at a height - for the path tool to say where a plan that looked
@@ -90,7 +99,8 @@ std::vector<probe::Facet> gatherInPieces(const FacetGather& gather, const glm::v
 
 /// From tools_terrain.cpp, on the game's thread: the faces in reach gathered
 /// and the way planned, and the faces in a box round a place.
-std::vector<probe::Facet> facetsForWalk(ToolContext& context, const glm::vec3& from, const glm::vec3& to);
+std::vector<probe::Facet> facetsForWalk(ToolContext& context, const glm::vec3& from, const glm::vec3& to,
+                                        float most = 45.0f, float ahead = 25.0f);
 WalkPlan planWalk(ToolContext& context, const glm::vec3& from, const glm::vec3& to);
 std::vector<probe::Facet> facetsAround(ToolContext& context, const glm::vec3& middle, float radius, float below,
                                        float above);

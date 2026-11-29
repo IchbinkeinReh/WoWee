@@ -779,6 +779,27 @@ TEST_CASE("where there is no way, it goes as near as it can", "[mcp][walk]") {
     CHECK(nowhere.points.empty());
 }
 
+// Tester z4 (Orgrimmar gate to the Valley of Honor): the near look's budget
+// ran out round a long row of houses; the wider, coarser one goes round it.
+TEST_CASE("a wide look goes round what the near one cannot", "[mcp][walk]") {
+    std::vector<Facet> world;
+    quad(world, {-200, -200, 0}, {200, -200, 0}, {200, 200, 0}, {-200, 200, 0}, Facet::Kind::Ground);
+    wall(world, -150, 150);
+    const FacetIndex index(world);
+    const WalkPlan close = planWalk(index, {0, 0, 0}, {20, 0, 0});
+    CHECK_FALSE(close.reaches);
+    const WalkPlan wide = planWalk(index, {0, 0, 0}, {20, 0, 0}, wideWalkLimits());
+    REQUIRE(wide.reaches);
+    glm::vec3 at(0.0f);
+    bool round = false;
+    for (const auto& p : wide.points) {
+        CHECK(index.clear(at, p, 0.3f, 2.0f));
+        round = round || std::fabs(p.y) > 150.0f;
+        at = p;
+    }
+    CHECK(round);
+}
+
 // The path tool's account of a plan that got no further than where it began
 // (tester: walk_to out of the Warsong flag rooms looked at one place).
 TEST_CASE("a step the planner does not take says why", "[mcp][walk]") {
