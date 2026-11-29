@@ -3983,3 +3983,38 @@ TEST_CASE("a battlefield ejection warning carries its flag (0x0054b750)", "[repl
     CHECK(heard[1] == std::vector<std::string>{"1", wowee::game::kEventNil});
     s.handler().setAddonEventCallback({});
 }
+
+// 0x00526530 case 0x413 raises nothing (0x005eeb70 is a bare ret); the
+// totem's unit made raises its slot (0x0073fcc0), and the unit gone from the
+// world destroys the totem (0x00734fd0 -> 0x005197d0).
+TEST_CASE("a totem's slot is told when its unit comes and goes (0x0073fcc0)", "[replay][playtest]") {
+    constexpr uint64_t kTotem = 0xF130000F3B000081ull;
+    Session s;
+    s.setConnected(true);
+    spawnPlayer(s);
+    std::vector<std::vector<std::string>> heard;
+    s.handler().setAddonEventCallback([&](const std::string& event, const std::vector<std::string>& args) {
+        if (event == "PLAYER_TOTEM_UPDATE") heard.push_back(args);
+    });
+    wowee::network::Packet created(wowee::game::wireOpcode(Opcode::SMSG_TOTEM_CREATED));
+    created.writeUInt8(1);
+    created.writeUInt64(kTotem);
+    created.writeUInt32(120000);
+    created.writeUInt32(3599);
+    s.receive(created);
+    CHECK(s.handler().getTotemSlot(1).guid == kTotem);
+    CHECK(heard.empty());
+    s.receive(UpdateObject().create(kTotem, wowee::game::ObjectType::UNIT, {{UF::UNIT_FIELD_HEALTH, 100}}));
+    REQUIRE(heard.size() == 1);
+    CHECK(heard[0] == std::vector<std::string>{"2"});
+    CHECK(s.sent().of(Opcode::CMSG_TOTEM_DESTROYED).empty());
+    wowee::network::Packet gone(wowee::game::wireOpcode(Opcode::SMSG_DESTROY_OBJECT));
+    gone.writeUInt64(kTotem);
+    gone.writeUInt8(0);
+    s.receive(gone);
+    CHECK(s.handler().getTotemSlot(1).guid == 0);
+    REQUIRE(s.sent().of(Opcode::CMSG_TOTEM_DESTROYED).size() == 1);
+    REQUIRE(heard.size() == 2);
+    CHECK(heard[1] == std::vector<std::string>{"2"});
+    s.handler().setAddonEventCallback({});
+}

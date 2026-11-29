@@ -4196,6 +4196,12 @@ void EntityController::handleCreateObject(const UpdateBlock& block, bool& newIte
             unitSummonedByGuid(*entity)};
         for (const uint64_t who : owners)
             for (const auto& uid : owner_.unitTokensForGuid(who)) pendingEvents_.emit("UNIT_PET", {uid});
+        // One of the player's totems made: its slot redrawn (0x0073fcc0 ->
+        // 0x005139b0, PLAYER_TOTEM_UPDATE slot + 1).
+        for (int slot = 0; slot < GameHandler::NUM_TOTEM_SLOTS; ++slot) {
+            if (owner_.getTotemSlot(slot).guid == block.guid)
+                pendingEvents_.emit("PLAYER_TOTEM_UPDATE", {std::to_string(slot + 1)});
+        }
     }
 
     // The active player's object made anew - every world load, the far

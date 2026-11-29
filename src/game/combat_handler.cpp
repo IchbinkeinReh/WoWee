@@ -1923,6 +1923,13 @@ void CombatHandler::forgetUnit(uint64_t guid) {
 void CombatHandler::unitLeavesView(uint64_t guid) {
     clearThreat(guid);   // 0x00734fd0
     breakTarget(guid);
+    // One of the player's totems gone from the world: DestroyTotem for its
+    // slot (0x00734fd0 -> 0x005139b0 -> 0x005197d0) - CMSG_TOTEM_DESTROYED,
+    // the slot emptied, PLAYER_TOTEM_UPDATE. A totem killed or out of sight
+    // kept its slot on the bar till its time ran out.
+    for (int slot = 0; slot < GameHandler::NUM_TOTEM_SLOTS; ++slot) {
+        if (owner_.getTotemSlot(slot).guid == guid) owner_.destroyTotem(slot);
+    }
 }
 
 void CombatHandler::breakTarget(uint64_t guid) {

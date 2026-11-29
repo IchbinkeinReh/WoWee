@@ -9200,13 +9200,9 @@ void SpellHandler::handleTotemCreated(network::Packet& packet) {
         owner_.activeTotemSlotsRef()[slot].durationMs = duration;
         owner_.activeTotemSlotsRef()[slot].guid       = totem.guid;
         owner_.activeTotemSlotsRef()[slot].placedAt   = std::chrono::steady_clock::now();
-        // The totem bar draws each slot from its start and duration, and
-        // refreshes on this alone - without it a totem is placed and the bar
-        // goes on showing whatever was there before.
-        if (owner_.addonEventCallbackRef()) {
-            owner_.addonEventCallbackRef()("PLAYER_TOTEM_UPDATE",
-                                           {std::to_string(slot + 1)});
-        }
+        // Nothing raised here (0x005eeb70 is a bare ret): the bar hears of
+        // the slot when the totem's unit is made (0x0073fcc0) or its creature
+        // record or name comes (0x0072cde0 / 0x00728ca0).
     }
 }
 
