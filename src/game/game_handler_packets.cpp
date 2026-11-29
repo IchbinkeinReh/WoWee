@@ -2937,7 +2937,9 @@ void GameHandler::registerRemainingOpcodes() {
         }
         packet.skipAll();
     };
-    // 0x005ee020: uint8 rune, uint8 its new type - RUNE_TYPE_UPDATE.
+    // 0x005ee020: uint8 rune, uint8 its new type - RUNE_TYPE_UPDATE, then the
+    // action usability rescan 0x0053cf10: what a death rune now pays for
+    // (reactive spells, the forms, SPELL_UPDATE_USABLE).
     dispatchTable_[Opcode::SMSG_CONVERT_RUNE] = [this](network::Packet& packet) {
         if (!packet.hasRemaining(2)) {
             packet.skipAll();
@@ -2948,6 +2950,10 @@ void GameHandler::registerRemainingOpcodes() {
         if (idx < runes::kMax) {
             playerRunes_.type[idx] = type;
             fireAddonEvent("RUNE_TYPE_UPDATE", {std::to_string(idx + 1)});
+            for (const std::string& name : reactiveSpellsRescan())
+                fireAddonEvent("COMBAT_TEXT_UPDATE", {"SPELL_ACTIVE", name});
+            if (shapeshiftCastabilityChanged()) fireAddonEvent("UPDATE_SHAPESHIFT_USABLE", {});
+            fireAddonEvent("SPELL_UPDATE_USABLE", {});
         }
     };
     // 0x005ee440: uint32 count, then per rune its type and how far along its

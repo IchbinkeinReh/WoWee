@@ -2359,6 +2359,24 @@ TEST_CASE("the socketing window hears of the gems that went in", "[replay][field
     s.handler().setAddonEventCallback({});
 }
 
+// 0x005ee020: the rune's type, RUNE_TYPE_UPDATE, then the usability rescan
+// 0x0053cf10 (SPELL_UPDATE_USABLE).
+TEST_CASE("a converted rune asks what can be cast again (0x005ee020)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name == "RUNE_TYPE_UPDATE") events.push_back(name + " " + args.at(0));
+        if (name == "SPELL_UPDATE_USABLE") events.push_back(name);
+    });
+    wowee::network::Packet convert(wowee::game::wireOpcode(Opcode::SMSG_CONVERT_RUNE));
+    convert.writeUInt8(2);
+    convert.writeUInt8(3);
+    s.receive(convert);
+    CHECK(events == std::vector<std::string>{"RUNE_TYPE_UPDATE 3", "SPELL_UPDATE_USABLE"});
+    s.handler().setAddonEventCallback({});
+}
+
 // 0x006e6330 case 0x50b -> 0x007081b0: the ids go into the item at once, a zero
 // leaves its slot; 0x00707f50 redraws.
 TEST_CASE("a socketing answer puts its gems into the item at once (0x007081b0)", "[replay][fieldevents]") {
