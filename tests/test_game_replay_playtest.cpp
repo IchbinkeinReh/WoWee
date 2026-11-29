@@ -3605,3 +3605,16 @@ TEST_CASE("inspect answers count only for the inspect target (0x006ce0c0)", "[re
     talents(kAsked, 1);
     CHECK(s.handler().getInspectResult()->unspentTalents == 5);
 }
+
+// T539: a resurrection accepted at the corpse ends when the health comes back
+// (0x0073d530); it held every movement packet until the next map.
+TEST_CASE("a corpse brought back where it lies has no resurrection pending (T539)", "[replay][death]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_HEALTH, 0}}));
+    REQUIRE(s.handler().isPlayerDead());
+    s.handler().resurrectPendingRef() = true;  // as acceptResurrect leaves it
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_HEALTH, 50}}));
+    CHECK_FALSE(s.handler().isPlayerDead());
+    CHECK_FALSE(s.handler().resurrectPendingRef());
+}

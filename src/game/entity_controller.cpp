@@ -1222,8 +1222,11 @@ EntityController::UnitFieldUpdateResult EntityController::applyUnitFieldsOnUpdat
             } else if (oldHealth == 0 && val > 0) {
                 if (block.guid == owner_.getPlayerGuid()) {
                     // 0x0073d530: health come back, a ghost's included - the
-                    // ghost itself is PLAYER_FLAGS' to tell of.
+                    // ghost itself is PLAYER_FLAGS' to tell of. A corpse
+                    // brought back where it lay ends the resurrection asked
+                    // for (T539: it stayed pending till the next map).
                     owner_.playerDeadRef() = false;
+                    owner_.resurrectPendingRef() = false;
                     LOG_INFO("Player has health again");
                     pendingEvents_.emit("PLAYER_ALIVE", {});
                 }
