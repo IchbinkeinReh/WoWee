@@ -3477,3 +3477,25 @@ TEST_CASE("a home bound plays the bind sound (0x006e2e90 case 0x158)", "[replay]
     REQUIRE(played.size() == 1);
     CHECK(played[0] == 1141u);
 }
+
+TEST_CASE("a ghost takes no release place (0x006e2e90 case 0x378)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    const auto releaseAt = [&](uint32_t map) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_DEATH_RELEASE_LOC));
+        p.writeUInt32(map);
+        p.writeFloat(1.0f);
+        p.writeFloat(2.0f);
+        p.writeFloat(3.0f);
+        s.receive(p);
+    };
+    uint32_t map = 0;
+    glm::vec3 at(0.0f);
+    releaseAt(1);
+    CHECK(s.handler().getDeathReleaseLocation(map, at));
+    CHECK(map == 1u);
+    // A ghost: the place is withdrawn, whatever the packet names.
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_HEALTH, 1}, {UF::PLAYER_FLAGS, 0x10}}));
+    releaseAt(1);
+    CHECK_FALSE(s.handler().getDeathReleaseLocation(map, at));
+}

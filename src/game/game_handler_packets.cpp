@@ -1106,6 +1106,13 @@ void GameHandler::registerCoreOpcodes() {
             //
             // Map id -1 is the withdrawal. ResurrectPlayer sends it to take the
             // marker down, so it is not a graveyard at (0,0,0).
+            //
+            // 0x006e2e90 case 0x378 keeps the place only with the player there
+            // and no ghost (PLAYER_FLAGS 0x10 clear); else it stores the
+            // withdrawal (0x0051f690(-1, 0,0,0)), whatever the packet says.
+            const auto me = getEntityManager().getEntity(playerGuid);
+            const bool ghost = me && (me->getField(fieldIndex(UF::PLAYER_FLAGS)) & 0x10u) != 0;
+            if (!me || ghost) relMapId = 0xFFFFFFFFu;
             if (relMapId == 0xFFFFFFFFu) {
                 deathReleaseValid_ = false;
                 LOG_INFO("SMSG_DEATH_RELEASE_LOC: spirit healer position cleared");
