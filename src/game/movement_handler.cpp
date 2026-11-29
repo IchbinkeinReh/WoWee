@@ -2451,12 +2451,27 @@ void MovementHandler::handleMonsterMove(network::Packet& packet) {
     } else if (data.moveType == 1) {
         glm::vec3 posCanonical = core::coords::serverToCanonical(
             glm::vec3(data.x, data.y, data.z));
-        entity->setPosition(posCanonical.x, posCanonical.y, posCanonical.z,
-                            entity->getOrientation());
+        // 0x0073c8e0 type 1: within pathDistTol (CVar, 1 yd) of the point
+        // the unit stops there at once (0x006f11b0); further off it is run
+        // there on a spline (flags 0x1000) at the capped speed, max(28, 4 x
+        // its run speed (+0x94)) yd/s. The active mover is put there (below).
+        constexpr float kPathDistTol = 1.0f;  // the CVar's default (0x00715330)
+        const glm::vec3 at(entity->getX(), entity->getY(), entity->getZ());
+        const float away = glm::length(posCanonical - at);
+        uint32_t slideMs = 0;
+        if (!isPreWotlk() && data.guid != activeMover() && away > kPathDistTol) {
+            const float speed = std::max(entity->getMovementSpeeds().run * 4.0f, 28.0f);
+            slideMs = static_cast<uint32_t>(std::max(1L, std::lround(away / speed * 1000.0f)));
+            entity->startMoveTo(posCanonical.x, posCanonical.y, posCanonical.z, entity->getOrientation(),
+                                static_cast<float>(slideMs) / 1000.0f);
+        } else {
+            entity->setPosition(posCanonical.x, posCanonical.y, posCanonical.z,
+                                entity->getOrientation());
+        }
 
         if (owner_.creatureMoveCallbackRef()) {
             owner_.creatureMoveCallbackRef()(data.guid,
-                posCanonical.x, posCanonical.y, posCanonical.z, 0);
+                posCanonical.x, posCanonical.y, posCanonical.z, slideMs);
         }
     } else if (data.moveType == 4) {
         float orientation = core::coords::serverToCanonicalYaw(data.facingAngle);

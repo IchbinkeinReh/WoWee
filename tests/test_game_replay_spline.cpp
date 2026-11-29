@@ -756,3 +756,32 @@ TEST_CASE("a falling monster move falls", "[replay][blockspline]") {
     for (const float d : {0.5f, 40.0f, 93.0f, 150.0f})
         CHECK(wowee::game::fallDistance(wowee::game::fallTime(d), 0.0f, false) == Catch::Approx(d).margin(0.01f));
 }
+
+// 0x0073c8e0, a stop (type 1): within pathDistTol (1 yd) the unit is put on
+// the point at once; further off it is run there at max(28, 4 x run) yd/s.
+TEST_CASE("a stop further off than a yard is run to (0x0073c8e0)", "[replay][blockspline]") {
+    Session s;
+    const auto e = make(s, spline(straight({kAt, kAt + glm::vec3(10, 0, 0)}), glm::vec3(0.0f), 0, 1));
+    const auto stopAt = [&](const glm::vec3& p) {
+        wowee::network::Packet stop(wowee::game::wireOpcode(Opcode::SMSG_MONSTER_MOVE));
+        stop.writePackedGuid(kWalker);
+        stop.writeUInt8(0);
+        for (float f : {p.x, p.y, p.z}) stop.writeFloat(f);
+        stop.writeUInt32(9);
+        stop.writeUInt8(1);
+        s.receive(stop);
+    };
+    stopAt(kAt + glm::vec3(10, 0, 0));
+    e->updateMovement(100.0f);
+    REQUIRE(closeTo(placeOf(*e), kAt + glm::vec3(10, 0, 0), 0.05f));
+    const glm::vec3 closeStop = kAt + glm::vec3(10.5f, 0, 0);
+    stopAt(closeStop);
+    CHECK(closeTo(placeOf(*e), closeStop, 0.05f));
+    const glm::vec3 farStop = kAt + glm::vec3(15.5f, 0, 0);
+    stopAt(farStop);
+    CHECK_FALSE(closeTo(placeOf(*e), farStop, 1.0f));
+    e->updateMovement(0.1f);
+    CHECK_FALSE(closeTo(placeOf(*e), farStop, 0.5f));
+    e->updateMovement(0.2f);
+    CHECK(closeTo(placeOf(*e), farStop, 0.05f));
+}
