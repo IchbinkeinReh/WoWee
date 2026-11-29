@@ -3825,3 +3825,29 @@ TEST_CASE("a talent wipe is asked and confirmed only beside its trainer (0x006db
     CHECK(s.sent().of(Opcode::MSG_TALENT_WIPE_CONFIRM).size() == 1);
     s.handler().setAddonEventCallback({});
 }
+
+// 0x0052bb10: being saved ends the lock question (0x00513b20(0,0,0),
+// INSTANCE_LOCK_STOP).
+TEST_CASE("an instance save ends the lock question (0x0052bb10)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& event, const std::vector<std::string>&) {
+        if (event.rfind("INSTANCE_LOCK_", 0) == 0) events.push_back(event);
+    });
+    wowee::network::Packet query(wowee::game::wireOpcode(Opcode::SMSG_INSTANCE_LOCK_WARNING_QUERY));
+    query.writeUInt32(60000);
+    query.writeUInt32(0);
+    query.writeUInt8(0);
+    s.receive(query);
+    float left = 0.0f;
+    bool before = false;
+    uint32_t mask = 0;
+    REQUIRE(s.handler().getInstanceLockPrompt(left, before, mask));
+    wowee::network::Packet saved(wowee::game::wireOpcode(Opcode::SMSG_INSTANCE_SAVE_CREATED));
+    saved.writeUInt32(0);
+    s.receive(saved);
+    CHECK_FALSE(s.handler().getInstanceLockPrompt(left, before, mask));
+    CHECK(events == std::vector<std::string>{"INSTANCE_LOCK_START", "INSTANCE_LOCK_STOP"});
+    s.handler().setAddonEventCallback({});
+}

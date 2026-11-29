@@ -1035,9 +1035,18 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
         // INSTANCE_SAVED, a system line, for the zero the server sends
         // (0x0052bb10; a one is a debug-only lock notice). This printed
         // "You are now saved to this instance."
+        // The zero also ends a lock question still asked (0x00513b20(0, 0, 0):
+        // INSTANCE_LOCK_STOP 0x279) before the line; the one is the line
+        // "(Debug-Only Lock Notice) " and INSTANCE_SAVED.
         const uint32_t kind = packet.hasRemaining(4) ? packet.readUInt32() : 0;
-        if (kind == 0)
-            owner_.addSystemChatMessage(interfaceString("INSTANCE_SAVED", "You are now saved to this instance"));
+        const std::string saved = interfaceString("INSTANCE_SAVED", "You are now saved to this instance");
+        if (kind == 0) {
+            instanceLock_ = InstanceLockPrompt{};
+            owner_.fireAddonEvent("INSTANCE_LOCK_STOP", {});
+            owner_.addSystemChatMessage(saved);
+        } else if (kind == 1) {
+            owner_.addSystemChatMessage("(Debug-Only Lock Notice) " + saved);
+        }
     };
     table[Opcode::SMSG_RAID_INSTANCE_MESSAGE] = [this](network::Packet& packet) {
         // The type, the map, its difficulty and a time, worded by 0x0050ca80:
