@@ -136,6 +136,9 @@ public:
     /// points of interest dropped and asked for again, the whole log in one
     /// CMSG_QUEST_POI_QUERY (0x005e6940).
     void refreshQuestPois();
+    /// The quests asked about since the last frame, their POIs in one
+    /// CMSG_QUEST_POI_QUERY of up to 25 (0x005e6940, T491).
+    void flushQuestPoiQueries();
     /// The client's 25-entry quest POI icon list, filled from
     /// SMSG_QUEST_POI_QUERY_RESPONSE (0x005e7370) for every map.
     [[nodiscard]] QuestPoiIconList& questPoiIcons() { return questPoiIcons_; }
@@ -559,6 +562,8 @@ private:
     std::vector<QuestLogEntry> questLog_;
     uint32_t selectedQuestId_ = 0;
     std::unordered_set<uint32_t> pendingQuestQueryIds_;
+    /// Quests whose POIs are to be asked for, in the order asked (T491).
+    std::vector<uint32_t> pendingPoiQuests_;
 
     // Quest giver status per NPC
     std::unordered_map<uint64_t, QuestGiverStatus> npcQuestStatus_;

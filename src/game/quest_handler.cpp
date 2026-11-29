@@ -1312,17 +1312,29 @@ bool QuestHandler::requestQuestQuery(uint32_t questId, bool force) {
     owner_.getSocket()->send(pkt);
     pendingQuestQueryIds_.insert(questId);
 
-    // WotLK supports CMSG_QUEST_POI_QUERY to get objective map locations.
-    if (owner_.getPacketParsers() && owner_.getPacketParsers()->questLogStride() == 5) {
-        const uint32_t wirePoiQuery = wireOpcode(Opcode::CMSG_QUEST_POI_QUERY);
-        if (wirePoiQuery != 0xFFFF) {
-            network::Packet poiPkt(static_cast<uint16_t>(wirePoiQuery));
-            poiPkt.writeUInt32(1);          // count = 1
-            poiPkt.writeUInt32(questId);
-            owner_.getSocket()->send(poiPkt);
-        }
-    }
+    // WotLK's objective map locations: not one CMSG_QUEST_POI_QUERY a quest
+    // but the quests of the moment together, up to 25 a packet
+    // (0x005e6940, T491) - flushQuestPoiQueries, next frame.
+    if (owner_.getPacketParsers() && owner_.getPacketParsers()->questLogStride() == 5 &&
+        std::find(pendingPoiQuests_.begin(), pendingPoiQuests_.end(), questId) == pendingPoiQuests_.end())
+        pendingPoiQuests_.push_back(questId);
     return true;
+}
+
+void QuestHandler::flushQuestPoiQueries() {
+    if (pendingPoiQuests_.empty()) return;
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    const uint16_t wire = wireOpcode(Opcode::CMSG_QUEST_POI_QUERY);
+    if (wire == 0xFFFF) { pendingPoiQuests_.clear(); return; }
+    constexpr size_t kMaxPerQuery = 25;
+    for (size_t at = 0; at < pendingPoiQuests_.size(); at += kMaxPerQuery) {
+        const size_t n = std::min(kMaxPerQuery, pendingPoiQuests_.size() - at);
+        network::Packet pkt(wire);
+        pkt.writeUInt32(static_cast<uint32_t>(n));
+        for (size_t i = 0; i < n; ++i) pkt.writeUInt32(pendingPoiQuests_[at + i]);
+        owner_.getSocket()->send(pkt);
+    }
+    pendingPoiQuests_.clear();
 }
 
 void QuestHandler::acceptQuest() {

@@ -799,6 +799,9 @@ void GameHandler::updateTimers(float deltaTime) {
         }
     }
 
+    // The quests asked about this frame, their POIs in one query (T491).
+    if (questHandler_) questHandler_->flushQuestPoiQueries();
+
     if (pendingLoginQuestResync_) {
         pendingLoginQuestResyncTimeout_ -= deltaTime;
         if (resyncQuestLogFromServerSlots(true)) {

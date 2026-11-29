@@ -734,6 +734,13 @@ void WorldSocket::tryParsePackets(size_t callbackRoom) {
                      " buffered=", (receiveBuffer.size() - parseOffset));
             --headerTracePacketsLeft;
         }
+        if ((receiveBuffer.size() - parseOffset) < totalSize) {
+            // Not enough data yet - header stays decrypted in buffer
+            break;
+        }
+
+        // Logged once the whole packet is here, not once per partial read
+        // (T494).
         if (isLoginPipelineSmsg(opcode)) {
             LOG_INFO("WS RX LOGIN opcode=0x", std::hex, opcode, std::dec,
                      " size=", size, " payload=", payloadLen,
@@ -752,10 +759,6 @@ void WorldSocket::tryParsePackets(size_t callbackRoom) {
                       " reason='", packetTraceReason_, "'");
         }
 
-        if ((receiveBuffer.size() - parseOffset) < totalSize) {
-            // Not enough data yet - header stays decrypted in buffer
-            break;
-        }
 
         // Extract payload (skip header). Guard allocation failures so malformed
         // streams cannot unwind into application-level OOM crashes.
