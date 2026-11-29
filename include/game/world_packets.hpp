@@ -4183,7 +4183,8 @@ public:
                                                  uint8_t destBag, uint8_t destSlot, uint32_t splitCount = 0);
     // Inventory to bank
     static network::Packet buildInventoryToBank(uint64_t guid, uint8_t tabId, uint8_t bankSlot,
-                                                 uint8_t srcBag, uint8_t srcSlot, uint32_t splitCount = 0);
+                                                 uint8_t srcBag, uint8_t srcSlot, uint32_t splitCount = 0,
+                                                 uint32_t destEntry = 0);
     /// AutoStoreGuildBankItem's (0x005a63f0): bankToBank 0, the tab and slot,
     /// the item's entry, autoStore 1, the slot's stack count, toChar 1, 0.
     static network::Packet buildAutoStore(uint64_t guid, uint8_t tabId, uint8_t bankSlot,

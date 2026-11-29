@@ -2063,7 +2063,9 @@ static int lua_PickupGuildBankItem(lua_State* L) {
         // Refused, the item stays on the cursor (0x005a50c0 returns first);
         // sent, the cursor is let go with the bag item's lock (0x00519280(1, 1),
         // case 1 -> 0x00513770): the slot is not left grey (T432).
-        if (gh->guildBankDepositItem(tab0, slot0, srcBag, srcSlot)) clearCursorItem(L);
+        // The cursor's part of the stack goes with it (T536: 0x005a50c0
+        // writes the split for an empty bank slot).
+        if (gh->guildBankDepositItem(tab0, slot0, srcBag, srcSlot, s_cursorSplit)) clearCursorItem(L);
         return 0;
     }
     // Carrying a bank item already: a move inside the bank (0x005a5410) -

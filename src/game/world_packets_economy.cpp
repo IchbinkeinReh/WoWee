@@ -501,14 +501,14 @@ network::Packet GuildBankSwapItemsPacket::buildBankToInventory(
 
 network::Packet GuildBankSwapItemsPacket::buildInventoryToBank(
     uint64_t guid, uint8_t tabId, uint8_t bankSlot,
-    uint8_t srcBag, uint8_t srcSlot, uint32_t splitCount)
+    uint8_t srcBag, uint8_t srcSlot, uint32_t splitCount, uint32_t destEntry)
 {
     network::Packet p(wireOpcode(Opcode::CMSG_GUILD_BANK_SWAP_ITEMS));
     p.writeUInt64(guid);
     p.writeUInt8(0);          // bankToBank = 0 (involves player inventory)
     p.writeUInt8(tabId);
     p.writeUInt8(bankSlot);   // destination slot within the tab
-    p.writeUInt32(0);         // itemEntry
+    p.writeUInt32(destEntry); // the bank slot's item, 0 when empty (0x005a50c0)
     p.writeUInt8(0);          // autoStore = 0
     p.writeUInt8(srcBag);     // playerBag
     p.writeUInt8(srcSlot);    // playerSlot

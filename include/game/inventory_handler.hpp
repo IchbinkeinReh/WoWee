@@ -834,7 +834,9 @@ public:
     /// TRADE_POTENTIAL_BIND_ENCHANT's answer for an item (0x005869a0).
     [[nodiscard]] bool enchantWouldBind(uint64_t itemGuid) const;
     /// False where it was refused and nothing was sent (0x005a50c0).
-    bool guildBankDepositItem(uint8_t tabId, uint8_t bankSlot, uint8_t srcBag, uint8_t srcSlot);
+    /// `split` is the part of the bag stack the cursor carries, 0 for all.
+    bool guildBankDepositItem(uint8_t tabId, uint8_t bankSlot, uint8_t srcBag, uint8_t srcSlot,
+                              uint32_t split = 0);
     /// What became of a guild bank item put down inside the bank (0x005a5410).
     enum class GuildBankMove { Ignored, Refused, Dropped, Sent };
     /// A guild bank item held on the cursor (its entry, tab and slot from

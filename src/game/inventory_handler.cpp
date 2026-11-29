@@ -5552,7 +5552,8 @@ void guildBankPermissionError(GameHandler& gh) {
 }
 } // namespace
 
-bool InventoryHandler::guildBankDepositItem(uint8_t tabId, uint8_t bankSlot, uint8_t srcBag, uint8_t srcSlot) {
+bool InventoryHandler::guildBankDepositItem(uint8_t tabId, uint8_t bankSlot, uint8_t srcBag, uint8_t srcSlot,
+                                            uint32_t split) {
     // 0x005a50c0: a refusal says so and returns before anything is sent or
     // let go - the item stays on the cursor as it was picked up (T429). The
     // tab's deposit right (0x005a41c0 bit 2) is asked last, game error 0x5f.
@@ -5562,7 +5563,29 @@ bool InventoryHandler::guildBankDepositItem(uint8_t tabId, uint8_t bankSlot, uin
         guildBankPermissionError(owner_);
         return false;
     }
-    auto packet = GuildBankSwapItemsPacket::buildInventoryToBank(guildBankerGuid_, tabId, bankSlot, srcBag, srcSlot);
+    // The amount (0x005a50c0, after the bag and slot): with the item's stack
+    // size known, onto an empty slot the cursor's split (0 = all); onto the
+    // same item the split or the whole stack, at most what the bank stack has
+    // room for; anything else 0 (a swap). The bank slot's item is sent too.
+    const auto* dest = guildBankData_.slotAt(tabId, bankSlot);
+    const uint32_t destEntry = dest ? dest->itemEntry : 0u;
+    uint32_t amount = 0;
+    const uint64_t guid = itemGuidAtWire(srcBag, srcSlot);
+    const auto online = owner_.onlineItemsRef().find(guid);
+    const uint32_t srcEntry = online != owner_.onlineItemsRef().end() ? online->second.entry : 0u;
+    const auto* info = srcEntry != 0 ? owner_.getItemInfo(srcEntry) : nullptr;
+    const uint32_t maxStack = info && info->valid && info->maxStack > 0 ? static_cast<uint32_t>(info->maxStack) : 0u;
+    if (maxStack != 0) {
+        if (destEntry == 0) {
+            amount = split;
+        } else if (destEntry == srcEntry) {
+            const uint32_t room = maxStack > dest->stackCount ? maxStack - dest->stackCount : 0u;
+            const uint32_t want = split != 0 ? split : online->second.stackCount;
+            amount = want < room ? want : room;
+        }
+    }
+    auto packet = GuildBankSwapItemsPacket::buildInventoryToBank(guildBankerGuid_, tabId, bankSlot, srcBag, srcSlot,
+                                                                 amount, destEntry);
     owner_.getSocket()->send(packet);
     return true;
 }

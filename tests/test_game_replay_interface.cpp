@@ -7980,6 +7980,59 @@ TEST_CASE("a guild bank item is moved inside the bank (0x005a5410)", "[replay][i
     CHECK(ui.is("CursorHasItem() == nil"));
 }
 
+// T536 (FIXER CL): a bag item dropped in the guild bank carries the amount
+// 0x005a50c0 writes - the cursor's split onto an empty slot, onto the same
+// item the split or the stack up to the room left - and the bank slot's item.
+TEST_CASE("a split bag stack deposits only the split (T536, 0x005a50c0)", "[replay][interface]") {
+    constexpr uint64_t kLinen = 0x4000000000000D01ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    carryForAuction(s, 0, kLinen, 2589, 20);
+    auto& info = s.handler().itemInfoCacheRef()[2589];
+    info.valid = true;
+    info.name = "Linen Cloth";
+    info.maxStack = 20;
+    openTestGuildBank(s);
+    const auto moves = [&] { return s.sent().of(Opcode::CMSG_GUILD_BANK_SWAP_ITEMS); };
+    const auto deposit = [&] {
+        wowee::network::Packet p = moves().back();
+        p.readUInt64();
+        struct { uint8_t bankToBank, tab, slot; uint32_t destEntry; uint8_t autoStore, bag, bagSlot, toChar; uint32_t amount; } d{};
+        d.bankToBank = p.readUInt8();
+        d.tab = p.readUInt8();
+        d.slot = p.readUInt8();
+        d.destEntry = p.readUInt32();
+        d.autoStore = p.readUInt8();
+        d.bag = p.readUInt8();
+        d.bagSlot = p.readUInt8();
+        d.toChar = p.readUInt8();
+        d.amount = p.readUInt32();
+        return d;
+    };
+    ui.run("SplitContainerItem(0, 1, 3)");
+    ui.run("PickupGuildBankItem(1, 50)");
+    REQUIRE(moves().size() == 1);
+    {
+        const auto d = deposit();
+        CHECK(d.bankToBank == 0);
+        CHECK(d.slot == 49);
+        CHECK(d.destEntry == 0);
+        CHECK(d.toChar == 0);
+        CHECK(d.amount == 3);
+    }
+    // The whole stack onto five of the same: what fifteen of room take.
+    ui.run("PickupContainerItem(0, 1)");
+    ui.run("PickupGuildBankItem(1, 1)");
+    REQUIRE(moves().size() == 2);
+    {
+        const auto d = deposit();
+        CHECK(d.slot == 0);
+        CHECK(d.destEntry == 2589);
+        CHECK(d.amount == 15);
+    }
+}
+
 // Z's open guild bank item (FIXER AA): AutoStoreGuildBankItem (0x005a63f0)
 // sends autoStore 1 with the slot's entry and stack - WoWee sent autoStore 0
 // to bag 0 slot 0, which the realm refuses - then GUILDBANKBAGSLOTS_CHANGED;
