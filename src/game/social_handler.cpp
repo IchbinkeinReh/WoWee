@@ -959,20 +959,31 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
     // ERR_BG_PLAYER_JOINED_SS and ERR_BG_PLAYER_LEFT_S, system lines naming
     // the player (0x0054b510) - "Name-Realm" for one from another realm,
     // which a name from the cache already is. These were English.
-    table[Opcode::SMSG_BATTLEGROUND_PLAYER_JOINED] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(8)) {
-            const std::string name = owner_.lookupName(packet.readUInt64());
-            if (!name.empty())
+    // A name not known yet is asked for with the line as its callback
+    // (0x0067d770 with 0x0054a530 / 0x0054a5c0), said when the answer finds
+    // it; this said nothing for a player not met before.
+    const auto bgPlayerLine = [this](uint64_t guid, bool joined) {
+        const auto say = [this, joined](const std::string& name) {
+            if (joined)
                 gameError(owner_, ErrTo::Chat, "ERR_BG_PLAYER_JOINED_SS",
                           "|Hplayer:%s|h[%s]|h has joined the battle", {name, name});
-        }
-    };
-    table[Opcode::SMSG_BATTLEGROUND_PLAYER_LEFT] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(8)) {
-            const std::string name = owner_.lookupName(packet.readUInt64());
-            if (!name.empty())
+            else
                 gameError(owner_, ErrTo::Chat, "ERR_BG_PLAYER_LEFT_S", "%s has left the battle", {name});
+        };
+        if (const std::string& name = owner_.lookupName(guid); !name.empty()) {
+            say(name);
+            return;
         }
+        owner_.askNameThen(guid, joined ? "bg player joined" : "bg player left",
+                           [say](bool found, const std::string& name) {
+                               if (found && !name.empty()) say(name);
+                           });
+    };
+    table[Opcode::SMSG_BATTLEGROUND_PLAYER_JOINED] = [bgPlayerLine](network::Packet& packet) {
+        if (packet.hasRemaining(8)) bgPlayerLine(packet.readUInt64(), true);
+    };
+    table[Opcode::SMSG_BATTLEGROUND_PLAYER_LEFT] = [bgPlayerLine](network::Packet& packet) {
+        if (packet.hasRemaining(8)) bgPlayerLine(packet.readUInt64(), false);
     };
 
     // ---- Instance ----

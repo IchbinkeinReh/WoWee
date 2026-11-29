@@ -4059,3 +4059,33 @@ TEST_CASE("the AFK report system is said only when it changes (0x006e2e90)", "[r
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
 }
+
+// 0x0054b510: a battleground player whose name is not known yet is asked
+// for, and the line said when the answer comes (0x0054a530).
+TEST_CASE("a battleground joiner not met before is named when the answer comes (0x0054b510)",
+          "[replay][playtest]") {
+    constexpr uint64_t kJoiner = 0x0000000000000777ull;
+    Session s;
+    s.setConnected(true);
+    spawnPlayer(s);
+    const size_t chat = s.handler().getChatHistory().size();
+    const size_t asked = s.sent().of(Opcode::CMSG_NAME_QUERY).size();
+    wowee::network::Packet joined(wowee::game::wireOpcode(Opcode::SMSG_BATTLEGROUND_PLAYER_JOINED));
+    joined.writeUInt64(kJoiner);
+    s.receive(joined);
+    CHECK(s.handler().getChatHistory().size() == chat);
+    CHECK(s.sent().of(Opcode::CMSG_NAME_QUERY).size() == asked + 1);
+    wowee::network::Packet answer(wowee::game::wireOpcode(Opcode::SMSG_NAME_QUERY_RESPONSE));
+    answer.writePackedGuid(kJoiner);
+    answer.writeUInt8(0);
+    answer.writeString("Midai");
+    answer.writeString("");
+    for (int i = 0; i < 3; ++i) answer.writeUInt8(1);
+    answer.writeUInt8(0);
+    s.receive(answer);
+    REQUIRE(s.handler().getChatHistory().size() == chat + 1);
+    CHECK(s.handler().getChatHistory().back().message.find("Midai") != std::string::npos);
+    // Known now: said at once.
+    s.receive(joined);
+    CHECK(s.handler().getChatHistory().size() == chat + 2);
+}
