@@ -417,6 +417,10 @@ TEST_CASE("items come with a count after the own name", "[mcp][gm]") {
         INFO(command);
         CHECK_FALSE(gives(command, c));
     }
+    // The refusal says how many may be taken back (tester T531).
+    const auto refused = wowee::mcp::judgeGmCommand(".additem Locki 49426 -60", c);
+    CHECK_FALSE(refused.allowed());
+    CHECK(refused.why.find("0 of item 49426 given, 60 asked") != std::string::npos);
 }
 
 TEST_CASE("an .additem names its item and count", "[mcp][gm]") {

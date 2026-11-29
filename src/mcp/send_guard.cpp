@@ -604,6 +604,16 @@ Verdict judgeGmCommand(std::string_view text, const GuardContext& context) {
         }
     }
     if (!gmWordsAllowed(words, context.ownName, context.ownGuildName, context.itemsAdded)) {
+        // A take-back beyond what this server's own .additem gave says how
+        // many it may take (tester T531).
+        if (const auto change = additemOf(text);
+            change && change->second < 0 && words.size() == 4 && lower(words[1]) == lower(context.ownName)) {
+            const auto given = context.itemsAdded.find(change->first);
+            const uint32_t held = given != context.itemsAdded.end() ? given->second : 0;
+            return never(".additem takes back only what this server's own .additem gave: " +
+                         std::to_string(held) + " of item " + std::to_string(change->first) + " given, " +
+                         std::to_string(-change->second) + " asked");
+        }
         return never("the command ." + words[0] + (words.size() > 1 ? " " + words[1] : std::string()) +
                      " is not one the MCP server gives like that (docs/MCP_SERVER.md lists them)");
     }

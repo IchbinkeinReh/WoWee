@@ -259,9 +259,17 @@ void gm(ToolContext& context, const json& args, Script& script) {
     // act of a player's, so it is not typed: a dialog or an edit box that has
     // the keyboard is not in its way.
     // For an `.additem`: how many of the item the bags held before it.
+    // A currency token is counted in the currency list, which GetItemCount
+    // (0x0051c2e0, the bags only) leaves out (tester T531): both are added.
     const auto change = additemOf(command);
     const std::string countChunk =
-        change ? "return GetItemCount(" + std::to_string(change->first) + ")" : std::string();
+        change ? "local id = " + std::to_string(change->first) +
+                     " local n = GetItemCount(id) or 0"
+                     " for i = 1, (GetCurrencyListSize() or 0) do"
+                     " local _, header, _, _, _, count, _, _, item = GetCurrencyListInfo(i)"
+                     " if not header and item == id then n = n + (count or 0) end"
+                     " end return n"
+               : std::string();
     auto countBefore = std::make_shared<std::optional<int64_t>>();
     script.then([&context, guard, command, countChunk, countBefore](Script& s) {
         context.origin.actedByServer();
