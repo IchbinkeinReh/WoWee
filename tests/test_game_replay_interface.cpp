@@ -9967,3 +9967,37 @@ TEST_CASE("the server time is asked again at the daily reset (DAT_00c23af8)", "[
     ui.run("GetQuestResetTime()");
     CHECK(s.sent().of(Opcode::CMSG_QUERY_TIME).size() == before + 1);
 }
+
+// SMSG_ARENA_TEAM_ROSTER (0x005a3e10) and SMSG_ARENA_TEAM_STATS (0x005a2d50)
+// are kept and told only for one of the player's own teams (DAT_00c0f840,
+// from PLAYER_FIELD_ARENA_TEAM_INFO); another team's are dropped.
+TEST_CASE("arena roster and stats of a team not the player's are dropped", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100},
+                   {UF::PLAYER_FIELD_ARENA_TEAM_INFO_1_1, 7}});
+    Interface ui(s);
+    ui.run("byR = 0 byU = 0 local f = CreateFrame('Frame') f:RegisterEvent('ARENA_TEAM_ROSTER_UPDATE') "
+           "f:RegisterEvent('ARENA_TEAM_UPDATE') "
+           "f:SetScript('OnEvent', function(_, e) if e == 'ARENA_TEAM_UPDATE' then byU = byU + 1 "
+           "else byR = byR + 1 end end)");
+    const auto roster = [&](uint32_t team) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_ARENA_TEAM_ROSTER));
+        p.writeUInt32(team);
+        p.writeUInt8(0);
+        p.writeUInt32(0);
+        p.writeUInt32(2);
+        s.receive(p);
+    };
+    const auto stats = [&](uint32_t team) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_ARENA_TEAM_STATS));
+        p.writeUInt32(team);
+        for (int i = 0; i < 6; ++i) p.writeUInt32(1);
+        s.receive(p);
+    };
+    roster(9);
+    stats(9);
+    CHECK(ui.is("byR == 0 and byU == 0"));
+    roster(7);
+    stats(7);
+    CHECK(ui.is("byR == 1 and byU == 1"));
+}

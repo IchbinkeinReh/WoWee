@@ -6522,6 +6522,16 @@ void SocialHandler::handleArenaTeamQueryResponse(network::Packet& packet) {
     }
 }
 
+static uint32_t arenaSlotTeam(GameHandler& owner, uint32_t slot);
+/// One of the player's three arena team ids (DAT_00c0f840, filled from
+/// PLAYER_FIELD_ARENA_TEAM_INFO by 0x005a3700); 0 is none.
+static bool isOwnArenaTeam(GameHandler& owner, uint32_t teamId) {
+    if (teamId == 0) return false;
+    for (uint32_t slot = 0; slot < 3; ++slot)
+        if (arenaSlotTeam(owner, slot) == teamId) return true;
+    return false;
+}
+
 void SocialHandler::handleArenaTeamRoster(network::Packet& packet) {
     // teamId(4) + unk308(1) + memberCount(4) + teamType(4), then the members.
     //
@@ -6532,6 +6542,12 @@ void SocialHandler::handleArenaTeamRoster(network::Packet& packet) {
     // enough either way.
     if (!packet.hasRemaining(13)) return;
     const uint32_t teamId = packet.readUInt32();
+    // 0x005a3e10: only a roster of one of the player's own teams is kept and
+    // told (ARENA_TEAM_ROSTER_UPDATE); any other is dropped.
+    if (!isOwnArenaTeam(owner_, teamId)) {
+        packet.skipAll();
+        return;
+    }
     // 3.0.8 added this, and it does more than mark a version: the server writes
     // the two trailing floats per member only when it is set.
     const bool hasTrailingFloats = packet.readUInt8() != 0;
@@ -6701,6 +6717,8 @@ void SocialHandler::handleArenaTeamStats(network::Packet& packet) {
     stats.weekGames = packet.readUInt32(); stats.weekWins = packet.readUInt32();
     stats.seasonGames = packet.readUInt32(); stats.seasonWins = packet.readUInt32();
     stats.rank = packet.readUInt32();
+    // 0x005a2d50: only for one of the player's own teams.
+    if (!isOwnArenaTeam(owner_, stats.teamId)) return;
     // ARENA_TEAM_UPDATE, as 0x005a2d50 fires it once the figures are in;
     // the PvP panel's ratings and games redraw on it and on nothing else.
     bool known = false;
