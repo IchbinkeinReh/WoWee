@@ -985,50 +985,17 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
             return;
         }
 
-        bool removed = false;
-        std::string removedTitle;
-        for (auto it = questLog_.begin(); it != questLog_.end(); ++it) {
-            if (it->questId == questId) {
-                removedTitle = it->title;
-                questLog_.erase(it);
-                removed = true;
-                break;
-            }
-        }
-        if (currentQuestDetails_.questId == questId) {
-            questDetailsOpen_ = false;
-            questDetailsOpenTime_ = std::chrono::steady_clock::time_point{};
-            currentQuestDetails_ = QuestDetailsData{};
-            removed = true;
-        }
-        if (currentQuestRequestItems_.questId == questId) {
-            questRequestItemsOpen_ = false;
-            currentQuestRequestItems_ = QuestRequestItemsData{};
-            removed = true;
-        }
-        if (currentQuestOfferReward_.questId == questId) {
-            questOfferRewardOpen_ = false;
-            currentQuestOfferReward_ = QuestOfferRewardData{};
-            removed = true;
-        }
-        if (removed) {
-            owner_.setQuestTracked(questId, false);
-            // ERR_QUEST_FORCE_REMOVED_S in chat, and nothing for a quest whose
-            // title is not known (0x006d8370). This was English, with the id
-            // standing in for a missing title.
-            if (!removedTitle.empty()) {
-                owner_.addSystemChatMessage(questTitleText("ERR_QUEST_FORCE_REMOVED_S",
-                    "The quest %s has been removed from your quest log", removedTitle));
-            }
-            // QUEST_LOG_UPDATE (293) and UNIT_QUEST_LOG_CHANGED (460) are the
-            // two names a quest leaving the log raises. QUEST_REMOVED, which
-            // this site added, is a name from a later expansion: the client has
-            // it neither in its event-id table nor once in Wow.exe, and no frame
-            // of this interface registers it.
-            if (owner_.addonEventCallbackRef()) {
-                owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
-                owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
-            }
+        // 0x006d8370 says ERR_QUEST_FORCE_REMOVED_S (0x2d1) with the title
+        // the quest cache holds (0x0067de90, no callback: nothing for a quest
+        // never queried) and does nothing else. The log row goes with the
+        // realm's PLAYER_QUEST_LOG slot update (syncQuestLogMembershipFromSlots,
+        // which also unwatches it and raises QUEST_LOG_UPDATE); the open quest
+        // windows stay as they are. This dropped the row, closed the windows
+        // and raised the log events itself.
+        if (const QuestLogEntry* cached = questCacheRecord(questId); cached && !cached->title.empty()) {
+            owner_.addSystemChatMessage(questTitleText("ERR_QUEST_FORCE_REMOVED_S",
+                "The quest %s has been removed from your quest log", cached->title));
+            owner_.playGameErrorSound("ERR_QUEST_FORCE_REMOVED_S");
         }
     };
 

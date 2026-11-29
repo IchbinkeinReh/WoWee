@@ -462,6 +462,40 @@ TEST_CASE("a quest the server takes out of its slot is watched no more", "[repla
     CHECK(s.handler().getQuestWatchOrder() == std::vector<uint32_t>{9340});
 }
 
+TEST_CASE("a quest force-removed is said, and leaves the log by its slot (0x006d8370)", "[replay][quest]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181}});
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{slotField(0, 0, 5), 9387}}));
+    s.receive(questAnswer(9387, "wotlk"));
+    REQUIRE(questOf(s, 9387));
+    const auto saidTitle = [&] {
+        size_t n = 0;
+        for (const auto& m : s.handler().getChatHistory())
+            if (m.message.find(kTitle) != std::string::npos) ++n;
+        return n;
+    };
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>&) {
+        if (name.rfind("QUEST", 0) == 0 || name == "UNIT_QUEST_LOG_CHANGED") events.push_back(name);
+    });
+    const size_t before = saidTitle();
+    wowee::network::Packet removed(wowee::game::wireOpcode(Opcode::SMSG_QUEST_FORCE_REMOVE));
+    removed.writeUInt32(9387);
+    s.receive(removed);
+    CHECK(saidTitle() == before + 1);
+    CHECK(questOf(s, 9387));  // the packet alone takes nothing out
+    CHECK(events.empty());
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{slotField(0, 0, 5), 0}}));
+    CHECK_FALSE(questOf(s, 9387));
+    CHECK(std::count(events.begin(), events.end(), std::string("QUEST_LOG_UPDATE")) == 1);
+    // A quest never queried has no title to say.
+    wowee::network::Packet unknown(wowee::game::wireOpcode(Opcode::SMSG_QUEST_FORCE_REMOVE));
+    unknown.writeUInt32(4711);
+    const size_t chat = s.handler().getChatHistory().size();
+    s.receive(unknown);
+    CHECK(s.handler().getChatHistory().size() == chat);
+}
+
 TEST_CASE("quests without a zone stand under the client's own header", "[replay][quest]") {
     Session s;
     s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181}});
