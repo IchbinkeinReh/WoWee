@@ -3601,6 +3601,12 @@ void Application::shutdownPortraits() {
     facePictures_.assign(facePictures_.size(), std::string());
     for (auto& [id, figure] : unitFigures_)
         if (figure.view) figure.view->shutdown(renderer.get());
+    // The model frames' views too (T496), the hidden ones T477 keeps among
+    // them: each holds an M2 renderer, a target and the device, and is
+    // registered with the renderer. Left to ~Application they shut down
+    // after the renderer and the device had gone, and every quit ended in a
+    // SIGSEGV in ModelFrameView::shutdown.
+    modelFrameViews_.clear();
 }
 
 void Application::handleDeviceLoss(rendering::VkContext& vk) {
