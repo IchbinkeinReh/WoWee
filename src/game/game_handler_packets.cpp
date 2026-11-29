@@ -1065,17 +1065,27 @@ void GameHandler::registerCoreOpcodes() {
             gameObjectStateCallback_(guid, static_cast<uint8_t>(entity->getField(bytes1) & 0xFF));
     };
     dispatchTable_[Opcode::SMSG_FORCED_DEATH_UPDATE] = [this](network::Packet& packet) {
-        playerDead_ = true;
+        packet.skipAll();
+        // Nothing without the player object (0x006e2e90 case 0x37a).
+        const auto player = getEntityManager().getEntity(getPlayerGuid());
+        const uint16_t healthIndex = fieldIndex(UF::UNIT_FIELD_HEALTH);
+        if (!player || healthIndex == 0xFFFF) return;
         // The stamp first, then the event: 0x006e0000.c:2497 runs the death
         // decision and only then the routine that says the words, and the
         // interface's PLAYER_DEAD handler asks GetReleaseTimeRemaining to
         // decide whether there is a release dialog at all.
         decideReleaseTimer();
-        // PLAYER_DEAD and no words (0x006e2e90 case 0x37a, 0x00520f70); this
-        // also printed English "You have been killed."
-        fireAddonEvent("PLAYER_DEAD", {});
-        LOG_INFO("SMSG_FORCED_DEATH_UPDATE: player force-killed");
-        packet.skipAll();
+        // 0x00520f70 asks the player's own health: PLAYER_DEAD only while it
+        // is below one, else PLAYER_ALIVE - no words either way (this also
+        // printed English "You have been killed."), and a living player was
+        // not made dead by it.
+        if (static_cast<int32_t>(player->getField(healthIndex)) < 1) {
+            playerDead_ = true;
+            fireAddonEvent("PLAYER_DEAD", {});
+        } else {
+            fireAddonEvent("PLAYER_ALIVE", {});
+        }
+        LOG_INFO("SMSG_FORCED_DEATH_UPDATE: health ", player->getField(healthIndex));
     };
     // SMSG_DEFENSE_MESSAGE - moved to ChatHandler::registerOpcodes
     dispatchTable_[Opcode::SMSG_CORPSE_RECLAIM_DELAY] = [this](network::Packet& packet) {

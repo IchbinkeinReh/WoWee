@@ -3761,3 +3761,24 @@ TEST_CASE("a corpse brought back where it lies has no resurrection pending (T539
     CHECK_FALSE(s.handler().isPlayerDead());
     CHECK_FALSE(s.handler().resurrectPendingRef());
 }
+
+// 0x006e2e90 case 0x37a -> 0x00520f70: PLAYER_DEAD only while the player's
+// health is below one, else PLAYER_ALIVE.
+TEST_CASE("a forced death update asks the player's health (0x00520f70)", "[replay][death]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& event, const std::vector<std::string>&) {
+        if (event == "PLAYER_DEAD" || event == "PLAYER_ALIVE") events.push_back(event);
+    });
+    const auto forced = [&] { s.receive(wowee::network::Packet(wowee::game::wireOpcode(Opcode::SMSG_FORCED_DEATH_UPDATE))); };
+    forced();
+    CHECK(events == std::vector<std::string>{"PLAYER_ALIVE"});
+    CHECK_FALSE(s.handler().isPlayerDead());
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_HEALTH, 0}}));
+    events.clear();
+    forced();
+    CHECK(events == std::vector<std::string>{"PLAYER_DEAD"});
+    CHECK(s.handler().isPlayerDead());
+    s.handler().setAddonEventCallback({});
+}
