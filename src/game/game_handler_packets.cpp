@@ -4234,7 +4234,6 @@ void GameHandler::registerRemainingOpcodes() {
         Opcode::SMSG_UPDATE_ACCOUNT_DATA_COMPLETE,
         Opcode::SMSG_UPDATE_INSTANCE_OWNERSHIP,
         Opcode::SMSG_UPDATE_LAST_INSTANCE,
-        Opcode::SMSG_VOICE_CHAT_STATUS,
         Opcode::SMSG_VOICE_PARENTAL_CONTROLS,
         Opcode::SMSG_VOICE_SESSION_ADJUST_PRIORITY,
         Opcode::SMSG_VOICE_SESSION_ENABLE,
@@ -4242,6 +4241,18 @@ void GameHandler::registerRemainingOpcodes() {
         Opcode::SMSG_VOICE_SESSION_ROSTER_UPDATE,
         Opcode::SMSG_VOICE_SET_TALKER_MUTED
     }) { registerSkipHandler(op); }
+
+    // SMSG_VOICE_CHAT_STATUS (0x00500240): one byte, whether the realm allows
+    // voice (0x00bcf004, which IsVoiceChatAllowedByServer answers, 0x004fccb0).
+    // A change raises VOICE_CHAT_ENABLED_UPDATE; the voice system it would
+    // start or stop is not in this client.
+    dispatchTable_[Opcode::SMSG_VOICE_CHAT_STATUS] = [this](network::Packet& packet) {
+        const bool allowed = packet.hasRemaining(1) && packet.readUInt8() != 0;
+        packet.skipAll();
+        if (allowed == voiceChatAllowedByServer_) return;
+        voiceChatAllowedByServer_ = allowed;
+        fireAddonEvent("VOICE_CHAT_ENABLED_UPDATE", {});
+    };
 
     // SMSG_NOTIFY_DANCE (0x00576730): a flags word, then for flags without 8
     // a dance id, its name and a value - adding (1), replacing (2) or

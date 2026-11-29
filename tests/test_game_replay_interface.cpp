@@ -470,6 +470,28 @@ TEST_CASE("a creature turned into another takes that one's record (0x0072ceb0)",
     CHECK(ui.is("UnitName('target') == 'Third'"));
 }
 
+// 0x00500240: SMSG_VOICE_CHAT_STATUS sets what IsVoiceChatAllowedByServer
+// answers (0x004fccb0), with VOICE_CHAT_ENABLED_UPDATE on a change only.
+TEST_CASE("the realm's voice chat status is kept and told on a change (0x00500240)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("told = 0 local f = CreateFrame('Frame') f:RegisterEvent('VOICE_CHAT_ENABLED_UPDATE') "
+           "f:SetScript('OnEvent', function() told = told + 1 end)");
+    const auto status = [&](uint8_t on) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_VOICE_CHAT_STATUS));
+        p.writeUInt8(on);
+        s.receive(p);
+    };
+    CHECK(ui.is("IsVoiceChatAllowedByServer() == nil"));
+    status(1);
+    CHECK(ui.is("IsVoiceChatAllowedByServer() == 1 and told == 1"));
+    status(1);
+    CHECK(ui.is("told == 1"));
+    status(0);
+    CHECK(ui.is("IsVoiceChatAllowedByServer() == nil and told == 2"));
+}
+
 // P54: GetCompanionInfo answers the creature (0x0053e2c0), and SetCreature
 // shows it once its template is known (0x00597960).
 TEST_CASE("a model frame shows the creature it is given once that is known", "[replay][interface]") {

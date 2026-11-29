@@ -8516,7 +8516,13 @@ static int lua_GetCVarMax(lua_State* L) {
 // rather than left missing because the panels that ask are otherwise perfectly
 // usable: the audio options page reads the microphone level from an OnUpdate,
 // so one absent global there raises every frame the page is open.
-static int lua_IsVoiceChatAllowedByServer(lua_State* L) { luaPushOneOrNil(L, 0); return 1; }
+// IsVoiceChatAllowedByServer (0x004fccb0): 1 while the realm's last
+// SMSG_VOICE_CHAT_STATUS allowed voice (0x00bcf004), else nil.
+static int lua_IsVoiceChatAllowedByServer(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    luaPushOneOrNil(L, gh && gh->isVoiceChatAllowedByServer() ? 1 : 0);
+    return 1;
+}
 // Numbers, 0 with nothing looped back (0x00985e00, 0x00985e30).
 static int lua_VoiceChat_IsRecordingLoopbackSound(lua_State* L) { lua_pushnumber(L, 0); return 1; }
 static int lua_VoiceChat_IsPlayingLoopbackSound(lua_State* L) { lua_pushnumber(L, 0); return 1; }

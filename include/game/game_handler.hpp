@@ -467,6 +467,8 @@ public:
     void acceptLevelGrant();
     /// DeclineLevelGrant (0x00517d20): none pending, and nothing sent.
     void declineLevelGrant() { levelGrantMentorGuid_ = 0; }
+    /// IsVoiceChatAllowedByServer (0x004fccb0): the realm's last SMSG_VOICE_CHAT_STATUS.
+    bool isVoiceChatAllowedByServer() const { return voiceChatAllowedByServer_; }
     /// Ask an area spirit healer when the next mass resurrection is.
     void queryAreaSpiritHealer(uint64_t guid);
     /// 0x00524010, every frame: a ghost's battleground spirit guide, taken within 20 yards and let
@@ -7315,6 +7317,8 @@ private:
     /// The mentor of the level grant on offer (0x00bd08b8): kept from the
     /// first SMSG_PROPOSE_LEVEL_GRANT while none is (0x00513fd0).
     uint64_t levelGrantMentorGuid_ = 0;
+    /// Whether the realm allows voice chat (0x00bcf004), from SMSG_VOICE_CHAT_STATUS.
+    bool voiceChatAllowedByServer_ = false;
 
     // ---- Online item tracking ----
     std::unordered_map<uint64_t, OnlineItemInfo> onlineItems_;
