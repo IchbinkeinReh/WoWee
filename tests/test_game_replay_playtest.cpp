@@ -3851,3 +3851,34 @@ TEST_CASE("an instance save ends the lock question (0x0052bb10)", "[replay][play
     CHECK(events == std::vector<std::string>{"INSTANCE_LOCK_START", "INSTANCE_LOCK_STOP"});
     s.handler().setAddonEventCallback({});
 }
+
+// 0x00756800 case 0x3bf -> 0x005241b0(guid, 1): the target named (or any,
+// none named) is let go the whole way - selection told, event raised.
+TEST_CASE("a cleared target is let go as ClearTarget lets it go (0x005241b0)", "[replay][playtest]") {
+    constexpr uint64_t kMob = 0xF130000CED000079ull, kOther = 0xF130000CED00007Aull;
+    Session s;
+    s.setConnected(true);
+    spawnPlayer(s);
+    s.receive(UpdateObject().create(kMob, wowee::game::ObjectType::UNIT, {{UF::UNIT_FIELD_HEALTH, 100}}));
+    int changed = 0;
+    s.handler().setAddonEventCallback([&](const std::string& event, const std::vector<std::string>&) {
+        if (event == "PLAYER_TARGET_CHANGED") ++changed;
+    });
+    const auto clear = [&](uint64_t guid) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_CLEAR_TARGET));
+        p.writeUInt64(guid);
+        s.receive(p);
+    };
+    s.handler().setTarget(kMob);
+    REQUIRE(s.handler().getTargetGuid() == kMob);
+    changed = 0;
+    const size_t before = s.sent().of(Opcode::CMSG_SET_SELECTION).size();
+    clear(kOther);  // another unit: kept
+    CHECK(s.handler().getTargetGuid() == kMob);
+    CHECK(changed == 0);
+    clear(kMob);
+    CHECK(s.handler().getTargetGuid() == 0);
+    CHECK(changed == 1);
+    CHECK(s.sent().of(Opcode::CMSG_SET_SELECTION).size() == before + 1);
+    s.handler().setAddonEventCallback({});
+}

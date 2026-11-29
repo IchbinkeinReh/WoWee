@@ -1233,9 +1233,14 @@ void GameHandler::registerCoreOpcodes() {
         }
     };
     dispatchTable_[Opcode::SMSG_CLEAR_TARGET] = [this](network::Packet& packet) {
+        // 0x00756800 case 0x3bf -> 0x005241b0(guid, 1): the whole ClearTarget
+        // for the target named, or for any with none named - the attack
+        // stopped, CMSG_SET_SELECTION 0, PLAYER_TARGET_CHANGED. AzerothCore
+        // sends it to whoever had a vanishing unit targeted. This only
+        // zeroed the guid, so the target frame stayed up on nothing.
         if (packet.hasRemaining(8)) {
-            uint64_t cGuid = packet.readUInt64();
-            if (cGuid == 0 || cGuid == targetGuid) targetGuid = 0;
+            const uint64_t cGuid = packet.readUInt64();
+            if (targetGuid != 0 && (cGuid == 0 || cGuid == targetGuid)) clearTarget();
         }
     };
 
