@@ -258,22 +258,20 @@ void gm(ToolContext& context, const json& args, Script& script) {
     // A whisper to oneself, which the realm takes a command out of. It is no
     // act of a player's, so it is not typed: a dialog or an edit box that has
     // the keyboard is not in its way.
-    script.then([&context, guard, command](Script& s) {
+    // For an `.additem`: how many of the item the bags held before it.
+    const auto change = additemOf(command);
+    const std::string countChunk =
+        change ? "return GetItemCount(" + std::to_string(change->first) + ")" : std::string();
+    auto countBefore = std::make_shared<std::optional<int64_t>>();
+    script.then([&context, guard, command, countChunk, countBefore](Script& s) {
         context.origin.actedByServer();
+        if (!countChunk.empty()) {
+            if (const json n = tryQueryLua(context, countChunk); n.is_number()) *countBefore = n.get<int64_t>();
+        }
         try {
             queryLua(context, "SendChatMessage(" + luaQuote(command) + ", 'WHISPER', nil, " + luaQuote(guard.ownName) + ")");
         } catch (const ToolError& e) {
             return s.fail(e.what());
-        }
-        // What it gave or took back, once it went: the only items a later
-        // `.additem OWNNAME ID -N` may take (GuardContext::itemsAdded). As
-        // asked, not as the realm answered: an add the realm refused (bags
-        // full) still counts, so a caller takes back only what it saw arrive.
-        if (const auto change = additemOf(command)) {
-            auto& held = context.itemsAdded[change->first];
-            const int64_t now = static_cast<int64_t>(held) + change->second;
-            held = static_cast<uint32_t>(std::clamp<int64_t>(now, 0, 0xFFFFFFFFll));
-            if (held == 0) context.itemsAdded.erase(change->first);
         }
         return Script::Step::Next;
     });
@@ -290,6 +288,26 @@ void gm(ToolContext& context, const json& args, Script& script) {
         const bool answered = heard->second > 0.0 && s.now() - heard->second >= 0.4;
         return passed >= settle && (answered || patience <= settle) ? Script::Step::Next : Script::Step::Again;
     });
+    // What it gave or took back: the only items a later `.additem OWNNAME ID
+    // -N` may take (GuardContext::itemsAdded). As the bags show it, not as
+    // asked: an add the realm refused (unique item, bags full) counts nothing
+    // (tester V716 (d)). The item may come a moment after the answer, so the
+    // count is watched for up to 3 s.
+    if (change) {
+        script.then([&context, change, countChunk, countBefore, began = -1.0](Script& s) mutable {
+            if (began < 0.0) began = s.now();
+            if (!*countBefore) return Script::Step::Next;
+            const json n = tryQueryLua(context, countChunk);
+            const int64_t after = n.is_number() ? n.get<int64_t>() : **countBefore;
+            const int64_t seen = additemSeen(change->second, **countBefore, after);
+            if (seen != change->second && s.now() - began < 3.0) return Script::Step::Again;
+            auto& held = context.itemsAdded[change->first];
+            const int64_t now = static_cast<int64_t>(held) + seen;
+            held = static_cast<uint32_t>(std::clamp<int64_t>(now, 0, 0xFFFFFFFFll));
+            if (held == 0) context.itemsAdded.erase(change->first);
+            return Script::Step::Next;
+        });
+    }
     script.then([&context, selected](Script&) {
         auto* gh = context.app.getGameHandler();
         // Back to what was selected, where it is still there and nothing else

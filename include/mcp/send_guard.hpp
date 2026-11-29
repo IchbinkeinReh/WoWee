@@ -69,6 +69,12 @@ struct GuardContext {
 /// item is not a number or an item link.
 std::optional<std::pair<uint32_t, int64_t>> additemOf(std::string_view text);
 
+/// What an `.additem` asking `asked` (negative: take away) changed in the
+/// ledger, judged by the bags' count of that item before and after it: only
+/// a change in the asked direction, at most as many as asked. A refused add
+/// (unique item, bags full) changes nothing.
+int64_t additemSeen(int64_t asked, int64_t before, int64_t after);
+
 struct Verdict {
     enum class Kind { Allowed, Social, Never };
     Kind kind = Kind::Allowed;

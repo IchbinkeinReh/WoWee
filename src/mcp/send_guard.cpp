@@ -553,6 +553,13 @@ std::optional<std::pair<uint32_t, int64_t>> additemOf(std::string_view text) {
     return std::nullopt;
 }
 
+int64_t additemSeen(int64_t asked, int64_t before, int64_t after) {
+    const int64_t changed = after - before;
+    if (asked > 0) return std::clamp<int64_t>(changed, 0, asked);
+    if (asked < 0) return std::clamp<int64_t>(changed, asked, 0);
+    return 0;
+}
+
 std::string popupPressRefusal(const std::string& name, const std::string& popup, const std::string& which,
                               const std::string& expected) {
     if (popup.empty()) return {};

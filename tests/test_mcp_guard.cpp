@@ -432,6 +432,23 @@ TEST_CASE("an .additem names its item and count", "[mcp][gm]") {
     CHECK_FALSE(wowee::mcp::additemOf(".additem Locki x 5").has_value());
 }
 
+TEST_CASE("an .additem counts what the bags show, not what was asked", "[mcp][gm]") {
+    using wowee::mcp::additemSeen;
+    CHECK(additemSeen(1, 0, 1) == 1);
+    CHECK(additemSeen(5, 2, 7) == 5);
+    CHECK(additemSeen(5, 2, 4) == 2);  // part of it came
+    // Refused (a unique item already held, bags full): nothing.
+    CHECK(additemSeen(1, 1, 1) == 0);
+    // Something else went meanwhile: no add, and never more than asked.
+    CHECK(additemSeen(1, 3, 2) == 0);
+    CHECK(additemSeen(2, 0, 9) == 2);
+    // Taking back: only what went, at most what was asked.
+    CHECK(additemSeen(-1, 1, 0) == -1);
+    CHECK(additemSeen(-2, 1, 1) == 0);
+    CHECK(additemSeen(-1, 3, 0) == -1);
+    CHECK(additemSeen(-3, 0, 4) == 0);
+}
+
 TEST_CASE("an arena team is made for the character itself", "[mcp][gm]") {
     GuardContext c = context();
     for (const char* command : {".arena create \"Lockis Team\" 2", ".arena create Locki \"Lockis Team\" 3",
