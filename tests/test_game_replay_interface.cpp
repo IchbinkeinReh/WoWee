@@ -8894,3 +8894,29 @@ TEST_CASE("AddFriend sends an empty name too (T501)", "[replay][interface]") {
     ui.run("AddFriend() AddFriend('')");
     CHECK(s.sent().of(Opcode::CMSG_ADD_FRIEND).size() == 1);
 }
+
+// T498: ConfirmReadyCheck (0x005740c0) answers only in a group while a ready
+// check runs. T499: RepopMe (0x006d2950) only for the dead; UninviteUnit
+// (0x0051a7a0) sends only CMSG_GROUP_UNINVITE_GUID, for 'player' its own guid,
+// and nothing for a name it cannot resolve.
+TEST_CASE("ready check, release and uninvite send only where 12340 does (T498, T499)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    wowee::game::GameHandlerTestAccess::setCharacter(s.handler(), "A", "Locki", Session::kPlayerGuid);
+    s.setConnected(true);
+    Interface ui(s);
+    ui.run("ConfirmReadyCheck(1) RepopMe()");
+    CHECK(s.sent().of(Opcode::MSG_RAID_READY_CHECK).empty());
+    CHECK(s.sent().of(Opcode::CMSG_REPOP_REQUEST).empty());
+    s.handler().playerDeadRef() = true;
+    ui.run("RepopMe()");
+    CHECK(s.sent().of(Opcode::CMSG_REPOP_REQUEST).size() == 1);
+    s.handler().playerDeadRef() = false;
+    ui.run("UninviteUnit('NobodyHere')");
+    CHECK(s.sent().of(Opcode::CMSG_GROUP_UNINVITE).empty());
+    CHECK(s.sent().of(Opcode::CMSG_GROUP_UNINVITE_GUID).empty());
+    ui.run("UninviteUnit('player')");
+    REQUIRE(s.sent().of(Opcode::CMSG_GROUP_UNINVITE_GUID).size() == 1);
+    CHECK(s.sent().of(Opcode::CMSG_GROUP_UNINVITE_GUID).at(0).readUInt64() == Session::kPlayerGuid);
+    CHECK(s.sent().of(Opcode::CMSG_GROUP_UNINVITE).empty());
+}

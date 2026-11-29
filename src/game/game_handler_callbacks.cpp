@@ -2384,6 +2384,10 @@ void GameHandler::uninvitePlayer(const std::string& playerName, const std::strin
     if (socialHandler_) socialHandler_->uninvitePlayer(playerName, reason);
 }
 
+void GameHandler::uninviteGuid(uint64_t guid, const std::string& reason) {
+    if (socialHandler_) socialHandler_->uninviteGuid(guid, reason);
+}
+
 void GameHandler::leaveParty() {
     if (socialHandler_) socialHandler_->leaveParty();
 }

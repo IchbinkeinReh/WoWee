@@ -4764,7 +4764,12 @@ void registerSocialLuaAPI(lua_State* L) {
             const std::string reason = lua_isstring(L, 2) ? lua_tostring(L, 2) : std::string();
             // No unit is the target (0x0060abf0 with its third argument 1).
             const char* who = lua_tostring(L, 1);
-            gh->uninvitePlayer(unitOrNameArg(L, gh, who && *who ? who : "target"), reason);
+            std::string token = who && *who ? who : "target";
+            toLowerInPlace(token);
+            // A unit token is its unit (T499 b: 'player' is the player's own
+            // guid); anything else a name, resolved or not sent at all.
+            if (const uint64_t guid = resolveUnitGuid(gh, token)) gh->uninviteGuid(guid, reason);
+            else gh->uninvitePlayer(unitOrNameArg(L, gh, who && *who ? who : "target"), reason);
             return 0;
         }},
                 {"LeaveParty", [](lua_State* L) -> int {

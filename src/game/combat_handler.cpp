@@ -2370,6 +2370,9 @@ bool CombatHandler::resurrectionRefused() {
 
 void CombatHandler::releaseSpirit() {
     if (owner_.getSocket() && owner_.getState() == WorldState::IN_WORLD) {
+        // 0x006d2950: only for a player dead or a ghost (vtable +0x128, the
+        // test UnitIsDeadOrGhost 0x0060f680 makes) - alive, nothing (T499).
+        if (!owner_.isPlayerDead() && !owner_.isPlayerGhost()) return;
         if (resurrectionRefused()) return;
         auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();

@@ -2317,7 +2317,10 @@ void SocialHandler::initiateReadyCheck() {
 void SocialHandler::respondToReadyCheck(bool ready) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     // ConfirmReadyCheck (0x005740c0) sends the answer and says nothing. This
-    // printed "You are ready." / "You are not ready."
+    // printed "You are ready." / "You are not ready." Only in a group (a raid,
+    // 0x00beb608, or a group guid, 0x00bd1948) and while a ready check runs
+    // (0x00beb61c set and not yet reached) - else nothing (T498).
+    if (!isInGroup() || !readyCheckRunning()) return;
     auto packet = ReadyCheckConfirmPacket::build(ready);
     owner_.getSocket()->send(packet);
 }
@@ -2668,20 +2671,31 @@ void SocialHandler::uninvitePlayer(const std::string& playerName, const std::str
     // at 0x76) - the reason is the second argument of the binding, which the
     // boot-vote popup fills in and nothing else on this side has ever passed.
     // So the guid is looked up here first, exactly as that binding looks up the
-    // name, and the reason goes with it.
-    //
-    // A name this client's roster does not carry falls back to the name-addressed
-    // verb rather than sending nothing, which is what the reference would do:
-    // the kick is the thing a player typed, and the two verbs are answered the
-    // same way by the server. A name spelled with its realm - "Name-Realm", which
-    // unitpopup.lua passes when SHOW_REALM_NAME is on - is one of the names this
-    // roster does not carry.
-    if (const uint64_t guid = groupMemberGuid(partyData.members, playerName); guid != 0) {
-        auto packet = GroupUninviteGuidPacket::build(guid, reason);
-        owner_.getSocket()->send(packet);
-        return;
+    // name (0x0060abf0: the roster, else a player in sight - the player too),
+    // and the reason goes with it, cut as 0x007e1830 cuts it (0x40 characters,
+    // 0x100 bytes, one line). A name nothing resolves sends nothing, as in 12340
+    // (T499 b): the name-addressed CMSG_GROUP_UNINVITE is never sent.
+    uint64_t guid = groupMemberGuid(partyData.members, playerName);
+    if (guid == 0) {
+        for (const auto& [g, entity] : owner_.getEntityManager().getEntities()) {
+            if (!entity || entity->getType() != ObjectType::PLAYER) continue;
+            const std::string name = owner_.lookupName(g);
+            if (name.size() == playerName.size() &&
+                std::equal(name.begin(), name.end(), playerName.begin(), [](char x, char y) {
+                    return std::tolower(static_cast<unsigned char>(x)) ==
+                           std::tolower(static_cast<unsigned char>(y));
+                })) {
+                guid = g;
+                break;
+            }
+        }
     }
-    auto packet = GroupUninvitePacket::build(playerName);
+    uninviteGuid(guid, reason);
+}
+
+void SocialHandler::uninviteGuid(uint64_t guid, const std::string& reason) {
+    if (guid == 0 || owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    auto packet = GroupUninviteGuidPacket::build(guid, clientTextCopy(reason, 0x40, 0x100, true));
     owner_.getSocket()->send(packet);
 }
 
