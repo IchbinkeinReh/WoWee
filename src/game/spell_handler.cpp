@@ -5634,34 +5634,37 @@ void SpellHandler::handleSpellGo(network::Packet& packet) {
     {
         uint32_t visualId = owner_.getUnitSpellVisualId(data.casterUnit, data.spellId);
         if (visualId != 0) {
-            // Cast-complete visual at caster (for instant spells that skip SPELL_START)
+            // 0x0080e1b0: a cast marked aimed (+0x139) - the client launched
+            // its own (0x006fd6b0) - plays neither its CastKit (0x0080ee72
+            // tests +0x139 too) nor missiles here.
+            const auto aimed = std::find_if(aimedCasts_.begin(), aimedCasts_.end(), [&](const MoverCast& c) {
+                return c.caster == data.casterUnit && c.castCount == data.castCount && c.spellId == data.spellId;
+            });
+            const bool launchedHere = aimed != aimedCasts_.end();
+            if (launchedHere) aimedCasts_.erase(aimed);
+            // The CastKit on the caster in sight (0x0080ee72, kit type 0).
             glm::vec3 casterPos;
             const bool haveCasterPos = resolveUnitPosition(data.casterUnit, casterPos);
             if (haveCasterPos) {
                 if (auto* renderer = owner_.services().renderer) {
                     if (auto* svs = renderer->getSpellVisualSystem()) {
-                        // Where its kits' chains go (0x00724f50, 0x00715400).
+                        // Where its kits' chains go (0x00724f50, 0x00715400),
+                        // aimed or not.
                         std::optional<glm::vec3> destination;
                         if ((data.targetFlags & 0x40u) && data.hasDestLocation)
                             destination = core::coords::canonicalToRender(
                                 targetPointInWorld(data.destTransportGuid, data.destX, data.destY, data.destZ));
                         svs->setUnitCastTargets(data.casterUnit, data.spellId, data.hitTargets, destination);
-                        svs->playSpellVisual(visualId, casterPos, /*useImpactKit=*/false,
-                                             owner_.resolveUnitRenderInstance(data.casterUnit), false,
-                                             data.spellId);
+                        if (!launchedHere)
+                            svs->playSpellVisual(visualId, casterPos, /*useImpactKit=*/false,
+                                                 owner_.resolveUnitRenderInstance(data.casterUnit), false,
+                                                 data.spellId);
                     }
                 }
             }
             // Impact visual at each hit target - when a missile carries it,
             // on the missile's arrival instead.
             bool flewToPlace = false;
-            // 0x0080e1b0: no missiles for a cast marked aimed (+0x139) - the
-            // client launched its own (0x006fd6b0).
-            const auto aimed = std::find_if(aimedCasts_.begin(), aimedCasts_.end(), [&](const MoverCast& c) {
-                return c.caster == data.casterUnit && c.castCount == data.castCount && c.spellId == data.spellId;
-            });
-            const bool launchedHere = aimed != aimedCasts_.end();
-            if (launchedHere) aimedCasts_.erase(aimed);
             const std::vector<uint64_t> carried =
                 launchedHere ? std::vector<uint64_t>{} : launchSpellMissiles(data, visualId, &flewToPlace);
             // A cast at a place (target flag 0x40) plays its area kits there;
