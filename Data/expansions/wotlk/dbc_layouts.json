@@ -101,6 +101,7 @@
   "ChrRaces": {
     "ClientFileString": 11,
     "CreatureType": 8,
+    "ExplorationSoundID": 3,
     "FacialHairCustomization0": 65,
     "FactionID": 2,
     "FacialHairCustomization1": 66,

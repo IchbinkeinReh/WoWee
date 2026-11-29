@@ -562,18 +562,34 @@ void GameHandler::registerCoreOpcodes() {
             // line, when there is some - both only for an area it knows. This
             // wrote its own English "Discovered X! Gained N experience." as an
             // experience line and nothing on screen.
+            // The experience line needs the player, with experience not
+            // turned off (PLAYER_FLAGS 0x02000000). No combat text here: the
+            // experience's own number comes with SMSG_LOG_XPGAIN, which the
+            // realm sends for it as well - this added a second one.
             std::string areaName = getAreaName(areaId);
             if (!areaName.empty()) {
                 addUIInfoMessage(interfaceFormat("ERR_ZONE_EXPLORED", "Discovered: %s", {areaName}));
-                if (xpGained > 0) {
+                const auto me = getEntityManager().getEntity(playerGuid);
+                if (xpGained > 0 && me &&
+                    (me->getField(fieldIndex(UF::PLAYER_FLAGS)) & 0x02000000u) == 0) {
                     addSystemChatMessage(interfaceFormat("ERR_ZONE_EXPLORED_XP",
                                                          "Discovered %s: %d experience gained",
                                                          {areaName, std::to_string(xpGained)}));
                 }
-            }
-            if (xpGained > 0) {
-                addCombatText(CombatTextEntry::XP_GAIN, static_cast<int32_t>(xpGained), 0, true);
-                if (areaDiscoveryCallback_) areaDiscoveryCallback_(areaName, xpGained);
+                // Then the race's discovery sound (ChrRaces ExplorationSoundID,
+                // +0xc, by UNIT_FIELD_BYTES_0's race byte -> 0x004c6a40), for
+                // any area it knows; none was played.
+                const uint16_t bytes0 = fieldIndex(UF::UNIT_FIELD_BYTES_0);
+                auto* am = core::Application::getInstance().getAssetManager();
+                const auto races = me && bytes0 != 0xFFFF && am ? am->loadDBCOptional("ChrRaces.dbc") : nullptr;
+                const auto* layout =
+                    pipeline::getActiveDBCLayout() ? pipeline::getActiveDBCLayout()->getLayout("ChrRaces") : nullptr;
+                const uint32_t field = layout ? layout->tryField("ExplorationSoundID") : 0xFFFFFFFF;
+                if (races && field < races->getFieldCount()) {
+                    const int32_t row = races->findRecordById(me->getField(bytes0) & 0xFFu);
+                    const uint32_t sound = row >= 0 ? races->getUInt32(static_cast<uint32_t>(row), field) : 0;
+                    if (sound != 0 && playSoundCallback_) playSoundCallback_(sound);
+                }
             }
         }
     };
