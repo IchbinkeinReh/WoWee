@@ -3110,6 +3110,25 @@ TEST_CASE("an item put in the backpack leaves the hand", "[replay][interface]") 
     CHECK(ui.is("GetCursorInfo() == nil"));
 }
 
+// 0x00520f70: PLAYER_DEAD, then the cursor put down (0x00519280(1, 1)) - the
+// handlers still see the item held, and after them it is back in its bag.
+TEST_CASE("dying puts the held item back after PLAYER_DEAD (0x00520f70)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    carry(s, 1251, 0, 0);
+    ui.run("heldAtDeath = nil local f = CreateFrame('Frame') f:RegisterEvent('PLAYER_DEAD') "
+           "f:SetScript('OnEvent', function() heldAtDeath = CursorHasItem() and 1 or 0 end)");
+    ui.run("PickupContainerItem(0, 1)");
+    REQUIRE(ui.is("CursorHasItem() == 1"));
+    const auto health = static_cast<uint16_t>(wowee::game::fieldIndex(UF::UNIT_FIELD_HEALTH));
+    s.receive(UpdateObject().valuesAt(s.handler().getPlayerGuid(), {{health, 0}}));
+    CHECK(ui.is("heldAtDeath == 1"));
+    CHECK(ui.is("not CursorHasItem()"));
+    CHECK(ui.is("GetCursorInfo() == nil"));
+}
+
 // T352 / T351: a bind-on-equip piece dropped on its slot is parked for the
 // EQUIP_BIND prompt and stays in the hand while the question is open
 // (0x006df890 returns before putting the cursor down) - put down at once, the

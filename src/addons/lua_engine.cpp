@@ -17217,6 +17217,14 @@ void LuaEngine::fireEventWith(const std::string& eventName, int nargs,
         lua_setfield(L_, LUA_REGISTRYINDEX, "wowee_logged_in");
     }
     if (eventName == "TRADE_SHOW") wowee::addons::onTradeShown(L_);
+    // Every PLAYER_DEAD (0x102) is raised by 0x00520f70, and right after it
+    // that puts the cursor down (0x00519280(1, 1)): what was held when the
+    // player died goes back to its place - the forced death update, the
+    // health running out and the far-sight or pet change alike.
+    struct CursorDownAfter {
+        lua_State* L;
+        ~CursorDownAfter() { if (L) wowee::addons::clearCursor(L); }
+    } cursorDownAfter{eventName == "PLAYER_DEAD" ? L_ : nullptr};
 
     // The tracked achievements, read back from trackedAchievements as the
     // character's settings come in (0x005128d0 -> 0x005b3840: each id put on
