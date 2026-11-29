@@ -2812,3 +2812,59 @@ TEST_CASE("the player object made while possessing makes the possessed unit the 
     CHECK(s.sent().of(Opcode::CMSG_FAR_SIGHT).size() == 1);
     CHECK(s.sent().of(Opcode::CMSG_MOVE_NOT_ACTIVE_MOVER).empty());
 }
+
+// T497: 0x00528010 runs at every world entry - the login and each
+// SMSG_NEW_WORLD, whose handler lets its guard go (0x00528f00 -> 0x00528c30) -
+// once the player is there, with its questions in its order: the time, the
+// next mail, the battleground and dungeon finder queues, the guild money, the
+// calendar's pending invites at the first entry only, and always the voice
+// session at its end.
+TEST_CASE("the world-entry list runs at every world entry (T497)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    // Not before the interface is there to hear the answers.
+    CHECK(s.sent().of(Opcode::CMSG_QUERY_TIME).empty());
+    s.handler().setInterfaceLoaded(true);
+    const std::vector<Opcode> list = {
+        Opcode::CMSG_QUERY_TIME, Opcode::MSG_QUERY_NEXT_MAIL_TIME, Opcode::CMSG_BATTLEFIELD_STATUS,
+        Opcode::CMSG_LFG_GET_STATUS, Opcode::CMSG_LFD_PLAYER_LOCK_INFO_REQUEST,
+        Opcode::MSG_GUILD_BANK_MONEY_WITHDRAWN, Opcode::CMSG_CALENDAR_GET_NUM_PENDING,
+        Opcode::CMSG_VOICE_SESSION_ENABLE};
+    const auto order = [&](size_t from) {
+        std::vector<Opcode> seen;
+        const auto& all = s.sent().all();
+        for (size_t i = from; i < all.size(); ++i)
+            for (Opcode op : list)
+                if (all[i].getOpcode() == wowee::game::wireOpcode(op)) seen.push_back(op);
+        return seen;
+    };
+    CHECK(order(0) == list);
+    // Not in a guild: no MSG_GUILD_PERMISSIONS (0x005cb900).
+    CHECK(s.sent().of(Opcode::MSG_GUILD_PERMISSIONS).empty());
+    // Voice chat off by default, the microphone on.
+    auto voice = s.sent().of(Opcode::CMSG_VOICE_SESSION_ENABLE).at(0);
+    REQUIRE(voice.getSize() == 2);
+    CHECK(voice.readUInt8() == 0);
+    CHECK(voice.readUInt8() == 1);
+    // Once per entry.
+    const size_t afterLogin = s.sent().all().size();
+    s.handler().setInterfaceLoaded(true);
+    spawnPlayer(s);
+    CHECK(order(afterLogin).empty());
+    // A far teleport: the list again once the new world's player is made,
+    // the pending invites not again.
+    wowee::network::Packet world(wowee::game::wireOpcode(Opcode::SMSG_NEW_WORLD));
+    world.writeUInt32(571);
+    world.writeFloat(5804.0f);
+    world.writeFloat(624.0f);
+    world.writeFloat(647.8f);
+    world.writeFloat(1.6f);
+    s.handler().setWorldEntryCallback([](uint32_t, float, float, float, bool) {});
+    s.receive(world);
+    const size_t afterTransfer = s.sent().all().size();
+    spawnPlayer(s);
+    std::vector<Opcode> again = list;
+    again.erase(std::find(again.begin(), again.end(), Opcode::CMSG_CALENDAR_GET_NUM_PENDING));
+    CHECK(order(afterTransfer) == again);
+    s.handler().setWorldEntryCallback({});
+}

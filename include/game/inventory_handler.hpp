@@ -558,6 +558,10 @@ public:
     };
     /// The server's latest three, empty slots included.
     const std::array<PendingMail, 3>& pendingMail() const { return pendingMail_; }
+    /// A world entered (0x00528010 -> 0x00571530): the letters on their way
+    /// forgotten (0x00beafe8, 0x48 bytes) and the next mail time asked for
+    /// (0x0056ff70).
+    void queryNextMailTimeAtEntry();
     /// The countdowns, once a frame (0x0056ded0).
     void tickPendingMail(float deltaTime);
     /// CheckInbox (0x0056e440): ask for the list, at most once a minute; a

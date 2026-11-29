@@ -1626,6 +1626,9 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
         // object is built anew with its level (+0x10e8, see EntityController);
         // this is that, now that the player is here.
         addonManager_->fireEvent("UPDATE_FACTION");
+        // The world loaded (0x006e7f50): the entry list 0x00528010, unless
+        // the new player object has run it already (T497).
+        if (gameHandler_) gameHandler_->runWorldEntryList();
     }
     // The cinematic that came while the world loaded (0x006e8190 ->
     // 0x00528af0).

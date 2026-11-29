@@ -4266,6 +4266,11 @@ void InventoryHandler::queryNextMailTime() {
     nextMailTime_ = -1.0f;
 }
 
+void InventoryHandler::queryNextMailTimeAtEntry() {
+    pendingMail_.fill(PendingMail{});
+    queryNextMailTime();
+}
+
 void InventoryHandler::nextMailTimeChanged() {
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("UPDATE_PENDING_MAIL", {});
 }

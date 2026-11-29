@@ -2714,9 +2714,6 @@ void EntityController::onCreatePlayer(const UpdateBlock& block, std::shared_ptr<
     if (block.guid == owner_.getPlayerGuid()) {
         owner_.lastPlayerFieldsRef() = entity->getFields();
         owner_.maybeDetectVisibleItemLayout();
-        // The active player made: 0x006e6150 -> 0x00528010 -> 0x005cb900,
-        // the guild rights asked for with PLAYER_GUILDID now known.
-        owner_.onPlayerEnteredWorldGuild();
         // ...and 0x00528010 -> 0x0054ca50: the battleground score of the map
         // left behind is gone - no rows, no winner, both factions (T413).
         owner_.clearBattlefieldScore();
@@ -2787,6 +2784,9 @@ void EntityController::onCreatePlayer(const UpdateBlock& block, std::shared_ptr<
         // asks where its own lies.
         owner_.forgetDeathRelease();
         if (owner_.refreshCorpsePlace()) pendingEvents_.emit("CORPSE_OUT_OF_RANGE", {});
+        // The active player made (0x006e6150, its field watchers installed):
+        // the world-entry list 0x00528010, once for this entry (T497).
+        owner_.runWorldEntryList();
     }
     // Pre-WotLK aura sync on initial object create
     if (block.guid == owner_.getPlayerGuid()) {

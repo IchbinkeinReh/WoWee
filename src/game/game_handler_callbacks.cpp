@@ -847,9 +847,9 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
 
         // Auto-join default chat channels only on first world entry.
         autoJoinDefaultChannels();
-        // The calendar's pending invites, asked at the first world entry
-        // (0x00528010 -> 0x005be2a0 -> 0x005bbbb0, T495).
-        if (socialHandler_) socialHandler_->requestCalendarPendingCount();
+        // A new session: its first entry asks the calendar's pending invites
+        // (0x005c4240 sets 0x00c207f0, 0x005be2a0 clears it, T495).
+        worldEntryListFirst_ = true;
 
         // No guild request of its own here (T492): 12340 sends a roster only
         // from GuildRoster() (0x005ca9b0, which FrameXML calls after load) and
@@ -887,50 +887,13 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
     // Spell.dbc cache alone is ~170ms on a cold load).
     if (initialWorldEntry) {
         preloadDBCCaches();
-        // Asked once, read all session: the reply carries how long until the
-        // daily quests reset, which is the only place that figure comes from.
-        // Silently - the announcement belongs to /time.
-        queryServerTime(false);
-        // No calendar request is pending in a new session (0x00528010 ->
-        // 0x005be2a0), and the interface is told so.
-        setCalendarActionPending(false);
-        // And the guild money the player may take today is asked for
-        // (0x00528010 -> 0x005a56f0).
-        requestGuildBankWithdrawMoney();
     }
-    // 0x00528010 -> 0x005d6e60: with a pet - the charm, else the summon -
-    // its bar and spells asked for again, a bare CMSG_REQUEST_PET_INFO.
-    if (socket && wireOpcode(Opcode::CMSG_REQUEST_PET_INFO) != 0xFFFF) {
-        if (auto me = getEntityManager().getEntity(playerGuid)) {
-            const auto guidAt = [&](UF low) -> uint64_t {
-                const uint16_t i = fieldIndex(low);
-                return i != 0xFFFF ? me->getField(i) | (static_cast<uint64_t>(me->getField(static_cast<uint16_t>(i + 1))) << 32)
-                                   : 0ull;
-            };
-            const uint64_t charm = guidAt(UF::UNIT_FIELD_CHARM);
-            const uint64_t pet = charm != 0 ? charm : guidAt(UF::UNIT_FIELD_SUMMON);
-            if (pet != 0) {
-                network::Packet pkt(wireOpcode(Opcode::CMSG_REQUEST_PET_INFO));
-                socket->send(pkt);
-            }
-        }
-    }
-    // 0x00528010's tutorials, each shown once: 0x29, 1, 2 and 0 in that order.
-    // The client runs this once the world is loaded, by when the server's
-    // flags are always in; here world entry can come first, so the four wait
-    // for SMSG_TUTORIAL_FLAGS when it has not arrived.
-    if (tutorials_.loaded()) triggerEntryTutorials();
-    else entryTutorialsPending_ = true;
-    // Every way into the world (0x00528010, once per entry - 0x00528c30
-    // clears it on the way out): the queues' status asked for. Only once
-    // the interface exists, or the answers raise their events to no one -
-    // the dungeon finder's LFG_UPDATE_RANDOM_INFO among them, which is what
-    // picks LFDQueueFrame's random dungeon. Missed, the panel opened on its
-    // XML defaults (the PUG line over the reward line, the money frame still
-    // showing what SmallMoneyFrame_OnLoad put there) until its own OnShow
-    // request was answered.
-    if (interfaceLoaded_) requestEntryQueueStatus();
-    else entryQueueStatusPending_ = true;
+    // A world entered: the player object of the world before is gone
+    // (0x00403b70 -> 0x004d6750 -> 0x006e5090 -> 0x00528c30), and the
+    // entry list runs again - now if the player and the interface are both
+    // here, else from whichever of them comes last.
+    forgetWorldEntryList();
+    runWorldEntryList();
 
     // Fire PLAYER_ENTERING_WORLD - THE most important event for addon initialization.
     // Fires on initial login, teleports, instance transitions, and zone changes.
@@ -3235,7 +3198,6 @@ void GameHandler::triggerTutorial(uint32_t id) {
 // CMSG_LFG_GET_STATUS, 0x00555920, and the player's lock list, 0x00555990).
 // All three are bare opcodes.
 void GameHandler::requestEntryQueueStatus() {
-    entryQueueStatusPending_ = false;
     if (!socket) return;
     for (Opcode op : {Opcode::CMSG_BATTLEFIELD_STATUS, Opcode::CMSG_LFG_GET_STATUS,
                       Opcode::CMSG_LFD_PLAYER_LOCK_INFO_REQUEST}) {
@@ -3245,9 +3207,84 @@ void GameHandler::requestEntryQueueStatus() {
     }
 }
 
+// 0x00528010, the parts that ask the realm, in its order (T497). The client
+// runs it at every world entry - the login and each SMSG_NEW_WORLD, whose
+// handler 0x00528f00 lets its guard go (0x00528c30) - once the active player
+// is there (it requires one). The interface condition is this client's: the
+// client loads FrameXML before the world, here the first entry comes before
+// it, and answers raised to no one are lost - the dungeon finder's
+// LFG_UPDATE_RANDOM_INFO among them, which is what picks LFDQueueFrame's
+// random dungeon.
+void GameHandler::runWorldEntryList() {
+    if (worldEntryListRun_ || !interfaceLoaded_ || state != WorldState::IN_WORLD || !socket) return;
+    const auto me = getEntityManager().getEntity(playerGuid);
+    if (!me) return;
+    worldEntryListRun_ = true;
+    const auto sendBare = [&](Opcode op) {
+        if (wireOpcode(op) == 0xFFFF) return;
+        network::Packet pkt(wireOpcode(op));
+        socket->send(pkt);
+    };
+    // 0x005e6fa0: CMSG_QUERY_TIME, silently - the announcement belongs to
+    // /time. Its answer carries how long until the daily quests reset.
+    queryServerTime(false);
+    // 0x005d6e60: with a pet - the charm, else the summon - its bar and
+    // spells asked for again, a bare CMSG_REQUEST_PET_INFO.
+    {
+        const auto guidAt = [&](UF low) -> uint64_t {
+            const uint16_t i = fieldIndex(low);
+            return i != 0xFFFF ? me->getField(i) | (static_cast<uint64_t>(me->getField(static_cast<uint16_t>(i + 1))) << 32)
+                               : 0ull;
+        };
+        const uint64_t charm = guidAt(UF::UNIT_FIELD_CHARM);
+        const uint64_t pet = charm != 0 ? charm : guidAt(UF::UNIT_FIELD_SUMMON);
+        if (pet != 0) sendBare(Opcode::CMSG_REQUEST_PET_INFO);
+    }
+    // 0x00571530: the letters on their way forgotten and the next mail time
+    // asked for (0x0056ff70, MSG_QUERY_NEXT_MAIL_TIME), unconditionally.
+    if (inventoryHandler_) inventoryHandler_->queryNextMailTimeAtEntry();
+    // 0x0054ca50: CMSG_BATTLEFIELD_STATUS; 0x00557240: CMSG_LFG_GET_STATUS
+    // (0x00555920) and the player's lock list (0x00555990).
+    requestEntryQueueStatus();
+    // 0x005a56f0: the guild money the player may take today.
+    requestGuildBankWithdrawMoney();
+    // 0x005cb900: rank 0's tab rights forgotten, MSG_GUILD_PERMISSIONS in a
+    // guild.
+    if (socialHandler_) socialHandler_->onPlayerEnteredWorld();
+    // 0x005be2a0: no calendar request pending (event 0x247), and at the
+    // session's first entry the pending invites asked (0x005bbbb0, T495).
+    setCalendarActionPending(false);
+    if (worldEntryListFirst_) {
+        worldEntryListFirst_ = false;
+        if (socialHandler_) socialHandler_->requestCalendarPendingCount();
+    }
+    // The tutorials, each shown once: 0x29, 1, 2 and 0 in that order
+    // (0x00530840). The client runs this once the world is loaded, by when
+    // the server's flags are always in; here they wait for
+    // SMSG_TUTORIAL_FLAGS when it has not arrived.
+    if (tutorials_.loaded()) triggerEntryTutorials();
+    else entryTutorialsPending_ = true;
+    // At its end, always: CMSG_VOICE_SESSION_ENABLE with two bytes, voice
+    // chat on and the microphone on (the CVars EnableVoiceChat and
+    // EnableMicrophone, 0x00d37cf8 / 0x00d37cfc, read as numbers).
+    if (wireOpcode(Opcode::CMSG_VOICE_SESSION_ENABLE) != 0xFFFF) {
+        const auto on = [](const char* name, const char* byDefault) {
+            try {
+                return std::stoi(addons::storedCVarValue(name, byDefault)) != 0;
+            } catch (...) {
+                return false;
+            }
+        };
+        network::Packet pkt(wireOpcode(Opcode::CMSG_VOICE_SESSION_ENABLE));
+        pkt.writeUInt8(on("EnableVoiceChat", "0") ? 1 : 0);
+        pkt.writeUInt8(on("EnableMicrophone", "1") ? 1 : 0);
+        socket->send(pkt);
+    }
+}
+
 void GameHandler::setInterfaceLoaded(bool loaded) {
     interfaceLoaded_ = loaded;
-    if (loaded && entryQueueStatusPending_ && state == WorldState::IN_WORLD) requestEntryQueueStatus();
+    if (loaded) runWorldEntryList();
     // The login's roster came before this interface existed (T388).
     if (loaded && socialHandler_) socialHandler_->replayGroupEventsForInterface();
 }
@@ -3711,10 +3748,6 @@ uint32_t GameHandler::getPlayerGuildRankField() const {
 
 const GuildRankInfo* GameHandler::getGuildRankRow(uint32_t rank) const {
     return socialHandler_ ? socialHandler_->getGuildRankRow(rank) : nullptr;
-}
-
-void GameHandler::onPlayerEnteredWorldGuild() {
-    if (socialHandler_) socialHandler_->onPlayerEnteredWorld();
 }
 
 // ============================================================

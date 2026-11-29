@@ -3035,6 +3035,9 @@ void MovementHandler::handleNewWorld(network::Packet& packet) {
     float orientation = packet.readFloat();
     // Leaving the world ends a click-to-move (0x00528f00 -> 0x007272c0).
     owner_.stopClickToMove();
+    // ...and lets the world-entry list's guard go (0x00528c30): the next
+    // world's entry runs 0x00528010 again (T497).
+    owner_.forgetWorldEntryList();
     forgetCollisionHeight();
     // A ride to another map is one the server said goes with the transport
     // (SMSG_TRANSFER_PENDING). Anything else - a GM teleport, a hearthstone,

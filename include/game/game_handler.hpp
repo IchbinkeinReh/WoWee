@@ -1299,8 +1299,6 @@ public:
     bool hasGuildRoster() const override;
     const std::vector<std::string>& getGuildRankNames() const;
     uint32_t getPlayerGuildRankRights() const;
-    /// The guild half of entering the world (0x005cb900).
-    void onPlayerEnteredWorldGuild();
     /// Which rank the guild control panel is editing. Client-side only - the
     /// panel picks it from a dropdown and asks for its rights with a call that
     /// takes no argument, so the choice has to be remembered here.
@@ -1694,6 +1692,16 @@ public:
     /// every way into the world once the interface is there to hear the
     /// answers - see setInterfaceLoaded.
     void requestEntryQueueStatus();
+    /// 0x00528010, the world-entry list: once per world entry (its guard
+    /// DAT_00bd0792), run from the active player's creation (0x006e6150)
+    /// and after the load (0x006e7f50, 0x0052a980), whichever comes first
+    /// with the player there. Here also only once the interface exists, so
+    /// its answers find their listeners (see setInterfaceLoaded).
+    void runWorldEntryList();
+    /// 0x00528c30: the guard let go - SMSG_NEW_WORLD (0x00528f00) and the
+    /// active player's end - so the next entry runs the list again.
+    void forgetWorldEntryList() { worldEntryListRun_ = false; }
+    bool worldEntryListRun() const { return worldEntryListRun_; }
     /// The interface (FrameXML and the addons) is loaded and has been told
     /// PLAYER_ENTERING_WORLD. The client loads it before the world, so the
     /// answers to 0x00528010's questions always find LFDFrame listening; here
@@ -7682,7 +7690,8 @@ private:
     TutorialState tutorials_;
     bool entryTutorialsPending_ = false;
     bool interfaceLoaded_ = false;
-    bool entryQueueStatusPending_ = false;
+    bool worldEntryListRun_ = false;     ///< DAT_00bd0792
+    bool worldEntryListFirst_ = true;    ///< DAT_00c207f0: the session's first entry
     std::chrono::steady_clock::time_point nextLoadingKeepAlive_{};  ///< 0xb2fe70
     std::chrono::steady_clock::time_point nextWorldStateTimerQuery_{};  ///< 0xbe8f40
     std::chrono::steady_clock::time_point nextWorldStateTimerEvent_{};  ///< 0xbe8f48
