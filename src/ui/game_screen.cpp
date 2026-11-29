@@ -1329,8 +1329,15 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
     // and a poll never went through that loop to be stopped by it. So typing
     // did walk the character and did fire bindings, and the one question both
     // paths now ask is interfaceTakingTypedInput.
-    if (!io.WantTextInput && !interfaceTakingTypedInput() &&
-        input.isKeyJustPressed(SDL_SCANCODE_SLASH)) {
+    // The key named '/' (OPENCHATSLASH's): the one the layout puts '/' on
+    // without a modifier, as the binding names keys by their character. Not
+    // the US slash position - a German board has '-' there, bound to
+    // ACTIONBUTTON11, and one press ran both (T521). A layout with no
+    // unshifted '/' has no such key.
+    SDL_Keymod slashMods = SDL_KMOD_NONE;
+    const SDL_Scancode slashKey = SDL_GetScancodeFromKey(SDLK_SLASH, &slashMods);
+    if (!io.WantTextInput && !interfaceTakingTypedInput() && slashKey != SDL_SCANCODE_UNKNOWN &&
+        slashMods == SDL_KMOD_NONE && input.isKeyJustPressed(slashKey)) {
         gameHandler.runInterfaceCommand("ChatFrame_OpenChat(\"/\")");
         // The box now holds the slash; the keypress that put it there is still
         // on its way as a text event.
