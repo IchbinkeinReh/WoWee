@@ -9,6 +9,7 @@
 #include <string>
 
 #include "core/application.hpp"
+#include "core/coordinates.hpp"
 #include "core/window.hpp"
 #include "game/entity.hpp"
 #include "game/game_handler.hpp"
@@ -571,6 +572,18 @@ void interact(ToolContext& context, const json& args, Script& script) {
     };
     auto walked = std::make_shared<json>();
     const auto within = static_cast<float>(args.value("within", 4.0));
+    // A creature is walked up to from the side it faces: a banker or a
+    // vendor behind a counter faces the hall, and a way to its own place
+    // may end behind the counter (tester, Silvermoon bank). Server axes
+    // (.gps): x north, y west; facing 0 north, counter-clockwise.
+    const float frontYards = std::clamp(within - 1.5f, 1.0f, 3.0f);
+    const auto front = [&context, guid, frontYards]() -> std::optional<glm::vec3> {
+        auto* gh = context.app.getGameHandler();
+        const auto e = gh ? gh->getEntityManager().getEntity(guid) : nullptr;
+        if (!e || e->getType() != game::ObjectType::UNIT) return std::nullopt;
+        const float facing = core::coords::canonicalToPlayerFacing(e->getOrientation());
+        return entityAt(context, *e) + glm::vec3(std::cos(facing), std::sin(facing), 0.0f) * frontYards;
+    };
     script.then(wantKeysFree(context));
     // A fishing bobber is right-clicked where it floats: walking up to it
     // breaks the channel that holds it (tester's wish), so approach is off
@@ -586,44 +599,54 @@ void interact(ToolContext& context, const json& args, Script& script) {
         }
     }
     if (args.value("approach", !bobber)) {
+        using Place = std::function<std::optional<glm::vec3>()>;
         struct Walk {
-            static Script::Fn make(ToolContext& context, std::function<std::optional<glm::vec3>()> here,
-                                   std::shared_ptr<json> walked, float within, int left) {
-                return [&context, here, walked, within, left](Script& s) {
+            static Script::Fn make(ToolContext& context, Place here, Place front, std::shared_ptr<json> walked,
+                                   float within, int left, bool toFront) {
+                return [&context, here, front, walked, within, left, toFront](Script& s) {
                     const auto at = here();
                     if (!at) return s.fail("it is gone");
                     const float away = glm::length(*at - playerAt(context));
                     if (away <= within || left <= 0) return Script::Step::Next;
+                    // The way to its front was tried and failed: its own
+                    // place once more instead.
+                    bool aimFront = toFront && front();
                     // A walk that found no way, or got no nearer, is not
                     // tried again: the call ends at once rather than after
                     // two minutes of walking into a wall (tester's wish).
                     if (walked->is_object() && walked->contains("arrived") && !(*walked)["arrived"].get<bool>()) {
                         const std::string why = walked->value("why", std::string());
                         const double before = walked->value("yards_before", 0.0);
-                        if (why == "no way there was found" || before - away < 2.0) {
+                        const bool wasFront = walked->value("to_front", false);
+                        if (wasFront) {
+                            aimFront = false;
+                        } else if (why == "no way there was found" || before - away < 2.0) {
                             return s.fail("it cannot be reached (" + why + ", " +
                                           std::to_string(static_cast<int>(away)) + " yards left)");
                         }
                     }
                     WalkOptions options;
-                    options.stopWithin = std::max(1.0f, within - 1.0f);
+                    options.stopWithin = aimFront ? 1.0f : std::max(1.0f, within - 1.0f);
                     // As long as a run there takes, twice over, from 10 to 45 seconds.
                     options.timeout = std::clamp(10.0 + 2.0 * away / 7.0, 10.0, 45.0);
                     *walked = json::object();
-                    Steps steps = walkTo(context, here, options, walked);
-                    steps.push_back([walked, away](Script&) {
-                        if (walked->is_object()) (*walked)["yards_before"] = away;
+                    Steps steps = walkTo(context, aimFront ? front : here, options, walked);
+                    steps.push_back([walked, away, aimFront](Script&) {
+                        if (walked->is_object()) {
+                            (*walked)["yards_before"] = away;
+                            (*walked)["to_front"] = aimFront;
+                        }
                         return Script::Step::Next;
                     });
                     // Where it was walked to is where it was thought to be.
                     steps.push_back(Script::seconds(0.3));
-                    steps.push_back(make(context, here, walked, within, left - 1));
+                    steps.push_back(make(context, here, front, walked, within, left - 1, aimFront));
                     s.first(std::move(steps));
                     return Script::Step::Next;
                 };
             }
         };
-        script.then(Walk::make(context, here, walked, within, 2));
+        script.then(Walk::make(context, here, front, walked, within, 3, true));
     }
     for (auto& fn : pointAtEntity(context, guid)) script.then(std::move(fn));
     const int button = buttonNamed(args.value("button", std::string("right")));
@@ -714,7 +737,8 @@ void addPointTools(Toolbox& box) {
     Tool i = handsTool(
         "interact",
         "Right-click an entity in the world: talk to, loot, use, attack. Walks up to it first unless approach is false "
-        "(a fishing bobber: clicked where it floats unless approach is true).",
+        "(a creature from the side it faces, then to its place if that way fails; a fishing bobber: clicked where it "
+        "floats unless approach is true).",
         object({optional("guid", guid("0x...")), optional("name", text("the nearest with this in its name", 64)),
                 optional("state", choice("of those with the name", {"alive", "dead", "lootable"})),
                 optional("unit", text("target, npc, ...", 16)), optional("approach", flag("true by default")),
