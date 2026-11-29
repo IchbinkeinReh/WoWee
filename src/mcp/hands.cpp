@@ -329,6 +329,7 @@ std::optional<glm::vec2> worldPoint(ToolContext& context) {
 Steps dragView(ToolContext& context, int button, std::function<glm::vec2()> degreesLeft) {
     struct State {
         glm::vec2 at{0.0f};
+        glm::vec2 pressedAt{0.0f};  ///< where the button came down
         glm::vec2 left{0.0f};      ///< at the last nudge
         glm::vec2 nudged{0.0f};    ///< in pixels, the last
         glm::vec2 perPixel{-0.2f, 0.2f};  ///< what a pixel takes off, found by trying
@@ -349,8 +350,15 @@ Steps dragView(ToolContext& context, int button, std::function<glm::vec2()> degr
         return Script::Step::Next;
     });
     out.push_back(Script::frames(2));
-    out.push_back([&context, state, button](Script&) {
+    out.push_back([&context, state, button, degreesLeft](Script&) {
+        // Asked again just before the press: the keys' turn may have ended
+        // it meanwhile, and a press let go without a drag is a click - on a
+        // unit under the cursor a selection, with the right button an
+        // interact (tester T528).
+        const glm::vec2 left = degreesLeft();
+        if (std::fabs(left.x) < 1.0f && std::fabs(left.y) < 1.0f) state->settled = 99;
         if (state->settled != 99) context.input.button(button, true);
+        state->pressedAt = state->at;
         return Script::Step::Next;
     });
     out.push_back(Script::frames(2));
@@ -395,6 +403,23 @@ Steps dragView(ToolContext& context, int button, std::function<glm::vec2()> degr
         context.input.moveTo(state->at);
         return Script::Step::Again;
     });
+    // The game tells a click from a drag by how far the button went up from
+    // where it came down (game_screen.cpp), not by the way it took: a drag
+    // that overshot and came back, or one that settled at once, let go near
+    // the press is a click - a selection, with the right button an interact
+    // of the unit under the pointer (tester T528). The pointer is put past
+    // the dead zone with no motion (nothing turns) before the release.
+    out.push_back([&context, state](Script&) {
+        if (state->settled == 99) return Script::Step::Next;  // never pressed
+        const float most = core::clickDragThreshold() + 6.0f;
+        const glm::vec2 off = state->at - state->pressedAt;
+        if (glm::dot(off, off) >= most * most) return Script::Step::Next;
+        const float len = glm::length(off);
+        const glm::vec2 dir = len > 0.5f ? off / len : glm::vec2(1.0f, 0.0f);
+        context.input.placeAt(state->pressedAt + dir * most);
+        return Script::Step::Next;
+    });
+    out.push_back(Script::frames(2));
     out.push_back([&context, state, button](Script&) {
         if (state->settled != 99 || state->frames > 0) context.input.button(button, false);
         return Script::Step::Next;

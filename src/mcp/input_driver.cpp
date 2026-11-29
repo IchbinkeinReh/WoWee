@@ -188,6 +188,12 @@ void InputDriver::moveTo(const glm::vec2& at) {
     push(e);
 }
 
+void InputDriver::placeAt(const glm::vec2& at) {
+    pointer_ = at;
+    pointerHeld_ = true;
+    core::Input::getInstance().setVirtualMousePosition(at);
+}
+
 void InputDriver::nudge(float dx, float dy) {
     SDL_Event e{};
     e.type = SDL_EVENT_MOUSE_MOTION;

@@ -49,6 +49,9 @@ public:
 
     /// The pointer, in window coordinates from the top left.
     void moveTo(const glm::vec2& at);
+    /// The pointer put there with no motion event: nothing a drag turns
+    /// moves, but a release is judged from there.
+    void placeAt(const glm::vec2& at);
     /// A step of the mouse with the pointer where it is, which is how the
     /// camera is turned by a drag.
     void nudge(float dx, float dy);
