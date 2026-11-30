@@ -165,6 +165,10 @@ struct GroupListData {
     /// 0x006c0000.c:10131/10138 (which picks between errors 0x45/0x46 and
     /// 0x47/0x48 on it), and 0x0052c350 -> 0x0084e4d0.
     bool lfgRestricted = false;
+    /// The group's guid and, on WotLK, the server's send counter that follows
+    /// it - what 0x006d8870 tests a roster against the last one it took.
+    uint64_t groupGuid = 0;
+    uint32_t updateCounter = 0;
 
     [[nodiscard]] bool isValid() const { return true; }
     /// No group: no other member, unless it is a raid - 0x006d8870 always puts

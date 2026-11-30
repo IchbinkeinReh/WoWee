@@ -1285,6 +1285,16 @@ private:
     RealGroup realGroup_;
     std::vector<LfgSortEntry> lfgSortKeys_ = defaultLfgSortKeys();
     bool lfgListingsFirst_ = true;
+    /// The last roster taken, one for a battleground's group (type bit 0) and
+    /// one for any other (0x00c9eae4.. / 0x00c9eaf4..): its group guid, send
+    /// counter and the wall-clock second it came. Zeroed at world entry
+    /// (0x00405540 -> 0x006e45d0).
+    struct GroupListSeen {
+        uint64_t guid = 0;
+        uint32_t counter = 0;
+        int64_t at = 0;
+    };
+    std::array<GroupListSeen, 2> groupListSeen_{};
     /// Which list those rows belong to, the id of the last packet actually read -
     /// the client's 0x00beaa98, which is also what it tests to decide whether the
     /// rows changed enough to report. Zero when none is held.

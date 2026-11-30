@@ -3054,8 +3054,27 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
     const bool wasInGroup = !partyData.isEmpty();
     const bool wasRaid = wasInGroup && groupIsRaid(partyData.groupType);
     const std::vector<GroupMember> prevMembers = partyData.members;
-    partyData = GroupListData{};
-    if (!GroupListParser::parse(packet, partyData, hasRoles, hasBattleGroupFlag)) return;
+    GroupListData incoming;
+    const bool parsed = GroupListParser::parse(packet, incoming, hasRoles, hasBattleGroupFlag);
+    // 0x006d8870 :6814-6845: a roster with a group guid and a send counter is
+    // passed over whole - nothing changes, nothing is raised - when it is the
+    // same group as the last one taken of its kind (a battleground's, type
+    // bit 0, or any other), its counter is not above that one's and that one
+    // came less than 60 s ago: a late or repeated copy. Else it is the one
+    // remembered.
+    if (parsed && incoming.groupGuid != 0 && incoming.updateCounter != 0) {
+        GroupListSeen& seen = groupListSeen_[(incoming.groupType & 0x1) != 0 ? 1 : 0];
+        const int64_t now = static_cast<int64_t>(std::time(nullptr));
+        if (seen.guid == incoming.groupGuid && seen.at != 0 && incoming.updateCounter <= seen.counter &&
+            now - seen.at < 60) {
+            LOG_INFO("SMSG_GROUP_LIST counter ", incoming.updateCounter, " not above ", seen.counter,
+                     " of the same group - passed over");
+            return;
+        }
+        seen = GroupListSeen{incoming.groupGuid, incoming.updateCounter, now};
+    }
+    partyData = std::move(incoming);
+    if (!parsed) return;
     // 0x006d8870 empties the party (0x0052d6e0(0), the finder dungeon with
     // it) and then sets the roster's dungeon (0x0052c0a0), which says
     // LFG_UPDATE when that changes it - for every roster of a finder group.
@@ -7219,6 +7238,7 @@ void SocialHandler::resetForWorldEntry() {
     clearLfgListWindow();
     lfgJoinedListId_ = 0;
     realGroup_ = RealGroup{};
+    groupListSeen_ = {};
     lfgSortKeys_ = defaultLfgSortKeys();
     lfgListingsFirst_ = true;
 }

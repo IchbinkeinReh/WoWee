@@ -495,10 +495,10 @@ bool GroupListParser::parse(network::Packet& packet, GroupListData& data,
     data.lfgRestricted = (data.groupType & kGroupTypeRestricted) != 0;
 
     if (rem() < 8) return false;
-    packet.readUInt64(); // group GUID
+    data.groupGuid = packet.readUInt64();
     if (hasRoles) {
         if (rem() < 4) return false;
-        packet.readUInt32(); // update counter (WotLK)
+        data.updateCounter = packet.readUInt32(); // WotLK
     }
 
     if (rem() < 4) return false;

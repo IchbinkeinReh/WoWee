@@ -2149,12 +2149,13 @@ TEST_CASE("who is in the player's party and in its raid", "[replay][interface]")
     Interface ui(s);
     auto& gh = s.handler();
     CHECK(ui.is("UnitInParty('player') == 1 and not UnitInRaid('player')"));
+    uint32_t sendCounter = 0;   // the server's, one on per roster (0x006d8870)
     const auto group = [&](uint8_t type) {
         wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
         p.writeUInt8(type);
         for (int i = 0; i < 3; ++i) p.writeUInt8(0);
         p.writeUInt64(0x1234);
-        p.writeUInt32(1);
+        p.writeUInt32(++sendCounter);
         p.writeUInt32(2);
         for (int i = 0; i < 2; ++i) {
             p.writeString(i == 0 ? "Nah" : "Fern");
@@ -4827,6 +4828,49 @@ TEST_CASE("UnitGroupRolesAssigned answers the player's own role", "[replay][inte
     CHECK(ui.is("select(2, UnitGroupRolesAssigned('player')) == true"));
     CHECK(ui.is("UnitGroupRolesAssigned('player') == false"));
     CHECK(ui.is("UnitGroupRolesAssigned('party1') == true"));
+}
+
+// 0x006d8870 :6814-6845: a roster of the same group whose send counter is not
+// above the last one taken (within 60 s) is passed over whole; a
+// battleground's group is remembered apart from any other.
+TEST_CASE("a group list not newer than the last of its group is passed over (0x006d8870)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("changed = 0 local f = CreateFrame('Frame') f:RegisterEvent('PARTY_MEMBERS_CHANGED') "
+           "f:SetScript('OnEvent', function() changed = changed + 1 end)");
+    const auto list = [&](uint8_t type, uint64_t group, uint32_t counter, bool withMember) {
+        wowee::network::Packet g(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+        g.writeUInt8(type);
+        for (int i = 0; i < 3; ++i) g.writeUInt8(0);
+        g.writeUInt64(group);
+        g.writeUInt32(counter);
+        g.writeUInt32(withMember ? 1 : 0);
+        if (withMember) {
+            g.writeString("Achiles");
+            g.writeUInt64(0x1001);
+            for (int i = 0; i < 4; ++i) g.writeUInt8(i == 0 ? 1 : 0);
+        }
+        g.writeUInt64(withMember ? Session::kPlayerGuid : 0);
+        if (withMember) for (int i = 0; i < 13; ++i) g.writeUInt8(0);
+        s.receive(g);
+    };
+    list(0, 0x1234, 5, true);
+    REQUIRE(ui.is("UnitExists('party1') and changed == 1"));
+    list(0, 0x1234, 5, false);   // the same counter again
+    CHECK(ui.is("UnitExists('party1') and changed == 1"));
+    list(0, 0x1234, 4, false);   // an older one
+    CHECK(ui.is("UnitExists('party1') and changed == 1"));
+    list(0, 0x5678, 2, false);   // another group: taken
+    CHECK(ui.is("not UnitExists('party1') and changed == 2"));
+    list(0, 0x5678, 3, true);
+    REQUIRE(ui.is("UnitExists('party1') and changed == 3"));
+    list(1, 0x5678, 1, false);   // a battleground's group is kept apart
+    CHECK(ui.is("not UnitExists('party1') and changed == 4"));
+    list(0, 0x5678, 3, true);    // still not above the other kind's 3
+    CHECK(ui.is("changed == 4"));
+    list(0, 0x5678, 0, true);    // no counter: never tested
+    CHECK(ui.is("UnitExists('party1') and changed == 5"));
 }
 
 // T385: the answer that ends a ready check is still readable at its
@@ -10346,6 +10390,7 @@ TEST_CASE("raid officers and the party leader's place", "[replay][interface]") {
     Session s;
     s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
     Interface ui(s);
+    uint32_t sendCounter = 0;   // one on per roster (0x006d8870)
     const auto roster = [&](uint64_t leader) {
         wowee::network::Packet g(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
         g.writeUInt8(2);      // a raid
@@ -10353,7 +10398,7 @@ TEST_CASE("raid officers and the party leader's place", "[replay][interface]") {
         g.writeUInt8(0x01);   // own flags: assistant
         g.writeUInt8(0);      // own roles
         g.writeUInt64(0x1234);
-        g.writeUInt32(1);
+        g.writeUInt32(++sendCounter);
         g.writeUInt32(2);
         const std::pair<const char*, uint64_t> members[] = {{"Achiles", 0x1001}, {"Bea", 0x1002}};
         for (size_t i = 0; i < 2; ++i) {
