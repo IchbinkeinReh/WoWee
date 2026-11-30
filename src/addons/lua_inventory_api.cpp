@@ -5211,19 +5211,14 @@ static int lua_ShowInventorySellCursor(lua_State* L) {
     return 0;
 }
 
-/// Which of the three lists a name refers to. The panel says "list", "owner"
-/// or "bidder" and every call that acts on a row is relative to one of them.
-/// Takes a view, not a string: every caller passes the `const char*` straight
-/// off the Lua stack, and a `const std::string&` parameter built a temporary
-/// from it on each call. The temporary was harmless - the reference returned
-/// points into the handler, never into `which` - but it made the compiler warn
-/// that it might dangle, and a warning nobody can act on is worse than the
-/// allocation it was reporting.
-static const game::AuctionListResult& auctionListFor(game::GameHandler* gh,
-                                                     std::string_view which) {
-    if (which == "owner")  return gh->getAuctionOwnerResults();
-    if (which == "bidder") return gh->getAuctionBidderResults();
-    return gh->getAuctionBrowseResults();
+/// The list an auctionListIndex names: 0 the browse results, 1 the owner's,
+/// 2 the bidder's; any other an empty one (0x0059da40 finds no row).
+static const game::AuctionListResult& auctionListFor(game::GameHandler* gh, int which) {
+    static const game::AuctionListResult kNone{};
+    if (which == 0) return gh->getAuctionBrowseResults();
+    if (which == 1) return gh->getAuctionOwnerResults();
+    if (which == 2) return gh->getAuctionBidderResults();
+    return kNone;
 }
 
 /// Which of the three lists a type names, as SetSelectedAuctionItem and
@@ -6104,6 +6099,14 @@ static int lua_PutItemInBag(lua_State* L) {
         lua_pushboolean(L, 1);
         return 1;
     }
+    // Part of a stack on the cursor (0x00bd0770): CMSG_SPLIT_ITEM into the
+    // bag at slot 255 with the amount (0x006db9d0, T563).
+    if (const uint32_t part = cursorSplitCount(); part > 0) {
+        gh->splitItemTo(srcBag, srcSlot, static_cast<uint8_t>(targetContainer), 0xFF, part);
+        clearCursor(L);
+        lua_pushboolean(L, 1);
+        return 1;
+    }
     // Into the bag, wherever the server puts it: CMSG_AUTOSTORE_BAG_ITEM
     // (0x005e8d30 -> 0x006dbae0), source bag and slot and the bag. A slot
     // chosen here and swapped into never joined a stack already in the bag,
@@ -6144,6 +6147,15 @@ static int lua_PutItemInBackpack(lua_State* L) {
     // 0x005e8d30(0xff): an item already in the backpack (slots 23-38) is
     // only put back (0x00519280(1, 1)).
     if (srcBag == 0xFF && srcSlot >= 23 && srcSlot <= 38) {
+        clearCursor(L);
+        luaPushOneOrNil(L, 1);
+        return 1;
+    }
+    // Part of a stack on the cursor (0x00bd0770) is split into the backpack,
+    // the realm choosing the slot: CMSG_SPLIT_ITEM to 255/255 with the
+    // amount (0x006db9d0) - not the whole stack stored (T563).
+    if (const uint32_t part = cursorSplitCount(); part > 0) {
+        gh->splitItemTo(srcBag, srcSlot, 0xFF, 0xFF, part);
         clearCursor(L);
         luaPushOneOrNil(L, 1);
         return 1;
@@ -8151,16 +8163,21 @@ void registerInventoryLuaAPI(lua_State* L) {
                 // buyout is a buyout, which is how the panel asks for one
                 // (0x0059da40; the checks are GameHandler::auctionBid's).
                 {"PlaceAuctionBid", [](lua_State* L) -> int {
+            // 0x0059da40: a text and two numbers, else the usage line; the
+            // index and the bid rounded; the list named case-insensitively
+            // (0x0076e780), and none for any other name.
+            if (!lua_isstring(L, 1) || !lua_isnumber(L, 2) || !lua_isnumber(L, 3))
+                return luaL_error(L, "Usage: PlaceAuctionBid(\"type\", index, bid)");
             auto* gh = getGameHandler(L);
-            const char* list = luaL_optstring(L, 1, "list");
-            const int index = static_cast<int>(luaL_optnumber(L, 2, 0));
-            const uint32_t bid = static_cast<uint32_t>(luaL_optnumber(L, 3, 0));
+            const int which = auctionListIndex(lua_tostring(L, 1));
+            const int64_t index = std::llround(lua_tonumber(L, 2));
+            const uint32_t bid = static_cast<uint32_t>(std::llround(lua_tonumber(L, 3)));
             if (!gh) return 0;
             // 0x0059da40 asks the taint check (kind 8: a hardware event).
             if (!taint::allowed(L, 8)) return 0;
-            const auto& res = auctionListFor(gh, list);
-            if (index < 1 || index > static_cast<int>(res.auctions.size())) return 0;
-            gh->auctionBid(res.auctions[index - 1], bid);
+            const auto& res = auctionListFor(gh, which);
+            if (index < 1 || index > static_cast<int64_t>(res.auctions.size())) return 0;
+            gh->auctionBid(res.auctions[static_cast<size_t>(index - 1)], bid);
             return 0;
         }},
                 {"CancelAuction", [](lua_State* L) -> int {

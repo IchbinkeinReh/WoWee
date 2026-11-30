@@ -3427,6 +3427,52 @@ TEST_CASE("an item put in the backpack leaves the hand", "[replay][interface]") 
     CHECK(ui.is("GetCursorInfo() == nil"));
 }
 
+// T563: part of a stack held and put on the backpack button is split there,
+// the realm choosing the slot (0x005e8d30 -> 0x006db9d0: CMSG_SPLIT_ITEM to
+// 255/255 with the amount), not the whole stack stored.
+TEST_CASE("a split stack put in the backpack is split there (T563)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    auto& gh = s.handler();
+    auto& info = gh.itemInfoCacheRef()[2592];
+    info.entry = 2592;
+    info.valid = true;
+    info.name = "Wool Cloth";
+    info.maxStack = 20;
+    gh.inventoryRef().setBagSize(3, 16);
+    wowee::game::ItemDef cloth;
+    cloth.itemId = 2592;
+    cloth.name = "Wool Cloth";
+    cloth.stackCount = 20;
+    cloth.maxStack = 20;
+    REQUIRE(gh.inventoryRef().setBagSlot(3, 4, cloth));
+    ui.run("SplitContainerItem(4, 5, 3)");
+    REQUIRE(ui.is("CursorHasItem() == 1"));
+    ui.run("PutItemInBackpack()");
+    CHECK(s.sent().of(Opcode::CMSG_AUTOSTORE_BAG_ITEM).empty());
+    const auto splits = s.sent().of(Opcode::CMSG_SPLIT_ITEM);
+    REQUIRE(splits.size() == 1);
+    auto p = splits.back();
+    CHECK(p.readUInt8() == 22);     // the fourth worn bag
+    CHECK(p.readUInt8() == 4);
+    CHECK(p.readUInt8() == 0xFF);
+    CHECK(p.readUInt8() == 0xFF);
+    CHECK(p.readUInt32() == 3);
+    CHECK(ui.is("not CursorHasItem()"));
+}
+
+// 0x0059da40: PlaceAuctionBid wants a text and two numbers.
+TEST_CASE("PlaceAuctionBid wants its three arguments (0x0059da40)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    CHECK(ui.is("not pcall(PlaceAuctionBid, 'list', 1)"));
+    CHECK(ui.is("not pcall(PlaceAuctionBid, nil, 1, 5)"));
+    CHECK(ui.is("pcall(PlaceAuctionBid, 'LIST', 1, 5)"));
+}
+
 // 0x00520f70: PLAYER_DEAD, then the cursor put down (0x00519280(1, 1)) - the
 // handlers still see the item held, and after them it is back in its bag.
 TEST_CASE("dying puts the held item back after PLAYER_DEAD (0x00520f70)", "[replay][interface]") {

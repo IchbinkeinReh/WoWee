@@ -2576,6 +2576,8 @@ void pickupSplitFromContainer(lua_State* L, game::GameHandler* gh,
     }
 }
 
+uint32_t cursorSplitCount() { return s_cursorType == CursorType::ITEM ? s_cursorSplit : 0u; }
+
 
 /// PickupItem(id | "name" | link) - put an item on the cursor by naming it
 /// rather than by pointing at a slot.
