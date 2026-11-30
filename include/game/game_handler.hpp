@@ -4804,11 +4804,11 @@ public:
     ///
     /// The reference keeps these on one list (0x00acfdc4) holding the comparison
     /// unit's criteria records, and a record only reaches it when the guid the
-    /// record itself names is the comparison unit's - 0x005b2cb0 tests that pair
-    /// (DAT_00c1f458 and DAT_00c1f45c) first and returns without storing when it
-    /// differs, so the packet header's guid is not what decides. Keying the store
-    /// by that guid is the same rule with the guid left visible: a lookup asks
-    /// for the comparison unit and can never pick up another player's numbers.
+    /// packet starts with is the comparison unit's - 0x005b34a0 passes that
+    /// header guid to 0x005b2cb0, which tests it against DAT_00c1f458 /
+    /// DAT_00c1f45c first and returns without storing when it differs. Keyed
+    /// by that guid: a lookup asks for the comparison unit and can never pick
+    /// up another player's numbers.
     const std::unordered_map<uint32_t, uint64_t>* getComparisonCriteriaProgress(uint64_t guid) const {
         auto it = comparisonCriteriaProgress_.find(guid);
         return (it != comparisonCriteriaProgress_.end()) ? &it->second : nullptr;

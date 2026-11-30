@@ -1811,6 +1811,48 @@ TEST_CASE("a criteria update tells the tracked achievements it counts for", "[re
     gh.setAddonEventCallback({});
 }
 
+// 0x005b34a0: an inspect answer is kept only when its header guid is the
+// comparison unit's (0x005b2ab0 / 0x005b2cb0); another player's is read past
+// and leaves the comparison as it was. The ready event comes either way.
+TEST_CASE("an inspect achievement answer is kept for the comparison unit only", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    auto& gh = s.handler();
+    int ready = 0;
+    gh.setAddonEventCallback([&](const std::string& event, const std::vector<std::string>&) {
+        if (event == "INSPECT_ACHIEVEMENT_READY") ++ready;
+    });
+    const auto answer = [&](uint64_t guid, uint32_t achievement, uint32_t criteria, uint32_t counter) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_RESPOND_INSPECT_ACHIEVEMENTS));
+        p.writePackedGuid(guid);
+        p.writeUInt32(achievement);
+        p.writeUInt32(0);
+        p.writeUInt32(0xFFFFFFFFu);
+        p.writeUInt32(criteria);
+        p.writePackedGuid(counter);
+        p.writePackedGuid(guid);
+        for (int i = 0; i < 4; ++i) p.writeUInt32(0);
+        p.writeUInt32(0xFFFFFFFFu);
+        s.receive(p);
+    };
+    constexpr uint64_t kOther = 0x0700000000000042ull;
+    constexpr uint64_t kThird = 0x0700000000000043ull;
+    gh.setAchievementComparisonGuid(kOther);
+    answer(kOther, 6, 500, 3);
+    CHECK(ready == 1);
+    REQUIRE(gh.getInspectedPlayerAchievements(kOther));
+    CHECK(gh.getInspectedPlayerAchievements(kOther)->count(6) == 1);
+    REQUIRE(gh.getComparisonCriteriaProgress(kOther));
+    CHECK(gh.getComparisonCriteriaProgress(kOther)->at(500) == 3);
+    answer(kThird, 7, 501, 9);
+    CHECK(ready == 2);
+    CHECK(gh.getInspectedPlayerAchievements(kThird) == nullptr);
+    CHECK(gh.getComparisonCriteriaProgress(kThird) == nullptr);
+    REQUIRE(gh.getComparisonCriteriaProgress(kOther));
+    CHECK(gh.getComparisonCriteriaProgress(kOther)->at(500) == 3);
+    gh.setAddonEventCallback({});
+}
+
 // 0x005af490: a list says nothing, and one as long as the list held is skipped.
 TEST_CASE("an equipment set list as long as the one held is skipped", "[replay][playtest]") {
     Session s;

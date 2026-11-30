@@ -3547,7 +3547,12 @@ void GameHandler::registerRemainingOpcodes() {
         loadAchievementNameCache();
         if (!packet.hasRemaining(1)) return;
         uint64_t inspectedGuid = packet.readPackedGuid();
-        if (inspectedGuid == 0) { packet.skipAll(); return; }
+        // Both lists keep a record only when the guid this packet starts with
+        // is the comparison unit's (0x005b2ab0 / 0x005b2cb0 test their first
+        // two arguments, [ebp-0x1c] / [ebp-0x18] of 0x005b34a0, against
+        // 0x00c1f458 / 0x00c1f45c); another player's answer is read past and
+        // leaves the comparison as it is. INSPECT_ACHIEVEMENT_READY either way.
+        const bool comparing = inspectedGuid != 0 && inspectedGuid == achievementComparisonGuid_;
         std::unordered_map<uint32_t, uint32_t> achievements;
         while (packet.hasRemaining(4)) {
             uint32_t id = packet.readUInt32();
@@ -3561,34 +3566,30 @@ void GameHandler::registerRemainingOpcodes() {
         // packed counter, packed guid, flags, date and two timers - not the
         // fixed sixteen bytes this stepped over them by.
         // The comparison unit's statistics go on its list (0x005b2cb0),
-        // whatever their flags; any other player's are not kept. The guard that
-        // decides "the comparison unit" is each record's own guid against the
-        // stored comparison pair, not the guid this packet starts with, so the
-        // counter below is filed under the record's own guid and falls back to the
-        // header's only when a record names nobody.
+        // whatever their flags, filed under the header's guid; the record's own
+        // guid ([ebp-0x24]) is stored with it, not tested.
         // The latest-updated list keeps its isStatisticCriteria test: that one is
         // 0x005b0de0's rule about which achievements live in the Statistics tree,
         // a different question from whose record may be stored.
-        const bool comparing = inspectedGuid == achievementComparisonGuid_;
-        std::unordered_map<uint64_t, std::unordered_map<uint32_t, uint64_t>> counters;
+        std::unordered_map<uint32_t, uint64_t> counters;
         while (packet.hasRemaining(4)) {
             uint32_t id = packet.readUInt32();
             if (id == 0xFFFFFFFF) break;
             CriteriaProgressRecord rec;
             if (!readCriteriaProgressTail(packet, rec)) break;
-            const uint64_t owner = rec.playerGuid ? rec.playerGuid : inspectedGuid;
-            counters[owner].emplace(id, rec.counter);
-            if (comparing && isStatisticCriteria(id)) latestUpdatedComparisonStats_.noteComparison(id);
+            if (!comparing) continue;
+            counters.emplace(id, rec.counter);
+            if (isStatisticCriteria(id)) latestUpdatedComparisonStats_.noteComparison(id);
         }
-        // Only the comparison at hand is kept, as the client keeps one
-        // comparison pair: every inspected player's full criteria list piled up
-        // here for the rest of the session otherwise.
-        comparisonCriteriaProgress_.clear();
-        for (auto& [owner, perCriteria] : counters)
-            comparisonCriteriaProgress_[owner] = std::move(perCriteria);
-        inspectedPlayerAchievements_[inspectedGuid] = std::move(achievements);
+        if (comparing) {
+            // Only the comparison at hand is kept, as the client keeps one
+            // comparison pair.
+            comparisonCriteriaProgress_.clear();
+            comparisonCriteriaProgress_[inspectedGuid] = std::move(counters);
+            inspectedPlayerAchievements_[inspectedGuid] = std::move(achievements);
+        }
         LOG_INFO("SMSG_RESPOND_INSPECT_ACHIEVEMENTS: guid=0x", std::hex, inspectedGuid, std::dec,
-                 " achievements=", inspectedPlayerAchievements_[inspectedGuid].size());
+                 comparing ? " kept" : " not the comparison unit - read past");
         // The comparison tab reads its totals on this and nothing else, so
         // without it the panel sat on whatever it had when it opened.
         fireAddonEvent("INSPECT_ACHIEVEMENT_READY", {});
