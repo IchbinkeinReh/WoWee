@@ -3862,9 +3862,9 @@ void GameHandler::setActionBarSlot(int slot, ActionBarSlot::Type type, uint32_t 
         queryItemInfo(id, 0);
     }
     saveCharacterConfig();
-    // Notify Lua addons that the action bar changed
-        fireAddonEvent("ACTIONBAR_SLOT_CHANGED", {std::to_string(slot + 1)});
-        fireAddonEvent("ACTIONBAR_UPDATE_STATE", {});
+    // 0x005aa390: ACTIONBAR_SLOT_CHANGED (0xb0) for the slot only; no
+    // ACTIONBAR_UPDATE_STATE (0x005a7cb0 is raised by uses, not by setting).
+    fireAddonEvent("ACTIONBAR_SLOT_CHANGED", {std::to_string(slot + 1)});
     // Notify the server so the action bar persists across relogs.
     if (isInWorld()) {
         const bool classic = isClassicLikeExpansion();

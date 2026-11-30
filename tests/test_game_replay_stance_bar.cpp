@@ -471,5 +471,14 @@ TEST_CASE("a new rank takes the buttons of the rank below it, a forgotten spell 
     CHECK(slots == Slots{"1", "2", "13"});
     CHECK(bar[0].isEmpty());
     CHECK(bar[2].id == kFireball);
+
+    // Setting a button tells its slot only (0x005aa390), no
+    // ACTIONBAR_UPDATE_STATE.
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& event, const std::vector<std::string>&) {
+        if (event.rfind("ACTIONBAR_", 0) == 0) events.push_back(event);
+    });
+    s.handler().setActionBarSlot(4, ActionBarSlot::SPELL, kFireball);
+    CHECK(events == Slots{"ACTIONBAR_SLOT_CHANGED"});
     s.handler().setAddonEventCallback({});
 }
