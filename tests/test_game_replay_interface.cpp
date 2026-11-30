@@ -5445,6 +5445,32 @@ TEST_CASE("an arena is joined with the arena's packet (T467)", "[replay][interfa
     CHECK(s.sent().of(Opcode::CMSG_BATTLEMASTER_JOIN_ARENA).size() == 2);
 }
 
+// 0x005496d0 with guid 0: the last battlemaster is let go as the interaction
+// object (0x00518d50) when it is the one under way.
+TEST_CASE("a battlefield list without a battlemaster lets the last one go (0x005496d0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::UNIT_FIELD_LEVEL, 80}});
+    s.setConnected(true);
+    auto& gh = s.handler();
+    constexpr uint64_t kMaster = 0xF130004DC8001132ull;
+    const auto list = [&](uint64_t master) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_BATTLEFIELD_LIST));
+        p.writeUInt64(master);
+        p.writeUInt8(0);
+        p.writeUInt32(2);
+        p.writeUInt8(0); p.writeUInt8(0);
+        p.writeUInt8(0);
+        p.writeUInt32(0); p.writeUInt32(0); p.writeUInt32(0);
+        p.writeUInt8(0);
+        p.writeUInt32(0);
+        s.receive(p);
+    };
+    list(kMaster);
+    REQUIRE(gh.getInteractionObject() == kMaster);
+    list(0);
+    CHECK(gh.getInteractionObject() == 0);
+}
+
 // SetSelectedBattlefield keeps the instance's number (0x0054bb40 ->
 // 0x00bea538), GetSelectedBattlefield where it stands in the list now
 // (0x0054bbd0): a new list moves it, one without it answers 0.

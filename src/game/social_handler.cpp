@@ -5177,6 +5177,7 @@ void SocialHandler::handleBattlefieldList(network::Packet& packet) {
         // battlemaster's own list - BATTLEFIELDS_SHOW, the battlemaster the
         // interaction object (0x005496d0).
         constexpr uint32_t kRandomBattleground = GameHandler::kRandomBattleground;
+        const uint64_t lastBattlemaster = battlemasterGuid_;
         battlemasterGuid_ = data.battlemasterGuid;  // 0x00bea568
         if (data.bgTypeId == kRandomBattleground && data.battlemasterGuid != 0) {
             owner_.setInteractionObject(data.battlemasterGuid);
@@ -5187,7 +5188,13 @@ void SocialHandler::handleBattlefieldList(network::Packet& packet) {
             owner_.setInteractionObject(data.battlemasterGuid);
             owner_.fireAddonEvent("BATTLEFIELDS_SHOW", {});
         } else {
+            // 0x005496d0 with guid 0: BATTLEFIELDS_CLOSED, and the last
+            // battlemaster let go where it is the interaction under way
+            // (0x00518d50(.., 0): a creature says farewell), then the caller's
+            // BATTLEFIELDS_SHOW.
             owner_.fireAddonEvent("BATTLEFIELDS_CLOSED", {});
+            if (lastBattlemaster != 0 && owner_.getInteractionObject() == lastBattlemaster)
+                owner_.setInteractionObject(0);
             owner_.fireAddonEvent("BATTLEFIELDS_SHOW", {});
         }
         return;
