@@ -7154,6 +7154,33 @@ TEST_CASE("StartDuel casts the duel spell at the player (0x005cf950)", "[replay]
     CHECK(p.readUInt32() == 7266);
 }
 
+// T542 (user decision): a creature may be challenged only when it is an NPCBot,
+// told by the player race in its UNIT_FIELD_BYTES_0; any other creature is no
+// unit for StartDuel, as 12340 treats every creature (0x00520190, mask 0x10).
+TEST_CASE("StartDuel challenges a bot but no other creature (T542)", "[replay][interface]") {
+    constexpr uint64_t kGuard = 0xF1300003F1D00001ull;
+    constexpr uint64_t kBot = 0xF13008F19E0032B1ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    Interface ui(s);
+    s.receive(UpdateObject().create(kGuard, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10},
+                                     {UF::UNIT_FIELD_BYTES_0, 1u << 8}}));
+    s.receive(UpdateObject().create(kBot, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10},
+                                     {UF::UNIT_FIELD_BYTES_0, (3u << 8) | 10u}}));
+    s.handler().setTarget(kGuard);
+    ui.run("StartDuel('target')");
+    CHECK(s.sent().of(Opcode::CMSG_CAST_SPELL).empty());
+    s.handler().setTarget(kBot);
+    ui.run("StartDuel('target')");
+    REQUIRE(s.sent().of(Opcode::CMSG_CAST_SPELL).size() == 1);
+    auto p = s.sent().of(Opcode::CMSG_CAST_SPELL).front();
+    p.setReadPos(1);
+    CHECK(p.readUInt32() == 7266);
+}
+
 // T550: a cast at a game object goes out through 0x0080ac90 as any cast, which
 // gets the player down first (0x007412e0) - a node mined from the mount.
 TEST_CASE("a cast at a game object gets the player down first (T550, 0x0080ac90)", "[replay][interface]") {

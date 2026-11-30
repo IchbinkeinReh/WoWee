@@ -2421,6 +2421,22 @@ void SocialHandler::proposeDuel(uint64_t targetGuid) {
     // no unit nothing at all; ERR_DUEL_REQUESTED comes back with the
     // server's SMSG_DUEL_REQUESTED. These were English lines.
     if (targetGuid == 0) return;
+    // 12340 resolves the unit for players only (0x00520190, mask 0x10), so a
+    // creature is no unit and nothing goes out. Departure decided by the user
+    // (T542): the realm's NPCBots may be challenged. A bot is told by a player
+    // race in its UNIT_FIELD_BYTES_0 - hired and wandering bots carry one,
+    // guards, vendors, critters and mobs have none (TESTER u5's data) - so
+    // every other creature is refused as 12340 refuses all of them.
+    if (((targetGuid >> 48) & 0xFFFF) != 0) {
+        const auto unit = owner_.getEntityManager().getEntity(targetGuid);
+        const uint32_t race = unit
+            ? (unit->getField(fieldIndex(UF::UNIT_FIELD_BYTES_0)) & 0xFFu) : 0u;
+        if (race == 0 || race >= 12) {
+            LOG_INFO("StartDuel: 0x", std::hex, targetGuid, std::dec,
+                     " is a creature without a player race (not a bot) - nothing sent");
+            return;
+        }
+    }
     // The challenge is the player's duel spell (the learned one with effect
     // 83, DAT_00be7d90 - 7266) cast through the ordinary cast, 0x0080da40:
     // a mounted player gets down first by autoDismount (0x0080ac90), which
