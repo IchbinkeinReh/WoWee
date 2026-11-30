@@ -2191,6 +2191,10 @@ const GameHandler::InspectResult* GameHandler::getInspectResult() const {
     return socialHandler_ ? socialHandler_->getInspectResult() : nullptr;
 }
 
+const GameHandler::InspectResult* GameHandler::getInspectHonorResult() const {
+    return socialHandler_ ? socialHandler_->getInspectHonorResult() : nullptr;
+}
+
 const ArenaTeamQueryData* GameHandler::knownArenaTeam(uint32_t teamId) const {
     return socialHandler_ ? socialHandler_->knownArenaTeam(teamId) : nullptr;
 }

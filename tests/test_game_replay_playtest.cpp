@@ -4308,6 +4308,51 @@ TEST_CASE("the inspect talent class is the inspected unit's (T551)", "[replay][i
     CHECK(s.handler().getInspectResult()->arenaTeams[0].teamId == 0);
 }
 
+// T552: the honour and arena answers for the inspect target are kept and read
+// back without any talent answer (0x005e7a50 / 0x005e7b00 store them for
+// 0x00c24220 on their own), and a talent answer coming after them keeps them.
+TEST_CASE("inspect honour and arena teams need no talent answer (T552)", "[replay][inspect]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    constexpr uint64_t kPal = 0x71;
+    s.receive(UpdateObject().create(kPal, wowee::game::ObjectType::PLAYER,
+                                    {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10},
+                                     {UF::UNIT_FIELD_BYTES_0, 2u << 8}}));
+    s.handler().inspectUnit(kPal);
+    CHECK(s.handler().getInspectResult() == nullptr);
+    wowee::network::Packet honor(wowee::game::wireOpcode(Opcode::MSG_INSPECT_HONOR_STATS));
+    honor.writeUInt64(kPal);
+    honor.writeUInt8(0);
+    honor.writeUInt32(3);
+    honor.writeUInt32(0);
+    honor.writeUInt32(0);
+    honor.writeUInt32(42);
+    s.receive(honor);
+    wowee::network::Packet arena(wowee::game::wireOpcode(Opcode::MSG_INSPECT_ARENA_TEAMS));
+    arena.writeUInt64(kPal);
+    arena.writeUInt8(0);
+    arena.writeUInt32(3);
+    for (int i = 0; i < 5; ++i) arena.writeUInt32(0);
+    s.receive(arena);
+    REQUIRE(s.handler().getInspectHonorResult() != nullptr);
+    CHECK(s.handler().getInspectHonorResult()->hasHonorData);
+    CHECK(s.handler().getInspectHonorResult()->honorLifetimeKills == 42);
+    CHECK(s.handler().getInspectHonorResult()->arenaTeams[0].teamId == 3);
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_INSPECT_TALENT));
+    p.writePackedGuid(kPal);
+    p.writeUInt32(0);
+    p.writeUInt8(1);
+    p.writeUInt8(0);
+    p.writeUInt8(0);
+    p.writeUInt8(0);
+    p.writeUInt32(0);
+    s.receive(p);
+    REQUIRE(s.handler().getInspectResult() != nullptr);
+    CHECK(s.handler().getInspectResult()->hasHonorData);
+    CHECK(s.handler().getInspectResult()->honorLifetimeKills == 42);
+    CHECK(s.handler().getInspectResult()->arenaTeams[0].teamId == 3);
+}
+
 // 12340 sends CMSG_INSPECT only from NotifyInspect (0x005e76b0): another
 // player with no visible item (naked) is not inspected on his own.
 TEST_CASE("a naked player in sight is never inspected on his own", "[replay][inspect]") {

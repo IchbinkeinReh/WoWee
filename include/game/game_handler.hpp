@@ -885,6 +885,9 @@ public:
     using InspectArenaTeam = game::InspectArenaTeam;
     using InspectResult = game::InspectResult;
     const InspectResult* getInspectResult() const;
+    /// SocialHandler::getInspectHonorResult: the inspect target's honour and
+    /// arena figures, with or without its talent answer.
+    const InspectResult* getInspectHonorResult() const;
     /// SocialHandler::arenaTeamQuery: a team's name, size and banner, asked
     /// for once when not known.
     const ArenaTeamQueryData* arenaTeamQuery(uint32_t teamId);

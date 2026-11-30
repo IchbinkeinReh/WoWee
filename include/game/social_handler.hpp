@@ -96,6 +96,13 @@ public:
     [[nodiscard]] const InspectResult* getInspectResult() const {
         return inspectResult_.guid ? &inspectResult_ : nullptr;
     }
+    /// The honour and arena figures of the inspect target, whether or not its
+    /// talent answer is in: 12340 keeps them in their own globals for
+    /// 0x00c24220 (0x005e7a50 / 0x005e7b00) and its readers (HasInspectHonorData,
+    /// GetInspectHonorData, GetInspectArenaTeamData 0x005e8030) ask nothing else.
+    [[nodiscard]] const InspectResult* getInspectHonorResult() const {
+        return inspectTarget_ ? &inspectResult_ : nullptr;
+    }
 
     // Server info / who
     /// Ask the server for the time. `announce` prints it to chat, which is

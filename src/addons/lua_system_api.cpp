@@ -11723,7 +11723,8 @@ void registerSystemLuaAPI(lua_State* L) {
                 //   arrival raises INSPECT_HONOR_UPDATE to ask again.
                 {"GetInspectArenaTeamData", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const auto* ir = gh ? gh->getInspectResult() : nullptr;
+            // The inspect target's slots, talent answer or not (T552).
+            const auto* ir = gh ? gh->getInspectHonorResult() : nullptr;
             const int index = static_cast<int>(luaL_checknumber(L, 1));
             if (!ir || index < 1 || index > 3) return 0;
             const auto& t = ir->arenaTeams[static_cast<size_t>(index - 1)];
@@ -11829,7 +11830,7 @@ void registerSystemLuaAPI(lua_State* L) {
                 // claiming the player has never won anything.
                 {"HasInspectHonorData", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const auto* r = gh ? gh->getInspectResult() : nullptr;
+            const auto* r = gh ? gh->getInspectHonorResult() : nullptr;
             luaPushOneOrNil(L, (r && r->hasHonorData) ? 1 : 0);
             return 1;
         }},
@@ -11856,7 +11857,7 @@ void registerSystemLuaAPI(lua_State* L) {
             // reused rather than removed. Passed on as sent rather than
             // interpreted here.
             auto* gh = getGameHandler(L);
-            const auto* r = gh ? gh->getInspectResult() : nullptr;
+            const auto* r = gh ? gh->getInspectHonorResult() : nullptr;
             if (!r || !r->hasHonorData) {
                 for (int i = 0; i < 6; ++i) lua_pushnumber(L, 0);
                 return 6;

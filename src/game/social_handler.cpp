@@ -1684,7 +1684,9 @@ void SocialHandler::handleInspectResults(network::Packet& packet) {
     // so anything not named survives - and the honour tab reads
     // HasInspectHonorData to decide whether to ask, so a stale true would show
     // the last player's kills against this one's name and never correct itself.
-    if (inspectResult_.guid != guid) {
+    // The inspect target's own figures stay: inspectUnit already let the last
+    // target's go (0x005e76b0), and its honour answer may have come first.
+    if (inspectResult_.guid != guid && guid != inspectTarget_) {
         inspectResult_.hasHonorData = false;
         inspectResult_.honorTodayKills = 0;
         inspectResult_.honorYesterdayKills = 0;
