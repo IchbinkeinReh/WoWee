@@ -1237,6 +1237,9 @@ private:
     /// CMSG_CAST_SPELL from the player at a unit, at none, or at an item
     /// (0x0080ac90).
     void sendPlayerCast(uint32_t spellId, uint64_t target, uint64_t item = 0);
+    /// 0x0080ac90 before it sends: stand up, get down, leave a form the
+    /// spell may not be cast in.
+    void readyPlayerForCast(uint32_t spellId);
     /// 0x0080c790: the weapon in hand the player's spell with Attributes
     /// 0x200 puts its temporary enchantment on, 0 for none.
     uint64_t enchantWeapon(uint32_t spellId) const;

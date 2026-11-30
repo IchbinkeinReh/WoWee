@@ -7106,6 +7106,25 @@ TEST_CASE("StartDuel casts the duel spell at the player (0x005cf950)", "[replay]
     CHECK(p.readUInt32() == 7266);
 }
 
+// T550: a cast at a game object goes out through 0x0080ac90 as any cast, which
+// gets the player down first (0x007412e0) - a node mined from the mount.
+TEST_CASE("a cast at a game object gets the player down first (T550, 0x0080ac90)", "[replay][interface]") {
+    constexpr uint64_t kNode = 0xF110000000000321ull;
+    constexpr uint32_t kMining = 2575;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100},
+                   {UF::UNIT_FIELD_MOUNTDISPLAYID, 2404}});
+    s.setConnected(true);
+    s.handler().spellNameCacheRef()[kMining].name = "Mining";
+    REQUIRE(s.handler().isMounted());
+    REQUIRE(s.handler().getSpellHandler()->castAtGameObject(kMining, kNode));
+    const auto& sent = s.sent();
+    const auto down = sent.of(Opcode::CMSG_CANCEL_MOUNT_AURA);
+    const auto casts = sent.of(Opcode::CMSG_CAST_SPELL);
+    CHECK(down.size() == 1);
+    CHECK(casts.size() == 1);
+}
+
 // ClosePetitionVendor (0x005a24f0) shuts the arena registrar only, with
 // PETITION_VENDOR_CLOSED; CloseGuildRegistrar (0x00599f00) the guild one,
 // with GUILD_REGISTRAR_CLOSED. Neither closes the other's window.

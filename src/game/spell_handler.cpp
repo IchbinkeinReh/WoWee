@@ -2809,6 +2809,9 @@ bool SpellHandler::castAtGameObject(uint32_t spellId, uint64_t gameObjectGuid, u
     cancelGroundTargeting();
     if (!castChecksPass(spellId, 0, itemGuid)) return false;
     playCastActivateSound(spellId, itemGuid);
+    // T550: sent through 0x0080ac90 as any cast, so the player stands, gets
+    // down and leaves a form first (a node mined from the mount).
+    readyPlayerForCast(spellId);
     if (itemGuid != 0) {
         const uint8_t castCount = nextCastCount();
         owner_.getSocket()->send(UseItemPacket::build(bag, slot, itemGuid, spellId, 0, 0, gameObjectGuid, 0, 0,
@@ -2938,16 +2941,7 @@ uint8_t SpellHandler::removalRefusal(uint32_t spellId, uint64_t target) const {
     });
 }
 
-void SpellHandler::sendPlayerCast(uint32_t spellId, uint64_t target, uint64_t item) {
-    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    // 0x0080ac90 -> 0x00803500: nothing to dispel or steal, said through
-    // 0x00808200 and not sent.
-    if (item == 0) {
-        if (const uint8_t refused = removalRefusal(spellId, target); refused != 0) {
-            reportLocalCastFailure(spellId, refused);
-            return;
-        }
-    }
+void SpellHandler::readyPlayerForCast(uint32_t spellId) {
     // 0x0080ac90 before it sends: the player stands (0x0071a360) unless
     // Attributes 0x8000000, gets down (0x007412e0) unless Attributes
     // 0x1000000, and leaves a form the spell may not be cast in
@@ -2982,6 +2976,19 @@ void SpellHandler::sendPlayerCast(uint32_t spellId, uint64_t target, uint64_t it
             owner_.unshiftForMountSpell(spellId);
         }
     }
+}
+
+void SpellHandler::sendPlayerCast(uint32_t spellId, uint64_t target, uint64_t item) {
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    // 0x0080ac90 -> 0x00803500: nothing to dispel or steal, said through
+    // 0x00808200 and not sent.
+    if (item == 0) {
+        if (const uint8_t refused = removalRefusal(spellId, target); refused != 0) {
+            reportLocalCastFailure(spellId, refused);
+            return;
+        }
+    }
+    readyPlayerForCast(spellId);
     // Remembered so that, if this cast turns out to be what mounted the player,
     // the mount aura can be identified exactly rather than guessed at.
     if (!owner_.isMounted()) lastGroundCastSpellId_ = spellId;
