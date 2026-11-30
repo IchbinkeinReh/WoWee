@@ -1842,9 +1842,15 @@ TEST_CASE("a letter emptied of all it held is deleted", "[replay][interface]") {
         CHECK(deleted.front().readUInt32() == 3);
     }
     if (letter.money != 0) {
+        // T549: 0x0056f770 raises MAIL_INBOX_UPDATE and no PLAYER_MONEY (that
+        // comes from the coinage field).
+        ui.run("g = CreateFrame('Frame') g:RegisterEvent('PLAYER_MONEY') g:RegisterEvent('MAIL_INBOX_UPDATE') "
+               "money, inbox = 0, 0 g:SetScript('OnEvent', function(self, e) "
+               "if e == 'PLAYER_MONEY' then money = money + 1 else inbox = inbox + 1 end end)");
         wowee::network::Packet paid(wowee::game::wireOpcode(Opcode::SMSG_SEND_MAIL_RESULT));
         for (uint32_t v : {501u, 1u, 0u}) paid.writeUInt32(v);
         s.receive(paid);
+        CHECK(ui.is("money == 0 and inbox >= 1"));
         deleted = s.sent().of(Opcode::CMSG_MAIL_DELETE);
         REQUIRE(deleted.size() == 1);
         deleted.front().readUInt64();

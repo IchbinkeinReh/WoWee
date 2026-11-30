@@ -5145,15 +5145,13 @@ void InventoryHandler::handleSendMailResult(network::Packet& packet) {
         }
     }
  else if (action == MAIL_MONEY_TAKEN) {
-        if (error == 0) {
-            if (mailIt != mailInbox_.end()) {
-                mailIt->money = 0;
-                deleteMailIfEmptied(*mailIt, 2);
-            }
-            if (owner_.addonEventCallbackRef()) {
-                owner_.addonEventCallbackRef()("PLAYER_MONEY", {});
-                owner_.addonEventCallbackRef()("MAIL_INBOX_UPDATE", {});
-            }
+        // 0x0056f770: the letter's money zeroed, an emptied letter deleted,
+        // MAIL_INBOX_UPDATE - for a letter in the list only. No PLAYER_MONEY
+        // (T549): that comes from the coinage field's change (0x006da070).
+        if (error == 0 && mailIt != mailInbox_.end()) {
+            mailIt->money = 0;
+            deleteMailIfEmptied(*mailIt, 2);
+            if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_INBOX_UPDATE", {});
         }
     } else if (action == MAIL_DELETED || action == MAIL_RETURNED_TO_SENDER) {
         mailDeleting_.erase(mailId);
