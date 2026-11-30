@@ -427,6 +427,19 @@ public:
     void announceQuestAdded(uint32_t questId);
     void announceQuestItemPushed(uint32_t itemId, uint32_t count, uint32_t totalCount,
                                  const std::string& itemName);
+    /// What SMSG_QUESTGIVER_QUEST_COMPLETE carried (0x006d1110), kept for
+    /// 0x006d0e10 until the quest cache holds the quest.
+    struct TurnIn {
+        bool rewards = false;     // the WotLK fields were there
+        uint32_t xp = 0, money = 0;
+        bool extra = false;       // honour, talents, arena points were there
+        int32_t honor = 0, talents = 0, arena = 0;
+        uint32_t chosenItemId = 0;   // 0x00c0d66c
+    };
+    /// 0x006d0e10: the turn-in told from the quest cache record - the
+    /// completed line, its sound, the reward lines and items, then the page
+    /// closed (0x0058ca70) or kept for the next quest of the chain.
+    void announceTurnIn(uint32_t questId, const TurnIn& turnIn);
 
     void clearQuestStateForCharacterSwitch() {
         poiLogRebuildWanted_ = false;
@@ -438,6 +451,7 @@ public:
         questItemsAwaited_.clear();
         logRewardItemsAwaited_.clear();
         pendingQuestAddedNotices_.clear();
+        pendingTurnIns_.clear();
         questLog_.clear();
         selectedQuestId_ = 0;  // 0x005e71a0
         pendingQuestQueryIds_.clear();
@@ -560,6 +574,10 @@ private:
     };
     std::unordered_map<uint32_t, QueriedQuest> queriedQuests_;
     std::unordered_set<uint32_t> pendingQuestAddedNotices_;
+    /// Turn-ins of quests the cache did not hold yet (0x0067de90 with
+    /// 0x006d0e10 to call back); told when the query answers, dropped without
+    /// a record.
+    std::unordered_map<uint32_t, TurnIn> pendingTurnIns_;
     /// DAT_00c9eb08: quests added this session while tutorial 0x14 waits.
     uint32_t questsAddedCount_ = 0;
     std::unordered_map<uint32_t, uint64_t> pendingQuestAcceptNpcGuids_;

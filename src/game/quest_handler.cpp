@@ -728,87 +728,36 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
             if (pendingTurnInQuestId_ == questId) {
                 pendingTurnInQuestId_ = 0;
             }
-            // The turn-in lines 0x006d0e10 prints, in chat: ERR_QUEST_COMPLETE_S
-            // with the title, then ERR_QUEST_REWARD_EXP_I and
-            // ERR_QUEST_REWARD_MONEY_S for the experience and money the
-            // WotLK packet carries after the id, then the honour (sent ten
-            // times over), talent point and arena point lines in their own
-            // chat types, then the reward items (below).
-            // 12340 takes the title from the quest cache (0x0067de90), so a
-            // quest already out of the log - or never in it, a turn-in - is
-            // named too: the log's title, else the queried one.
-            std::string completedTitle;
-            for (const auto& q : questLog_) {
-                if (q.questId == questId && !q.title.empty()) {
-                    completedTitle = q.title;
-                    break;
-                }
-            }
-            if (completedTitle.empty()) {
-                const auto known = queriedQuests_.find(questId);
-                if (known != queriedQuests_.end()) completedTitle = known->second.title;
-            }
-            if (!completedTitle.empty())
-                owner_.addSystemChatMessage(questTitleText("ERR_QUEST_COMPLETE_S", "%s completed.", completedTitle));
+            // 0x006d1110 reads the id, then the experience, money, honour,
+            // talent and arena points the WotLK packet carries, and asks the
+            // quest cache (0x0067de90) with 0x006d0e10 to call back: at once
+            // for a quest it holds, else once the query answers - and nothing
+            // at all when it answers without a record.
+            TurnIn turnIn;
             if (!isClassicLikeExpansion() && !isActiveExpansion("tbc") && packet.hasRemaining(8)) {
-                const uint32_t rewardXp = packet.readUInt32();
-                const uint32_t rewardMoney = packet.readUInt32();
-                if (rewardXp != 0) {
-                    owner_.addSystemChatMessage(interfaceFormat("ERR_QUEST_REWARD_EXP_I",
-                        "Experience gained: %d.", {std::to_string(rewardXp)}));
-                }
-                if (static_cast<int32_t>(rewardMoney) > 0) {
-                    const std::string coins = interface_text::moneyText(rewardMoney,
-                        [](const char* k, const char* e) { return interfaceString(k, e); });
-                    owner_.addSystemChatMessage(interfaceFormat("ERR_QUEST_REWARD_MONEY_S",
-                        "Received %s.", {coins}));
-                }
+                turnIn.rewards = true;
+                turnIn.xp = packet.readUInt32();
+                turnIn.money = packet.readUInt32();
                 if (packet.hasRemaining(12)) {
-                    const int32_t honor = static_cast<int32_t>(packet.readUInt32());
-                    const int32_t talents = static_cast<int32_t>(packet.readUInt32());
-                    const int32_t arena = static_cast<int32_t>(packet.readUInt32());
-                    if (honor > 0) {
-                        owner_.addLocalChatLine(ChatType::COMBAT_HONOR_GAIN,
-                            interfaceFormat("COMBATLOG_HONORAWARD", "You have been awarded %d honor points.",
-                                            {std::to_string(honor / 10)}));
-                        owner_.fireAddonEventValues("COMBAT_TEXT_UPDATE",   // 0x0074d4f0(0x2b, ...)
-                                                    {combat_log::Arg::str("HONOR_GAINED"), combat_log::Arg::num(honor / 10)});
-                    }
-                    if (talents > 0) {
-                        owner_.addLocalChatLine(ChatType::MONEY,
-                            interfaceFormat("LEVEL_UP_CHAR_POINTS", "You have gained %d talent points.",
-                                            {std::to_string(talents)}));
-                    }
-                    if (arena > 0) {
-                        owner_.addLocalChatLine(ChatType::ARENA_POINTS,
-                            interfaceFormat("COMBATLOG_ARENAPOINTSAWARD", "You have been awarded %d arena points.",
-                                            {std::to_string(arena)}));
-                        owner_.fireAddonEventValues("COMBAT_TEXT_UPDATE",   // 0x0074d4f0(0x2f, ...)
-                                                    {combat_log::Arg::str("ARENA_POINTS_GAINED"), combat_log::Arg::num(arena)});
-                    }
+                    turnIn.extra = true;
+                    turnIn.honor = static_cast<int32_t>(packet.readUInt32());
+                    turnIn.talents = static_cast<int32_t>(packet.readUInt32());
+                    turnIn.arena = static_cast<int32_t>(packet.readUInt32());
                 }
             }
-            // Then the items: each fixed reward the quest gives, and the one
-            // chosen, in that order (0x006d0e10).
-            for (const auto& q : questLog_) {
-                if (q.questId != questId) continue;
-                for (const auto& r : q.rewardItems)
-                    if (r.itemId != 0) owner_.announceQuestRewardItem(r.itemId, r.count);
-                break;
-            }
-            if (chosenRewardItemId_ != 0) {
-                owner_.announceQuestRewardItem(chosenRewardItemId_, 0);
-                chosenRewardItemId_ = 0;
+            turnIn.chosenItemId = chosenRewardItemId_;
+            chosenRewardItemId_ = 0;
+            if (questCacheRecord(questId)) {
+                announceTurnIn(questId, turnIn);
+            } else {
+                pendingTurnIns_[questId] = turnIn;
+                requestQuestQuery(questId, false);
             }
             for (auto it = questLog_.begin(); it != questLog_.end(); ++it) {
                 if (it->questId == questId) {
                     // Fire toast callback before erasing
                     if (owner_.questCompleteCallbackRef()) {
                         owner_.questCompleteCallbackRef()(questId, it->title);
-                    }
-                    // 0x006d0e10.
-                    if (auto* ac = owner_.services().audioCoordinator) {
-                        if (auto* sfx = ac->getUiSoundManager()) sfx->playByName("igQuestListComplete");
                     }
                     questLog_.erase(it);
                     owner_.setQuestTracked(questId, false);
@@ -823,13 +772,6 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
                     break;
                 }
             }
-            // QUEST_FINISHED for the turn-in, whether or not the log still
-            // held the quest - and only for a quest with no next one in its
-            // chain: 0x006d0e10 ends with 0x0058ca70(next != 0, ...), which
-            // keeps the frame up for the next quest's details.
-            const auto next = questNextInChain().find(questId);
-            if ((next == questNextInChain().end() || next->second == 0) && owner_.addonEventCallbackRef())
-                owner_.addonEventCallbackRef()("QUEST_FINISHED", {});
         }
         if (owner_.addonEventCallbackRef()) {
             owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
@@ -1160,6 +1102,13 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
             owner_.addonEventCallbackRef()("WOWEE_QUEST_QUERY_RECEIVED", {std::to_string(questId)});
         // 0x006df2b0: the quest added before it was known, now that it is.
         if (pendingQuestAddedNotices_.erase(questId) != 0) announceQuestAdded(questId);
+        // 0x006d0e10: a turn-in that waited for the quest, told now - or, the
+        // query answered without a record, dropped unsaid.
+        if (const auto waiting = pendingTurnIns_.find(questId); waiting != pendingTurnIns_.end()) {
+            const TurnIn turnIn = waiting->second;
+            pendingTurnIns_.erase(waiting);
+            if (questCacheRecord(questId)) announceTurnIn(questId, turnIn);
+        }
     };
 
     // ---- SMSG_QUESTUPDATE_ADD_PVP_KILL ----
@@ -2249,6 +2198,66 @@ void QuestHandler::syncQuestLogMembershipFromSlots(const FlatFieldMap& fields, u
         }
     }
     for (uint32_t questId : added) noteQuestAdded(questId);
+}
+
+void QuestHandler::announceTurnIn(uint32_t questId, const TurnIn& turnIn) {
+    const QuestLogEntry* record = questCacheRecord(questId);
+    if (!record) return;
+    // ERR_QUEST_COMPLETE_S with the record's title (+0xb4) and the sound.
+    std::string title;
+    if (const auto known = queriedQuests_.find(questId); known != queriedQuests_.end()) title = known->second.title;
+    if (title.empty()) title = record->title;
+    owner_.addSystemChatMessage(questTitleText("ERR_QUEST_COMPLETE_S", "%s completed.", title));
+    if (auto* ac = owner_.services().audioCoordinator) {
+        if (auto* sfx = ac->getUiSoundManager()) sfx->playByName("igQuestListComplete");
+    }
+    // ERR_QUEST_REWARD_EXP_I and ERR_QUEST_REWARD_MONEY_S, then the honour
+    // (sent ten times over), talent point and arena point lines in their own
+    // chat types.
+    if (turnIn.rewards) {
+        if (turnIn.xp != 0) {
+            owner_.addSystemChatMessage(interfaceFormat("ERR_QUEST_REWARD_EXP_I",
+                "Experience gained: %d.", {std::to_string(turnIn.xp)}));
+        }
+        if (static_cast<int32_t>(turnIn.money) > 0) {
+            const std::string coins = interface_text::moneyText(turnIn.money,
+                [](const char* k, const char* e) { return interfaceString(k, e); });
+            owner_.addSystemChatMessage(interfaceFormat("ERR_QUEST_REWARD_MONEY_S",
+                "Received %s.", {coins}));
+        }
+    }
+    if (turnIn.extra) {
+        if (turnIn.honor > 0) {
+            owner_.addLocalChatLine(ChatType::COMBAT_HONOR_GAIN,
+                interfaceFormat("COMBATLOG_HONORAWARD", "You have been awarded %d honor points.",
+                                {std::to_string(turnIn.honor / 10)}));
+            owner_.fireAddonEventValues("COMBAT_TEXT_UPDATE",   // 0x0074d4f0(0x2b, ...)
+                                        {combat_log::Arg::str("HONOR_GAINED"), combat_log::Arg::num(turnIn.honor / 10)});
+        }
+        if (turnIn.talents > 0) {
+            owner_.addLocalChatLine(ChatType::MONEY,
+                interfaceFormat("LEVEL_UP_CHAR_POINTS", "You have gained %d talent points.",
+                                {std::to_string(turnIn.talents)}));
+        }
+        if (turnIn.arena > 0) {
+            owner_.addLocalChatLine(ChatType::ARENA_POINTS,
+                interfaceFormat("COMBATLOG_ARENAPOINTSAWARD", "You have been awarded %d arena points.",
+                                {std::to_string(turnIn.arena)}));
+            owner_.fireAddonEventValues("COMBAT_TEXT_UPDATE",   // 0x0074d4f0(0x2f, ...)
+                                        {combat_log::Arg::str("ARENA_POINTS_GAINED"), combat_log::Arg::num(turnIn.arena)});
+        }
+    }
+    // Then the items: each fixed reward of the record (+0x54, counts +0x64),
+    // and the one chosen, in that order.
+    for (const auto& r : record->rewardItems)
+        if (r.itemId != 0) owner_.announceQuestRewardItem(r.itemId, r.count);
+    if (turnIn.chosenItemId != 0) owner_.announceQuestRewardItem(turnIn.chosenItemId, 0);
+    // QUEST_FINISHED, only for a quest with no next one in its chain:
+    // 0x0058ca70(next != 0, ...) keeps the frame up for the next quest's
+    // details.
+    const auto next = questNextInChain().find(questId);
+    if ((next == questNextInChain().end() || next->second == 0) && owner_.addonEventCallbackRef())
+        owner_.addonEventCallbackRef()("QUEST_FINISHED", {});
 }
 
 void QuestHandler::noteQuestAdded(uint32_t questId) {

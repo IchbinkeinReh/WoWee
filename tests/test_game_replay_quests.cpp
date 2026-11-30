@@ -584,6 +584,10 @@ TEST_CASE("the quest frame closes once, when the realm says so", "[replay][quest
     wowee::network::Packet done(wowee::game::wireOpcode(Opcode::SMSG_QUESTGIVER_QUEST_COMPLETE));
     for (uint32_t v : {9387u, 0u, 0u, 0u, 0u, 0u, 0u}) done.writeUInt32(v);
     s.receive(done);
+    // 0x006d0e10 waits for the quest cache: closed once the quest is known.
+    CHECK(finished == 0);
+    CHECK(s.sent().of(Opcode::CMSG_QUEST_QUERY).size() >= 1);
+    s.receive(questAnswer(9387, "wotlk"));
     CHECK(finished == 1);
     // Refused: the frame goes too.
     offer();
@@ -613,10 +617,11 @@ TEST_CASE("a quest completed outside the log is named from the quest cache", "[r
     };
     REQUIRE(questOf(s, 9387) == nullptr);
     complete();
-    CHECK(named() == 0);   // nothing known of it
+    CHECK(named() == 0);   // nothing known of it: it waits for the cache
     s.receive(questAnswer(9387, "wotlk"));
+    CHECK(named() == 1);   // told as the record arrives
     complete();
-    CHECK(named() == 1);
+    CHECK(named() == 2);   // known now: at once
 }
 
 // 0x005e6240: a timer that has run out is marked failed by the client itself
