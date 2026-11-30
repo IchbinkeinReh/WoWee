@@ -8951,6 +8951,43 @@ TEST_CASE("the dungeon finder queue status is read as 12340 reads it (T418, 0x00
     CHECK(since == Catch::Approx(wowee::core::appTimeSeconds() - 60.0).margin(1.0));
 }
 
+// 0x0055bdc0 cases 0x367 / 0x368 -> 0x00552870 on 0x00beaa28: an update that
+// leaves the queue forgets the last queue status, so a new queue answers no
+// stats until its own status comes.
+TEST_CASE("leaving the dungeon finder queue forgets its queue status (0x00552870)", "[replay][interface][lfg]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    const auto update = [&](uint8_t type, bool queued) {
+        wowee::network::Packet u(wowee::game::wireOpcode(Opcode::SMSG_LFG_UPDATE_PLAYER));
+        u.writeUInt8(type);
+        u.writeUInt8(queued ? 1 : 0);   // extra info
+        if (queued) {
+            u.writeUInt8(1);   // queued
+            u.writeUInt8(0); u.writeUInt8(1);
+            u.writeUInt8(1);
+            u.writeUInt32(261u | (1u << 24));
+            u.writeString("");
+        }
+        s.receive(u);
+    };
+    update(wowee::game::lfg_update_type::kAddedToQueue, true);
+    wowee::network::Packet q(wowee::game::wireOpcode(Opcode::SMSG_LFG_QUEUE_STATUS));
+    q.writeUInt32(261);
+    for (int i = 0; i < 5; ++i) q.writeUInt32(100);
+    q.writeUInt8(1); q.writeUInt8(1); q.writeUInt8(3);
+    q.writeUInt32(600);
+    s.receive(q);
+    REQUIRE(ui.is("select('#', GetLFGQueueStats()) == 13"));
+    update(wowee::game::lfg_update_type::kRemovedFromQueue, false);
+    auto& gh = s.handler();
+    CHECK(gh.getLfgQueueStatusDungeon() == 0);
+    CHECK(gh.getLfgAvgWaitSec() == 0);
+    CHECK(gh.getLfgNeedDps() == 0);
+    update(wowee::game::lfg_update_type::kAddedToQueue, true);
+    CHECK(ui.is("select('#', GetLFGQueueStats()) == 0"));   // no status for this queue yet
+}
+
 // ITEM_LOCKED / ITEM_UNLOCKED (FIXER AB, AA's open item): 12340 raises
 // ITEM_LOCK_CHANGED and then ITEM_LOCKED or ITEM_UNLOCKED, with the same
 // place, whenever an item's lock bit changes (0x00706fe0 / 0x00707020 ->

@@ -6193,6 +6193,19 @@ void SocialHandler::applyLfgUpdate(uint8_t updateType, const LfgUpdateBody& body
         lfgState_ = LfgState::InDungeon;
     }
 
+    // From the side the update is for, a queue no longer queued forgets the
+    // last SMSG_LFG_QUEUE_STATUS (0x0055bdc0 -> 0x00552870 on 0x00beaa28:
+    // dungeon, the five waits, the three needed counts and the two times all
+    // nought), so GetLFGQueueStats answers nothing until a new status names
+    // a dungeon - the next queue did not start with the last one's.
+    if (outcome.fireUpdate && !body.queued) {
+        lfgQueueStatusDungeon_ = 0;
+        lfgMyWaitSec_ = lfgAvgWaitSec_ = 0;
+        lfgWaitTank_ = lfgWaitHealer_ = lfgWaitDps_ = 0;
+        lfgNeedTank_ = lfgNeedHealer_ = lfgNeedDps_ = 0;
+        lfgQueuedSeconds_ = 0;
+        lfgQueuedSince_ = 0.0;
+    }
     // LFG_UPDATE, false, from the side the update is for (0x0055bdc0).
     if (outcome.fireUpdate) owner_.fireAddonEvent("LFG_UPDATE", {eventBool(false)});
 }
