@@ -1509,6 +1509,13 @@ private:
     uint32_t auctionListDelayMs_ = 5000;   ///< 0xacf628, what the last answer said
     uint32_t bidderListOffset_ = 0;        ///< 0xc0f438
     uint32_t auctionBidSent_ = 0;          ///< 0xc0f43c
+    /// The search's (0xc0f424) and the bid on's (0xc0f430) rows whose item
+    /// was not known when the list came, one per row by item: the list's
+    /// event waits until the last of them is answered (0x0059cb70 /
+    /// 0x0059cc10).
+    std::vector<uint32_t> auctionBrowseItemsDue_;
+    std::vector<uint32_t> auctionBidderItemsDue_;
+    void auctionItemAnswered(uint32_t itemId);
     void requestPendingSales();
 public:
     void forgetAuction(uint32_t auctionId);

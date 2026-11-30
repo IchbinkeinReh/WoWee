@@ -4189,7 +4189,6 @@ void GameHandler::registerRemainingOpcodes() {
     for (auto op : {
         Opcode::SMSG_AFK_MONITOR_INFO_RESPONSE,
         Opcode::SMSG_AVAILABLE_VOICE_CHANNEL,
-        Opcode::SMSG_CHEAT_DUMP_ITEMS_DEBUG_ONLY_RESPONSE,
         Opcode::SMSG_CHEAT_DUMP_ITEMS_DEBUG_ONLY_RESPONSE_WRITE_FILE,
         Opcode::SMSG_CHEAT_PLAYER_LOOKUP,
         Opcode::SMSG_CHECK_FOR_BOTS,

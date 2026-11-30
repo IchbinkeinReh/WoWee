@@ -3140,6 +3140,83 @@ TEST_CASE("the auction house's lists are asked for as they may have changed", "[
     CHECK(inv->getAuctionBrowseResults().auctions.empty());
 }
 
+// 0x0059e160 / 0x0059ecd0: a list whose items are not all known is told only
+// when the last of them is answered (0xc0f424 / 0xc0f430, 0x0059cb70); a bid
+// told meanwhile does not tell it (0x005a0480).
+TEST_CASE("an auction list waits for its items before it is told (0x0059e160)", "[replay][playtest]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    auto& gh = s.handler();
+    std::vector<std::string> events;
+    gh.setAddonEventCallback(
+        [&](const std::string& name, const std::vector<std::string>&) { events.push_back(name); });
+    const auto told = [&](const char* name) { return std::count(events.begin(), events.end(), name); };
+    wowee::network::Packet hello(wowee::game::wireOpcode(Opcode::MSG_AUCTION_HELLO));
+    hello.writeUInt64(0x77);
+    hello.writeUInt32(6);
+    hello.writeUInt8(1);
+    s.receive(hello);
+    const auto list = [&](Opcode op, std::vector<std::pair<uint32_t, uint32_t>> rows) {
+        wowee::network::Packet p(wowee::game::wireOpcode(op));
+        p.writeUInt32(static_cast<uint32_t>(rows.size()));
+        for (const auto& [id, item] : rows) {
+            p.writeUInt32(id);
+            p.writeUInt32(item);
+            for (int i = 0; i < 21; ++i) p.writeUInt32(0);
+            for (int i = 0; i < 2; ++i) p.writeUInt32(0);
+            p.writeUInt32(1);
+            for (int i = 0; i < 2; ++i) p.writeUInt32(0);
+            p.writeUInt64(0x1001);
+            for (uint32_t v : {100u, 0u, 5000u, 60000u}) p.writeUInt32(v);
+            p.writeUInt64(0);
+            p.writeUInt32(0);
+        }
+        p.writeUInt32(static_cast<uint32_t>(rows.size()));
+        p.writeUInt32(300);
+        s.receive(p);
+    };
+    const auto answer = [&](uint32_t entry, bool found) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_ITEM_QUERY_SINGLE_RESPONSE));
+        if (!found) {
+            p.writeUInt32(entry | 0x80000000u);
+        } else {
+            p.writeUInt32(entry);
+            for (int i = 0; i < 3; ++i) p.writeUInt32(0);
+            p.writeString("Ware");
+            for (int i = 0; i < 3; ++i) p.writeString("");
+            for (int i = 0; i < 160; ++i) p.writeUInt32(0);
+        }
+        s.receive(p);
+    };
+    list(Opcode::SMSG_AUCTION_LIST_RESULT, {{1, 4001}, {2, 4002}, {3, 4001}});
+    CHECK(told("AUCTION_ITEM_LIST_UPDATE") == 0);
+    // A bid told while it waits changes the row and tells nothing.
+    wowee::network::Packet bid(wowee::game::wireOpcode(Opcode::SMSG_AUCTION_BIDDER_NOTIFICATION));
+    bid.writeUInt32(6);
+    bid.writeUInt32(2);
+    bid.writeUInt64(0x1002);
+    for (uint32_t v : {300u, 30u, 4002u, 0u}) bid.writeUInt32(v);
+    s.receive(bid);
+    CHECK(gh.getInventoryHandler()->getAuctionBrowseResults().auctions[1].currentBid == 300);
+    CHECK(told("AUCTION_ITEM_LIST_UPDATE") == 0);
+    answer(4001, true);   // both of its rows
+    CHECK(told("AUCTION_ITEM_LIST_UPDATE") == 0);
+    answer(4002, false);  // not found counts as answered
+    CHECK(told("AUCTION_ITEM_LIST_UPDATE") == 1);
+    // All known now: the next list is told at once, and an answer after it nothing.
+    list(Opcode::SMSG_AUCTION_LIST_RESULT, {{4, 4001}});
+    CHECK(told("AUCTION_ITEM_LIST_UPDATE") == 2);
+    answer(4001, true);
+    CHECK(told("AUCTION_ITEM_LIST_UPDATE") == 2);
+    // The bid on wait alike; a new list gives the old waits up.
+    list(Opcode::SMSG_AUCTION_BIDDER_LIST_RESULT, {{5, 4003}});
+    CHECK(told("AUCTION_BIDDER_LIST_UPDATE") == 0);
+    list(Opcode::SMSG_AUCTION_BIDDER_LIST_RESULT, {{6, 4001}});
+    CHECK(told("AUCTION_BIDDER_LIST_UPDATE") == 1);
+    answer(4003, true);
+    CHECK(told("AUCTION_BIDDER_LIST_UPDATE") == 1);
+}
+
 // SetLFGBootVote (0x00554960): sent only while a vote runs; past the third
 // press one more only when ten seconds have gone since the last let through;
 // the player's vote is taken at once.
