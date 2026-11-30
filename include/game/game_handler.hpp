@@ -6408,6 +6408,9 @@ public:
                        bool isPlayerSource, uint8_t powerType = 0,
                        uint64_t srcGuid = 0, uint64_t dstGuid = 0, bool spellFlag = false, bool periodic = false);
     bool shouldLogSpellstealAura(uint64_t casterGuid, uint64_t victimGuid, uint32_t spellId);
+    /// Packets carried inside another, handled next in their order, each
+    /// through the whole message table (0x007169a0 -> 0x00631fe0).
+    void handleCarriedPacketsNext(std::vector<network::Packet>&& packets);
     void addSystemChatMessage(const std::string& message);
     /// A chat line of a given kind - money looted, experience gained, a
     /// reputation change. These are chat messages and must be added as such:

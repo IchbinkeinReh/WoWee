@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <utility>
 #include <vector>
+#include <zlib.h>
 
 using replay::Session;
 using replay::UpdateObject;
@@ -999,6 +1000,31 @@ TEST_CASE("a batch of moves is a word and then whatever packets it holds (0x0071
         p.writeUInt8(2);
         p.writeUInt16(wowee::game::wireOpcode(Opcode::SMSG_LOGOUT_CANCEL_ACK));
     }
+    s.receive(p);
+    CHECK(std::count(events.begin(), events.end(), "LOGOUT_CANCEL") == 2);
+}
+
+// 0x00716ad0 -> 0x007169a0(data, 1): the compressed form inflated, then the same
+// sub-packets, any opcode, each through the whole message table - not only moves.
+TEST_CASE("compressed moves hold whatever packets, each through the table (0x00716ad0)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback(
+        [&](const std::string& name, const std::vector<std::string>&) { events.push_back(name); });
+    std::vector<uint8_t> inner;
+    for (int i = 0; i < 2; ++i) {
+        const uint16_t op = wowee::game::wireOpcode(Opcode::SMSG_LOGOUT_CANCEL_ACK);
+        inner.push_back(2);
+        inner.push_back(static_cast<uint8_t>(op & 0xFF));
+        inner.push_back(static_cast<uint8_t>(op >> 8));
+    }
+    uLongf packedSize = compressBound(static_cast<uLong>(inner.size()));
+    std::vector<uint8_t> packed(packedSize);
+    REQUIRE(compress(packed.data(), &packedSize, inner.data(), static_cast<uLong>(inner.size())) == Z_OK);
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_COMPRESSED_MOVES));
+    p.writeUInt32(static_cast<uint32_t>(inner.size()));
+    for (uLongf i = 0; i < packedSize; ++i) p.writeUInt8(packed[i]);
     s.receive(p);
     CHECK(std::count(events.begin(), events.end(), "LOGOUT_CANCEL") == 2);
 }
@@ -4090,6 +4116,46 @@ TEST_CASE("the AFK report system is said only when it changes (0x006e2e90)", "[r
         result(5);
         CHECK(s.handler().getChatHistory().size() == chat + 2);
         CHECK(wowee::addons::storedCVarValue("enablePVPNotifyAFK", "0") == "1");
+    }
+    wowee::core::unsetEnvVar("WOWEE_CONFIG_ROOT");
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+}
+
+// 0x006cfef0: the two bytes set EnableVoiceChat / EnableMicrophone; voice
+// switched off from on is said (0x24c), else the microphone off from on (0x24d).
+TEST_CASE("parental voice controls set the voice CVars and say what they switch off (0x006cfef0)",
+          "[replay][playtest]") {
+    const int tag = 0;
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() /
+        ("wowee_voice_parental_" + std::to_string(reinterpret_cast<std::uintptr_t>(&tag)));
+    std::filesystem::create_directories(root);
+    wowee::core::setEnvVar("WOWEE_CONFIG_ROOT", root.string().c_str());
+    {
+        Session s;
+        spawnPlayer(s);
+        wowee::addons::setStoredCVar("EnableVoiceChat", "1");
+        wowee::addons::setStoredCVar("EnableMicrophone", "1");
+        const auto controls = [&](uint8_t voice, uint8_t microphone) {
+            wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_VOICE_PARENTAL_CONTROLS));
+            p.writeUInt8(voice);
+            p.writeUInt8(microphone);
+            s.receive(p);
+        };
+        const size_t chat = s.handler().getChatHistory().size();
+        controls(1, 1);  // nothing switched off
+        CHECK(s.handler().getChatHistory().size() == chat);
+        controls(0, 0);  // both off: only voice is said
+        CHECK(s.handler().getChatHistory().size() == chat + 1);
+        CHECK(wowee::addons::storedCVarValue("EnableVoiceChat", "1") == "0");
+        CHECK(wowee::addons::storedCVarValue("EnableMicrophone", "1") == "0");
+        controls(0, 0);  // already off: nothing
+        CHECK(s.handler().getChatHistory().size() == chat + 1);
+        controls(1, 1);
+        controls(1, 0);  // the microphone alone
+        CHECK(s.handler().getChatHistory().size() == chat + 2);
+        CHECK(wowee::addons::storedCVarValue("EnableVoiceChat", "0") == "1");
     }
     wowee::core::unsetEnvVar("WOWEE_CONFIG_ROOT");
     std::error_code ec;

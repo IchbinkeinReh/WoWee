@@ -2137,25 +2137,13 @@ void MovementHandler::handleCompressedMoves(network::Packet& packet) {
         return;
     }
 
-    std::unordered_set<uint16_t> unhandledSeen;
-
-    for (const auto& entry : decoded.packets) {
-        network::Packet subPacket(entry.opcode, entry.payload);
-
-        if (entry.opcode == monsterMoveWire) {
-            handleMonsterMove(subPacket);
-        } else if (entry.opcode == monsterMoveTransportWire) {
-            handleMonsterMoveTransport(subPacket);
-        } else if (owner_.getState() == WorldState::IN_WORLD &&
-                   std::find(kMoveOpcodes.begin(), kMoveOpcodes.end(), entry.opcode) != kMoveOpcodes.end()) {
-            handleOtherPlayerMovement(subPacket);
-        } else {
-            if (unhandledSeen.insert(entry.opcode).second) {
-                LOG_INFO("SMSG_COMPRESSED_MOVES: unhandled sub-opcode 0x",
-                         std::hex, entry.opcode, std::dec, " payloadLen=", entry.payload.size());
-            }
-        }
-    }
+    // 0x00716ad0 -> 0x007169a0(data, 1): each sub-packet, whatever its
+    // opcode, through the whole message table (0x00631fe0) in its order -
+    // not only the moves (the rest were dropped here).
+    std::vector<network::Packet> subPackets;
+    subPackets.reserve(decoded.packets.size());
+    for (auto& entry : decoded.packets) subPackets.emplace_back(entry.opcode, std::move(entry.payload));
+    owner_.handleCarriedPacketsNext(std::move(subPackets));
 }
 
 // ============================================================

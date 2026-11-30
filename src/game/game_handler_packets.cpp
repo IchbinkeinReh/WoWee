@@ -48,6 +48,7 @@
 #include "core/coordinates.hpp"
 #include "core/application.hpp"
 #include "addons/addon_manager.hpp"
+#include "addons/lua_api_registrations.hpp"
 #include "addons/lua_engine.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "pipeline/dbc_loader.hpp"
@@ -4234,7 +4235,6 @@ void GameHandler::registerRemainingOpcodes() {
         Opcode::SMSG_UPDATE_ACCOUNT_DATA_COMPLETE,
         Opcode::SMSG_UPDATE_INSTANCE_OWNERSHIP,
         Opcode::SMSG_UPDATE_LAST_INSTANCE,
-        Opcode::SMSG_VOICE_PARENTAL_CONTROLS,
         Opcode::SMSG_VOICE_SESSION_ADJUST_PRIORITY,
         Opcode::SMSG_VOICE_SESSION_ENABLE,
         Opcode::SMSG_VOICE_SESSION_LEAVE,
@@ -4252,6 +4252,42 @@ void GameHandler::registerRemainingOpcodes() {
         if (allowed == voiceChatAllowedByServer_) return;
         voiceChatAllowedByServer_ = allowed;
         fireAddonEvent("VOICE_CHAT_ENABLED_UPDATE", {});
+    };
+
+    // SMSG_VOICE_PARENTAL_CONTROLS (0x006cfef0): two bytes, voice chat and
+    // the microphone allowed, set as the CVars EnableVoiceChat and
+    // EnableMicrophone (0x00d37cf8 / 0x00d37cfc, 0x007668c0). In the world
+    // (0x00bd0880) voice switched off from on says
+    // ERR_VOICE_CHAT_PARENTAL_DISABLE_ALL, else the microphone switched off
+    // from on ERR_VOICE_CHAT_PARENTAL_DISABLE_MIC - a system line with the
+    // game error's sound (0x0050cf20 -> 0x005216f0, 0x00509dd0).
+    dispatchTable_[Opcode::SMSG_VOICE_PARENTAL_CONTROLS] = [this](network::Packet& packet) {
+        const uint8_t voice = packet.hasRemaining(1) ? packet.readUInt8() : 0;
+        const uint8_t microphone = packet.hasRemaining(1) ? packet.readUInt8() : 0;
+        packet.skipAll();
+        const auto wasOn = [](const char* name, const char* byDefault) {
+            try {
+                return std::stoi(addons::storedCVarValue(name, byDefault)) != 0;
+            } catch (...) {
+                return false;
+            }
+        };
+        const bool voiceWasOn = wasOn("EnableVoiceChat", "0");
+        const bool microphoneWasOn = wasOn("EnableMicrophone", "1");
+        addons::setStoredCVar("EnableVoiceChat", std::to_string(voice));
+        addons::setStoredCVar("EnableMicrophone", std::to_string(microphone));
+        const bool inWorld = state == WorldState::IN_WORLD;
+        const auto say = [this](const char* key, const char* english) {
+            playGameErrorSound(key);
+            addSystemChatMessage(interfaceString(key, english));
+        };
+        if (voice == 0 && voiceWasOn) {
+            if (inWorld) say("ERR_VOICE_CHAT_PARENTAL_DISABLE_ALL",
+                             "Parental Controls have disabled voice chat.");
+        } else if (microphone == 0 && microphoneWasOn && inWorld) {
+            say("ERR_VOICE_CHAT_PARENTAL_DISABLE_MIC",
+                "Parental Controls have disabled your microphone.");
+        }
     };
 
     // SMSG_NOTIFY_DANCE (0x00576730): a flags word, then for flags without 8
@@ -4521,6 +4557,10 @@ void GameHandler::enqueueIncomingPacket(const network::Packet& packet) {
 
 void GameHandler::enqueueIncomingPacketFront(network::Packet&& packet) {
     pendingIncomingPackets_.emplace_front(std::move(packet));
+}
+
+void GameHandler::handleCarriedPacketsNext(std::vector<network::Packet>&& packets) {
+    for (auto& packet : std::views::reverse(packets)) enqueueIncomingPacketFront(std::move(packet));
 }
 
 // enqueueUpdateObjectWork and processPendingUpdateObjectWork moved to EntityController
