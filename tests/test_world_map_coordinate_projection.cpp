@@ -1,6 +1,7 @@
 // Tests for the extracted world map coordinate projection module
 #include <catch_amalgamated.hpp>
 #include "core/coordinates.hpp"
+#include "game/world_map_transforms.hpp"
 #include "rendering/world_map/coordinate_projection.hpp"
 #include "rendering/world_map/world_map_types.hpp"
 
@@ -335,4 +336,32 @@ TEST_CASE("mapInfoPaddedHeight raises the low byte to a power of two", "[world_m
     CHECK(mapInfoPaddedHeight(0x105u) == 0x108u);
     CHECK(mapInfoPaddedHeight(0u) == 0u);
     CHECK(mapInfoPaddedHeight(0x1ffu) == 0x200u);
+}
+
+// T558: 0x00544140 moves a position by WorldMapTransforms (0x00543920) before
+// it projects it, as WorldMapFacade::mapUVForWire does for the quest POI
+// areas. The Ghostlands' row (463, map 530) is shown under the Eastern
+// Kingdoms, its bounds moved at load by the same row's offset.
+TEST_CASE("a Ghostlands place is moved before it is put on the Ghostlands map (T558)", "[world_map]") {
+    const std::vector<wowee::game::WorldMapTransform> transforms = {
+        {530, 4800.0f, -10133.333f, 16000.0f, -2666.6667f, 0, -2400.0f, 2400.0f}};
+    // WorldMapArea 463 as the loader keeps it: L R T B moved by (-2400, 2400).
+    ZoneBounds ghostlands;
+    ghostlands.locLeft = -5283.333f + 2400.0f;
+    ghostlands.locRight = -8583.333f + 2400.0f;
+    ghostlands.locTop = 8266.666f - 2400.0f;
+    ghostlands.locBottom = 6066.6665f - 2400.0f;
+    const auto uvOf = [&](float wireX, float wireY) {
+        const auto place = wowee::game::shownPlace(transforms, 530, wireX, wireY);
+        return renderPosToMapUV(wowee::core::coords::canonicalToRender(glm::vec3(place.y, place.x, 0.0f)),
+                                ghostlands, false);
+    };
+    // Tranquillien (7552.8, -6763.6): where the player arrow is.
+    const glm::vec2 uv = uvOf(7552.8f, -6763.6f);
+    CHECK(uv.x == Catch::Approx(0.448f).margin(0.002f));
+    CHECK(uv.y == Catch::Approx(0.324f).margin(0.002f));
+    // Unmoved, the same place fell off the map's right edge.
+    const glm::vec2 raw = renderPosToMapUV(
+        wowee::core::coords::canonicalToRender(glm::vec3(-6763.6f, 7552.8f, 0.0f)), ghostlands, false);
+    CHECK(raw.x > 1.0f);
 }

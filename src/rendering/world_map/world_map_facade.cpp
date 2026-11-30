@@ -1099,6 +1099,13 @@ bool WorldMapFacade::mapUVForCanonical(float wowX, float wowY, float wowZ,
     return true;
 }
 
+bool WorldMapFacade::mapUVForWire(uint32_t mapId, float wireX, float wireY, float& u, float& v) const {
+    // 0x00544140 moves the position (0x00543920) before anything else; the
+    // canonical axes are the wire's the other way round.
+    const DataRepository::Place place = impl_->data.shownPlace(mapId, wireX, wireY);
+    return mapUVForCanonical(place.y, place.x, 0.0f, u, v);
+}
+
 WorldMapFacade::PoiFrame WorldMapFacade::currentPoiFrame() const {
     PoiFrame frame;
     const ViewLevel level = impl_->viewState.currentLevel();

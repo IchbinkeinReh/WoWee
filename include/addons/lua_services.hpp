@@ -205,6 +205,9 @@ struct LuaServices {
     std::function<bool(uint32_t, float, float, float, float&, float&)> mapUVForPlace;
     /// The same of a position on the map showing, wherever the player is.
     std::function<bool(float, float, float, float&, float&)> mapUVForShownPos;
+    /// The same of a wire (server) position on a map, moved by
+    /// WorldMapTransforms first as 0x00544140 does - the quest POI areas.
+    std::function<bool(uint32_t, float, float, float&, float&)> mapUVForWirePos;
     /// The shown map's row as the quest POI icon list needs it: whether there
     /// is one, whether it is a zone or floor rather than a continent, whether
     /// it is a dungeon floor, its WorldMapArea id, map, floor and left and

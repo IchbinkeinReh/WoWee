@@ -1234,9 +1234,14 @@ static game::QuestPoiMapView questPoiMapView(lua_State* L) {
     view.dungeonFloor = frame.dungeonFloor;
     view.locLeft = frame.locLeft;
     view.locRight = frame.locRight;
-    // POI points are server coordinates; the map projects canonical ones,
-    // which are the same two axes the other way round.
-    view.project = [svc](float x, float y, float& u, float& v) {
+    // POI points are server coordinates on the shown row's map (every caller
+    // tests the area's map first). 0x00544140 moves them by WorldMapTransforms
+    // before projecting - Eversong's and the Ghostlands' map-530 points onto
+    // the Eastern Kingdoms (T558). Without that service: the map projects
+    // canonical ones, which are the same two axes the other way round.
+    const uint32_t mapId = frame.mapId;
+    view.project = [svc, mapId](float x, float y, float& u, float& v) {
+        if (svc->mapUVForWirePos) return svc->mapUVForWirePos(mapId, x, y, u, v);
         return svc->mapUVForShownPos(y, x, 0.0f, u, v);
     };
     return view;

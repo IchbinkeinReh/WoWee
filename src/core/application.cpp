@@ -1705,6 +1705,10 @@ void Application::openGameData(const std::string& dataPath, bool atStartup) {
             auto* wmap = r ? r->getWorldMap() : nullptr;
             return wmap ? wmap->mapUVForCanonical(x, y, z, u, v) : false;
         };
+        luaSvc.mapUVForWirePos = [r = renderer.get()](uint32_t mapId, float x, float y, float& u, float& v) -> bool {
+            auto* wmap = r ? r->getWorldMap() : nullptr;
+            return wmap ? wmap->mapUVForWire(mapId, x, y, u, v) : false;
+        };
         luaSvc.getMapPoiFrame = [r = renderer.get()]() -> addons::LuaServices::MapPoiFrame {
             addons::LuaServices::MapPoiFrame out;
             auto* wmap = r ? r->getWorldMap() : nullptr;

@@ -174,6 +174,11 @@ public:
     bool mapUVForCanonical(float wowX, float wowY, float wowZ,
                            float& u, float& v) const;
 
+    /// The same of a wire position on a map, moved first as 0x00544140 moves
+    /// it (0x00543920, WorldMapTransforms): Eversong and the Ghostlands lie on
+    /// map 530 and are shown under the Eastern Kingdoms (T558).
+    bool mapUVForWire(uint32_t mapId, float wireX, float wireY, float& u, float& v) const;
+
     /// The row the quest POI icon list lays its marks out on (0x005e2eb0):
     /// the shown WorldMapArea row - its id, map and left/right edges - or,
     /// for a map with floors, the DungeonMap floor. Not valid at world or
