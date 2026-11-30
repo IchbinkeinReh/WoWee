@@ -289,6 +289,17 @@ private:
     /// already has a name. See rosterNameWaits_ for the rule this mirrors.
     void holdRosterForNames(const std::string& chanName,
                             const std::vector<ChannelMember>& roster);
+    /// A /chatwho list (SMSG_CHANNEL_LIST byte 0) whose members are not all
+    /// named yet: printed only once every name has been answered, the ones
+    /// the realm does not know left out (0x00505dc0 -> 0x00503c80 ->
+    /// 0x005029c0, wait flag 0x00b743d3). Rows in the server's order.
+    struct ChannelListPrint {
+        std::vector<std::pair<uint64_t, uint8_t>> rows;   // guid, member flags
+        std::unordered_set<uint64_t> due;
+    };
+    std::unordered_map<std::string, ChannelListPrint> channelListPrints_;
+    /// The CHAT_MSG_CHANNEL_LIST lines of one list, as 0x005029c0 builds them.
+    void printChannelList(const std::string& chanName, const std::vector<std::pair<uint64_t, uint8_t>>& rows);
     /// CHANNEL_ROSTER_UPDATE and CHANNEL_COUNT_UPDATE for one channel, both by
     /// display index and both carrying the row count as it stands.
     void fireChannelRosterEvents(const std::string& chanName);

@@ -7291,6 +7291,60 @@ TEST_CASE("the roster events name the channel's row in the pane (T403)", "[repla
     CHECK(ui.is("#seen == 2 and seen[1] == 'CHANNEL_ROSTER_UPDATE 5' and seen[2] == 'CHANNEL_COUNT_UPDATE 5'"));
 }
 
+// 0x00505dc0 -> 0x00503c80 -> 0x005029c0: a /chatwho list (byte 0) is
+// printed only once every member's name is answered, and a member the realm
+// has no name for is left out; before, "(unknown)" was printed at once.
+TEST_CASE("a channel's member list waits for its names before it is printed (0x00505dc0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("JoinChannelByName('alpha')");
+    {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_CHANNEL_NOTIFY));
+        p.writeUInt8(0x02);
+        p.writeString("alpha");
+        p.writeUInt8(0);
+        p.writeUInt32(0);
+        p.writeUInt32(0);
+        s.receive(p);
+    }
+    const auto lines = [&] {
+        size_t n = 0;
+        for (const auto& m : s.handler().getChatHistory()) n += m.type == wowee::game::ChatType::CHANNEL_LIST;
+        return n;
+    };
+    wowee::network::Packet list(wowee::game::wireOpcode(Opcode::SMSG_CHANNEL_LIST));
+    list.writeUInt8(0);
+    list.writeString("alpha");
+    list.writeUInt8(0);
+    list.writeUInt32(2);
+    list.writeUInt64(0x51);
+    list.writeUInt8(0x01);
+    list.writeUInt64(0x52);
+    list.writeUInt8(0x00);
+    s.receive(list);
+    CHECK(lines() == 0);
+    const auto answer = [&](uint64_t guid, const char* name) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_NAME_QUERY_RESPONSE));
+        p.writePackedGuid(guid);
+        if (!name) {
+            p.writeUInt8(1);
+        } else {
+            p.writeUInt8(0);
+            p.writeString(name);
+            p.writeString("");
+            for (int i = 0; i < 3; ++i) p.writeUInt8(1);
+            p.writeUInt8(0);
+        }
+        s.receive(p);
+    };
+    answer(0x52, nullptr);   // not found: answered all the same
+    CHECK(lines() == 0);
+    answer(0x51, "Aona");
+    REQUIRE(lines() == 1);
+    CHECK(s.handler().getChatHistory().back().message == "*Aona");
+}
+
 // T404: GetBarberShopStyleInfo(4) answers nothing for a race without skin
 // styles (0x0052e850: DAT_00bd19b4), as SetNextBarberShopStyle(4) does.
 TEST_CASE("the barber's skin row is nothing for a race without one (T404)", "[replay][interface]") {

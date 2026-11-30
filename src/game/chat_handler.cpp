@@ -2700,8 +2700,58 @@ void ChatHandler::fireChannelRosterEvents(const std::string& chanName) {
     owner_.fireAddonEvent("CHANNEL_COUNT_UPDATE", {idx, count});
 }
 
+// The chat lines as 0x005029c0 builds them: each member "*" owner, "@"
+// moderator, nothing when voiced and "#" otherwise, then the name; joined by
+// ", " into lines under 256 bytes, each a CHAT_MSG_CHANNEL_LIST of the
+// channel, which chatframe.lua heads with CHAT_CHANNEL_LIST_GET. No count
+// line: this printed "X has N member(s):" and a line per member with
+// "[Owner]", "[Moderator]" and "[Muted]" after it, in English. A member the
+// realm had no name for is left out (0x00503c80 drops its pending row).
+void ChatHandler::printChannelList(const std::string& chanName,
+                                   const std::vector<std::pair<uint64_t, uint8_t>>& rows) {
+    std::string listLine;
+    auto flushListLine = [&]() {
+        if (listLine.empty()) return;
+        MessageChatData line;
+        line.type = ChatType::CHANNEL_LIST;
+        line.language = ChatLanguage::UNIVERSAL;
+        line.message = listLine;
+        line.channelName = chanName;
+        addLocalChatMessage(line);
+        listLine.clear();
+    };
+    for (const auto& [guid, memberFlags] : rows) {
+        std::string name;
+        if (auto entity = owner_.getEntityManager().getEntity(guid))
+            if (auto player = std::dynamic_pointer_cast<Player>(entity)) name = player->getName();
+        if (name.empty()) name = owner_.lookupName(guid);
+        if (name.empty()) continue;
+        const char* mark = (memberFlags & 0x01) ? "*" : (memberFlags & 0x02) ? "@"
+                         : (memberFlags & 0x04) ? "" : "#";
+        // "%s%s%s" into a 0x33-byte buffer: 50 bytes at most.
+        std::string entry = (listLine.empty() ? std::string() : std::string(", ")) + mark + name;
+        if (entry.size() > 50) entry.resize(50);
+        if (entry.size() + listLine.size() >= 0x100) {
+            flushListLine();
+            if (entry.rfind(", ", 0) == 0) entry.erase(0, 2);
+        }
+        listLine += entry;
+    }
+    flushListLine();
+}
+
 void ChatHandler::onChannelRosterNameKnown(uint64_t guid) {
-    if (guid == 0 || rosterNameWaits_.empty()) return;
+    if (guid == 0) return;
+    // A /chatwho list waiting on this name prints once its last one is
+    // answered, found or not (0x00503c80 -> 0x005029c0).
+    for (auto pit = channelListPrints_.begin(); pit != channelListPrints_.end();) {
+        if (pit->second.due.erase(guid) == 0 || !pit->second.due.empty()) { ++pit; continue; }
+        const std::string chanName = pit->first;
+        const auto rows = std::move(pit->second.rows);
+        pit = channelListPrints_.erase(pit);
+        printChannelList(chanName, rows);
+    }
+    if (rosterNameWaits_.empty()) return;
     // Asked after the name is cached, the same way the invite hook is.
     const std::string name = owner_.lookupName(guid);
     for (auto wit = rosterNameWaits_.begin(); wit != rosterNameWaits_.end();) {
@@ -2778,23 +2828,9 @@ void ChatHandler::handleChannelList(network::Packet& packet) {
 
     std::vector<ChannelMember> roster;
     roster.reserve(memberCount);
-    // The chat lines as 0x005029c0 builds them: each member "*" owner, "@"
-    // moderator, nothing when voiced and "#" otherwise, then the name; joined
-    // by ", " into lines under 256 bytes, each a CHAT_MSG_CHANNEL_LIST of the
-    // channel, which chatframe.lua heads with CHAT_CHANNEL_LIST_GET. No count
-    // line: this printed "X has N member(s):" and a line per member with
-    // "[Owner]", "[Moderator]" and "[Muted]" after it, in English.
-    std::string listLine;
-    auto flushListLine = [&]() {
-        if (listLine.empty()) return;
-        MessageChatData line;
-        line.type = ChatType::CHANNEL_LIST;
-        line.language = ChatLanguage::UNIVERSAL;
-        line.message = listLine;
-        line.channelName = chanName;
-        addLocalChatMessage(line);
-        listLine.clear();
-    };
+    // The /chatwho rows in the server's order, printed once every name is in
+    // (0x00505dc0 waits with 0x00503c80; printChannelList).
+    ChannelListPrint print;
     forChat = forChat && channelSlots_.byName(chanName) != nullptr;
     for (uint32_t i = 0; i < memberCount; ++i) {
         if (!packet.hasRemaining(9)) break;
@@ -2814,20 +2850,21 @@ void ChatHandler::handleChannelList(network::Packet& packet) {
         if (m.name.empty()) { m.name = "(unknown)"; m.nameKnown = false; }
 
         if (forChat) {
-            const char* mark = (memberFlags & 0x01) ? "*" : (memberFlags & 0x02) ? "@"
-                             : (memberFlags & 0x04) ? "" : "#";
-            // "%s%s%s" into a 0x33-byte buffer: 50 bytes at most.
-            std::string entry = (listLine.empty() ? std::string() : std::string(", ")) + mark + m.name;
-            if (entry.size() > 50) entry.resize(50);
-            if (entry.size() + listLine.size() >= 0x100) {
-                flushListLine();
-                if (entry.rfind(", ", 0) == 0) entry.erase(0, 2);
-            }
-            listLine += entry;
+            print.rows.emplace_back(m.guid, memberFlags);
+            if (!m.nameKnown && m.guid != 0) print.due.insert(m.guid);
         }
         roster.push_back(std::move(m));
     }
-    flushListLine();
+    if (forChat) {
+        // A list asked again gives up the one still waiting (0x00b743d3 is
+        // reset by the next list).
+        if (print.due.empty()) {
+            channelListPrints_.erase(chanName);
+            printChannelList(chanName, print.rows);
+        } else {
+            channelListPrints_[chanName] = std::move(print);
+        }
+    }
     // Sorted after the chat lines were written, which is where the client's
     // sort sits too: /chatwho prints the server's order, the panel draws the
     // sorted one.
