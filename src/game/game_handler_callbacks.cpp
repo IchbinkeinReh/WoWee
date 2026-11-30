@@ -6696,6 +6696,10 @@ bool GameHandler::enchantSoulbinds(uint32_t enchantId) const {
     return spellHandler_ && spellHandler_->enchantSoulbinds(enchantId);
 }
 
+bool GameHandler::isItemSoulbound(uint64_t guid) const {
+    return inventoryHandler_ && inventoryHandler_->itemBound(guid);   // 0x00708520
+}
+
 std::string GameHandler::getEnchantName(uint32_t enchantId) const {
     if (spellHandler_) return spellHandler_->getEnchantName(enchantId);
     return {};

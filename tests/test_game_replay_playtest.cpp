@@ -631,6 +631,41 @@ TEST_CASE("a mailed item warns of its refund only from its record", "[replay][pl
     s.handler().setAddonEventCallback({});
 }
 
+// 0x0056fff0: conjured is the template's ItemFlags 0x2, not ITEM_FIELD_FLAGS.
+TEST_CASE("a conjured item is the template's to say, for the mail", "[replay][playtest]") {
+    Session s;
+    s.setConnected(true);
+    spawnPlayer(s);
+    constexpr uint64_t kWater = 0x4000000000000125ull, kPlain = 0x4000000000000126ull;
+    const auto answer = [&](uint32_t entry, uint32_t flags) {
+        wowee::network::Packet info(wowee::game::wireOpcode(Opcode::SMSG_ITEM_QUERY_SINGLE_RESPONSE));
+        info.writeUInt32(entry);
+        for (int i = 0; i < 3; ++i) info.writeUInt32(0);
+        info.writeString("Thing");
+        for (int i = 0; i < 3; ++i) info.writeString("");
+        for (int i = 0; i < 160; ++i) info.writeUInt32(i == 2 ? flags : 0u);
+        s.receive(info);
+    };
+    answer(8079, 0x2u);
+    answer(8080, 0u);
+    const auto put = [&](int slot, uint64_t guid, uint32_t entry) {
+        wowee::game::ItemDef item;
+        item.guid = guid;
+        item.itemId = entry;
+        item.name = "Thing";
+        item.stackCount = 1;
+        s.handler().getInventory().setBackpackSlot(slot, item);
+        s.handler().backpackSlotGuidsRef()[slot] = guid;
+        s.handler().onlineItemsRef()[guid].entry = entry;
+    };
+    put(0, kWater, 8079);
+    put(1, kPlain, 8080);
+    CHECK_FALSE(s.handler().attachItemFromBackpack(0, 0));
+    // A field flag 0x2 on the item itself does not make it conjured.
+    s.handler().onlineItemsRef()[kPlain].flags = 0x2u;
+    CHECK(s.handler().attachItemFromBackpack(1, 0));
+}
+
 // T292: the state of a way out of a seat, written as the world was left, stayed.
 TEST_CASE("a seat's state goes with the world", "[replay][playtest]") {
     Session s;

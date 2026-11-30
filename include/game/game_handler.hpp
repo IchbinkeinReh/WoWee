@@ -5674,10 +5674,10 @@ public:
         return itemRefundAsked_.count(itemGuid) != 0;
     }
 
-    bool isItemSoulbound(uint64_t guid) const {
-        auto it = onlineItems_.find(guid);
-        return it != onlineItems_.end() && (it->second.flags & 0x1u) != 0;
-    }
+    /// 0x00708520: ITEM_FIELD_FLAGS 0x1, or an enchant that binds it
+    /// (0x007073e0: not a charter, one of the twelve enchant slots holding a
+    /// SpellItemEnchantment row with Flags 0x1).
+    bool isItemSoulbound(uint64_t guid) const;
     /// The durability alerts' pass (0x005e90d0): each of the twelve worked
     /// out again, UPDATE_INVENTORY_ALERTS when one moved,
     /// UPDATE_INVENTORY_DURABILITY always, and the low and broken tutorials.

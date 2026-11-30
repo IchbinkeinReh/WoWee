@@ -4737,8 +4737,8 @@ bool InventoryHandler::attachAt(int attachIndex, uint64_t itemGuid, const game::
     // 0x0056fff0's refusals, in its order: an item not known
     // (ERR_ITEM_NOT_FOUND); a bound one - ERR_MAIL_QUEST_ITEM for Bonding 4,
     // ERR_MAIL_BOUND_ITEM unless bound to the account (ItemFlags 0x8000000);
-    // a conjured one (ITEM_FIELD_FLAGS 0x2, ERR_MAIL_CONJURED_ITEM); one of
-    // limited duration (ITEM_FIELD_FLAGS 0x10000); a bag with something in it.
+    // a conjured one (ItemFlags 0x2, ERR_MAIL_CONJURED_ITEM); one of limited
+    // duration; one held to an area or map; a bag with something in it.
     {
         const auto* info = owner_.getItemInfo(owner_.getItemEntryByGuid(itemGuid));
         if (!info) info = owner_.getItemInfo(item.itemId);
@@ -4747,15 +4747,21 @@ bool InventoryHandler::attachAt(int attachIndex, uint64_t itemGuid, const game::
             return false;
         };
         if (!info || !info->valid) return refuse("ERR_ITEM_NOT_FOUND", "Item not found.");
-        const uint32_t fieldFlags = owner_.getItemFieldFlags(itemGuid);
-        if ((fieldFlags & 0x1u) != 0) {
+        // Bound: ITEM_FIELD_FLAGS 0x1 or a binding enchant (0x00708520).
+        if (owner_.isItemSoulbound(itemGuid)) {
             if (info->bindType == 4) return refuse("ERR_MAIL_QUEST_ITEM", "You can't mail quest items.");
             if ((info->itemFlags & 0x8000000u) == 0)
                 return refuse("ERR_MAIL_BOUND_ITEM", "You can't mail soulbound items.");
         }
-        if ((fieldFlags & 0x2u) != 0) return refuse("ERR_MAIL_CONJURED_ITEM", "You can't mail conjured items.");
-        if ((fieldFlags & 0x10000u) != 0)
+        // The template's ItemFlags (the item's +0xd0 call): conjured 0x2;
+        // of limited duration 0x10000, or with ITEM_FIELD_DURATION, or a
+        // HolidayId (+0x1f0); held to an Area or a Map (0x00707460 /
+        // 0x007074b0) is the conjured line too.
+        if ((info->itemFlags & 0x2u) != 0) return refuse("ERR_MAIL_CONJURED_ITEM", "You can't mail conjured items.");
+        if ((info->itemFlags & 0x10000u) != 0 || owner_.getItemDurationByGuid(itemGuid) != 0 || info->holidayId != 0)
             return refuse("ERR_MAIL_LIMITED_DURATION_ITEM", "You cannot mail an item with a limited duration.");
+        if (info->limitArea != 0 || info->limitMap != 0)
+            return refuse("ERR_MAIL_CONJURED_ITEM", "You can't mail conjured items.");
         if (const auto bag = owner_.containerContentsRef().find(itemGuid); bag != owner_.containerContentsRef().end()) {
             for (uint32_t i = 0; i < bag->second.numSlots && i < bag->second.slotGuids.size(); ++i)
                 if (bag->second.slotGuids[i] != 0) return refuse("ERR_MAIL_BAG", "You can only mail empty bags.");
@@ -5583,7 +5589,7 @@ bool InventoryHandler::guildBankRefusesDeposit(uint8_t srcBag, uint8_t srcSlot) 
     };
     // Nothing at all for an item whose record is not known (0x0067ca30).
     if (!info || !info->valid) return true;
-    if ((fieldFlags & 0x1u) != 0) {
+    if (owner_.isItemSoulbound(guid)) {   // 0x00708520, a binding enchant too
         if (info->bindType == 4) return refuse("ERR_GUILD_BANK_QUEST_ITEM", "You can't store quest items in the guild bank");
         return refuse("ERR_GUILD_BANK_BOUND_ITEM", "You can't store soulbound items in the guild bank");
     }
