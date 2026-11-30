@@ -4196,9 +4196,11 @@ public:
 /** CMSG_GUILD_BANK_SWAP_ITEMS packet builder */
 class GuildBankSwapItemsPacket {
 public:
-    // Bank to inventory
-    static network::Packet buildBankToInventory(uint64_t guid, uint8_t tabId, uint8_t bankSlot,
-                                                 uint8_t destBag, uint8_t destSlot, uint32_t splitCount = 0);
+    /// A bank item put into a bag slot (0x006db880): bankToBank 0, the tab,
+    /// the slot and its item's entry, autoStore 0, the bag and slot, toChar 1
+    /// and the amount - the backpack's bag 255 as any other.
+    static network::Packet buildBankToInventory(uint64_t guid, uint8_t tabId, uint8_t bankSlot, uint32_t itemEntry,
+                                                 uint8_t destBag, uint8_t destSlot, uint32_t amount);
     // Inventory to bank
     static network::Packet buildInventoryToBank(uint64_t guid, uint8_t tabId, uint8_t bankSlot,
                                                  uint8_t srcBag, uint8_t srcSlot, uint32_t splitCount = 0,

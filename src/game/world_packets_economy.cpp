@@ -481,29 +481,24 @@ network::Packet GuildBankWithdrawMoneyPacket::build(uint64_t guid, uint32_t amou
 // toChar: 1 = bank→character (withdraw), 0 = character→bank (deposit).
 // The old builder omitted toChar, wrote splitCount as a mid-packet u8, and the
 // deposit variant set bankToBank=1 - so item transfers were silently dropped.
+// 0x006db880 writes the bank item's entry and never autoStore: bag 255 is
+// the backpack, not "anywhere" (a drop on a backpack slot went out as an
+// auto-store with the amount as its count).
 network::Packet GuildBankSwapItemsPacket::buildBankToInventory(
-    uint64_t guid, uint8_t tabId, uint8_t bankSlot,
-    uint8_t destBag, uint8_t destSlot, uint32_t splitCount)
+    uint64_t guid, uint8_t tabId, uint8_t bankSlot, uint32_t itemEntry,
+    uint8_t destBag, uint8_t destSlot, uint32_t amount)
 {
     network::Packet p(wireOpcode(Opcode::CMSG_GUILD_BANK_SWAP_ITEMS));
     p.writeUInt64(guid);
     p.writeUInt8(0);          // bankToBank = 0 (involves player inventory)
     p.writeUInt8(tabId);
     p.writeUInt8(bankSlot);
-    p.writeUInt32(0);         // itemEntry (server ignores)
-    if (destBag == 0xFF) {
-        // Let the server drop the item into the first free inventory slot.
-        p.writeUInt8(1);      // autoStore = 1
-        p.writeUInt32(splitCount); // count (0 = whole stack)
-        p.writeUInt8(1);      // toChar = 1 (bank → character)
-        p.writeUInt32(0);     // trailing, always 0
-    } else {
-        p.writeUInt8(0);      // autoStore = 0
-        p.writeUInt8(destBag);   // playerBag
-        p.writeUInt8(destSlot);  // playerSlot
-        p.writeUInt8(1);      // toChar = 1 (withdraw)
-        p.writeUInt32(splitCount); // splitedAmount
-    }
+    p.writeUInt32(itemEntry);
+    p.writeUInt8(0);          // autoStore = 0
+    p.writeUInt8(destBag);    // playerBag
+    p.writeUInt8(destSlot);   // playerSlot
+    p.writeUInt8(1);          // toChar = 1 (withdraw)
+    p.writeUInt32(amount);    // splitedAmount
     return p;
 }
 

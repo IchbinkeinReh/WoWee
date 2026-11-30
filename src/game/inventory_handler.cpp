@@ -5458,14 +5458,6 @@ void InventoryHandler::withdrawGuildBankMoney(uint32_t amount) {
     owner_.getSocket()->send(packet);
 }
 
-void InventoryHandler::guildBankWithdrawItem(uint8_t tabId, uint8_t bankSlot, uint8_t destBag,
-                                             uint8_t destSlot, uint32_t splitCount) {
-    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || guildBankerGuid_ == 0) return;
-    auto packet = GuildBankSwapItemsPacket::buildBankToInventory(guildBankerGuid_, tabId, bankSlot,
-                                                                 destBag, destSlot, splitCount);
-    owner_.getSocket()->send(packet);
-}
-
 void InventoryHandler::queryGuildBankText(uint8_t tabId) {
     // 0x005a5940: asked only at a banker and while the text is stale (then
     // no longer); else GUILDBANK_UPDATE_TEXT with the tab at once - the
@@ -5601,11 +5593,18 @@ bool InventoryHandler::guildBankRefusesDeposit(uint8_t srcBag, uint8_t srcSlot) 
         owner_.addUIError(interfaceString(key, enUS));
         return true;
     };
+    // Nothing at all for an item whose record is not known (0x0067ca30).
+    if (!info || !info->valid) return true;
     if ((fieldFlags & 0x1u) != 0) {
-        if (info && info->bindType == 4) return refuse("ERR_GUILD_BANK_QUEST_ITEM", "You can't store quest items in the guild bank");
+        if (info->bindType == 4) return refuse("ERR_GUILD_BANK_QUEST_ITEM", "You can't store quest items in the guild bank");
         return refuse("ERR_GUILD_BANK_BOUND_ITEM", "You can't store soulbound items in the guild bank");
     }
-    if (info && info->valid && (info->itemFlags & 0x2u) != 0)
+    // ERR_GUILD_BANK_CONJURED_ITEM for more than a conjured item (ItemFlags
+    // 0x2): ItemFlags 0x10000 with a Duration (+0x1e8), an item with a time of
+    // its own (ITEM_FIELD_DURATION), one held to an Area or a Map (+0x1b0
+    // 0x00707460, +0x1b4 0x007074b0).
+    if ((info->itemFlags & 0x2u) != 0 || ((info->itemFlags & 0x10000u) != 0 && info->itemDuration > 0) ||
+        owner_.getItemDurationByGuid(guid) != 0 || info->limitArea != 0 || info->limitMap != 0)
         return refuse("ERR_GUILD_BANK_CONJURED_ITEM", "You can't store conjured items in the guild bank");
     if ((fieldFlags & 0x8u) != 0)
         return refuse("ERR_GUILD_BANK_WRAPPED_ITEM", "You can't store wrapped items in the guild bank");
@@ -5734,6 +5733,42 @@ void InventoryHandler::guildBankAutoStore(uint8_t tab, uint8_t slot) {
         owner_.getSocket()->send(packet);
     }
     owner_.fireAddonEvent("GUILDBANKBAGSLOTS_CHANGED", {});
+}
+
+void InventoryHandler::guildBankWithdrawItem(uint8_t tabId, uint8_t bankSlot, uint8_t destBag,
+                                             uint8_t destSlot, uint32_t splitCount) {
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || guildBankerGuid_ == 0) return;
+    const auto* bank = guildBankData_.slotAt(tabId, bankSlot);
+    if (!bank || bank->itemEntry == 0) return;
+    // The amount as 0x005d7ff0 works it out for the bag slot it lands on:
+    // with the item's stack size known, onto an empty slot the cursor's split
+    // (0 = all), onto the same item the split or the bank stack, at most what
+    // the bag stack has room for, onto another item 0 (a swap); unknown, 0 -
+    // and onto the same item nothing is sent.
+    const uint64_t destGuid = itemGuidAtWire(destBag, destSlot);
+    const auto dest = destGuid != 0 ? owner_.onlineItemsRef().find(destGuid) : owner_.onlineItemsRef().end();
+    const uint32_t destEntry = dest != owner_.onlineItemsRef().end() ? dest->second.entry : 0u;
+    const auto* info = owner_.getItemInfo(bank->itemEntry);
+    const uint32_t maxStack = info && info->valid && info->maxStack > 0 ? static_cast<uint32_t>(info->maxStack) : 0u;
+    uint32_t amount = 0;
+    if (maxStack == 0) {
+        if (destEntry == bank->itemEntry) return;
+    } else if (destEntry == 0) {
+        amount = splitCount;
+    } else if (destEntry == bank->itemEntry) {
+        const int64_t room = static_cast<int64_t>(maxStack) - static_cast<int64_t>(dest->second.stackCount);
+        const int64_t want = splitCount != 0 ? splitCount : bank->stackCount;
+        amount = static_cast<uint32_t>(std::max<int64_t>(0, want < room ? want : room));
+    }
+    // 0x006db880: a tab past the sixth or one the rank takes no items from
+    // a day (0x00c21e80) is ERR_GUILD_PERMISSIONS, nothing sent.
+    if (tabId >= 6 || guildBankTabAllowance(owner_, tabId).second == 0) {
+        guildBankPermissionError(owner_);
+        return;
+    }
+    auto packet = GuildBankSwapItemsPacket::buildBankToInventory(guildBankerGuid_, tabId, bankSlot, bank->itemEntry,
+                                                                 destBag, destSlot, amount);
+    owner_.getSocket()->send(packet);
 }
 
 void InventoryHandler::guildBankDepositFromInventory(uint8_t srcBag, uint8_t srcSlot) {

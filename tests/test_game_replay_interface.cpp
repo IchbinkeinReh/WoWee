@@ -9045,6 +9045,32 @@ TEST_CASE("AutoStoreGuildBankItem sends the slot to the bags (0x005a63f0)", "[re
     CHECK(s.sent().of(Opcode::CMSG_GUILD_BANK_SWAP_ITEMS).size() == 1);
 }
 
+// CMSG review 6: a bank item put on a backpack slot (0x005d7ff0 ->
+// 0x006db880) is bag 255 and that slot with autoStore 0 and the item's entry
+// - WoWee sent an auto-store with entry 0 for every backpack drop.
+TEST_CASE("a guild bank item put into the backpack names the slot (0x006db880)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    openTestGuildBank(s);
+    ui.run("PickupGuildBankItem(1, 1)");
+    REQUIRE(ui.is("CursorHasItem() == 1"));
+    ui.run("PickupContainerItem(0, 5)");
+    const auto sent = s.sent().of(Opcode::CMSG_GUILD_BANK_SWAP_ITEMS);
+    REQUIRE(sent.size() == 1);
+    auto p = sent.back();
+    CHECK(p.readUInt64() == 0x77);
+    CHECK(p.readUInt8() == 0);      // bankToBank
+    CHECK(p.readUInt8() == 0);      // tab
+    CHECK(p.readUInt8() == 0);      // slot
+    CHECK(p.readUInt32() == 2589);  // its entry
+    CHECK(p.readUInt8() == 0);      // autoStore
+    CHECK(p.readUInt8() == 255);    // the backpack
+    CHECK(p.readUInt8() == 27);     // its fifth slot
+    CHECK(p.readUInt8() == 1);      // toChar
+    CHECK(p.readUInt32() == 0);     // all of it
+}
+
 // T411's open part (FIXER AA): the bag items a multisell draws from are
 // locked from its start to its end or give-up (0x0059aaa0 -> 0x00513740,
 // 0x0059aae0); WoWee locked the sell box's item alone.
