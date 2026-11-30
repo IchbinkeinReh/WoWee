@@ -1325,6 +1325,43 @@ TEST_CASE("a faction put away is in the inactive group", "[replay][interface][re
                 "if n == 'Shattrath City' then return rep end end end)()"));
 }
 
+// 0x005d20a0: UPDATE_FACTION once per packet; a new rank re-judges the
+// reactions (0x0071f8f0(0): UNIT_FACTION, quest givers asked again).
+TEST_CASE("a reputation rank change re-judges reactions, UPDATE_FACTION once a packet (0x005d20a0)",
+          "[replay][interface][reputation]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Reputation ui(s);
+    s.setConnected(true);
+    ui.run("upd, fac = 0, 0 local f = CreateFrame('Frame') f:RegisterEvent('UPDATE_FACTION') "
+           "f:RegisterEvent('UNIT_FACTION') f:SetScript('OnEvent', function(_, e, u) "
+           "if e == 'UPDATE_FACTION' then upd = upd + 1 elseif u == 'player' then fac = fac + 1 end end)");
+    const auto standing = [&](std::vector<std::pair<uint32_t, int32_t>> rows) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_SET_FACTION_STANDING));
+        p.writeFloat(0.0f);
+        p.writeUInt8(0);
+        p.writeUInt32(static_cast<uint32_t>(rows.size()));
+        for (const auto& [list, value] : rows) {
+            p.writeUInt32(list);
+            p.writeUInt32(static_cast<uint32_t>(value));
+        }
+        s.receive(p);
+    };
+    const auto asked = [&] { return s.sent().of(Opcode::CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY).size(); };
+    const size_t before = asked();
+    // Thrallmar Neutral -> Friendly, the Aldor unchanged: one event, one re-judging.
+    standing({{2, 3100}, {1, 100}});
+    CHECK(ui.is("upd == 1 and fac == 1"));
+    CHECK(asked() == before + 1);
+    // More within the rank: told, nothing re-judged.
+    standing({{2, 3200}});
+    CHECK(ui.is("upd == 2 and fac == 1"));
+    CHECK(asked() == before + 1);
+    // An empty packet still says UPDATE_FACTION.
+    standing({});
+    CHECK(ui.is("upd == 3"));
+}
+
 // 0x005d0da0 by id (0x005d11e0) and past the rows (0x005d1150, faction 0):
 // any faction of Faction.dbc, met or not; the Other group for 0; nil, nil, 1,
 // 0, 0, 0 and seven nils for no faction; hasRep a heading's only.

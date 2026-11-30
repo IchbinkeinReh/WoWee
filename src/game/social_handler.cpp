@@ -7355,6 +7355,11 @@ void SocialHandler::handleSetFactionStanding(network::Packet& packet) {
     count = std::min(count, 128u);
     owner_.loadFactionNameCache();
     bool rose = false;
+    // 0x005d20a0's local flags for the whole packet: a faction newly listed
+    // (0x005d08d0 answered 1) keeps every later rank line of the packet quiet,
+    // and a rank or at-war change re-judges the reactions once at the end.
+    bool listedOne = false;
+    bool reactions = false;
     for (uint32_t i = 0; i < count && packet.hasRemaining(8); ++i) {
         // The packet carries Faction.dbc ReputationListID, not the faction ID.
         uint32_t repListId = packet.readUInt32();
@@ -7430,8 +7435,6 @@ void SocialHandler::handleSetFactionStanding(network::Packet& packet) {
             // (PLAYER_FIELD_WATCHED_FACTION_INDEX), which only a click on the
             // reputation frame's checkbox and the CMSG it sends can change.
             if (owner_.repChangeCallbackRef()) owner_.repChangeCallbackRef()(name, delta, standing);
-            // These events fire unconditionally on any rep change (not gated by callback).
-            owner_.fireAddonEvent("UPDATE_FACTION", {});
             if (gainLine != 0) owner_.addLocalChatLine(ChatType::COMBAT_FACTION_CHANGE, line);
             // 0x0074d460(0x24, ...) beside it, where it has the amount.
             if (gainLine == 1)
@@ -7456,33 +7459,40 @@ void SocialHandler::handleSetFactionStanding(network::Packet& packet) {
         };
         // A faction neither shown nor hidden is shown from now on, and joins
         // the list with its standing told (0x005d08d0 with 1).
-        bool joined = false;
         if (flagsAt && (flags & (GameHandler::FACTION_FLAG_VISIBLE | GameHandler::FACTION_FLAG_HIDDEN)) == 0) {
             flags |= GameHandler::FACTION_FLAG_VISIBLE;
-            joined = true;
+            listedOne = true;
             standingChanged(newRank);
         }
         // Below Unfriendly is war; a rise to Unfriendly or better ends it.
         if (newRank < 2) flags |= GameHandler::FACTION_FLAG_AT_WAR;
         else if (oldRank < newRank) flags &= static_cast<uint8_t>(~GameHandler::FACTION_FLAG_AT_WAR);
         // A new rank is told for a faction not hidden, and not forced
-        // invisible unless flag 0x80 says otherwise - but not twice for one
-        // that has just joined the list.
+        // invisible unless flag 0x80 says otherwise - but not once any faction
+        // of this packet has just joined the list.
         if (newRank != oldRank && (flags & GameHandler::FACTION_FLAG_HIDDEN) == 0 &&
             ((flags & GameHandler::FACTION_FLAG_INVISIBLE_FORCED) == 0 || (flags & 0x80) != 0)) {
-            if (!joined) standingChanged(newRank);
+            if (!listedOne) standingChanged(newRank);
             rose = rose || newRank > oldRank;
         }
+        if (newRank != oldRank) reactions = true;
         if (flagsAt && *flagsAt != flags) {
-            const bool warChanged = ((*flagsAt ^ flags) & GameHandler::FACTION_FLAG_AT_WAR) != 0;
+            if ((*flagsAt ^ flags) & GameHandler::FACTION_FLAG_AT_WAR) reactions = true;
             *flagsAt = flags;
-            if (warChanged) owner_.refreshUnitHostility();
         }
     }
-    // 0x005d20a0: "HARDCODED Reputation" on the player for a rank risen, where
-    // the server says so; reputation's tutorial, past level 9.
-    if (rose && showVisual) owner_.playUnitEffect(owner_.getPlayerGuid(), GameHandler::UnitEffect::Reputation);
-    if (owner_.getPlayerLevel() > 9) owner_.triggerTutorial(0xf);
+    // 0x005d20a0: with the player's object, a new rank or war re-judges the
+    // reactions (0x0071f8f0(0): UNIT_FACTION, quest givers asked again);
+    // "HARDCODED Reputation" on the player for a rank risen, where the server
+    // says so; reputation's tutorial, past level 9.
+    // (reactionsChanged tells nothing without the player's object either.)
+    if (reactions) reactionsChanged(owner_);
+    if (owner_.getEntityManager().getEntity(owner_.getPlayerGuid())) {
+        if (rose && showVisual) owner_.playUnitEffect(owner_.getPlayerGuid(), GameHandler::UnitEffect::Reputation);
+        if (owner_.getPlayerLevel() > 9) owner_.triggerTutorial(0xf);
+    }
+    // UPDATE_FACTION (0x16a) once per packet, whatever it held.
+    owner_.fireAddonEvent("UPDATE_FACTION", {});
 }
 
 void SocialHandler::handleSetFactionAtWar(network::Packet& packet) {
