@@ -4319,7 +4319,12 @@ TEST_CASE("a naked player in sight is never inspected on his own", "[replay][ins
     for (int i = 0; i < 4; ++i) s.handler().update(2.5f);
     CHECK(s.sent().of(Opcode::CMSG_INSPECT).empty());
     s.handler().inspectUnit(0x61);
-    CHECK(s.sent().of(Opcode::CMSG_INSPECT).size() == 1);
+    REQUIRE(s.sent().of(Opcode::CMSG_INSPECT).size() == 1);
+    // T551/T552: the guid goes out as a full uint64 (0x00522870 -> 0x0047b100),
+    // never packed - the realm left a packed CMSG_INSPECT unanswered.
+    wowee::network::Packet inspect = s.sent().of(Opcode::CMSG_INSPECT).front();
+    CHECK(inspect.getSize() == 8);
+    CHECK(inspect.readUInt64() == 0x61);
 }
 
 // T539: a resurrection accepted at the corpse ends when the health comes back

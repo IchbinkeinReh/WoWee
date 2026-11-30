@@ -528,11 +528,10 @@ network::Packet VehiclePackets::farSight(bool on) {
 
 network::Packet InspectPacket::build(uint64_t targetGuid) {
     network::Packet packet(wireOpcode(Opcode::CMSG_INSPECT));
-    if (isActiveExpansion("classic") || isActiveExpansion("tbc") || isActiveExpansion("turtle")) {
-        packet.writeUInt64(targetGuid);
-    } else {
-        packet.writePackedGuid(targetGuid);
-    }
+    // A full uint64 in every version: 12340's NotifyInspect (0x00522870)
+    // writes the guid with 0x0047b100 (8 bytes), and the realm reads 8 -
+    // a packed guid left CMSG_INSPECT unanswered (T551/T552).
+    packet.writeUInt64(targetGuid);
     LOG_DEBUG("Built CMSG_INSPECT: target=0x", std::hex, targetGuid, std::dec);
     return packet;
 }
