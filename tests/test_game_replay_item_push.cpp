@@ -34,5 +34,33 @@ TEST_CASE("an item push is read in every expansion", "[replay][itempush]") {
         if (pending.empty()) continue;
         CHECK(pending.front().itemId == 2589);
         CHECK(pending.front().count == 2);
+        CHECK(pending.front().bagButtonId == 0);
     }
+}
+
+// 0x00523900: ITEM_PUSH names the bag button by the bag slot + 1, the
+// backpack 0, and a key in the keyring (bag 255, slots 86..117) -2.
+TEST_CASE("an item pushed into the keyring flashes no bag button (0x00523900)", "[replay][itempush]") {
+    Session s;
+    const auto push = [&](uint8_t bag, uint32_t slot) {
+        wowee::network::Packet p(wowee::game::wireOpcode(wowee::game::Opcode::SMSG_ITEM_PUSH_RESULT));
+        p.writeUInt64(Session::kPlayerGuid);
+        p.writeUInt32(0);
+        p.writeUInt32(0);
+        p.writeUInt32(1);
+        p.writeUInt8(bag);
+        p.writeUInt32(slot);
+        p.writeUInt32(5396);
+        p.writeUInt32(0);
+        p.writeUInt32(0);
+        p.writeUInt32(1);
+        p.writeUInt32(1);
+        s.receive(p);
+        return s.handler().pendingItemPushNotifsRef().back().bagButtonId;
+    };
+    CHECK(push(255, 86) == -2);
+    CHECK(push(255, 117) == -2);
+    CHECK(push(255, 118) == 0);
+    CHECK(push(255, 23) == 0);
+    CHECK(push(19, 3) == 20);
 }

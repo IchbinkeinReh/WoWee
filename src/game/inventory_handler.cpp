@@ -792,8 +792,12 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
         // the backpack. FrameXML's buttons take their ids from
         // GetInventorySlotInfo("Bag0Slot") and friends, which are 20 to 23,
         // with MainMenuBarBackpackButton declared id="0" in the XML. So the
-        // worn bags are one apart and the backpack is a special case.
-        const int bagButtonId = (bagSlot == 255) ? 0 : (static_cast<int>(bagSlot) + 1);
+        // worn bags are one apart and the backpack is a special case. A key
+        // pushed into the keyring (bag 255, slots 86 to 117) is -2, which no
+        // bag button has (0x00523900: 255 -> -3 for those slots, else -1,
+        // then + 1) - before, the backpack flashed for it.
+        const int bagButtonId = bagSlot != 255 ? static_cast<int>(bagSlot) + 1
+                                : (slot >= 86 && slot < 118) ? -2 : 0;
 
         if (!info || info->name.empty()) {
             // Item info not yet cached - defer notification
