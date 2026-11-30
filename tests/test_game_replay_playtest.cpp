@@ -4199,6 +4199,57 @@ TEST_CASE("the AFK report system is said only when it changes (0x006e2e90)", "[r
     std::filesystem::remove_all(root, ec);
 }
 
+// 0x006cc590: a note set (0x13 / 0x14) and error 20 of command 5 give the
+// roster's wait up with GUILD_ROSTER_UPDATE(1) (0x005ca0f0); a quit lets the
+// vault go (0x005a4270(0)). 0x006cc3b0: the invite's event before its line.
+TEST_CASE("guild command results and invites as 12340 tells them (0x006cc590)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    std::vector<std::pair<std::string, std::vector<std::string>>> events;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        events.emplace_back(name, args);
+    });
+    const auto result = [&](uint32_t command, uint32_t error) {
+        events.clear();
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_GUILD_COMMAND_RESULT));
+        p.writeUInt32(command);
+        p.writeString("Somebody");
+        p.writeUInt32(error);
+        s.receive(p);
+    };
+    const auto raised = [&](const std::string& name) {
+        return std::count_if(events.begin(), events.end(), [&](const auto& e) { return e.first == name; });
+    };
+    const size_t chat = s.handler().getChatHistory().size();
+    result(0x13, 0);
+    REQUIRE(raised("GUILD_ROSTER_UPDATE") == 1);
+    CHECK(events.front().second == std::vector<std::string>{"1"});
+    result(0x14, 0);
+    CHECK(raised("GUILD_ROSTER_UPDATE") == 1);
+    result(5, 20);
+    CHECK(raised("GUILD_ROSTER_UPDATE") == 1);
+    result(6, 20);
+    CHECK(events.empty());
+    CHECK(s.handler().getChatHistory().size() == chat);
+    result(3, 0);
+    CHECK(raised("GUILDBANKFRAME_CLOSED") == 1);
+    CHECK(s.handler().getChatHistory().size() == chat + 1);
+
+    events.clear();
+    std::vector<std::string> order;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>&) {
+        if (name == "GUILD_INVITE_REQUEST") order.push_back("event:" + std::to_string(s.handler().getChatHistory().size()));
+    });
+    const size_t before = s.handler().getChatHistory().size();
+    wowee::network::Packet invite(wowee::game::wireOpcode(Opcode::SMSG_GUILD_INVITE));
+    invite.writeString("Inviter");
+    invite.writeString("Some Guild");
+    s.receive(invite);
+    REQUIRE(order.size() == 1);
+    CHECK(order[0] == "event:" + std::to_string(before));
+    CHECK(s.handler().getChatHistory().size() == before + 1);
+}
+
 // 0x006cfef0: the two bytes set EnableVoiceChat / EnableMicrophone; voice
 // switched off from on is said (0x24c), else the microphone off from on (0x24d).
 TEST_CASE("parental voice controls set the voice CVars and say what they switch off (0x006cfef0)",

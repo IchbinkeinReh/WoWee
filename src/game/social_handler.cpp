@@ -3968,18 +3968,35 @@ void SocialHandler::handleGuildInvite(network::Packet& packet) {
     pendingGuildInvite_ = true;
     pendingGuildInviterName_ = data.inviterName;
     pendingGuildInviteGuildName_ = data.guildName;
-    // ERR_INVITED_TO_GUILD_SSS, a system line with the inviter linked, beside
-    // GUILD_INVITE_REQUEST (0x006cc3b0). This was English.
+    // GUILD_INVITE_REQUEST first, then ERR_INVITED_TO_GUILD_SSS, a system
+    // line with the inviter linked (0x006cc3b0: 0x00512570, then
+    // 0x005216f0(0x58)). This was English, and the line came first.
+    if (owner_.addonEventCallbackRef())
+        owner_.addonEventCallbackRef()("GUILD_INVITE_REQUEST", {data.inviterName, data.guildName});
     gameError(owner_, ErrTo::Chat, "ERR_INVITED_TO_GUILD_SSS",
               "|Hplayer:%s|h[%s]|h has invited you to join the guild, %s.",
               {data.inviterName, data.inviterName, data.guildName});
-    if (owner_.addonEventCallbackRef())
-        owner_.addonEventCallbackRef()("GUILD_INVITE_REQUEST", {data.inviterName, data.guildName});
 }
 
 void SocialHandler::handleGuildCommandResult(network::Packet& packet) {
     GuildCommandResultData data;
     if (!GuildCommandResultParser::parse(packet, data)) return;
+    // 0x005ca0f0(1): GuildRoster()'s wait given up (0x00c22ac8 = 0) and
+    // GUILD_ROSTER_UPDATE with 1 - for a note set (0x13 / 0x14) and for
+    // error 20 of command 5 (0x006cc590).
+    const auto rosterMayBeAsked = [this] {
+        guildRosterAllowedAt_ = {};
+        if (owner_.addonEventCallbackRef())
+            owner_.addonEventCallbackRef()("GUILD_ROSTER_UPDATE", {eventBool(true)});
+    };
+    if (data.errorCode == 0 && (data.command == 0x13 || data.command == 0x14)) {
+        rosterMayBeAsked();
+        return;
+    }
+    if (data.errorCode == 20) {
+        if (data.command == 5) rosterMayBeAsked();
+        return;
+    }
     if (data.errorCode == 0) {
         // Whether the player's own membership changed, which is a different
         // question from whether the command worked: inviting someone succeeds
@@ -4000,8 +4017,11 @@ void SocialHandler::handleGuildCommandResult(network::Packet& packet) {
                 break;
             case 2:
             case 3:
-                if (data.command == 3)
+                if (data.command == 3) {
                     gameError(owner_, ErrTo::Chat, "ERR_GUILD_QUIT_S", "You are no longer a member of %s.", name);
+                    // And the vault let go (0x005a4270(0): GUILDBANKFRAME_CLOSED).
+                    if (auto* inv = owner_.getInventoryHandler()) inv->closeGuildBank();
+                }
                 guildName_.clear(); guildRankNames_.clear();
                 guildRoster_ = GuildRosterData{}; hasGuildRoster_ = false;
                 membershipChanged = true;
