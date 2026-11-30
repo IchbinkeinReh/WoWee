@@ -171,6 +171,11 @@ public:
     /// an object.
     [[nodiscard]] bool worldLeftClickTakenByCursor(bool onObject);
 
+    /// A left click into the world on `guid` with the player's money on the
+    /// cursor (0x005274f0): a trade with that player asked for or added to.
+    /// The click still goes on to the unit.
+    void worldClickDropsCursorMoney(uint64_t guid);
+
     /// Whether the interface is holding a press: a button went down on a frame
     /// and has not come up, or a frame is being dragged or moved.
     ///

@@ -1995,6 +1995,13 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
                     engine && engine->worldLeftClickTakenByCursor(closestGuid != 0))
                     return;
 
+                // Money held and dropped on a player: a trade asked for with
+                // it, or added to the open one (0x005274f0); the click then
+                // goes on to the player as any other.
+                if (auto* engine = services_.addonManager ? services_.addonManager->getLuaEngine() : nullptr;
+                    engine && closestGuid != 0)
+                    engine->worldClickDropsCursorMoney(closestGuid);
+
                 // Dropping what the cursor is carrying onto another player
                 // opens a trade with them, which is how a trade begins in WoW
                 // and was reachable here only by typing /trade.

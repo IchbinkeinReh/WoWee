@@ -144,14 +144,45 @@ void dropCursorAfterMove(lua_State* L, size_t parkedBefore) {
     clearCursorItem(L);
 }
 
-void dropCursorMoneyOnTrade(lua_State* L) {
+/// A trade asked for by dropping an item or money on the player (0x00703cf0
+/// with 1, 0x00ca0fe4): what is held goes into it when it opens.
+static bool s_tradeDropPending = false;
+
+bool dropCursorMoneyOnTrade(lua_State* L) {
     auto* gh = getGameHandler(L);
     const uint64_t held = cursorMoney();
-    if (!gh || held == 0 || cursorMoneyFromGuildBank()) return;
+    if (!gh || held == 0 || cursorMoneyFromGuildBank()) return false;
     const uint64_t total = gh->getMyTradeGold() + held;
-    if (total > gh->getMoneyCopper()) return;
+    if (total > gh->getMoneyCopper()) return false;
     gh->setTradeGold(total);
     setCursorMoney(L, 0);
+    return true;
+}
+
+bool dropCursorMoneyOnPlayer(lua_State* L, uint64_t guid) {
+    auto* gh = getGameHandler(L);
+    if (!gh || guid == 0 || cursorMoney() == 0 || cursorMoneyFromGuildBank()) return false;
+    const auto entity = gh->getEntityManager().getEntity(guid);
+    if (!entity || entity->getType() != game::ObjectType::PLAYER) return false;
+    // 0x005274f0: not while dead (ERR_PLAYER_DEAD 0x87), only with a player
+    // of the own side (0x00729b30, else ERR_PLAYER_WRONG_FACTION 0x10d); no
+    // trade window open -> a trade is asked for with the drop flag
+    // (0x00703cf0(.., 1)); open with this player -> the money goes on the
+    // offer as AddTradeMoney would; open with another -> ERR_ALREADY_TRADING
+    // (0xd3). The click then goes on to the unit (0x00524bf0).
+    if (gh->isPlayerDead() || gh->isPlayerGhost()) {
+        gh->addUIError(game::interfaceString("ERR_PLAYER_DEAD", "You can't do that when you're dead."));
+    } else if (!gh->unitsCooperate(gh->getPlayerGuid(), guid)) {
+        gh->addUIError(game::interfaceString("ERR_PLAYER_WRONG_FACTION", "Target is unfriendly."));
+    } else if (!gh->isTradeOpen()) {
+        gh->initiateTrade(guid);
+        s_tradeDropPending = true;
+    } else if (gh->getTradePeerGuid() == guid) {
+        dropCursorMoneyOnTrade(L);
+    } else {
+        gh->addUIError(game::interfaceString("ERR_ALREADY_TRADING", "You are already trading."));
+    }
+    return true;
 }
 
 void setCursorMoney(lua_State* L, uint64_t copper) {
@@ -3198,14 +3229,21 @@ static int lua_AutoEquipCursorItem(lua_State* L) {
 // is already on the table or that slot is taken - and with no trade open one
 // is asked for (0x00703cf0). On the player's pet it is fed to it with the
 // Feed Pet spell (0x0080dcf0) and the cursor put down.
-/// A trade asked for by dropping an item on the player (0x00703cf0 with 1,
-/// 0x00ca0fe4): the held item goes into it when it opens.
-static bool s_tradeDropPending = false;
-
 void onTradeShown(lua_State* L) {
     const bool pending = s_tradeDropPending;
     s_tradeDropPending = false;
     auto* gh = getGameHandler(L);
+    // 0x005870a0: money held goes onto the offer (0x00704220) - when the new
+    // total is not more than the player has - and the cursor is put down
+    // (0x00519280(1, 0)), then PLAYER_TRADE_MONEY and PLAYER_MONEY ahead of
+    // TRADE_SHOW. Refused, the money stays on the cursor.
+    if (pending && gh && cursorMoney() != 0) {
+        if (dropCursorMoneyOnTrade(L)) {
+            gh->fireAddonEvent("PLAYER_TRADE_MONEY", {});
+            gh->fireAddonEvent("PLAYER_MONEY", {});
+        }
+        return;
+    }
     uint8_t bag = 0, slot = 0;
     // 0x005870a0: an item still held goes into the first slot, or the one
     // not traded when it is bound (0x00708520), and the cursor is put down.

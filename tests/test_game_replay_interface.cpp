@@ -11155,6 +11155,51 @@ TEST_CASE("an item put into the trade shows on the own side and is locked (T553)
     CHECK(ui.is("not select(3, GetContainerItemInfo(0, 8))"));
 }
 
+// Money on the cursor clicked onto a player in the world (0x005274f0): an
+// unfriendly one is refused (ERR_PLAYER_WRONG_FACTION) and the money stays
+// held; a friendly one is asked to trade (0x00703cf0 with the drop flag), and
+// as the window opens the money goes onto the offer (0x005870a0 -> 0x00704220),
+// the cursor is put down and PLAYER_TRADE_MONEY, PLAYER_MONEY come ahead of
+// TRADE_SHOW.
+TEST_CASE("money dropped on a player asks for a trade and goes onto the offer (0x005274f0)",
+          "[replay][interface]") {
+    constexpr uint64_t kFriend = 0x1001, kFoe = 0x1002;
+    Session s;
+    s.setConnected(true);
+    s.handler().setFactionTemplates({{35u, {.id = 35, .faction = 31, .factionGroup = 1, .friendGroup = 1}},
+                                     {36u, {.id = 36, .faction = 32, .factionGroup = 2, .friendGroup = 2}}});
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100},
+                   {UF::UNIT_FIELD_FACTIONTEMPLATE, 35}, {UF::PLAYER_FIELD_COINAGE, 5000}});
+    s.receive(UpdateObject().create(kFriend, wowee::game::ObjectType::PLAYER,
+                                    {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10},
+                                     {UF::UNIT_FIELD_FACTIONTEMPLATE, 35}}));
+    s.receive(UpdateObject().create(kFoe, wowee::game::ObjectType::PLAYER,
+                                    {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10},
+                                     {UF::UNIT_FIELD_FACTIONTEMPLATE, 36}}));
+    Interface ui(s);
+    ui.run("ClearCursor() PickupPlayerMoney(300)");
+    REQUIRE(ui.is("GetCursorMoney() == 300"));
+    ui.run("seen = {} errors = {} local f = CreateFrame('Frame') "
+           "for _, e in ipairs({'PLAYER_TRADE_MONEY', 'PLAYER_MONEY', 'TRADE_SHOW', 'UI_ERROR_MESSAGE'}) do "
+           "f:RegisterEvent(e) end "
+           "f:SetScript('OnEvent', function(self, event, a) "
+           "if event == 'UI_ERROR_MESSAGE' then errors[#errors + 1] = a else seen[#seen + 1] = event end end)");
+    ui.engine.worldClickDropsCursorMoney(kFoe);
+    CHECK(s.sent().of(Opcode::CMSG_INITIATE_TRADE).empty());
+    CHECK(ui.is("#errors == 1 and GetCursorMoney() == 300"));
+    ui.engine.worldClickDropsCursorMoney(kFriend);
+    REQUIRE(s.sent().of(Opcode::CMSG_INITIATE_TRADE).size() == 1);
+    CHECK(ui.is("GetCursorMoney() == 300 and #seen == 0"));
+    wowee::network::Packet open(wowee::game::wireOpcode(Opcode::SMSG_TRADE_STATUS));
+    open.writeUInt32(2);
+    open.writeUInt32(0);
+    s.receive(open);
+    REQUIRE(s.handler().isTradeOpen());
+    CHECK(s.sent().of(Opcode::CMSG_SET_TRADE_GOLD).size() == 1);
+    CHECK(ui.is("GetCursorMoney() == 0 and GetPlayerTradeMoney() == 300"));
+    CHECK(ui.is("seen[1] == 'PLAYER_TRADE_MONEY' and seen[2] == 'PLAYER_MONEY' and seen[3] == 'TRADE_SHOW'"));
+}
+
 // T504 rest: ClickTradeButton lets a soulbound item still tradeable (0x100,
 // made within two hours of played time) into slots 1-6 (0x00708b40); with
 // the partner's slot 7 filled, a right-click on an item whose use spell
