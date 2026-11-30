@@ -4273,6 +4273,41 @@ TEST_CASE("inspect answers count only for the inspect target (0x006ce0c0)", "[re
     CHECK(s.handler().getInspectResult()->arenaTeams[0].teamId != 9);
 }
 
+// T551 / T552: the inspected player's class comes from its unit object
+// (0x005c9f70 -> 0x005c64d0), not only from a name answer; a new inspect
+// target forgets the last one's arena teams (0x005e76b0).
+TEST_CASE("the inspect talent class is the inspected unit's (T551)", "[replay][inspect]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    constexpr uint64_t kPriest = 0x61, kOther = 0x62;
+    s.receive(UpdateObject().create(kPriest, wowee::game::ObjectType::PLAYER,
+                                    {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10},
+                                     {UF::UNIT_FIELD_BYTES_0, 5u << 8}}));
+    s.receive(UpdateObject().create(kOther, wowee::game::ObjectType::PLAYER,
+                                    {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10}}));
+    s.handler().inspectUnit(kPriest);
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_INSPECT_TALENT));
+    p.writePackedGuid(kPriest);
+    p.writeUInt32(0);
+    p.writeUInt8(1);
+    p.writeUInt8(0);
+    p.writeUInt8(0);
+    p.writeUInt8(0);
+    p.writeUInt32(0);
+    s.receive(p);
+    REQUIRE(s.handler().getInspectResult() != nullptr);
+    CHECK(s.handler().getInspectResult()->classId == 5);
+    wowee::network::Packet arena(wowee::game::wireOpcode(Opcode::MSG_INSPECT_ARENA_TEAMS));
+    arena.writeUInt64(kPriest);
+    arena.writeUInt8(0);
+    arena.writeUInt32(8);
+    for (int i = 0; i < 5; ++i) arena.writeUInt32(1);
+    s.receive(arena);
+    CHECK(s.handler().getInspectResult()->arenaTeams[0].teamId == 8);
+    s.handler().inspectUnit(kOther);
+    CHECK(s.handler().getInspectResult()->arenaTeams[0].teamId == 0);
+}
+
 // 12340 sends CMSG_INSPECT only from NotifyInspect (0x005e76b0): another
 // player with no visible item (naked) is not inspected on his own.
 TEST_CASE("a naked player in sight is never inspected on his own", "[replay][inspect]") {

@@ -2598,10 +2598,12 @@ static int lua_SkillRowVerb(lua_State* L, const char* usage) {
 /// empty one. Zero means the inspect result has no class yet, in which case
 /// falling back to the player's is the only thing left to do.
 static uint8_t talentClassId(game::GameHandler* gh, bool inspect) {
-    if (inspect && gh) {
-        if (const auto* r = gh->getInspectResult()) {
-            if (r->classId) return r->classId;
-        }
+    // The inspect side has its own tabs (0x00c2112c, built for the inspected
+    // unit's class by 0x005c9f70): with none known there are none, never the
+    // viewer's own (T551).
+    if (inspect) {
+        const auto* r = gh ? gh->getInspectResult() : nullptr;
+        return r ? r->classId : 0;
     }
     return gh ? gh->getPlayerClass() : 0;
 }
@@ -2896,6 +2898,14 @@ const game::TalentEntry* talentAt(game::GameHandler* gh,
     return tabTalents[talentIndex - 1];
 }
 
+/// The talent at a tab and index of the player's tree or the inspected one's;
+/// none on the inspect side while no inspected class is known (T551).
+static const game::TalentEntry* sideTalentAt(game::GameHandler* gh, int tabIndex, int talentIndex, bool inspect) {
+    const uint8_t classId = talentClassId(gh, inspect);
+    if (classId == 0) return nullptr;
+    return talentAt(gh, tabIndex, talentIndex, classId);
+}
+
 
 TalentTooltipFacts talentLinkFacts(game::GameHandler* gh, uint32_t talentId, int rank) {
     TalentTooltipFacts f;
@@ -2926,7 +2936,7 @@ TalentTooltipFacts talentTooltipFacts(game::GameHandler* gh, int tabIndex, int t
     TalentTooltipFacts f;
     if (!gh) return f;
     const auto* t = pet ? petTalentAt(gh, inspect, tabIndex, talentIndex)
-                        : talentAt(gh, tabIndex, talentIndex, talentClassId(gh, inspect));
+                        : sideTalentAt(gh, tabIndex, talentIndex, inspect);
     if (!t) return f;
     f.talent = t;
     f.maxIdx = static_cast<int>(t->maxRank) - 1;
@@ -3093,7 +3103,7 @@ static int lua_GetTalentInfo(lua_State* L) {
         return 10;
     }
     const int group = talentGroupArg(L, 5, gh);
-    const auto* talent = talentAt(gh, tabIndex, talentIndex, talentClassId(gh, inspect));
+    const auto* talent = sideTalentAt(gh, tabIndex, talentIndex, inspect);
     // Ten values, not eight. The frame reads previewRank into the rank it
     // displays and then compares it against maxRank - as nil that is an error
     // rather than a blank, and it happens the moment points are staged, which
@@ -3982,7 +3992,7 @@ static int lua_GetTalentPrereqs(lua_State* L) {
         return pushed;
     }
     const int group = talentGroupArg(L, 5, gh);
-    const auto* talent = talentAt(gh, tabIndex, talentIndex, talentClassId(gh, inspect));
+    const auto* talent = sideTalentAt(gh, tabIndex, talentIndex, inspect);
     if (!talent) return 0;
 
     int pushed = 0;
@@ -4283,10 +4293,8 @@ static int lua_GetTalentLink(lua_State* L) {
     const bool inspect = luaClientSwitchArg(L, 3, false);
     if (wantsPetTalents(L, 4)) { lua_pushnil(L); return 1; }
     const int group = talentGroupArg(L, 5, gh);
-    const auto* talent = talentAt(gh,
-                                  static_cast<int>(luaL_optnumber(L, 1, 0)),
-                                  static_cast<int>(luaL_optnumber(L, 2, 0)),
-                                  talentClassId(gh, inspect));
+    const auto* talent = sideTalentAt(gh, static_cast<int>(luaL_optnumber(L, 1, 0)),
+                                      static_cast<int>(luaL_optnumber(L, 2, 0)), inspect);
     if (!gh || !talent) { lua_pushnil(L); return 1; }
     const uint32_t id = talent->talentId;
     int rank = talentRankFor(gh, inspect, id, group);

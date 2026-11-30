@@ -11838,9 +11838,11 @@ void registerSystemLuaAPI(lua_State* L) {
                 // came and the tab sat empty behind a HasInspectHonorData that
                 // was false for good.
                 {"RequestInspectHonorData", [](lua_State* L) -> int {
+            // 0x005e9140: for the inspect target NotifyInspect set
+            // (0x00c24220), not the last answer's player - before the talent
+            // answer was in, nothing (or the last player) was asked (T552).
             auto* gh = getGameHandler(L);
-            const auto* r = gh ? gh->getInspectResult() : nullptr;
-            if (gh && r && r->guid != 0) gh->requestInspectHonorData(r->guid);
+            if (gh && gh->inspectTargetGuid() != 0) gh->requestInspectHonorData(gh->inspectTargetGuid());
             return 0;
         }},
                 {"GetInspectHonorData", [](lua_State* L) -> int {

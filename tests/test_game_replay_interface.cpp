@@ -5445,6 +5445,28 @@ TEST_CASE("an arena is joined with the arena's packet (T467)", "[replay][interfa
     CHECK(s.sent().of(Opcode::CMSG_BATTLEMASTER_JOIN_ARENA).size() == 2);
 }
 
+// T552: RequestInspectHonorData (0x005e9140) asks for the inspect target
+// NotifyInspect set (0x00c24220) - the honour and the arena teams - even
+// before any inspect answer is in.
+TEST_CASE("RequestInspectHonorData asks for the inspect target (0x005e9140)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    Interface ui(s);
+    constexpr uint64_t kOther = 0x71;
+    s.receive(UpdateObject().create(kOther, wowee::game::ObjectType::PLAYER,
+                                    {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10}}));
+    ui.run("RequestInspectHonorData()");
+    CHECK(s.sent().of(Opcode::MSG_INSPECT_ARENA_TEAMS).empty());
+    s.handler().inspectUnit(kOther);
+    ui.run("RequestInspectHonorData()");
+    const auto teams = s.sent().of(Opcode::MSG_INSPECT_ARENA_TEAMS);
+    REQUIRE(teams.size() == 1);
+    auto p = teams.front();
+    CHECK(p.readUInt64() == kOther);
+    CHECK(s.sent().of(Opcode::MSG_INSPECT_HONOR_STATS).size() == 1);
+}
+
 // 0x005496d0 with guid 0: the last battlemaster is let go as the interaction
 // object (0x00518d50) when it is the one under way.
 TEST_CASE("a battlefield list without a battlemaster lets the last one go (0x005496d0)", "[replay][interface]") {

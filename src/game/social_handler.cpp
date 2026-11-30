@@ -1455,6 +1455,9 @@ void SocialHandler::inspectUnit(uint64_t guid) {
     if (guid != inspectTarget_) {
         inspectResult_.hasHonorData = false;
         inspectHonorAskedFor_ = 0;
+        // ...and the three arena slots' team ids (0x00c241c0, +0x18, +0x30):
+        // the last target's teams are not this one's (T552).
+        for (auto& team : inspectResult_.arenaTeams) team = {};
         inspectTarget_ = guid;
     }
     auto player = std::static_pointer_cast<Player>(entity);
@@ -1603,6 +1606,8 @@ void SocialHandler::handleInspectResults(network::Packet& packet) {
     // 0x006ce0c0: an answer for anyone but the inspect target (0x00c24220,
     // NotifyInspect) is dropped whole - no talents, no gear record, no event.
     if (!talentTbc && guid != inspectTarget_) {
+        LOG_INFO("Inspect talents for 0x", std::hex, guid, " dropped: the inspect target is 0x", inspectTarget_,
+                 std::dec);
         packet.skipAll();
         return;
     }
@@ -1703,7 +1708,17 @@ void SocialHandler::handleInspectResults(network::Packet& packet) {
     for (size_t s = 0; s < gear.size(); ++s)
         inspectResult_.enchantIds[s] = static_cast<uint16_t>(gear[s].enchantId);
     inspectResult_.talentRanksByGroup = std::move(inspectTalents);
-    inspectResult_.classId           = owner_.lookupPlayerClass(guid);
+    // T551: the inspected player's class, as 0x005c9f70 -> 0x005c64d0 takes it
+    // from the unit object itself (UNIT_FIELD_BYTES_0's class byte) to build
+    // the inspect tabs (0x00c2112c). The name cache alone was empty for a
+    // player whose name came another way, and the tabs fell back to the
+    // viewer's own class.
+    uint8_t inspectedClass = 0;
+    if (entity) {
+        if (const uint16_t i = fieldIndex(UF::UNIT_FIELD_BYTES_0); i != 0xFFFF)
+            inspectedClass = static_cast<uint8_t>((entity->getField(i) >> 8) & 0xFFu);
+    }
+    inspectResult_.classId = inspectedClass != 0 ? inspectedClass : owner_.lookupPlayerClass(guid);
 
     // The gear is in this packet. It used to be looked up from the cache that
     // Classic's SMSG_INSPECT and TBC's SMSG_INSPECT_RESULTS_UPDATE fill, and

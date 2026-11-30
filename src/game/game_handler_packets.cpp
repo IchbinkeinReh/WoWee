@@ -2511,6 +2511,8 @@ void GameHandler::registerRemainingOpcodes() {
         // honour answer 0x005e7a50): not for a last result whose inspect was
         // let go (ClearInspectPlayer).
         if (inspGuid == 0 || inspGuid != socialHandler_->inspectTargetGuid() || slot >= ir.arenaTeams.size()) {
+            LOG_INFO("Inspect arena team slot ", static_cast<int>(slot), " for 0x", std::hex, inspGuid,
+                     " dropped: the inspect target is 0x", socialHandler_->inspectTargetGuid(), std::dec);
             packet.skipAll();
             return;
         }
@@ -2521,6 +2523,7 @@ void GameHandler::registerRemainingOpcodes() {
         team.seasonWins        = packet.readUInt32();
         team.playerSeasonGames = packet.readUInt32();
         team.personalRating    = packet.readUInt32();
+        LOG_INFO("Inspect arena team slot ", static_cast<int>(slot), ": team ", team.teamId, " rating ", team.rating);
         if (addonEventCallback_) addonEventCallback_("INSPECT_HONOR_UPDATE", {});
     };
     // auctionId(u32) + action(u32) + error(u32) + itemEntry(u32) + randomPropertyId(u32) + ...
