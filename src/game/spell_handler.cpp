@@ -6723,14 +6723,19 @@ void SpellHandler::handleAchievementEarned(network::Packet& packet) {
     uint32_t achievementId = packet.readUInt32();
     uint32_t earnDate      = packet.readUInt32();
     const bool quiet = packet.hasRemaining(4) && packet.readUInt32() != 0;
-    // 0x005b3020: "HARDCODED Achievement Base" on whoever earned it - its
-    // model's one event is the sound (SoundEntries 12891).
-    if (!quiet) owner_.playUnitEffect(guid, GameHandler::UnitEffect::Achievement);
 
     owner_.loadAchievementNameCache();
     auto nameIt = owner_.achievementNameCacheRef().find(achievementId);
-    const std::string& achName = (nameIt != owner_.achievementNameCacheRef().end())
-        ? nameIt->second : std::string();
+    const bool known = nameIt != owner_.achievementNameCacheRef().end();
+    const std::string& achName = known ? nameIt->second : std::string();
+    // 0x005b3020 goes on only for an achievement Achievement.dbc has and a
+    // last word of 0: "HARDCODED Achievement Base" on whoever earned it - its
+    // model's one event is the sound (SoundEntries 12891) - unless the
+    // achievement's Flags hold 0x4 (no visual).
+    constexpr uint32_t kAchievementNoVisual = 0x4;
+    const bool told = known && !quiet;
+    if (told && (owner_.getAchievementFlags(achievementId) & kAchievementNoVisual) == 0)
+        owner_.playUnitEffect(guid, GameHandler::UnitEffect::Achievement);
 
     bool isSelf = (guid == owner_.getPlayerGuid());
     if (isSelf) {
@@ -6746,9 +6751,15 @@ void SpellHandler::handleAchievementEarned(network::Packet& packet) {
         // separately and this client already handles. Fired for everyone, a
         // stranger turning in a quest nearby put their achievement badge on
         // this player's screen.
-        if (owner_.addonEventCallbackRef())
-            owner_.addonEventCallbackRef()("ACHIEVEMENT_EARNED",
-                                           {std::to_string(achievementId)});
+        // An earned achievement leaves the tracked list first, said by
+        // TRACKED_ACHIEVEMENT_UPDATE where it was on it (0x005b24d0).
+        if (told) {
+            if (owner_.untrackAchievement(achievementId))
+                owner_.fireAddonEvent("TRACKED_ACHIEVEMENT_UPDATE", {std::to_string(achievementId)});
+            if (owner_.addonEventCallbackRef())
+                owner_.addonEventCallbackRef()("ACHIEVEMENT_EARNED",
+                                               {std::to_string(achievementId)});
+        }
     }
     // No line for somebody else's, because the server has already sent one.
     // AchievementMgr::SendAchievementEarned puts a CHAT_MSG_ACHIEVEMENT through

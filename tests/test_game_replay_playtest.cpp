@@ -1742,6 +1742,43 @@ TEST_CASE("a logout without a connection leaves none", "[replay][playtest]") {
     CHECK(s.handler().getState() == wowee::game::WorldState::DISCONNECTED);
 }
 
+// 0x005b3020: an earned achievement Achievement.dbc has, with a last word of
+// 0, leaves the tracked list (0x005b24d0) and is told; one unknown, or with
+// that word set, is only noted.
+TEST_CASE("an earned achievement leaves the tracked list and is told", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    auto& gh = s.handler();
+    gh.achievementNameCacheRef()[6] = "Level 10";
+    gh.achievementNameCacheRef()[7] = "Level 20";
+    REQUIRE(gh.trackAchievement(6));
+    REQUIRE(gh.trackAchievement(7));
+    std::vector<std::string> heard;
+    gh.setAddonEventCallback([&](const std::string& event, const std::vector<std::string>& args) {
+        if (event == "ACHIEVEMENT_EARNED" || event == "TRACKED_ACHIEVEMENT_UPDATE")
+            heard.push_back(event + " " + (args.empty() ? "" : args[0]));
+    });
+    const auto earned = [&](uint32_t id, uint32_t last) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_ACHIEVEMENT_EARNED));
+        p.writePackedGuid(Session::kPlayerGuid);
+        p.writeUInt32(id);
+        p.writeUInt32(0);
+        p.writeUInt32(last);
+        s.receive(p);
+    };
+    earned(6, 0);
+    CHECK(heard == std::vector<std::string>{"TRACKED_ACHIEVEMENT_UPDATE 6", "ACHIEVEMENT_EARNED 6"});
+    CHECK_FALSE(gh.isAchievementTracked(6));
+    heard.clear();
+    earned(7, 1);
+    earned(99, 0);
+    CHECK(heard.empty());
+    CHECK(gh.isAchievementTracked(7));
+    CHECK(gh.earnedAchievementsRef().count(7) == 1);
+    CHECK(gh.earnedAchievementsRef().count(99) == 1);
+    gh.setAddonEventCallback({});
+}
+
 // The equipment manager draws its list on EQUIPMENT_SETS_CHANGED alone, which
 // the client raises as it saves, renames and deletes (0x005ade50, 0x005af400,
 // 0x005ae260): a deleted set stayed in the window, and a renamed or saved one
