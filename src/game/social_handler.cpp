@@ -2171,14 +2171,18 @@ void SocialHandler::playerInvalidated(uint64_t guid) {
 
 // Turn a letter into a readable item, which is what "take" does to a mail whose
 // body is the thing being kept.
+// 0x0056eef0: not while a mail request is unanswered (0x00beb1e4), and the
+// copy is one itself - the next mail answer settles it.
 void SocialHandler::takeInboxTextItem(uint32_t mailId) {
-    const auto* inventory = owner_.getInventoryHandler();
+    auto* inventory = owner_.getInventoryHandler();
     const uint64_t mailbox = inventory ? inventory->getMailboxGuid() : 0;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || mailbox == 0) return;
+    if (inventory->mailBusy()) return;
     network::Packet packet(wireOpcode(Opcode::CMSG_MAIL_CREATE_TEXT_ITEM));
     packet.writeUInt64(mailbox);
     packet.writeUInt32(mailId);
     owner_.getSocket()->send(packet);
+    inventory->noteMailRequestOut();
 }
 
 void SocialHandler::setGuildMotd(const std::string& motd) {

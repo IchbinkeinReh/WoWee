@@ -675,6 +675,9 @@ public:
     /// TakeInboxMoney, DeleteInboxItem, ReturnInboxItem, SendMail and
     /// CheckInbox send nothing meanwhile.
     [[nodiscard]] bool mailBusy() const { return mailTakePending_ || inboxCheckPending_; }
+    /// A mail request has gone out that the next mail answer settles
+    /// (TakeInboxTextItem, 0x0056eef0 sets 0x00beb1e4).
+    void noteMailRequestOut() { mailTakePending_ = true; }
 
     /// Tell the compose frame its attachments changed.
     ///

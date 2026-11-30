@@ -2660,9 +2660,12 @@ static int lua_PickupContainerItem(lua_State* L) {
     if (repairedHeldItem(gh, containerSlotGuid(gh, bag, slot))) return 0;
 
     // With wrapping paper taken up, the click wraps the item in this square
-    // (0x005d7ff0 -> 0x006dcf20), unless it is locked.
+    // (0x005d7ff0 -> 0x006dcf20); a locked item (+0x394 bit 0x1) is not
+    // wrapped and the paper stays taken up - nothing sent.
     if (s_cursorType == CursorType::NONE && gh->wrappingItem() && containerSlotGuid(gh, bag, slot) != 0) {
-        gh->wrapItemAt(containerWireBag(bag), containerWireSlot(bag, slot));
+        if (!itemObjectLocked(gh, containerSlotGuid(gh, bag, slot))) {
+            gh->wrapItemAt(containerWireBag(bag), containerWireSlot(bag, slot));
+        }
         return 0;
     }
 

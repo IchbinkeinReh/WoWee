@@ -2347,7 +2347,10 @@ void registerSocialLuaAPI(lua_State* L) {
                 // ERR_NO_ARENA_CHARTER.
                 {"TurnInArenaPetition", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const int teamSize = static_cast<int>(luaL_checknumber(L, 1));
+            // The team size is rounded (0x005a26d0's ROUND); not a number,
+            // the usage error.
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: TurnInArenaPetition(teamSize)");
+            const int teamSize = static_cast<int>(std::nearbyint(lua_tonumber(L, 1)));
             if (!gh || gh->getPetitionNpcGuid() == 0) return 0;
             std::array<uint32_t, 5> design{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
             bool complete = true;
@@ -2594,7 +2597,10 @@ void registerSocialLuaAPI(lua_State* L) {
                 return luaL_error(L, "Usage: SetGuildInfoText(text)");
             auto* gh = getGameHandler(L);
             const char* text = luaL_optstring(L, 1, "");
-            if (gh && text) gh->setGuildInfoText(text);
+            // Taken as 0x005cb820 takes it, 0x007e1830(text, buf, 0x1f5,
+            // 0x7d4, 0): every '|' left out, cut where its 501st character
+            // starts, line breaks kept.
+            if (gh && text) gh->setGuildInfoText(game::clientTextCopy(text, 0x1f5, 0x7d4, false));
             return 0;
         }},
                 // Whether the roster lists members who are offline. A display
@@ -3759,8 +3765,9 @@ void registerSocialLuaAPI(lua_State* L) {
                 return luaL_error(L, "Usage: SwapRaidSubgroup(index1, index2)");
             if (!taint::allowed(L, 0xb)) return 0;
             auto* gh = getGameHandler(L);
-            const int a = static_cast<int>(lua_tonumber(L, 1));
-            const int b = static_cast<int>(lua_tonumber(L, 2));
+            // Both indices rounded (ROUND), not cut.
+            const int a = static_cast<int>(std::nearbyint(lua_tonumber(L, 1)));
+            const int b = static_cast<int>(std::nearbyint(lua_tonumber(L, 2)));
             if (!gh || a < 1 || b < 1) return 0;
             const auto first = gh->raidRosterMember(a), second = gh->raidRosterMember(b);
             if (first && second && first->subGroup != second->subGroup)

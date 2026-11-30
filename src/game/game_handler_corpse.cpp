@@ -31,12 +31,15 @@ glm::vec3 GameHandler::corpseServerPos() const {
     if (corpseTransportLow_ == 0) return kept;
     const uint64_t transport = transportGuidOf(corpseTransportLow_);
     // The transport in sight: the place carried through its world matrix
-    // (0x0074b4c0).
+    // (0x0074b4c0) - and the thirty seconds between asks start over
+    // (0x0051f430 clears 0x00bd0824), so the next ask out of sight goes at once.
     if (TransportManager* transports = transportManager_.get(); transports && transports->getTransport(transport)) {
+        corpseMapQueryAllowedAt_ = 0;
         return core::coords::canonicalToServer(
             transports->getPlayerWorldPosition(transport, transports->serverToTransportLocal(transport, kept)));
     }
     if (const auto object = entityController_ ? entityController_->getEntityManager().getEntity(transport) : nullptr) {
+        corpseMapQueryAllowedAt_ = 0;
         return core::coords::canonicalToServer(spell_target_point::inObjectFrame(
             glm::vec3(object->getX(), object->getY(), object->getZ()), object->getOrientation(), kept));
     }
