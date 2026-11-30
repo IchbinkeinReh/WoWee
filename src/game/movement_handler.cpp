@@ -1742,6 +1742,21 @@ void MovementHandler::handleMoveSetSpeed(network::Packet& packet) {
     }
 
     float speed = packet.readFloat();
+    // Another unit's carries its movement too, which lands as any move
+    // message's does (0x007406a0 -> 0x006edbe0 -> 0x006ed990, then the speed
+    // 0x0098a0b0) - read once the speed is kept.
+    const bool otherMoves = !useFull && moverGuid != owner_.getPlayerGuid() && moverGuid != 0 &&
+                            remaining >= 4 + 30 && owner_.getState() == WorldState::IN_WORLD;
+    struct MovesAfter {
+        MovementHandler& self;
+        network::Packet& packet;
+        bool run;
+        ~MovesAfter() {
+            if (!run) return;
+            packet.setReadPos(0);
+            self.handleOtherPlayerMovement(packet);
+        }
+    } movesAfter{*this, packet, otherMoves};
     if (!std::isfinite(speed) || speed <= 0.01f || speed > 200.0f) return;
 
     const uint16_t wireOp = packet.getOpcode();

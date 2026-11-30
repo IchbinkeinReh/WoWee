@@ -1139,6 +1139,40 @@ TEST_CASE("another unit is where it is teleported to", "[replay][playtest]") {
     }
 }
 
+// 0x00741b00 -> 0x007406a0 -> 0x006edbe0: another unit's speed message carries
+// its movement, which lands (0x006ed990) besides the speed (0x0098a0b0).
+TEST_CASE("another unit's speed message moves it as well", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    constexpr uint64_t kRider = 0x0000000000000777ull;
+    s.receive(UpdateObject().create(kRider, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}}));
+    float movedTo[2] = {};
+    s.handler().setCreatureMoveCallback([&](uint64_t guid, float x, float y, float, uint32_t) {
+        if (guid != kRider) return;
+        movedTo[0] = x;
+        movedTo[1] = y;
+    });
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::MSG_MOVE_SET_RUN_SPEED));
+    p.writePackedGuid(kRider);
+    p.writeUInt32(0);
+    p.writeUInt16(0);
+    p.writeUInt32(1000);
+    p.writeFloat(-76.75f);
+    p.writeFloat(2152.5f);
+    p.writeFloat(155.75f);
+    p.writeFloat(1.5f);
+    p.writeUInt32(0);   // fall time
+    p.writeFloat(14.0f);
+    s.receive(p);
+    const auto rider = s.handler().getEntityManager().getEntity(kRider);
+    REQUIRE(rider != nullptr);
+    CHECK(rider->movementSpeeds().run == 14.0f);
+    const glm::vec3 at = wowee::core::coords::serverToCanonical(glm::vec3(-76.75f, 2152.5f, 155.75f));
+    CHECK(movedTo[0] == at.x);
+    CHECK(movedTo[1] == at.y);
+}
+
 // A stop and a heartbeat went out after the acknowledgement, for a mover whose
 // key was still down: the server had it stand while it ran on.
 TEST_CASE("a teleport is answered with its acknowledgement alone", "[replay][playtest]") {
