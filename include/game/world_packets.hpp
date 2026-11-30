@@ -3448,6 +3448,11 @@ struct QuestDetailsData {
     /// Who shared the quest, 0 for none - 3.x only. The quest window's
     /// answer to a player goes to it (0x0058ca70, 0xc0d650).
     uint64_t informUnit = 0;
+    /// The byte after the objectives (3.x; the cores' activateAccept /
+    /// autoLaunched). 12340 keeps it in 0x00c0d664 (0x0058dd50), and a
+    /// declined page then closes rather than greeting a non-gossip giver
+    /// again (0x0058ce00).
+    uint8_t autoLaunched = 0;
     uint32_t questId = 0;
     std::string title;
     std::string details;      // Quest description text
@@ -3490,6 +3495,9 @@ struct QuestRequestItemsData {
     uint32_t requiredMoney = 0;
     uint32_t completableFlags = 0;  // 0x03 = completable
     uint32_t questFlags = 0;        // QUEST_FLAGS_*, 3.x only
+    /// The word after the emote (3.x; closeOnCancel), 12340's 0x00c0d664
+    /// for this page (0x006d08f0 -> 0x0058ba80).
+    uint32_t closeOnCancel = 0;
     std::vector<QuestRewardItem> requiredItems;
 
     [[nodiscard]] bool isCompletable() const { return (completableFlags & 0x03) != 0; }
@@ -3513,6 +3521,9 @@ struct QuestOfferRewardData {
     std::string title;
     std::string rewardText;
     uint32_t questFlags = 0;    // QUEST_FLAGS_*, 3.x only
+    /// The byte after the reward text (3.x; autoFinish / enableNext), 12340's
+    /// 0x00c0d664 for this page (0x006d0ab0 -> 0x0058dd50).
+    uint8_t autoFinish = 0;
     /// Signed: the offer packet writes one word for both "pays" and "charges", and
     /// the client splits it by its sign (0x0058dd50) - a negative amount is the
     /// cost, and the reward answer is zero. Read unsigned, a charging quest paid

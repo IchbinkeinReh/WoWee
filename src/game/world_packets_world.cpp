@@ -871,7 +871,7 @@ bool QuestDetailsParser::parse(network::Packet& packet, QuestDetailsData& data) 
     // u8 activateAccept, u32 flags, u32 suggestedPlayers, u8 isFinished, then
     // VARIABLE-count reward arrays (count == entries actually written; only
     // non-empty slots are serialized). No portrait strings - those are 4.x+.
-    /*activateAccept*/ packet.readUInt8();
+    data.autoLaunched = packet.readUInt8();  // activateAccept, 0x00c0d664
     data.questFlags = packet.readUInt32();
     data.suggestedPlayers = packet.readUInt32();
     /*isFinished*/ packet.readUInt8();
@@ -1147,7 +1147,7 @@ bool QuestRequestItemsParser::parse(network::Packet& packet, QuestRequestItemsDa
         e.delayMs = packet.readUInt32();
         e.emote = packet.readUInt32();
         data.emotes.push_back(e);
-        packet.readUInt32();  // closeOnCancel
+        data.closeOnCancel = packet.readUInt32();  // 0x00c0d664
         data.questFlags = packet.readUInt32();
         packet.readUInt32();  // suggested players
         data.requiredMoney = packet.readUInt32();
@@ -1298,7 +1298,7 @@ bool QuestOfferRewardParser::parse(network::Packet& packet, QuestOfferRewardData
     // No portrait strings - those are 4.x+.
     if (era == QuestPacketEra::WOTLK) {
         if (!packet.hasRemaining(9)) return true;
-        packet.readUInt8();  // autoFinish
+        data.autoFinish = packet.readUInt8();  // enableNext, 0x00c0d664
         data.questFlags = packet.readUInt32();
         packet.readUInt32(); // suggestedPlayers
 

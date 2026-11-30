@@ -862,11 +862,14 @@ TEST_CASE("a world state's time left is drawn again every second", "[replay][pla
     gh.setAddonEventCallback({});
 }
 
-// T300: 0x0058ce00: declining goes back to the giver's list.
+// T300: 0x0058ce00: declining goes back to the giver's list - unless the page's
+// own byte (activateAccept, 0x00c0d664) is set and the giver has no gossip:
+// then the page only closes.
 TEST_CASE("a quest declined goes back to its giver", "[replay][playtest]") {
     constexpr uint64_t kGiver = 0xF130000C43000080ull;
     const uint32_t npcFlags = GENERATE(0x3u, 0x2u);
     const bool gone = GENERATE(false, true);
+    const uint8_t autoLaunched = GENERATE(uint8_t{0}, uint8_t{1});
     Session s;
     s.setConnected(true);
     spawnPlayer(s);
@@ -880,10 +883,11 @@ TEST_CASE("a quest declined goes back to its giver", "[replay][playtest]") {
     p.writeUInt64(0);
     p.writeUInt32(788);
     for (const char* t : {"Cutting Teeth", "Details", "Objectives"}) p.writeString(t);
-    p.writeUInt8(0);
+    p.writeUInt8(autoLaunched);
     for (int i = 0; i < 80; ++i) p.writeUInt32(0);
     s.receive(p);
     REQUIRE(gh.isQuestDetailsOpen());
+    const bool closesOnly = autoLaunched != 0 && (npcFlags & 1u) == 0;
     if (gone) {
         wowee::network::Packet away(wowee::game::wireOpcode(Opcode::SMSG_DESTROY_OBJECT));
         away.writeUInt64(kGiver);
@@ -894,7 +898,9 @@ TEST_CASE("a quest declined goes back to its giver", "[replay][playtest]") {
     const size_t gossips = asked(Opcode::CMSG_GOSSIP_HELLO), lists = asked(Opcode::CMSG_QUESTGIVER_HELLO);
     gh.leaveQuestPage();
     gh.leaveQuestPage();
-    if (gone) {
+    if (gone || closesOnly) {
+        CHECK(asked(Opcode::CMSG_GOSSIP_HELLO) == gossips);
+        CHECK(asked(Opcode::CMSG_QUESTGIVER_HELLO) == lists);
         CHECK(finished == 1);
         CHECK_FALSE(gh.isQuestDetailsOpen());
         gh.setAddonEventCallback({});

@@ -1431,9 +1431,16 @@ void QuestHandler::leaveQuestPage() {
     const auto object = owner_.getEntityManager().getEntity(giver);
     const bool unit = object && object->getType() == ObjectType::UNIT;
     const bool gossips = unit && (static_cast<const Unit&>(*object).getNpcFlags() & 0x1u) != 0;
-    // An item or a player, a quest another player shares, or nothing that
-    // could be asked.
-    if (!gossips && (!object || object->getType() == ObjectType::PLAYER ||
+    // 0x00c0d664: the page's own byte - details' activateAccept, progress'
+    // closeOnCancel, reward's autoFinish. With it set the page is only closed
+    // (a non-gossip giver or a game object is not asked again); the cores set
+    // it on nearly every page, so declining at a giver without gossip closes.
+    const bool pageCloses = details                 ? currentQuestDetails_.autoLaunched != 0
+                            : questRequestItemsOpen_ ? currentQuestRequestItems_.closeOnCancel != 0
+                                                     : currentQuestOfferReward_.autoFinish != 0;
+    // An item or a player, a page that closes, or nothing that could be asked.
+    if (!gossips && (!object || pageCloses || object->getType() == ObjectType::PLAYER ||
+                     object->getType() == ObjectType::ITEM || object->getType() == ObjectType::CONTAINER ||
                      (details && currentQuestDetails_.informUnit != 0))) {
         // 0x0058ce00 -> 0x0058ca70(0, quest, 1): a player's quest is answered.
         tellQuestSharerDeclined();
