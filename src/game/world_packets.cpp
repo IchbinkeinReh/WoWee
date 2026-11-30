@@ -1,4 +1,5 @@
 #include "game/world_packets.hpp"
+#include "game/game_utils.hpp"
 #include "game/packet_parsers.hpp"
 #include "game/spline_packet.hpp"
 #include "game/opcodes.hpp"
@@ -463,7 +464,8 @@ network::Packet CharCreatePacket::build(const CharCreateData& data) {
     packet.writeUInt8(0);  // outfitId, always 0
     // Turtle WoW / 1.12.1 clients send 4 extra zero bytes after outfitId.
     // Servers may validate packet length and silently drop undersized packets.
-    packet.writeUInt32(0);
+    // 12340 ends with the outfit byte (0x006b1620: the name, then nine bytes).
+    if (isClassicLikeExpansion()) packet.writeUInt32(0);
 
     LOG_DEBUG("Built CMSG_CHAR_CREATE: name=", data.name,
               " race=", static_cast<int>(data.race),

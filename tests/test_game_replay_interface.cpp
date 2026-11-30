@@ -11774,6 +11774,11 @@ TEST_CASE("buy and calendar status packets as 12340 writes them", "[replay][inte
     const auto& buy = s.sent().of(Opcode::CMSG_BUY_ITEM)[0];
     REQUIRE(buy.getSize() == 21);
     CHECK(buy.getData()[20] == 1);
+    // CMSG_CHAR_CREATE (0x006b1620): the name, then nine bytes - the outfit
+    // byte last, nothing after it.
+    wowee::game::CharCreateData create;
+    create.name = "Abc";
+    CHECK(wowee::game::CharCreatePacket::build(create).getSize() == 4 + 9);
 }
 
 // CMSG review (FIXER DI): CalendarEventSetStatus / SetModerator / ClearModerator
