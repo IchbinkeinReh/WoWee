@@ -62,6 +62,8 @@ public:
     void offerQuestFromItem(uint64_t itemGuid, uint32_t questId);
 
     [[nodiscard]] bool isGossipWindowOpen() const { return gossipWindowOpen_; }
+    /// The unit whose gossip is held (0x00c016f0), 0 for none.
+    [[nodiscard]] uint64_t gossipUnit() const { return gossipHeld_; }
     [[nodiscard]] const GossipMessageData& getCurrentGossip() const { return currentGossip_; }
     /// The gossip tables as GetNumGossipOptions / GetGossipOptions /
     /// GetGossipAvailableQuests / GetGossipActiveQuests / GetGossipText read
@@ -475,9 +477,9 @@ private:
     // Gossip
     uint64_t gossipPointDropped_ = 0;
     bool gossipWindowOpen_ = false;
-    /// A gossip is held (0x00c016f0), from SMSG_GOSSIP_MESSAGE to the
-    /// GOSSIP_CLOSED that lets it go.
-    bool gossipHeld_ = false;
+    /// The unit whose gossip is held (0x00c016f0), from SMSG_GOSSIP_MESSAGE
+    /// to the GOSSIP_CLOSED that lets it go; 0 when none is.
+    uint64_t gossipHeld_ = 0;
     void endGossip();
     /// GOSSIP_SHOW held back until the greeting's text has arrived.
     bool gossipShowAwaitingText_ = false;

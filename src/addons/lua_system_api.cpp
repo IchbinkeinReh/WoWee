@@ -6560,6 +6560,8 @@ static int lua_OpenTrainer(lua_State* L) {
         LOG_WARNING("OpenTrainer: no player to ask for, or no CMSG_TRAINER_LIST");
         return 0;
     }
+    // 0x006d1f20: the trainer asked is the one whose list will be shown.
+    if (auto* inv = gh->getInventoryHandler()) inv->askTrainer(gh->getPlayerGuid());
     network::Packet packet(game::wireOpcode(game::Opcode::CMSG_TRAINER_LIST));
     packet.writeUInt64(gh->getPlayerGuid());
     gh->sendInterfaceRequest(packet);

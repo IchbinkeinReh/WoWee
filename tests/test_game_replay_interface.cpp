@@ -4968,6 +4968,7 @@ TEST_CASE("the trainer's count, type and greeting outlive the window (0x00593d10
         for (uint32_t v : {0u, 0u, 0u, 0u, 0u}) p.writeUInt32(v);
     }
     p.writeString("Grabt tief, $N");
+    s.handler().getInventoryHandler()->askTrainer(0xF130001FC0003EEBull);  // 0x006d1f20
     s.receive(p);
     REQUIRE(ui.is("IsTradeskillTrainer() == 1"));
     ui.run("shownOpen = GetNumTrainerServices()");
@@ -4988,6 +4989,74 @@ TEST_CASE("the trainer's count, type and greeting outlive the window (0x00593d10
     CHECK(ui.is("GetNumTrainerServices() == shownOpen"));
 }
 
+// SMSG_TRAINER_LIST (0x006d8410 -> 0x006d12c0) is shown only for the trainer
+// CMSG_TRAINER_LIST asked (0x006d1f20 writes 0x00c9ead8) or for the unit whose
+// gossip is held (0x00c016f0, the answer to a gossip option); any other list
+// is read and dropped.
+TEST_CASE("a trainer list shows only for the trainer asked or in gossip (0x006d12c0)", "[replay][interface]") {
+    constexpr uint64_t kTrainer = 0xF130000D2C000101ull;
+    constexpr uint64_t kGossip = 0xF130000D2D000102ull;
+    constexpr uint64_t kOther = 0xF130000D2E000103ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::UNIT_FIELD_LEVEL, 10}});
+    Interface ui(s);
+    s.setConnected(true);
+    ui.run("shows = 0 local f = CreateFrame('Frame') f:RegisterEvent('TRAINER_SHOW') "
+           "f:SetScript('OnEvent', function() shows = shows + 1 end)");
+    const auto shown = [&](int n) { return ui.is("shows == " + std::to_string(n)); };
+    const auto list = [&](uint64_t guid) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_TRAINER_LIST));
+        p.writeUInt64(guid);
+        p.writeUInt32(0);
+        p.writeUInt32(1);
+        p.writeUInt32(2580u);
+        p.writeUInt8(0);
+        for (uint32_t v : {10u, 0u, 0u}) p.writeUInt32(v);
+        p.writeUInt8(1);
+        for (uint32_t v : {0u, 0u, 0u, 0u, 0u}) p.writeUInt32(v);
+        p.writeString("Hallo");
+        s.receive(p);
+    };
+    // Nobody asked: dropped.
+    list(kTrainer);
+    CHECK(shown(0));
+    CHECK_FALSE(s.handler().isTrainerWindowOpen());
+    // OpenTrainer asks for the player (0x00595040 -> 0x006d1f20).
+    ui.run("OpenTrainer()");
+    list(Session::kPlayerGuid);
+    CHECK(shown(1));
+    CHECK(s.handler().isTrainerWindowOpen());
+    ui.run("CloseTrainer()");
+    // The asked one, which stays asked (0x00c9ead8 is never cleared).
+    s.handler().getInventoryHandler()->askTrainer(kTrainer);
+    list(kTrainer);
+    CHECK(shown(2));
+    ui.run("CloseTrainer()");
+    list(kTrainer);
+    CHECK(shown(3));
+    // Asking again closes the open window first (0x005940e0(0)).
+    s.handler().getInventoryHandler()->askTrainer(kTrainer);
+    CHECK_FALSE(s.handler().isTrainerWindowOpen());
+    // A list from the unit in gossip - the answer to its trainer option.
+    wowee::network::Packet gossip(wowee::game::wireOpcode(Opcode::SMSG_GOSSIP_MESSAGE));
+    gossip.writeUInt64(kGossip);
+    for (uint32_t v : {0u, 1u, 0u}) gossip.writeUInt32(v);
+    gossip.writeUInt32(0);
+    s.receive(gossip);
+    list(kOther);
+    CHECK(shown(3));
+    list(kGossip);
+    CHECK(shown(4));
+    CHECK(s.handler().getTrainerSpells().trainerGuid == kGossip);
+    // Once the gossip is let go (SMSG_GOSSIP_COMPLETE 0x0058a840) its unit
+    // is neither.
+    ui.run("CloseTrainer()");
+    s.receive(gossip);
+    s.receive(wowee::network::Packet(wowee::game::wireOpcode(Opcode::SMSG_GOSSIP_COMPLETE)));
+    list(kGossip);
+    CHECK(shown(4));
+}
+
 // 0x00596b00: a service the client works out again (here on a money change)
 // is used (2) where SMSG_SEND_UNLEARN_SPELLS named its spell (0x0053be30),
 // else available while its requirements are met.
@@ -5004,6 +5073,7 @@ TEST_CASE("a trainer service named by the unlearn list is used (0x0053be30)", "[
     entry.effectTriggerSpell[0] = 990002;
     wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_TRAINER_LIST));
     p.writeUInt64(0xF130001FC0003EECull);
+    s.handler().getInventoryHandler()->askTrainer(0xF130001FC0003EECull);  // 0x006d1f20
     p.writeUInt32(2);  // a tradeskill trainer
     p.writeUInt32(1);
     p.writeUInt32(kSpell);

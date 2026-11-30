@@ -1010,6 +1010,10 @@ public:
     const TrainerListData& getTrainerSpells() const { return currentTrainerList_; }
     void trainSpell(uint32_t spellId);
     void closeTrainer();
+    /// CMSG_TRAINER_LIST is about to ask this unit (0x006d1f20): it becomes
+    /// the trainer whose list is shown (0x00c9ead8, never cleared), and an
+    /// open trainer window closes first (0x005940e0(0)).
+    void askTrainer(uint64_t guid);
     /// The rows the trainer list showed (0x00c0e4a8, written by the list's
     /// rebuild 0x00594ba0): GetNumTrainerServices answers it after the close
     /// too, until the world is left. Noted by the interface as it counts.
@@ -1555,6 +1559,8 @@ private:
     // ---- Trainer state ----
     bool trainerWindowOpen_ = false;
     TrainerListData currentTrainerList_;
+    /// The trainer CMSG_TRAINER_LIST last asked (0x00c9ead8).
+    uint64_t trainerAsked_ = 0;
     uint64_t trainerListSerial_ = 0;
     uint32_t trainerShownKept_ = 0;
     std::vector<TrainerTab> trainerTabs_;

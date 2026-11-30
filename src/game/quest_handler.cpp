@@ -1491,7 +1491,7 @@ void QuestHandler::closeQuestGreeting() {
 // none is held - the window closing on the event calls CloseGossip itself
 // (GossipFrame_OnHide).
 void QuestHandler::endGossip() {
-    if (!std::exchange(gossipHeld_, false)) return;
+    if (std::exchange(gossipHeld_, 0) == 0) return;
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("GOSSIP_CLOSED", {});
 }
 
@@ -2351,7 +2351,7 @@ void QuestHandler::handleGossipMessage(network::Packet& packet) {
     closeLeftQuestPage();   // 0x0051fce0 -> 0x00512e60: what it was left for
     if (questDetailsOpen_) return; // Don't reopen gossip while viewing quest
     gossipWindowOpen_ = true;
-    gossipHeld_ = true;
+    gossipHeld_ = currentGossip_.npcGuid;
     gossipIsQuestGreeting_ = false;
     // 0x0058a550: a gossip window with another object sets it.
     if (currentGossip_.npcGuid != gossipBefore) owner_.setInteractionObject(currentGossip_.npcGuid, go_interaction::Window::Gossip);

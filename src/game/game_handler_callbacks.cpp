@@ -4501,6 +4501,8 @@ void GameHandler::interactWithNpc(uint64_t guid, bool clickToMove) {
         case ni::Hello::None: return;
     }
     if (wireOpcode(op) == 0xFFFF) return;
+    // 0x006d1f20: the trainer asked is the one whose list will be shown.
+    if (op == Opcode::CMSG_TRAINER_LIST && inventoryHandler_) inventoryHandler_->askTrainer(guid);
     network::Packet packet(wireOpcode(op));
     packet.writeUInt64(guid);
     socket->send(packet);

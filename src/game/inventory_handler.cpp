@@ -4086,7 +4086,18 @@ void InventoryHandler::handleListInventory(network::Packet& packet) {
 void InventoryHandler::handleTrainerList(network::Packet& packet) {
     const bool isClassic = isClassicLikeExpansion();
     const uint64_t trainerBefore = trainerWindowOpen_ ? currentTrainerList_.trainerGuid : 0;
-    if (!TrainerListParser::parse(packet, currentTrainerList_, isClassic)) return;
+    TrainerListData list;
+    if (!TrainerListParser::parse(packet, list, isClassic)) return;
+    // 0x006d12c0 reads the whole list, then shows it only for the trainer
+    // CMSG_TRAINER_LIST asked (0x00c9ead8) or the unit whose gossip is held
+    // (0x00c016f0) - a gossip option's answer; any other list is dropped.
+    const auto* quests = owner_.getQuestHandler();
+    if (list.trainerGuid != trainerAsked_ && (!quests || list.trainerGuid != quests->gossipUnit())) {
+        LOG_INFO("Trainer list for 0x", std::hex, list.trainerGuid, std::dec,
+                 " neither asked nor in gossip - dropped");
+        return;
+    }
+    currentTrainerList_ = std::move(list);
     currentTrainerList_.serial = ++trainerListSerial_;
     // 0x00596450 keeps the greeting through the quest text parser (0x00579590)
     // for the active player, so "$gHexenmeister:Hexenmeisterin;" reaches
@@ -4150,6 +4161,11 @@ void InventoryHandler::trainSpell(uint32_t spellId) {
         spellId);
     owner_.getSocket()->send(packet);
     LOG_INFO("CMSG_TRAINER_BUY_SPELL sent");
+}
+
+void InventoryHandler::askTrainer(uint64_t guid) {
+    trainerAsked_ = guid;
+    if (trainerWindowOpen_) closeTrainer();
 }
 
 void InventoryHandler::closeTrainer() {
