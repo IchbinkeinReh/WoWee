@@ -1448,6 +1448,15 @@ void SpellHandler::refuseOwnCast(uint32_t spellId, uint8_t result, const std::st
 }
 
 void SpellHandler::raiseOwnRefusal(uint32_t spellId, uint8_t result) const {
+    // 0x00808200 begins with 0x005da020(spell): a trade skill repeat of the
+    // refused spell, running or asked for, ends with UPDATE_TRADESKILL_RECAST
+    // - so a Create refused for a missing reagent leaves no repeat behind
+    // that the next Create would only recount (T546).
+    if (spellId != 0 && craftQueueSpellId_ == spellId) {
+        craftQueueSpellId_ = 0;
+        craftQueueRemaining_ = 0;
+        owner_.fireAddonEvent("UPDATE_TRADESKILL_RECAST", {});
+    }
     // 0x00808200 ends with 0x007fecc0 for the caster it finds, the player:
     // the event its reason picks, with the refused cast's own count - taken
     // when 0x0080cce0 made the cast (0x00805010(1)), so the next cast's is

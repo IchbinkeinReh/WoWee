@@ -824,7 +824,8 @@ public:
     /// player under a count of its own (0x007fecc0) - UNIT_SPELLCAST_FAILED,
     /// _FAILED_QUIET for DONT_REPORT - and never the running cast's stop.
     void refuseOwnCast(uint32_t spellId, uint8_t result, const std::string& text, uint32_t miscArg = 0) const;
-    /// Only that end event (0x00808200's tail: 0x007fecc0).
+    /// Only that end event (0x00808200's tail: 0x007fecc0), after its head
+    /// 0x005da020: the trade skill repeat of the refused spell ends.
     void raiseOwnRefusal(uint32_t spellId, uint8_t result) const;
     /// The character's line for the player's failed cast: its game error's
     /// (cast_failure::gameError), where the client's table gives it one
@@ -1324,9 +1325,11 @@ private:
     float castTimeRemaining_ = 0.0f;
     float castTimeTotal_ = 0.0f;
 
-    // Repeat-craft queue
-    uint32_t craftQueueSpellId_ = 0;
-    int craftQueueRemaining_ = 0;
+    // Repeat-craft queue. Mutable because a refused cast ends it
+    // (0x00808200 -> 0x005da020) and the refusal is reported from the
+    // const target checks.
+    mutable uint32_t craftQueueSpellId_ = 0;
+    mutable int craftQueueRemaining_ = 0;
 
     // Crafting window
     bool craftingWindowOpen_ = false;

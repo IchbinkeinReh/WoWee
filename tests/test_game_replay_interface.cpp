@@ -8709,6 +8709,30 @@ TEST_CASE("the trade skill repeat count is the selected recipe's (0x005da270)", 
     CHECK(ui.is("select(2, pcall(DoTradeSkill)):find('Usage: DoTradeSkill%(index %[, repeat%]%)') ~= nil"));
 }
 
+// T546: a refused cast of the repeated recipe ends the repeat (0x00808200
+// -> 0x005da020) with UPDATE_TRADESKILL_RECAST, so the next Create casts
+// again instead of only recounting a repeat that never ran. Another spell's
+// refusal leaves it.
+TEST_CASE("a refused craft ends its trade skill repeat (T546, 0x005da020)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("recast = 0 local f = CreateFrame('Frame') f:RegisterEvent('UPDATE_TRADESKILL_RECAST') "
+           "f:SetScript('OnEvent', function() recast = recast + 1 end)");
+    auto& gh = s.handler();
+    gh.startCraftQueue(2329, 5);
+    REQUIRE(gh.getCraftQueueRemaining() == 5);
+    auto* spells = gh.getSpellHandler();
+    REQUIRE(spells != nullptr);
+    spells->reportLocalCastFailure(133, 0x64);   // another spell
+    CHECK(gh.getCraftQueueRemaining() == 5);
+    CHECK(ui.is("recast == 0"));
+    spells->reportLocalCastFailure(2329, 0x64);  // missing reagent
+    CHECK(gh.getCraftQueueRemaining() == 0);
+    CHECK(spells->getCraftQueueSpellId() == 0);
+    CHECK(ui.is("recast == 1"));
+}
+
 // T415 (FIXER AA): SetBattlefieldScoreFaction (0x0054c120) and
 // SortBattlefieldScoreData (0x0054de00 -> 0x0054cee0) end in 0x0054aa30 -
 // the board sorted over the 17-key list (0x0054a740, killing blows first
