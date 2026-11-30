@@ -5761,7 +5761,45 @@ void GameHandler::noteItemObjectCreated(uint64_t itemGuid, uint32_t entry, uint6
         requestItemRefundInfo(itemGuid);
 }
 
+namespace {
+// 0x0076f640 / 0x0076ea40 fold as they walk; ASCII letters here, as the
+// other case-blind name lookups of this client.
+std::string foldItemName(const std::string& name) {
+    std::string out = name;
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+}  // namespace
+
+void GameHandler::noteItemObjectName(uint32_t entry, int32_t randomPropertyId, bool wrapped) {
+    if (entry == 0) return;
+    const auto it = itemInfoCache_.find(entry);
+    if (it == itemInfoCache_.end() || !it->second.valid) {
+        // 0x0070af00: 0x0070aa40 waits for the template (0x0070ae90).
+        itemNamesAwaitingTemplate_[entry].emplace_back(randomPropertyId, wrapped);
+        return;
+    }
+    // 0x00706d70 with ITEM_FIELD_RANDOM_PROPERTIES_ID, 0 for a wrapped item
+    // (ITEM_FIELD_FLAGS 0x8); the first item of a name keeps it.
+    const std::string name = itemNameWithProperty(it->second.name, wrapped ? 0 : randomPropertyId);
+    itemNameEntries_.emplace(foldItemName(name), entry);
+}
+
+uint32_t GameHandler::itemEntryByName(const std::string& name) const {
+    const auto it = itemNameEntries_.find(foldItemName(name));
+    return it != itemNameEntries_.end() ? it->second : 0u;
+}
+
+void GameHandler::forgetItemName(const std::string& name) {
+    itemNameEntries_.erase(foldItemName(name));
+}
+
 void GameHandler::itemTemplateArrivedForRefund(uint32_t entry) {
+    if (const auto names = itemNamesAwaitingTemplate_.find(entry); names != itemNamesAwaitingTemplate_.end()) {
+        const auto made = std::move(names->second);
+        itemNamesAwaitingTemplate_.erase(names);
+        for (const auto& [property, wrapped] : made) noteItemObjectName(entry, property, wrapped);
+    }
     const auto waiting = refundCheckAwaitingTemplate_.find(entry);
     if (waiting == refundCheckAwaitingTemplate_.end()) return;
     const std::vector<uint64_t> guids = std::move(waiting->second);

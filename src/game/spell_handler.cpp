@@ -6883,7 +6883,14 @@ void SpellHandler::handlePetSpells(network::Packet& packet) {
 
         if (!packet.hasRemaining(GameHandler::PET_ACTION_BAR_SLOTS * 4u)) break;
         for (int i = 0; i < GameHandler::PET_ACTION_BAR_SLOTS; ++i) {
-            owner_.petActionSlotsRef()[i] = packet.readUInt32();
+            const uint32_t slot = packet.readUInt32();
+            owner_.petActionSlotsRef()[i] = slot;
+            // 0x005d6b90: a spell button (type 8 to 17) goes into the name
+            // list (0x00541df0), which takes its name from the item name
+            // table (0x00709e20).
+            const uint32_t type = (slot >> 24) & 0x3Fu;
+            if (type > 7 && type < 0x12 && (slot & 0xFFFFFFu) != 0)
+                owner_.forgetItemName(owner_.getSpellName(slot & 0xFFFFFFu));
         }
 
         if (!packet.hasRemaining(1)) break;
@@ -7374,6 +7381,10 @@ bool SpellHandler::noteBookLearned(uint32_t spellId, uint32_t supersedes) {
     }
     const auto it = cache.find(spellId);
     if (it == cache.end()) return false;
+    // 0x00542030 -> 0x00541df0: a spell the name list takes (not hidden,
+    // Attributes 0x80, not a recipe, 0x20) takes its name from the item
+    // name table (0x00709e20), so '/cast <name>' finds the spell (T560).
+    if (spell_rank::inNameList(it->second.attr)) owner_.forgetItemName(owner_.getSpellName(spellId));
     bookRecords_.learned(spellId, bookRow(it->second));
     const StanceBarRow row = stanceBarRow(it->second);
     return supersedes != 0 ? stanceBar_.superseded(supersedes, spellId, row) : stanceBar_.learned(spellId, row);

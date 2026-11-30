@@ -5651,6 +5651,17 @@ public:
     /// The item template `entry` arrived: the items created while it was
     /// unknown are looked at now.
     void itemTemplateArrivedForRefund(uint32_t entry);
+    /// Any item object made (0x0070aa40, once its template is known): its
+    /// name - with its random property unless wrapped (0x00706d70) - is filed
+    /// for its entry in the name table (0x00ca1168) unless the name is there.
+    void noteItemObjectName(uint32_t entry, int32_t randomPropertyId, bool wrapped);
+    /// 0x00709de0: an item named by its exact name, case-blind (0x0053f3b0)
+    /// - only items whose objects were made, not every cached template; 0
+    /// for none.
+    [[nodiscard]] uint32_t itemEntryByName(const std::string& name) const;
+    /// 0x00709e20: a name the spell list takes (0x00541df0) leaves the item
+    /// name table.
+    void forgetItemName(const std::string& name);
     /// Hand an item back for what was paid for it.
     void refundItem(uint64_t itemGuid);
     const ItemRefundInfo* getItemRefundInfo(uint64_t itemGuid) const {
@@ -7356,6 +7367,10 @@ private:
     std::set<uint64_t> itemRefundAsked_;
     /// Items created before their template was known, by template entry.
     std::unordered_map<uint32_t, std::vector<uint64_t>> refundCheckAwaitingTemplate_;
+    /// 0x00ca1168: folded item name -> entry (see noteItemObjectName).
+    std::unordered_map<std::string, uint32_t> itemNameEntries_;
+    /// Item objects made before their template: property id and wrapped.
+    std::unordered_map<uint32_t, std::vector<std::pair<int32_t, bool>>> itemNamesAwaitingTemplate_;
     std::unordered_map<uint32_t, ItemQueryResponseData> itemInfoCache_;
     std::unordered_set<uint32_t> pendingItemQueries_;
     std::unordered_set<uint32_t> trainerDescriptionItems_;

@@ -1170,6 +1170,9 @@ private:
         /// enchants can give it an item visual (0x006e1290).
         std::array<uint32_t, 3> enchants{};
         bool byDisplay = false;
+        /// A creature's UNIT_VIRTUAL_ITEM_SLOT_ID: read from Item.dbc alone,
+        /// no item query (0x007237f0 / 0x00725010).
+        bool virtualSlots = false;
     };
     std::optional<UnitWeaponEntries> unitWeaponEntries(uint64_t guid, const game::Entity& entity,
                                                        bool isPlayer) const;

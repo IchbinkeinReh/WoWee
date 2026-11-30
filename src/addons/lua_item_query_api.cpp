@@ -30,21 +30,15 @@ std::shared_ptr<pipeline::DBCFile> dbc(game::GameHandler* gh, const char* name) 
 }
 
 /// The item an argument names (0x0084df20 / 0x00709de0): a number, or a
-/// string - an "item:" link's id, else the name of an item in the cache,
-/// compared without case.
+/// string - an "item:" link's id, else the name of an item whose object was
+/// made (the name table), compared without case.
 uint32_t itemArg(lua_State* L, game::GameHandler* gh, int idx) {
     if (lua_isnumber(L, idx)) return static_cast<uint32_t>(lua_tonumber(L, idx));
     if (!lua_isstring(L, idx) || !gh) return 0;
-    std::string s = lua_tostring(L, idx);
+    const std::string s = lua_tostring(L, idx);
     if (const auto pos = s.find("item:"); pos != std::string::npos)
         return static_cast<uint32_t>(std::strtoul(s.c_str() + pos + 5, nullptr, 10));
-    toLowerInPlace(s);
-    for (const auto& [id, info] : gh->getItemInfoCache()) {
-        std::string n = info.name;
-        toLowerInPlace(n);
-        if (n == s) return id;
-    }
-    return 0;
+    return gh->itemEntryByName(s);
 }
 
 /// The first use spell (trigger 0) of the template: its index, -1 none.

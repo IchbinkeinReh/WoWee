@@ -774,6 +774,22 @@ bool EntitySpawner::resolveUnitWeaponItems(const UnitWeaponEntries& slots, std::
             displays[i] = entry;
             continue;
         }
+        if (slots.virtualSlots && itemDbc) {
+            // 0x007237f0 / 0x00725010: a creature's virtual item is Item.dbc's
+            // row (display +0x14, class, subclass, sound, material, inventory
+            // type, sheath); none, an empty hand. Never an item query, so its
+            // name stays out of the item cache (T560).
+            const int32_t row = itemDbc->findRecordById(entry);
+            if (row < 0) continue;
+            const auto r = static_cast<uint32_t>(row);
+            items[i] = {.sheath = itemDbc->getUInt32(r, 7),
+                        .inventoryType = static_cast<uint8_t>(itemDbc->getUInt32(r, 6)),
+                        .itemClass = itemDbc->getUInt32(r, 1),
+                        .subClass = itemDbc->getUInt32(r, 2),
+                        .material = static_cast<uint8_t>(itemDbc->getUInt32(r, 4))};
+            displays[i] = itemDbc->getUInt32(r, 5);
+            continue;
+        }
         if (const auto* info = gameHandler_->getItemInfo(entry); info && info->valid) {
             items[i] = {.sheath = info->sheath,
                         .inventoryType = static_cast<uint8_t>(info->inventoryType),
@@ -988,6 +1004,7 @@ std::optional<EntitySpawner::UnitWeaponEntries> EntitySpawner::unitWeaponEntries
             out.enchants = {(*enchants)[15], (*enchants)[16], (*enchants)[17]};
         }
     } else if (virtualItems != 0xFFFF) {
+        out.virtualSlots = true;
         for (uint16_t i = 0; i < 3; ++i) out.entries[i] = entity.getField(static_cast<uint16_t>(virtualItems + i));
     } else if (virtualDisplays != 0xFFFF && virtualInfoIndex != 0xFFFF) {
         // Classic and TBC: UNIT_VIRTUAL_ITEM_SLOT_DISPLAY and _INFO.

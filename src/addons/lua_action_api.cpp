@@ -817,13 +817,12 @@ static game::macro_eval::Hooks macroHooks(lua_State* L, game::GameHandler* gh) {
         lua_pop(L, 2);
         return entry;
     };
-    // 0x00709de0: an item link's id, or an item known by its exact name.
+    // 0x00709de0: an item link's id, or an item known by its name in the
+    // item name table (made item objects only, case-blind).
     h.itemByName = [gh](const std::string& name) -> uint32_t {
         const size_t at = name.find("item:");
         if (at != std::string::npos) return static_cast<uint32_t>(std::strtoul(name.c_str() + at + 5, nullptr, 10));
-        for (const auto& [id, info] : gh->getItemInfoCache())
-            if (info.valid && info.name == name) return id;
-        return 0;
+        return gh->itemEntryByName(name);
     };
     // 0x00540200: "!" dropped; the whole text as a name, else the name before
     // "(" with the rank inside it.

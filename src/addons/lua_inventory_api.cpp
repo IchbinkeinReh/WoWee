@@ -892,9 +892,10 @@ static bool linkedInstance(const std::string& text, LinkedInstance& out) {
     return true;
 }
 
-/// An item id from an id, an "item:" link or the name of a cached item,
-/// compared without case (0x00709de0) - what every one of these functions
-/// is documented to accept.
+/// An item id from an id, an "item:" link or the name of an item whose
+/// object was made, compared without case (0x00709de0: the name table, not
+/// the item cache - T560) - what every one of these functions is documented
+/// to accept.
 static uint32_t itemIdFromArg(lua_State* L, int index) {
     if (lua_isnumber(L, index)) {
         return static_cast<uint32_t>(lua_tonumber(L, index));
@@ -907,13 +908,7 @@ static uint32_t itemIdFromArg(lua_State* L, int index) {
             return static_cast<uint32_t>(std::strtoul(str.c_str() + pos + 5, nullptr, 10));
         }
         auto* gh = getGameHandler(L);
-        if (!gh) return 0;
-        toLowerInPlace(str);
-        for (const auto& [id, info] : gh->getItemInfoCache()) {
-            std::string name = info.name;
-            toLowerInPlace(name);
-            if (name == str) return id;
-        }
+        return gh ? gh->itemEntryByName(str) : 0u;
     }
     return 0;
 }
@@ -6908,9 +6903,7 @@ void registerInventoryLuaAPI(lua_State* L) {
                 if (pos != std::string::npos) {
                     itemId = static_cast<uint32_t>(std::strtoul(str.c_str() + pos + 5, nullptr, 10));
                 } else {
-                    for (const auto& [id, info] : gh->getItemInfoCache()) {
-                        if (info.name == str) { itemId = id; break; }
-                    }
+                    itemId = gh->itemEntryByName(str);   // 0x00709de0
                 }
             }
             if (itemId == 0) { lua_pushnil(L); lua_pushnil(L); return 2; }

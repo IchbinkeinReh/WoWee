@@ -197,6 +197,32 @@ TEST_CASE("GetItemInfo of a link keeps what it rolled", "[replay][interface]") {
     CHECK(ui.is("strfind(select(2, GetItemInfo(12047)), 'item:12047:0:0:0:0:0:0:0:', 1) ~= nil"));
 }
 
+// T560: a name names an item only once an item object of it was made
+// (0x0070aa40 -> the name table 0x00ca1168, read by 0x00709de0) - a template
+// merely cached is not found by its name, so '/cast Verderbnis' is the spell.
+TEST_CASE("an item is found by its name only once its object was made (T560)", "[replay][interface]") {
+    constexpr uint64_t kSword = 0x4000000000000C01ull, kEarly = 0x4000000000000C02ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    answerItem(s, 12782, "Verderbnis");
+    REQUIRE(ui.is("GetItemInfo(12782) == 'Verderbnis'"));
+    CHECK(ui.is("GetItemInfo('Verderbnis') == nil"));
+    CHECK(s.handler().itemEntryByName("Verderbnis") == 0);
+    s.receive(UpdateObject().create(kSword, wowee::game::ObjectType::ITEM,
+                                    {{UF::OBJECT_FIELD_ENTRY, 12782}, {UF::ITEM_FIELD_STACK_COUNT, 1}}));
+    CHECK(ui.is("GetItemInfo('verderbnis') == 'Verderbnis'"));
+    // Made before its template: filed once the template arrives.
+    s.receive(UpdateObject().create(kEarly, wowee::game::ObjectType::ITEM,
+                                    {{UF::OBJECT_FIELD_ENTRY, 7001}, {UF::ITEM_FIELD_STACK_COUNT, 1}}));
+    CHECK(s.handler().itemEntryByName("Alpha") == 0);
+    answerItem(s, 7001, "Alpha");
+    CHECK(s.handler().itemEntryByName("ALPHA") == 7001);
+    // A name the spell list takes leaves the table (0x00709e20).
+    s.handler().forgetItemName("Verderbnis");
+    CHECK(ui.is("GetItemInfo('Verderbnis') == nil"));
+}
+
 // 0x006351f0 -> 0x0067cbd0(data, 0): a count byte, then that many records,
 // each read as the single answer's - a not-found id is the whole record.
 TEST_CASE("an item answer of many is a count and then its records (0x006351f0)", "[replay][interface]") {

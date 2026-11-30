@@ -2362,6 +2362,10 @@ void EntityController::trackItemOnCreate(const UpdateBlock& block, bool& newItem
             if (auto* quests = owner_.getQuestHandler()) quests->questItemMoved(info.entry);   // 0x005e1250
         }
         owner_.queryItemInfo(info.entry, block.guid);
+        // 0x0070aa40, as any item object is made: its name goes into the
+        // item name table GetItemInfo(name) reads (T560).
+        constexpr uint32_t kItemFieldFlagWrapped = 0x8;
+        if (isNew) owner_.noteItemObjectName(info.entry, info.randomPropertyId, (info.flags & kItemFieldFlagWrapped) != 0);
         // 0x0070aa40, as the item object is made: a refundable item of the
         // player's asks for its refund record. ITEM_FIELD_OWNER is the pair
         // four fields before ITEM_FIELD_CREATOR in every layout. The new
