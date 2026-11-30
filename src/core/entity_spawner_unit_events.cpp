@@ -818,7 +818,21 @@ bool EntitySpawner::noRoomToMount(uint32_t mountDisplay) const {
     if (!box) return false;
     // 0x0075e480: a gather that fails is no room.
     const auto facets = cc->gatherWorldFacets(box->lo, box->hi);
-    return !facets || col::boxOverlapsFacets(box->lo, box->hi, *facets);
+    if (!facets) {
+        LOG_INFO("Mount room: no room - the gather failed (box ", box->lo.x, " ", box->lo.y, " ", box->lo.z,
+                 " .. ", box->hi.x, " ", box->hi.y, " ", box->hi.z, ")");
+        return true;
+    }
+    const int hit = col::firstFacetInBox(box->lo, box->hi, *facets);
+    if (hit < 0) return false;
+    // Which face it was, for T548 (mounting refused beside low walls).
+    const auto& f = (*facets)[static_cast<size_t>(hit)];
+    LOG_INFO("Mount room: no room - box ", box->lo.x, " ", box->lo.y, " ", box->lo.z, " .. ", box->hi.x, " ",
+             box->hi.y, " ", box->hi.z, ", face ", hit, "/", facets->size(), " kind ", static_cast<int>(f.kind),
+             " owner 0x", std::hex, f.owner, std::dec, " mopy ", static_cast<int>(f.mopy), " (", f.v[0].x, " ",
+             f.v[0].y, " ", f.v[0].z, ") (", f.v[1].x, " ", f.v[1].y, " ", f.v[1].z, ") (", f.v[2].x, " ", f.v[2].y,
+             " ", f.v[2].z, ")");
+    return true;
 }
 
 bool EntitySpawner::growthNoLongerFits(uint64_t guid, float oldScale) {

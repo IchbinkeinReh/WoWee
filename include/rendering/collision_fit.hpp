@@ -104,22 +104,27 @@ inline void boxPlanes(const glm::vec3& lo, const glm::vec3& hi, Plane (&out)[6])
     out[5] = {{0.0f, 0.0f, 1.0f}, -hi.z};
 }
 
-/// 0x0075c750: whether any facet has something left inside the box.
-inline bool boxOverlapsFacets(const glm::vec3& lo, const glm::vec3& hi,
-                              const std::vector<Facet>& facets) {
+/// 0x0075c750: the first facet with something left inside the box, or -1.
+inline int firstFacetInBox(const glm::vec3& lo, const glm::vec3& hi, const std::vector<Facet>& facets) {
     Plane planes[6];
     boxPlanes(lo, hi, planes);
     std::vector<glm::vec3> poly;
     std::vector<glm::vec3> scratch;
-    for (const Facet& f : facets) {
-        poly.assign(std::begin(f.v), std::end(f.v));
+    for (size_t i = 0; i < facets.size(); ++i) {
+        poly.assign(std::begin(facets[i].v), std::end(facets[i].v));
         for (const Plane& plane : planes) {
             clipFacet(poly, plane, scratch);
             if (poly.empty()) break;
         }
-        if (!poly.empty()) return true;
+        if (!poly.empty()) return static_cast<int>(i);
     }
-    return false;
+    return -1;
+}
+
+/// 0x0075c750: whether any facet has something left inside the box.
+inline bool boxOverlapsFacets(const glm::vec3& lo, const glm::vec3& hi,
+                              const std::vector<Facet>& facets) {
+    return firstFacetInBox(lo, hi, facets) >= 0;
 }
 
 struct Box {

@@ -1479,7 +1479,10 @@ EntityController::UnitFieldUpdateResult EntityController::applyUnitFieldsOnUpdat
             if (block.guid == owner_.getPlayerGuid()) {
                 const uint32_t mountedBefore = owner_.currentMountDisplayIdRef();
                 detectPlayerMountChange(val, block.fields);
-                if (owner_.currentMountDisplayIdRef() != mountedBefore)
+                // 0x00740450 -> 0x0073d5d0(0, old == 0): the room is tested
+                // only when getting on from foot, not from one mount onto
+                // another.
+                if (mountedBefore == 0 && owner_.currentMountDisplayIdRef() != 0)
                     owner_.checkMountRoom(owner_.currentMountDisplayIdRef());
             } else if ((entity->getType() == ObjectType::PLAYER || entity->getType() == ObjectType::UNIT) &&
                        val != unit->getMountDisplayId() &&
