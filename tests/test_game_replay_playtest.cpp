@@ -4191,6 +4191,20 @@ TEST_CASE("an instance save ends the lock question (0x0052bb10)", "[replay][play
     s.receive(saved);
     CHECK_FALSE(s.handler().getInstanceLockPrompt(left, before, mask));
     CHECK(events == std::vector<std::string>{"INSTANCE_LOCK_START", "INSTANCE_LOCK_STOP"});
+    // 0x00513b20 tests 0 < (int)countdown: a top bit set withdraws.
+    wowee::network::Packet again(wowee::game::wireOpcode(Opcode::SMSG_INSTANCE_LOCK_WARNING_QUERY));
+    again.writeUInt32(60000);
+    again.writeUInt32(0);
+    again.writeUInt8(0);
+    s.receive(again);
+    wowee::network::Packet negative(wowee::game::wireOpcode(Opcode::SMSG_INSTANCE_LOCK_WARNING_QUERY));
+    negative.writeUInt32(0x80000000u);
+    negative.writeUInt32(0);
+    negative.writeUInt8(0);
+    s.receive(negative);
+    CHECK_FALSE(s.handler().getInstanceLockPrompt(left, before, mask));
+    CHECK(events == std::vector<std::string>{"INSTANCE_LOCK_START", "INSTANCE_LOCK_STOP",
+                                             "INSTANCE_LOCK_START", "INSTANCE_LOCK_STOP"});
     s.handler().setAddonEventCallback({});
 }
 

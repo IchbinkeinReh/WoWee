@@ -1163,7 +1163,9 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
         // it, and this announced a START either way - which re-opened the dialog
         // the realm had just taken away, and left the prompt active for a frame
         // until the lapse tick closed it (below, where the same STOP is said).
-        if (timerMs == 0) {
+        // A signed test there (0 < int), so a countdown with its top bit set
+        // withdraws too.
+        if (static_cast<int32_t>(timerMs) <= 0) {
             instanceLock_ = InstanceLockPrompt{};
             LOG_INFO("SMSG_INSTANCE_LOCK_WARNING_QUERY: withdrawn, ",
                      previouslySaved ? "was" : "was not", " previously saved, mask 0x",
