@@ -331,7 +331,17 @@ static int lua_GetBuybackItemInfo(lua_State* L) {
     }
     const auto& bi = *row;
 
-    lua_pushstring(L, bi.item.name.c_str());
+    // The ring slot's item object names it (0x00707c20 -> 0x00706d70): its
+    // rolled property (ITEM_FIELD_RANDOM_PROPERTIES_ID) in the name, as in
+    // GetBuybackItemLink below. The template name alone dropped the suffix
+    // ("des Ebers", T545).
+    {
+        const game::ItemLinkInstance inst = gh->itemLinkInstance(bi.item.guid);
+        const int32_t property = inst.randomPropertyId != 0 ? inst.randomPropertyId
+                                                            : bi.item.randomPropertyId;
+        const std::string name = gh->itemNameWithProperty(bi.item.name, property);
+        lua_pushstring(L, name.c_str());
+    }
     std::string iconPath;
     if (bi.item.displayInfoId != 0) iconPath = gh->getItemIconPath(bi.item.displayInfoId);
     if (!iconPath.empty()) lua_pushstring(L, iconPath.c_str());
