@@ -7523,7 +7523,13 @@ uint64_t InventoryHandler::getBankBagItemGuid(int bag, int slot) const {
 void InventoryHandler::handleEquipmentSetList(network::Packet& packet) {
     if (!packet.hasRemaining(4)) return;
     uint32_t count = packet.readUInt32();
-    // 0x005af490 reads the first ten and stops there, list taken.
+    // 0x005af490: a list already taken with as many sets as this one says is
+    // kept, the packet skipped whole.
+    if (equipmentSetListReceived_ && count == equipmentSets_.size()) {
+        packet.skipAll();
+        return;
+    }
+    // It reads the first ten and stops there, list taken.
     if (count > 10) {
         LOG_WARNING("SMSG_EQUIPMENT_SET_LIST: count ", count, ", the first ten read");
         count = 10;
@@ -7531,7 +7537,6 @@ void InventoryHandler::handleEquipmentSetList(network::Packet& packet) {
     equipmentSetListReceived_ = true;
     equipmentSets_.clear();
     equipmentSets_.reserve(count);
-    equipmentSwapPending_ = false;
     for (uint32_t i = 0; i < count; ++i) {
         // Every guid in this message is packed - a mask byte and then only the
         // non-zero bytes - and all twenty were read as fixed eight-byte values.
@@ -7556,7 +7561,9 @@ void InventoryHandler::handleEquipmentSetList(network::Packet& packet) {
         equipmentSets_.push_back(std::move(es));
     }
     LOG_INFO("SMSG_EQUIPMENT_SET_LIST: ", equipmentSets_.size(), " equipment sets received");
-    equipmentSetsChanged();
+    // No EQUIPMENT_SETS_CHANGED here: 12340 raises it only as a set is saved,
+    // renamed or deleted (0x005ade50, 0x005af400, 0x005ae260).
+    rebuildEquipmentSetInfo();
 }
 
 // ============================================================

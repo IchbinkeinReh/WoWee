@@ -591,8 +591,12 @@ public:
     void itemStackChanged(uint64_t guid, uint32_t entry, bool stackable);
     void forgetItemsAwaitingRealm() { awaitingRealm_.clear(); }
     bool equipmentSetListReceived() const { return equipmentSetListReceived_; }
-    /// A character entered: no set list yet (0x005ae1b0).
-    void forgetEquipmentSetList() { equipmentSetListReceived_ = false; }
+    /// A character entered: no set list yet and no swap waiting (0x005ae1b0
+    /// zeroes 0x00c1e955 and 0x00c1e956).
+    void forgetEquipmentSetList() {
+        equipmentSetListReceived_ = false;
+        equipmentSwapPending_ = false;
+    }
     /// The local player object made anew (0x006e1bb0 -> 0x005a7760): every
     /// tab's slots gone, no tabs bought, each tab's full list and text to be
     /// asked for again.

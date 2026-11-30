@@ -1779,6 +1779,38 @@ TEST_CASE("an earned achievement leaves the tracked list and is told", "[replay]
     gh.setAddonEventCallback({});
 }
 
+// 0x005af490: a list says nothing, and one as long as the list held is skipped.
+TEST_CASE("an equipment set list as long as the one held is skipped", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    auto& gh = s.handler();
+    int changed = 0;
+    gh.setAddonEventCallback([&](const std::string& event, const std::vector<std::string>&) {
+        if (event == "EQUIPMENT_SETS_CHANGED") ++changed;
+    });
+    const auto list = [&](std::vector<const char*> names) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_EQUIPMENT_SET_LIST));
+        p.writeUInt32(static_cast<uint32_t>(names.size()));
+        for (uint32_t i = 0; i < names.size(); ++i) {
+            p.writePackedGuid(0x70 + i);
+            p.writeUInt32(i);
+            p.writeString(names[i]);
+            p.writeString("INV_Shield_06");
+            for (int slot = 0; slot < 19; ++slot) p.writePackedGuid(0);
+        }
+        s.receive(p);
+    };
+    list({"Tank"});
+    REQUIRE(gh.getEquipmentSets().size() == 1);
+    list({"Heal"});
+    CHECK(gh.getEquipmentSets()[0].name == "Tank");
+    list({"Heal", "Dps"});
+    REQUIRE(gh.getEquipmentSets().size() == 2);
+    CHECK(gh.getEquipmentSets()[0].name == "Heal");
+    CHECK(changed == 0);
+    gh.setAddonEventCallback({});
+}
+
 // The equipment manager draws its list on EQUIPMENT_SETS_CHANGED alone, which
 // the client raises as it saves, renames and deletes (0x005ade50, 0x005af400,
 // 0x005ae260): a deleted set stayed in the window, and a renamed or saved one
