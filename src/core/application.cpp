@@ -13,6 +13,7 @@
 #include "core/cinematic_player.hpp"
 #include "game/mount_special.hpp"
 #include "game/mover_keys.hpp"
+#include "game/stand_state_rules.hpp"
 #include "game/game_utils.hpp"
 #include "game/mover_mode.hpp"
 #include "game/dressing_room.hpp"
@@ -4398,8 +4399,14 @@ void Application::connectWorldHooks() {
         cc->setMoverStateHooks(std::move(state));
         // The player sitting down or getting up: the request to the server,
         // and the animation at once (0x006d SetStandState -> 0x0073f060).
-        const auto standTo = [this](uint8_t state) {
+        // Neither where 0x006dcb40 refuses: a sit refused leaves the keys
+        // standing.
+        const auto standTo = [this, cc](uint8_t state) {
             if (!gameHandler) return;
+            if (!game::standStateMayChange(state, game::standStateAskerOf(*gameHandler))) {
+                if (state != rendering::AnimationController::STAND_STATE_STAND) cc->setSitting(false);
+                return;
+            }
             gameHandler->setStandState(state);
             auto* cr = renderer ? renderer->getCharacterRenderer() : nullptr;
             if (cr && renderer->getCharacterInstanceId() != 0)

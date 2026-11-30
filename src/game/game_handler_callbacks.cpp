@@ -12,6 +12,7 @@
 #include "game/soft_interact.hpp"
 #include "game/vehicle_mover.hpp"
 #include "game/mover_keys.hpp"
+#include "game/stand_state_rules.hpp"
 #include "game/unit_name_rules.hpp"
 #include "rendering/mount_transition.hpp"
 #include "rendering/animation_controller.hpp"
@@ -2352,7 +2353,30 @@ void GameHandler::closeBarberShop(bool standUp) {
     if (standUp && standState_ >= 4 && standState_ <= 6) setStandState(0);
 }
 
+StandStateAsker standStateAskerOf(GameHandler& gh) {
+    StandStateAsker a;
+    const auto self = std::dynamic_pointer_cast<Unit>(gh.getEntityManager().getEntity(gh.getPlayerGuid()));
+    if (!self) return a;
+    a.present = true;
+    a.mounted = gh.isMounted();
+    a.unitFlags = self->getUnitFlags();
+    a.health = static_cast<int32_t>(self->getHealth());
+    if (const uint16_t f2 = fieldIndex(UF::UNIT_FIELD_FLAGS_2); f2 != 0xFFFF) a.unitFlags2 = self->getField(f2);
+    a.inVehicle = gh.vehicleRoster().passenger(gh.getPlayerGuid()).has_value();
+    a.hasControl = gh.isServerMovementAllowed();
+    if (const uint16_t ch = fieldIndex(UF::UNIT_CHANNEL_SPELL); ch != 0xFFFF) a.channelSpell = self->getField(ch);
+    if (a.channelSpell != 0) {
+        gh.loadSpellNameCache();
+        const auto it = gh.spellNameCacheRef().find(a.channelSpell);
+        if (it != gh.spellNameCacheRef().end()) a.channelAttributes = it->second.attr;
+    }
+    a.moveFlags = gh.getMovementInfo().flags;
+    return a;
+}
+
 void GameHandler::setStandState(uint8_t standState) {
+    // 0x006dcb40 asks first; refused, nothing is sent and nothing said.
+    if (!standStateMayChange(standState, standStateAskerOf(*this))) return;
     if (socialHandler_) socialHandler_->setStandState(standState);
 }
 

@@ -6895,6 +6895,42 @@ TEST_CASE("the pet attacks only what it may and its spells go through it (0x005d
     CHECK(s.sent().of(Opcode::CMSG_CAST_SPELL).empty());
 }
 
+// CMSG review 6: 0x006dcb40 asks before CMSG_STANDSTATECHANGE - turning
+// refuses sitting and sleeping, moving any state but standing, a channel
+// without Attributes 0x8000000 every state, a dead player any.
+TEST_CASE("a stand state is asked only where 0x006dcb40 allows it", "[replay][interface]") {
+    constexpr uint32_t kDrain = 689;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    auto& gh = s.handler();
+    const auto stands = [&] { return s.sent().of(Opcode::CMSG_STANDSTATECHANGE).size(); };
+    gh.setStandState(1);
+    REQUIRE(stands() == 1);
+    gh.movementInfoRef().flags = 0x10;   // turning left
+    gh.setStandState(1);
+    gh.setStandState(3);
+    CHECK(stands() == 1);
+    gh.setStandState(8);                 // kneeling is not refused
+    CHECK(stands() == 2);
+    gh.movementInfoRef().flags = 0x1;    // forward
+    gh.setStandState(8);
+    CHECK(stands() == 2);
+    gh.setStandState(0);
+    CHECK(stands() == 3);
+    gh.movementInfoRef().flags = 0;
+    gh.spellNameCacheRef()[kDrain].name = "Drain Life";
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_CHANNEL_SPELL, kDrain}}));
+    gh.setStandState(0);
+    CHECK(stands() == 3);
+    gh.spellNameCacheRef()[kDrain].attr = 0x8000000u;
+    gh.setStandState(1);
+    CHECK(stands() == 4);
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_CHANNEL_SPELL, 0}, {UF::UNIT_FIELD_HEALTH, 0}}));
+    gh.setStandState(0);
+    CHECK(stands() == 4);
+}
+
 // V674 (b): the reagent -2 is one free bag slot (0x00754d00 -> 0x00754470).
 // With every slot full 0x008091d0 fails REAGENTS naming -2, which 0x00808200
 // says as the game error 0 with an empty argument: ERR_INV_FULL, and no item
