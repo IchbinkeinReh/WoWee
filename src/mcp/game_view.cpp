@@ -450,6 +450,19 @@ json entityJson(ToolContext& context, const game::Entity& entity, bool detail) {
             out["npc_flags"] = guidText(u.getNpcFlags());
             out["dynamic_flags"] = guidText(u.getDynamicFlags());
             out["stand_state"] = u.getStandState();
+            // Its weapons as the realm sent them (tester's wish, T564): the
+            // three UNIT_VIRTUAL_ITEM_SLOT_ID entries and UNIT_FIELD_BYTES_2's
+            // sheath state.
+            if (entity.getType() == game::ObjectType::UNIT) {
+                if (const uint16_t at = game::fieldIndex(game::UF::UNIT_VIRTUAL_ITEM_SLOT_ID); at != 0xFFFF) {
+                    json items = json::array();
+                    for (uint16_t i = 0; i < 3; ++i) items.push_back(entity.getField(static_cast<uint16_t>(at + i)));
+                    out["virtual_items"] = std::move(items);
+                }
+                if (uint32_t bytes2 = 0; fieldOf(entity, game::UF::UNIT_FIELD_BYTES_2, bytes2)) {
+                    out["sheath_state"] = bytes2 & 0xFFu;
+                }
+            }
             out["combat_reach"] = rounded(u.getCombatReach(), 2);
             out["move_flags"] = guidText(entity.getReportedMoveFlags());
             out["speed"] = rounded(entity.getMoveSpeed(), 2);
