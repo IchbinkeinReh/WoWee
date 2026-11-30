@@ -618,6 +618,7 @@ void GameHandler::selectCharacter(uint64_t characterGuid) {
     stableWindowOpen_  = false;
     stableMasterGuid_  = 0;
     stableNumSlots_    = 0;
+    stableSelection_   = 0;
     stabledPets_.clear();
     playerXp_ = 0;
     playerNextLevelXp_ = 0;

@@ -6990,6 +6990,9 @@ void SpellHandler::handleListStabledPets(network::Packet& packet) {
     if (go_interaction::windowSetsInteraction(owner_.stableMasterGuidRef(), stableBefore)) {
         owner_.setInteractionObject(owner_.stableMasterGuidRef(), go_interaction::Window::Stable);
     }
+    // Every list clears the clicked pet (0x005a11a0: 0x00c0f6d0 = 0), so a
+    // stable or unstable leaves nothing selected.
+    owner_.stableSelectionRef() = 0;
     uint8_t petCount  = packet.readUInt8();
     owner_.stableNumSlotsRef()   = packet.readUInt8();
 
@@ -7014,8 +7017,9 @@ void SpellHandler::handleListStabledPets(network::Packet& packet) {
         // number, the flag came from that number's fourth byte, and every pet
         // after the first was read at the wrong offset - with the last dropped
         // for want of five bytes that were never there.
+        // 0x005a11a0 takes any flag without 0x2 as the pet that is out.
         if (!packet.hasRemaining(1)) break;
-        pet.isActive  = (packet.readUInt8() == 1);
+        pet.isActive  = (packet.readUInt8() & 2) == 0;
         owner_.stabledPetsRef().push_back(std::move(pet));
     }
 

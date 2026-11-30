@@ -6610,6 +6610,37 @@ TEST_CASE("BuyStableSlot only what can be bought, StablePet without a pet (0x005
     CHECK(s.sent().of(Opcode::CMSG_STABLE_PET).size() == 1);
 }
 
+// MSG_LIST_STABLED_PETS (0x005a11a0) clears the clicked pet (0x00c0f6d0 = 0)
+// with every list, and takes any flag without 0x2 as the pet that is out.
+TEST_CASE("every stable list clears the clicked pet (0x005a11a0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    Interface ui(s);
+    const auto list = [&] {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::MSG_LIST_STABLED_PETS));
+        p.writeUInt64(0xF130000AB0000078ull);
+        p.writeUInt8(2);
+        p.writeUInt8(2);
+        p.writeUInt32(11); p.writeUInt32(299); p.writeUInt32(70); p.writeString("Out"); p.writeUInt8(5);
+        p.writeUInt32(12); p.writeUInt32(300); p.writeUInt32(71); p.writeString("Kept"); p.writeUInt8(2);
+        s.receive(p);
+    };
+    list();
+    REQUIRE(s.handler().getStabledPets().size() == 2);
+    CHECK(s.handler().getStabledPets()[0].isActive);   // flag 5: no 0x2
+    CHECK_FALSE(s.handler().getStabledPets()[1].isActive);
+    CHECK(ui.is("GetSelectedStablePet() == -1"));
+    ui.run("ClickStablePet(1)");
+    CHECK(ui.is("GetSelectedStablePet() == 1"));
+    list();
+    CHECK(ui.is("GetSelectedStablePet() == -1"));
+    ui.run("ClickStablePet(0)");
+    CHECK(ui.is("GetSelectedStablePet() == 0"));
+    list();
+    CHECK(ui.is("GetSelectedStablePet() == -1"));
+}
+
 // 0x005a19c0 also sends without a stable master while the player's aura-type
 // bitset holds 292, SPELL_AURA_OPEN_STABLE (+0xf44 & 0x10, built by 0x00727e70
 // from the effects a slot's flags 1/2/4 mark); 0x005a17f0 then asks for the list

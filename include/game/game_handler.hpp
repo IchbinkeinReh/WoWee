@@ -6329,6 +6329,9 @@ public:
     auto& stableMasterGuidRef() { return stableMasterGuid_; }
     auto& stableNumSlotsRef() { return stableNumSlots_; }
     auto& stableWindowOpenRef() { return stableWindowOpen_; }
+    /// The stable pet clicked (0x00c0f6d0): -1 the pet that is out, else the
+    /// stabled pet's number, 0 none. Every stable list clears it (0x005a11a0).
+    auto& stableSelectionRef() { return stableSelection_; }
 
     // ── Trainer, GM & Misc ───────────────────────────────────────────
     auto& gmTicketActiveRef() { return gmTicketActive_; }
@@ -7535,6 +7538,7 @@ private:
     bool stableWindowOpen_    = false;
     uint64_t stableMasterGuid_ = 0;
     uint8_t  stableNumSlots_   = 0;
+    int32_t  stableSelection_  = 0;
     std::vector<StabledPet> stabledPets_;
     void handleListStabledPets(network::Packet& packet);
 

@@ -2073,28 +2073,23 @@ const game::GameHandler::StabledPet* stablePetAt(game::GameHandler* gh, int inde
     return stabled[static_cast<size_t>(index)];
 }
 
-/// The pet the player has clicked, held as the client holds it (0x00c0f6d0):
-/// -1 for the pet that is out, else the stabled pet's number, 0 for none - so
-/// the selection follows the pet when the list is sent again in another
-/// order. Window state, which the server is never told.
-int32_t& selectedStablePet() {
-    static int32_t pet = 0;
-    return pet;
-}
-
-/// 0x005a0e00: select the pet at an index (-1 the one that is out).
+/// 0x005a0e00: select the pet at an index (-1 the one that is out). The
+/// selection (0x00c0f6d0) is held by the game handler, which clears it with
+/// every stable list (0x005a11a0). Window state, which the server is never told.
 void selectStableIndex(game::GameHandler* gh, int index) {
-    if (index == -1) { selectedStablePet() = -1; return; }
+    if (!gh) return;
+    if (index == -1) { gh->stableSelectionRef() = -1; return; }
     const auto* pet = stablePetAt(gh, index);
-    selectedStablePet() = pet ? static_cast<int32_t>(pet->petNumber) : 0;
+    gh->stableSelectionRef() = pet ? static_cast<int32_t>(pet->petNumber) : 0;
 }
 
 /// 0x005a0e40: the selected pet's index (-1 the one that is out), -2 when
 /// nothing is selected or the pet is no longer listed.
 int selectedStableIndex(game::GameHandler* gh) {
-    const int32_t sel = selectedStablePet();
+    if (!gh) return -2;
+    const int32_t sel = gh->stableSelectionRef();
     if (sel == -1) return -1;
-    if (sel == 0 || !gh) return -2;
+    if (sel == 0) return -2;
     const auto stabled = stabledOnly(gh);
     for (size_t i = 0; i < stabled.size(); ++i)
         if (static_cast<int32_t>(stabled[i]->petNumber) == sel) return static_cast<int>(i);
