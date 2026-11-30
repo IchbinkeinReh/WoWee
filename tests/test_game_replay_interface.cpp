@@ -7590,6 +7590,38 @@ TEST_CASE("a channel's member list waits for its names before it is printed (0x0
     CHECK(s.handler().getChatHistory().back().message == "*Aona");
 }
 
+// 0x0050e120 case 0x0C -> 0x0050cfc0: a member's flags changing says, for a
+// known name, SET_/UNSET_MODERATOR (2), _VOICE (4), _SPEAK (0x10) as
+// CHANNEL_NOTICE_USER lines; an unknown name says nothing.
+TEST_CASE("a channel member's mode change is said per flag (0x0050cfc0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("words = {} local f = CreateFrame('Frame') f:RegisterEvent('CHAT_MSG_CHANNEL_NOTICE_USER') "
+           "f:SetScript('OnEvent', function(self, e, word, who) words[#words + 1] = word .. ' ' .. who end)");
+    const auto mode = [&](uint64_t guid, uint8_t was, uint8_t now) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_CHANNEL_NOTIFY));
+        p.writeUInt8(0x0C);
+        p.writeString("alpha");
+        p.writeUInt64(guid);
+        p.writeUInt8(was);
+        p.writeUInt8(now);
+        s.receive(p);
+    };
+    mode(0x61, 0x00, 0x02);
+    CHECK(ui.is("#words == 0"));
+    wowee::network::Packet name(wowee::game::wireOpcode(Opcode::SMSG_NAME_QUERY_RESPONSE));
+    name.writePackedGuid(0x61);
+    name.writeUInt8(0);
+    name.writeString("Aona");
+    name.writeString("");
+    for (int i = 0; i < 3; ++i) name.writeUInt8(1);
+    name.writeUInt8(0);
+    s.receive(name);
+    mode(0x61, 0x02 | 0x10, 0x04 | 0x10);
+    CHECK(ui.is("#words == 2 and words[1] == 'UNSET_MODERATOR Aona' and words[2] == 'SET_VOICE Aona'"));
+}
+
 // 0x00504130 / 0x005042f0 / 0x00500380: a member joining, leaving or changing
 // is heard only for the channel the pane shows (0x00b743e0, set by 0x00504490
 // with CMSG_CHANNEL_DISPLAY_LIST); before, every channel's roster took them,

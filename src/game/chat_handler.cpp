@@ -2204,10 +2204,26 @@ void ChatHandler::handleChannelNotify(network::Packet& packet) {
                 std::to_string(slot->instanceId), std::to_string(nextChatLineId_++), chatGuidArg(data.senderGuid), "0"});
             return;
         }
-        case ChannelNotifyType::MODE_CHANGE:
-            // A member's flags, which 0x0050cfc0 applies to the roster; no line.
-            LOG_DEBUG("Channel mode change in ", data.channelName);
+        case ChannelNotifyType::MODE_CHANGE: {
+            // 0x0050cfc0: a member's flags. With the member's name known, a
+            // CHANNEL_NOTICE_USER line for each flag that changed - moderator
+            // (2), voice (4), speak (0x10) - set or unset, sender guid 0; an
+            // unknown name is asked for and says nothing.
+            const std::string who = nameOf(data.senderGuid);
+            if (who.empty()) return;
+            const uint8_t was = data.oldMemberFlags;
+            const uint8_t now = data.newMemberFlags;
+            const auto changed = [&](uint8_t bit, const char* set, const char* unset) {
+                if (!(was & bit) && (now & bit))
+                    fireChannelNotice(ChatType::CHANNEL_NOTICE_USER, set, data.channelName, who, "", 0);
+                else if ((was & bit) && !(now & bit))
+                    fireChannelNotice(ChatType::CHANNEL_NOTICE_USER, unset, data.channelName, who, "", 0);
+            };
+            changed(0x02, "SET_MODERATOR", "UNSET_MODERATOR");
+            changed(0x04, "SET_VOICE", "UNSET_VOICE");
+            changed(0x10, "SET_SPEAK", "UNSET_SPEAK");
             return;
+        }
         default:
             break;
     }

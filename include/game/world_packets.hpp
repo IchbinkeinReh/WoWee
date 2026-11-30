@@ -1015,6 +1015,9 @@ struct ChannelNotifyData {
     /// YOU_LEFT: the channel's id and whether it is a constant one, which the
     /// server leaves for the player when the zone no longer has it.
     bool constant = false;
+    /// MODE_CHANGE: the member's flags before and after (0x0050cfc0).
+    uint8_t oldMemberFlags = 0;
+    uint8_t newMemberFlags = 0;
 
     [[nodiscard]] bool isValid() const { return !channelName.empty(); }
 };

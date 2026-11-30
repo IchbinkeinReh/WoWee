@@ -149,7 +149,7 @@ TEST_CASE("notice words and which event carries them", "[chat_channels]") {
     CHECK(cc::noticeFor(0x12).user);
     CHECK(std::string(cc::noticeFor(0x20).word) == "NOT_IN_AREA");
     CHECK_FALSE(cc::noticeFor(0x20).user);
-    CHECK(cc::noticeFor(0x0C).word == nullptr);  // MODE_CHANGE is no line
+    CHECK(cc::noticeFor(0x0C).word == nullptr);  // MODE_CHANGE: per-flag lines of its own (0x0050cfc0)
 }
 
 TEST_CASE("the interface's line, as ChatFrame_MessageEventHandler formats it", "[chat_channels]") {
