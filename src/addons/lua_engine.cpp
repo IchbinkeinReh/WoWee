@@ -15807,7 +15807,13 @@ void LuaEngine::registerCoreAPI() {
         // tooltip ends with its item's (0x006277f0 with its eighth argument).
         "function _WoweePopulateItemTooltip(self, itemId, inst, append)\n"
         "    local name, itemLink, quality, iLevel, reqLevel, class, subclass, maxStack, equipSlot, texture, sellPrice = GetItemInfo(itemId)\n"
-        "    if not name then return false end\n"
+        // GetItemInfo queries nothing (0x00516c60); the builder itself asks
+        // the cache with its callback (0x006277f0 -> 0x0067ca30 with
+        // 0x00626650), so an item not cached is queried here.
+        "    if not name then\n"
+        "        if tonumber(itemId) then _GetItemTooltipData(tonumber(itemId)) end\n"
+        "        return false\n"
+        "    end\n"
         "    if not inst and not append then inst = __WoweeTooltipInst end\n"
         "    local qColors = {[0]={0.62,0.62,0.62},[1]={1,1,1},[2]={0.12,1,0},[3]={0,0.44,0.87},[4]={0.64,0.21,0.93},[5]={1,0.5,0},[6]={0.9,0.8,0.5},[7]={0,0.8,1}}\n"
         "    local c = qColors[quality or 1] or {1,1,1}\n"

@@ -1179,22 +1179,14 @@ static int lua_GetItemInfo(lua_State* L) {
     const uint32_t itemId = itemIdFromArg(L, 1);
     if (itemId == 0) { return luaReturnNil(L); }
 
+    // 0x00516c60 asks the item cache without a callback (0x0067ca30 with
+    // none): an item not cached is nothing, and nothing is queried. Whoever
+    // shows an item asks for it the way 12340's own caller does - the
+    // tooltip builder (0x006277f0, callback 0x00626650: _WoweePopulateItemTooltip
+    // and showItemRetrieving), the loot, merchant, quest, auction and mail
+    // handlers on their lists.
     const auto* info = gh->getItemInfo(itemId);
-    if (!info) {
-    // Ask the server for it rather than only reporting its absence.
-    //
-    // An item template arrives from the server, and until it does this
-    // answered nil and left it at that - so hovering anything the client had
-    // not already seen gave a name and nothing else, permanently. The real
-    // client sends CMSG_ITEM_QUERY_SINGLE on exactly this miss.
-    //
-    // Safe to call on every miss: queryItemInfo drops the request if one is
-    // already pending or the entry is cached, and does nothing out of world.
-    // GameTooltip re-runs its owner's UpdateTooltip every TOOLTIP_UPDATE_TIME,
-    // so the lines appear on their own once the reply lands.
-        gh->queryItemInfo(itemId, 0);
-        return luaReturnNil(L);
-    }
+    if (!info) return luaReturnNil(L);
 
     // 0x00516c60 reads a link whole (0x0050f630): the enchant, three gems, the
     // random property and the unique id go into the link it answers

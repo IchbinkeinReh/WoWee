@@ -223,6 +223,25 @@ TEST_CASE("an item is found by its name only once its object was made (T560)", "
     CHECK(ui.is("GetItemInfo('Verderbnis') == nil"));
 }
 
+// GetItemInfo asks the cache without a callback (0x00516c60 -> 0x0067ca30):
+// an item not cached answers nothing and is not queried. The tooltip builder
+// asks with its callback (0x006277f0 -> 0x00626650), so a tooltip of it is.
+TEST_CASE("GetItemInfo of an item not cached queries nothing; its tooltip does", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    Interface ui(s);
+    const auto asked = [&] { return s.sent().of(Opcode::CMSG_ITEM_QUERY_SINGLE).size(); };
+    CHECK(ui.is("GetItemInfo(12782) == nil"));
+    CHECK(ui.is("GetItemInfo('item:12782:0:0:0:0:0:0:0:80') == nil"));
+    CHECK(asked() == 0);
+    ui.run("tip = CreateFrame('GameTooltip', 'PlayMissTip', UIParent) tip:SetOwner(UIParent, 'ANCHOR_NONE') "
+           "tip:SetHyperlink('item:12782:0:0:0:0:0:0:0:80')");
+    CHECK(asked() == 1);
+    answerItem(s, 12782, "Verderbnis");
+    CHECK(ui.is("GetItemInfo(12782) == 'Verderbnis'"));
+}
+
 // CMSG review 8: a group invite (0x006d4300), a friend added (0x006b5400) and
 // a chat line (0x0050d170) each mark their tutorial seen first (0x00530450):
 // CMSG_TUTORIAL_FLAG 0x11 / 0x15 / 0x16, once. SetCurrentTitle wants a
