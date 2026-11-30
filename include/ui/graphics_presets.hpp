@@ -213,7 +213,7 @@ inline constexpr GraphicsPresetExtra kSuperUltraDebugValues[] = {
     // Debug Shadows
     {"dbgshadowdarkness", 70.0f},    {"rtunitselfshadow", 1.0f},
     {"dbgtracedsunshadow", 100.0f},  {"dbgpointshadow", 100.0f},
-    {"rtunitshadowreach", 100.0f},   {"dbgbakedlampshadow", 100.0f},
+    {"dbgbakedlampshadow", 100.0f},
     {"dbgocclusion", 100.0f},        {"dbgmapsunshadow", 100.0f},
     {"dbgterrainshadow", 100.0f},    {"dbgblobshadow", 100.0f},
 };

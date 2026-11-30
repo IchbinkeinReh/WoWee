@@ -172,9 +172,6 @@ public:
         /// Every point light by the inverse square of its distance
         /// (rt_lights::realisticAttenuation) instead of the authored window.
         bool realisticFalloff = false;
-        /// How far, in yards, a unit's shadow of a lamp reaches from it
-        /// (rtUnitShadowReach in rt_trace.comp).
-        float unitShadowReach = 5.0f;
         /// The least the traced scale darkens a surface to (rt_min_brightness.hpp).
         float minBrightness = 0.0f;
         /// How much of the sun reaches a room's baked colour: 0 with the

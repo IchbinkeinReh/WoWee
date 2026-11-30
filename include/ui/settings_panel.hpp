@@ -90,7 +90,6 @@ public:
     /// The resolution back to the first-run size (Window::getFirstRunWidth),
     /// applied; part of restoreGraphicsDefaults and Restore Video Defaults.
     void restoreDefaultResolution();
-    int pendingRtUnitShadowReach = 5;  ///< a unit's lamp shadow's reach, yards (rtUnitShadowReach)
     int pendingRtMinBrightness = 0;   ///< the traced darkening's floor, % (rt_min_brightness.hpp)
     int pendingRtLightReach = 100;    ///< how far the traced lights are shown, % of the view (rt_light_reach.hpp)
     bool pendingRtSwimWaves = true;   ///< the swimmer's waves (swim_wave.hpp)

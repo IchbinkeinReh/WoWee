@@ -464,33 +464,21 @@ second ray is traced only where the first one was stopped.
 `WOWEE_RT_HARD_STRUCTURE=0` lets the buildings' shadows soften as before, to
 compare.
 
-Units cast point-light shadows near themselves (`rtUnitShadowReach`,
-`rtUnitReach`). A unit's traced body is its own triangles cut into rigid
-pieces, each held by one bone and placed by this frame's bones (the nearest
-16 within 40 yards; the rest one mesh in a standing pose), so it does not
-hold the skin at the joints. For a while (7a9053b0) every point light's
-shadow ray passed the units by: under a lamp above and behind it the
-player's body threw a hard wedge as large as a room across the floor ahead -
-the farther the floor from the body against the body's distance to the
-lamp, the more the pieces' errors are magnified - and with the camera close
-in it was a black shape with nothing in view to cast it (the Goldshire inn's
-upper floor; the black discs seen there were partly the shading-normal flip
-above). Now a unit stops a point light's shadow ray only within the stretch
-near the surface: at most 5 yards, and at most three quarters of the way to
-the light, so the shadow is never more than four times the body's size. That
-end is drawn per ray between 50% and 100% of it, so the shadow is whole up
-to about 1.6 times the body's size and fades out beyond instead of ending at
-an edge; the light's size (`rtLightRadius`) gives its penumbra. A unit's own
-surface is never shadowed by its own pieces or by what it carries: a ray that
-starts inside its group's box passes the group by (`rtInGroup`), as for the
-sun; the box's floor is lifted 0.15 yards so the ground at its feet still
-takes its shadow. Other units' pieces shadow it as they shadow the floor. In
-the hardware tracer a grouped instance is never opaque (it comes to the
-candidate loop), where one past the reach is turned down; the software
-tracer clips a grouped instance's walk at the reach. The probes' rays (GI)
-leave the reach at its default, unlimited. A pixel whose shadow ray a unit
-stopped keeps a short history (`UNIT_HISTORY`), so the shadow follows the
-body.
+Units cast point-light shadows as far as any other caster: a unit may stop
+the whole shadow ray to the light (user 2026-11-30; the former "Unit shadow
+reach" rule and its setting, which kept a unit's shadow to a few yards near
+the surface, are gone, and `pass.tune4.z` is unused, 0). A unit's traced
+body is its own triangles cut into rigid pieces, each held by one bone and
+placed by this frame's bones (the nearest 16 within 40 yards; the rest one
+mesh in a standing pose), so it does not hold the skin at the joints; the
+light's size (`rtLightRadius`) gives its penumbra. A unit's own surface is
+never shadowed by its own pieces or by what it carries: a ray that starts
+inside its group's box passes the group by (`rtInGroup`), as for the sun;
+the box's floor is lifted 0.15 yards so the ground at its feet still takes
+its shadow. Other units' pieces shadow it as they shadow the floor. In the
+hardware tracer a grouped instance is never opaque (it comes to the
+candidate loop for `rtInGroup`). A pixel whose shadow ray a unit stopped
+keeps a short history (`UNIT_HISTORY`), so the shadow follows the body.
 
 Two more kinds of model are left out of the traced scene as occluders
 (`M2Renderer::registerRtModel`), found the same evening by colouring every

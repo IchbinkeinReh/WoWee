@@ -43,9 +43,9 @@ layout(set = 0, binding = 0) uniform RtPassData {
     vec4 rays;           // rays a pixel, 1-5: x toward the sun, y occlusion,
                          // z toward a point light; w a probe's rays a direction
     vec4 tune4;          // xy the normal blend's cosines, near and far
-                         // (rtNormalAgreement, rt_normal_blend.hpp); z how
-                         // far a unit's lamp shadow reaches, yards
-                         // (rtUnitShadowReach); w the split view's share of
+                         // (rtNormalAgreement, rt_normal_blend.hpp); z unused,
+                         // always 0 (was the unit shadow reach, removed
+                         // 2026-11-30); w the split view's share of
                          // the width drawn traced, 0 none (rt_apply)
     vec4 tune5;          // x 1: point lights shadowed by their own model's
                          // faces turned toward them (rt_trace, a WoWee-only

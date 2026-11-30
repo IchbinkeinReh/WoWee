@@ -87,51 +87,10 @@ const float RT_LIGHT_STANDOFF = 0.45;
 // The most a lamp's source is wide, and the ray stopped short of it, when
 // the lights shadow themselves: well inside the walls round a flame.
 const float RT_SELF_SHADOW_SOURCE_RADIUS = 0.08;
-// How far a unit's point-light shadow reaches from its body: no farther than
-// pass.tune4.z yards (the Ray Tracing page's "Unit shadow reach", 5 by
-// default), nor than three quarters of the way from the
-// surface to the light, and fading out over the last half of it
-// (rtUnitShadowReach).
-const float RT_UNIT_SHADOW_SHARE = 0.75;
-const float RT_UNIT_SHADOW_FADE = 0.5;
-
-// How far along a point light's shadow ray, of length d from the surface, a
-// unit may stop it (rtUnitReach). A unit's traced body is its own triangles
-// cut into rigid pieces, each held by one bone and placed by its bone
-// (character_renderer_rt.cpp): right in size, place and pose, but not the
-// skin at the joints. Close to a body that is the shadow one expects - feet,
-// legs, the floor beside it, a wall it stands against. A lamp just above and
-// behind the head, though, threw the body's shadow across the room: the
-// farther the surface is from the body against the body's distance to the
-// light, the more the pieces' every error is magnified, to a hard,
-// room-sized wedge (the Goldshire inn's upper floor). So the body occludes
-// only the part of the ray near the surface - within pass.tune4.z
-// yards and within RT_UNIT_SHADOW_SHARE of the way to the light, so its
-// shadow is, at the 5 yards it defaults to, never more than four times its
-// size - and that end is drawn per
-// ray, down to RT_UNIT_SHADOW_FADE of it: the shadow is whole up to about
-// 1.6 times the body's size and fades out beyond, rather than stops at an
-// edge. A unit's own surface never meets its own pieces (its group's box,
+// A unit's point-light shadow has no reach of its own (user 2026-11-30): a
+// unit stops the whole shadow ray to the light, as any other caster does.
+// A unit's own surface still never meets its own pieces (its group's box,
 // rtInGroup), which do not hold its skin closely enough to shadow it.
-//
-// Past its default the slider governs this as well: the share of the way to
-// the light grows to RT_UNIT_SHADOW_SHARE_MAX by RT_UNIT_SHADOW_OPEN_REACH
-// yards, and the fade moves from that share to the slider's own end. Near a
-// fire the share was the whole limit - a body two yards from the flames cast
-// a yard-long stub of a shadow whatever the slider said - while the shadow
-// of a body two yards from a light low enough to stand over runs on well
-// past it. At the default the reach is what it was.
-const float RT_UNIT_SHADOW_DEFAULT_REACH = 5.0;
-const float RT_UNIT_SHADOW_OPEN_REACH = 20.0;
-const float RT_UNIT_SHADOW_SHARE_MAX = 0.98;
-float rtUnitShadowReach(float d, inout uint rng) {
-    float slider = pass.tune4.z;
-    float open = clamp((slider - RT_UNIT_SHADOW_DEFAULT_REACH) /
-                       (RT_UNIT_SHADOW_OPEN_REACH - RT_UNIT_SHADOW_DEFAULT_REACH), 0.0, 1.0);
-    float share = mix(RT_UNIT_SHADOW_SHARE, RT_UNIT_SHADOW_SHARE_MAX, open);
-    float fade = mix(RT_UNIT_SHADOW_FADE, 1.0, rtRandom(rng));
-    return min(slider * fade, share * d * mix(fade, 1.0, open));
-}
 
 // How far outside a light's storey a building's baked colour still takes
 // its shadow: the floor's own boards, the ceiling's (rt_light_storey::kMargin).
@@ -727,9 +686,8 @@ void main() {
         // toward the light stop the ray (rtFixtureFacesOnly).
         float reach = d - min((selfShadow ? 0.05 : RT_LIGHT_STANDOFF) + radius, 0.5 * d);
         if (d > 1e-3 && reach > 0.0) {
-            // The units cast their shadows as far as anything else does: the
-            // reach they were held to (rtUnitShadowReach) let a unit's shadow
-            // stop short of the wall the lamp threw it on.
+            // The units cast their shadows as far as anything else does
+            // (user 2026-11-30: no unit shadow reach).
             bool byUnit;
             // The unit that carries the light shadows it too: its body may
             // stand between the light and what it lights (the user's rule;
@@ -749,7 +707,6 @@ void main() {
             rtGroupFromSet = false;
             rtFixtureFacesOnly = false;
             rtSkipFixtures = false;
-            rtUnitReach = 1e30;
             unitHit = unitHit || byUnit;
             // Stopped by the ground or a building - a floor, a wall: the
             // light is in another space and gives nothing here, whatever the

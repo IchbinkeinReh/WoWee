@@ -1955,7 +1955,6 @@ void GameScreen::saveSettings() {
     out << "rt_realistic_falloff=" << (settingsPanel_.pendingRtRealisticFalloff ? 1 : 0) << "\n";
     out << "rt_point_self_shadow=" << (settingsPanel_.pendingRtPointSelfShadow ? 1 : 0) << "\n";
     out << "rt_unit_self_shadow=" << (settingsPanel_.pendingRtUnitSelfShadow ? 1 : 0) << "\n";
-    out << "rt_unit_shadow_reach=" << settingsPanel_.pendingRtUnitShadowReach << "\n";
     out << "rt_min_brightness=" << settingsPanel_.pendingRtMinBrightness << "\n";
     out << "rt_light_reach=" << settingsPanel_.pendingRtLightReach << "\n";
     out << "rt_water=" << (settingsPanel_.pendingRtWater ? 1 : 0) << "\n";
@@ -2317,8 +2316,10 @@ void GameScreen::loadSettings() {
             else if (key == "rt_realistic_falloff") settingsPanel_.pendingRtRealisticFalloff = (std::stoi(val) != 0);
             else if (key == "rt_point_self_shadow") settingsPanel_.pendingRtPointSelfShadow = (std::stoi(val) != 0);
             else if (key == "rt_unit_self_shadow") settingsPanel_.pendingRtUnitSelfShadow = (std::stoi(val) != 0);
-            else if (key == "rt_unit_shadow_reach")
-                settingsPanel_.pendingRtUnitShadowReach = std::clamp(std::stoi(val), 1, 100);
+            else if (key == "rt_unit_shadow_reach") {
+                // The unit shadow reach was removed (user 2026-11-30); an
+                // older file's row is read and ignored.
+            }
             else if (key == "rt_normal_keep")
                 settingsPanel_.pendingRtNormalKeep =
                     std::clamp(std::stoi(val), 0, rendering::kNormalBlendMaxDegrees);

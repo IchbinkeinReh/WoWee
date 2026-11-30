@@ -1001,8 +1001,6 @@ public:
     /// (a WoWee-only option; rt_trace's rtFixtureFacesOnly).
     void setRtPointSelfShadow(bool on) { rtPointSelfShadow_ = on; }
     void setRtUnitSelfShadow(bool on) { rtUnitSelfShadow_ = on; }
-    /// The Ray Tracing page's "Unit shadow reach" (rtUnitShadowReach).
-    void setRtUnitShadowReach(float yards) { rtUnitShadowReach_ = yards; }
     /// Debug Glow: the glow pulse's and the fire flicker's strength, percent.
     void setRtPulseStrengths(int glowPulsePercent, int fireFlickerPercent, int modelFlickerPercent,
                              int glowAnimationPercent);
@@ -1477,7 +1475,6 @@ private:
     bool rtSplitView_ = false;
     bool rtPointSelfShadow_ = false;
     bool rtUnitSelfShadow_ = false;
-    float rtUnitShadowReach_ = 5.0f;
     bool rtWater_ = true;  ///< "Ray traced water" (water_rt.glsli)
     float rtWaveAmp_ = 1.0f;
     bool rtSwimWaves_ = true;

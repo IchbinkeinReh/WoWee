@@ -7476,7 +7476,6 @@ void Renderer::recordRtLighting() {
     in.unitSelfShadow = rtUnitSelfShadow_;
     // What the direct light's share of a sunlit colour is told by (rt_apply).
     in.ambientColor = glm::vec3(currentFrameData.ambientColor);
-    in.unitShadowReach = rtUnitShadowReach_;
     in.minBrightness = rtMinBrightnessFactor(rtMinBrightnessPercent_);
     // By the drawn sun's own height: at night in.sunDir is the light's
     // direction, which stands above the horizon with no sun in it.

@@ -988,7 +988,7 @@ constexpr const char* kGraphicsApplyKeys[] = {
     "animatedportraits",
     "fogskyblend", "fogstrength", "sharpstars", "lightshafts", "mistdensity", "sunshafts", "volumetriclight",
     "lensflare",
-    "screenglow", "raytracedlighting", "rtfullres", "rtsoftlamps", "rtrealisticfalloff", "rtpointselfshadow", "rtunitselfshadow", "rtroomsun", "rtunitshadowreach", "rtminbrightness", "rtlightreach", "rtwater", "rtswimwaves", "interactivewater", "rtwaveamp", "rtwavefreq", "physwaves", "physwind", "weatherwaves", "watertess", "watertessdensity", "shorewaves", "ridewaves", "rtnormalkeep", "rtnormalface", "rteyebrighten", "rteyeseconds",
+    "screenglow", "raytracedlighting", "rtfullres", "rtsoftlamps", "rtrealisticfalloff", "rtpointselfshadow", "rtunitselfshadow", "rtroomsun", "rtminbrightness", "rtlightreach", "rtwater", "rtswimwaves", "interactivewater", "rtwaveamp", "rtwavefreq", "physwaves", "physwind", "weatherwaves", "watertess", "watertessdensity", "shorewaves", "ridewaves", "rtnormalkeep", "rtnormalface", "rteyebrighten", "rteyeseconds",
     "rteyesensitivity",
     "rtsunrays", "rtaorays", "rtpointrays", "rtbouncerays",
     // The Debug Graphics settings: each applies all of them.
@@ -1230,7 +1230,6 @@ constexpr FieldBinding kFieldBindings[] = {
     {.key = "rtrealisticfalloff", .asBool = &SettingsPanel::pendingRtRealisticFalloff},
     {.key = "rtpointselfshadow", .asBool = &SettingsPanel::pendingRtPointSelfShadow},
     {.key = "rtunitselfshadow", .asBool = &SettingsPanel::pendingRtUnitSelfShadow},
-    {.key = "rtunitshadowreach", .asInt = &SettingsPanel::pendingRtUnitShadowReach},
     {.key = "rtminbrightness", .asInt = &SettingsPanel::pendingRtMinBrightness},
     {.key = "rtlightreach", .asInt = &SettingsPanel::pendingRtLightReach},
     {.key = "rtwater", .asBool = &SettingsPanel::pendingRtWater},
@@ -1772,8 +1771,6 @@ void SettingsPanel::applySettingSideEffects(const std::string& key) {
         }
     } else if (key == "rtparticlelights") {
         if (renderer) renderer->setRtParticleLights(pendingRtParticleLights);
-    } else if (key == "rtunitshadowreach") {
-        if (renderer) renderer->setRtUnitShadowReach(static_cast<float>(pendingRtUnitShadowReach));
     } else if (key == "rtminbrightness") {
         if (renderer) renderer->setRtMinBrightness(pendingRtMinBrightness);
     } else if (key == "rtlightreach") {
