@@ -495,6 +495,9 @@ static int lua_SendChatMessage(lua_State* L) {
             return 0;
         }
     }
+    // Tutorial 0x16 marked seen (0x00530450, its CMSG_TUTORIAL_FLAG the first
+    // time) right after the dead test (0x0050d170).
+    gh->flagTutorial(0x16);
     // Then the line as it goes out: tokens named and slurred (0x00577d00,
     // 0x00577f60), cut at its first line break (0x007e1640), and its escapes
     // walked - "||" and "|c...|r" pass, a "|c" without "|r" cuts the line,
@@ -2433,9 +2436,16 @@ void registerSocialLuaAPI(lua_State* L) {
                 return luaL_error(L, "Usage(RenamePetition(\"name\")");
             auto* gh = getGameHandler(L);
             const char* newName = luaL_optstring(L, 1, "");
-            if (gh && newName && *newName) {
-                gh->renamePetition(gh->getPetitionInfo().petitionGuid, newName);
+            // With a petition open (0x00c22b20) the name passes the charter
+            // name rules first (0x00599ed0 -> 0x007e1f60); a refused one -
+            // an empty one too - is worded on the error line (0x005218c0)
+            // and nothing is sent.
+            if (!gh || gh->getPetitionInfo().petitionGuid == 0) return 0;
+            if (const uint32_t reason = game::name_rules::checkCharterName(newName ? newName : "")) {
+                gh->showNameError(reason);
+                return 0;
             }
+            gh->renamePetition(gh->getPetitionInfo().petitionGuid, newName);
             return 0;
         }},
                 // --- Arena team invitations, and disbanding one ---

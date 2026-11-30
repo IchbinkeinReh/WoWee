@@ -223,6 +223,32 @@ TEST_CASE("an item is found by its name only once its object was made (T560)", "
     CHECK(ui.is("GetItemInfo('Verderbnis') == nil"));
 }
 
+// CMSG review 8: a group invite (0x006d4300), a friend added (0x006b5400) and
+// a chat line (0x0050d170) each mark their tutorial seen first (0x00530450):
+// CMSG_TUTORIAL_FLAG 0x11 / 0x15 / 0x16, once. SetCurrentTitle wants a
+// number (0x00522e30).
+TEST_CASE("an invite, a friend and a chat line mark their tutorials", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    Interface ui(s);
+    const auto flags = [&] {
+        std::vector<uint32_t> out;
+        for (auto p : s.sent().of(Opcode::CMSG_TUTORIAL_FLAG)) out.push_back(p.readUInt32());
+        return out;
+    };
+    ui.run("InviteUnit('Somebody')");
+    ui.run("InviteUnit('Somebody')");
+    CHECK(flags() == std::vector<uint32_t>{0x11});
+    CHECK(s.sent().of(Opcode::CMSG_GROUP_INVITE).size() == 2);
+    ui.run("AddFriend('Somebody')");
+    CHECK(flags() == std::vector<uint32_t>{0x11, 0x15});
+    ui.run("SendChatMessage('hi', 'SAY')");
+    ui.run("SendChatMessage('again', 'SAY')");
+    CHECK(flags() == std::vector<uint32_t>{0x11, 0x15, 0x16});
+    CHECK(ui.is("not pcall(SetCurrentTitle)"));
+}
+
 // 0x006351f0 -> 0x0067cbd0(data, 0): a count byte, then that many records,
 // each read as the single answer's - a not-found id is the whole record.
 TEST_CASE("an item answer of many is a count and then its records (0x006351f0)", "[replay][interface]") {

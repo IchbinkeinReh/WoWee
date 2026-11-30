@@ -1841,6 +1841,9 @@ std::string SocialHandler::getWhoClassName(uint32_t classId) const {
 
 void SocialHandler::addFriend(const std::string& playerName, const std::string& note) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    // 0x006b5400 first marks tutorial 0x15 seen (0x00530450, its
+    // CMSG_TUTORIAL_FLAG the first time).
+    owner_.flagTutorial(0x15);
     // The request goes out without a word (0x006b6e10); the server's answer,
     // SMSG_FRIEND_STATUS, is what is said. An empty name goes too (T501):
     // 0x006b6af0 sends whatever string it is given, and 0x006b5400 copies
@@ -2561,6 +2564,9 @@ void SocialHandler::handleDuelWinner(network::Packet& packet) {
 
 void SocialHandler::inviteToGroup(const std::string& playerName, uint32_t roles) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    // 0x006d4300 first marks tutorial 0x11 seen (0x00530450, its
+    // CMSG_TUTORIAL_FLAG the first time) - before the self test.
+    owner_.flagTutorial(0x11);
     // One's own name, matched without case, is refused before the request
     // (0x006d4300): ERR_INVITE_SELF.
     if (const Character* self = owner_.getActiveCharacter(); self && !playerName.empty()) {

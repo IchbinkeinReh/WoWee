@@ -1438,15 +1438,14 @@ static uint64_t refundItemGuid(game::GameHandler* gh, int bag, int slot, bool is
 static int lua_GetContainerItemPurchaseInfo(lua_State* L) {
     // money, honorPoints, arenaPoints, itemCount, refundSeconds.
     //
-    // This answered five nils on the reading that the refund window is server
-    // state this client is never sent. It is sent - as a reply to
-    // CMSG_ITEM_REFUND_INFO, which nothing here had ever asked. So the first
-    // call for an item asks and answers nothing, and the reply fires
-    // UPDATE_INVENTORY_ALERTS, which is what brings the interface back.
+    // The item's refund record (item +0x3d4) as SMSG_ITEM_REFUND_INFO_RESPONSE
+    // left it; 0x005d8d80 asks nothing itself (T561: it sent
+    // CMSG_ITEM_REFUND_INFO for every item clicked at a merchant). The record
+    // is asked for as a refundable item's object is made (0x0070aa40 ->
+    // 0x007089e0).
     //
     // containerframe.lua treats a nil fifth return as "not refundable" and
-    // stops, so answering nothing while the question is in flight is the
-    // correct thing rather than a placeholder. The reference (0x005d8d80)
+    // stops. The reference (0x005d8d80)
     // answers *no values at all* for every refusal it makes - no local player,
     // no item at the place named, no record on it, window run down - and the
     // branches below follow it. Unpacked into containerframe.lua:632's five
@@ -1464,7 +1463,6 @@ static int lua_GetContainerItemPurchaseInfo(lua_State* L) {
 
     const auto* info = gh->getItemRefundInfo(guid);
     if (!info) {
-        gh->requestItemRefundInfo(guid);
         return 0;
     }
 
@@ -6094,6 +6092,26 @@ static int lua_PutItemInBag(lua_State* L) {
         lua_pushboolean(L, 1);
         return 1;
     }
+    const int targetContainer = isWorn ? game::slots::wornBagContainer(bagIndex)
+                                       : game::slots::bankBagContainer(bagIndex);
+    // 0x005e8d30: an item already inside this bag is only put back
+    // (0x00519280(1, 1)).
+    if (srcBag == static_cast<uint8_t>(targetContainer)) {
+        clearCursor(L);
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    // A bag on the cursor (the item object a container, OBJECT_FIELD_TYPE
+    // 0x4) changes places with the worn one (0x006df890), as one from the
+    // bag bar does - it does not go inside.
+    if (const auto* held = gh->getItemInfo(cursorItemId()); held && held->containerSlots > 0) {
+        const size_t parked = parkedEquipMoves(L);
+        gh->swapContainerItems(srcBag, srcSlot, 0xFF,
+                               static_cast<uint8_t>(game::slots::toWireSlot(inventoryId)));
+        dropCursorAfterMove(L, parked);
+        lua_pushboolean(L, 1);
+        return 1;
+    }
     // Into the bag, wherever the server puts it: CMSG_AUTOSTORE_BAG_ITEM
     // (0x005e8d30 -> 0x006dbae0), source bag and slot and the bag. A slot
     // chosen here and swapped into never joined a stack already in the bag,
@@ -6131,16 +6149,25 @@ static int lua_PutItemInBackpack(lua_State* L) {
         luaPushOneOrNil(L, 0);
         return 1;
     }
-    const int free = gh->getInventory().findFreeBackpackSlot();
-    // 0x005ea7f0 -> 0x005e8d30 -> SwapItems (0x006df890, kind 0x16).
-    if (free >= 0 && !taint::allowed(L, 0x16)) return 0;
-    if (free >= 0) {
-        const size_t parked = parkedEquipMoves(L);
-        gh->swapContainerItems(srcBag, srcSlot, 0xFF,
-                               static_cast<uint8_t>(game::slots::backpackWireSlot(free)));
-        // The whole cursor, as PutItemInBag (T351).
-        dropCursorAfterMove(L, parked);
+    // 0x005e8d30(0xff): an item already in the backpack (slots 23-38) is
+    // only put back (0x00519280(1, 1)).
+    if (srcBag == 0xFF && srcSlot >= 23 && srcSlot <= 38) {
+        clearCursor(L);
+        luaPushOneOrNil(L, 1);
+        return 1;
     }
+    // Anything else goes as CMSG_AUTOSTORE_BAG_ITEM to bag 255 (0x006dbae0):
+    // the realm stacks it or finds the slot, and says when there is none -
+    // this picked a free slot itself and swapped into it, silent when full.
+    if (game::wireOpcode(game::Opcode::CMSG_AUTOSTORE_BAG_ITEM) != 0xFFFF) {
+        network::Packet packet(game::wireOpcode(game::Opcode::CMSG_AUTOSTORE_BAG_ITEM));
+        packet.writeUInt8(srcBag);
+        packet.writeUInt8(srcSlot);
+        packet.writeUInt8(0xFF);
+        gh->sendInterfaceRequest(packet);
+    }
+    // 0x00519280(0, 1): the cursor emptied.
+    clearCursor(L);
     luaPushOneOrNil(L, 1);
     return 1;
 }

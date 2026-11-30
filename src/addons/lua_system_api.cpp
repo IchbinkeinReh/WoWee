@@ -11705,10 +11705,28 @@ void registerSystemLuaAPI(lua_State* L) {
                 // is nothing to check here that the server does not check
                 // better.
                 {"SetCurrentTitle", [](lua_State* L) -> int {
+            // 0x00522e30: a number, else the usage line.
+            if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: SetCurrentTitle(titleMaskID)");
             auto* gh = getGameHandler(L);
-            // 0x00522e30: insecure code only inside a hardware event.
-            if (gh && !taint::allowedInHardwareEvent(L)) return 0;
-            if (gh) gh->sendSetTitle(static_cast<int32_t>(luaL_optnumber(L, 1, -1)));
+            if (!gh) return 0;
+            // Insecure code only inside a hardware event.
+            if (!taint::allowedInHardwareEvent(L)) return 0;
+            // More than ten within a minute (0x00acc600 / 0x00bd0cb8):
+            // ERR_CLIENT_LOCKED_OUT (0x88) and nothing sent.
+            static int sends = 0;
+            static double windowStart = 0.0;
+            if (++sends > 10) {
+                const double now = core::appTimeSeconds();
+                if (now - windowStart < 60.0) {
+                    gh->playGameErrorSound("ERR_CLIENT_LOCKED_OUT");
+                    gh->addUIError(game::interfaceString("ERR_CLIENT_LOCKED_OUT",
+                                                         "You can't do that right now."));
+                    return 0;
+                }
+                windowStart = now;
+                sends = 0;
+            }
+            gh->sendSetTitle(static_cast<int32_t>(lua_tonumber(L, 1)));
             return 0;
         }},
                 // GetInspectArenaTeamData(index) → name, size, rating,
