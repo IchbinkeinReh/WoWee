@@ -6222,6 +6222,8 @@ public:
     auto& npcQuestStatusRef() { return npcQuestStatus_; }
     auto& achievementDatesRef() { return achievementDates_; }
     auto& achievementNameCacheRef() { return achievementNameCache_; }
+    auto& achievementCriterionByIdRef() { return achievementCriterionById_; }
+    auto& achievementSharedCacheRef() { return achievementSharedCache_; }
     auto& earnedAchievementsRef() { return earnedAchievements_; }
 
     // ── Social, Chat & Contacts ──────────────────────────────────────

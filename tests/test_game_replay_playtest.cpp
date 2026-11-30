@@ -1779,6 +1779,38 @@ TEST_CASE("an earned achievement leaves the tracked list and is told", "[replay]
     gh.setAddonEventCallback({});
 }
 
+// 0x005b3160: every criteria update is CRITERIA_UPDATE; an untimed one tells
+// each tracked achievement it counts for - its own or one sharing its criteria
+// - by TRACKED_ACHIEVEMENT_UPDATE, which is all the objectives tracker redraws on.
+TEST_CASE("a criteria update tells the tracked achievements it counts for", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    auto& gh = s.handler();
+    gh.achievementCriterionByIdRef()[500] = {.achievementId = 10, .timeLimit = 0};
+    gh.achievementSharedCacheRef()[11] = 10;
+    for (uint32_t id : {10u, 11u, 12u}) REQUIRE(gh.trackAchievement(id));
+    std::vector<std::string> heard;
+    gh.setAddonEventCallback([&](const std::string& event, const std::vector<std::string>& args) {
+        if (event == "CRITERIA_UPDATE" || event == "TRACKED_ACHIEVEMENT_UPDATE")
+            heard.push_back(event + (args.empty() ? "" : " " + args[0]));
+    });
+    const auto update = [&] {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_CRITERIA_UPDATE));
+        p.writeUInt32(500);
+        p.writePackedGuid(3);
+        p.writePackedGuid(Session::kPlayerGuid);
+        for (int i = 0; i < 4; ++i) p.writeUInt32(0);
+        s.receive(p);
+    };
+    update();
+    CHECK(heard == std::vector<std::string>{"CRITERIA_UPDATE", "TRACKED_ACHIEVEMENT_UPDATE 10",
+                                            "TRACKED_ACHIEVEMENT_UPDATE 11"});
+    heard.clear();
+    update();   // the same count again
+    CHECK(heard.size() == 3);
+    gh.setAddonEventCallback({});
+}
+
 // 0x005af490: a list says nothing, and one as long as the list held is skipped.
 TEST_CASE("an equipment set list as long as the one held is skipped", "[replay][playtest]") {
     Session s;

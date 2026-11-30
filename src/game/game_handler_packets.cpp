@@ -2249,16 +2249,13 @@ void GameHandler::registerCoreOpcodes() {
                 // what the server means by the flag and what the panel shows.
                 noteCriteriaForLatestStats(criteriaId, rec.flags);
                 const uint64_t progress = (rec.flags == 1) ? 0 : rec.counter;
-                uint64_t oldProgress = 0;
-                auto cpit = criteriaProgress_.find(criteriaId);
-                if (cpit != criteriaProgress_.end()) oldProgress = cpit->second;
                 criteriaProgress_[criteriaId] = progress;
                 criteriaTimes_[criteriaId] = static_cast<uint32_t>(std::time(nullptr)) - rec.timeElapsed;
                 LOG_DEBUG("SMSG_CRITERIA_UPDATE: id=", criteriaId, " progress=", progress);
                 // CRITERIA_UPDATE, with nothing: the client signals it bare
-                // (0x005b3160), and the interface asks GetAchievementCriteriaInfo.
-                if (progress != oldProgress)
-                    fireAddonEvent("CRITERIA_UPDATE", {});
+                // (0x005b3160), and the interface asks GetAchievementCriteriaInfo
+                // - for every update, a changed count or not.
+                fireAddonEvent("CRITERIA_UPDATE", {});
 
                 // A timed criteria also drives the tracker's countdown. The
                 // message says how far into the window the player is; how long
@@ -2280,6 +2277,19 @@ void GameHandler::registerCoreOpcodes() {
                                     std::to_string(criteriaId),
                                     std::to_string(rec.timeElapsed),
                                     std::to_string(idx.timeLimit)});
+                } else if (idx.achievementId != 0) {
+                    // An untimed one tells each tracked achievement it counts
+                    // for - its own, or one sharing its criteria (Achievement
+                    // +0x34) - by TRACKED_ACHIEVEMENT_UPDATE "%d" with the
+                    // tracked id (0x005b3281..0x005b32d3). The objectives
+                    // tracker redraws only on that event, so its counts stood
+                    // still while the achievement went on.
+                    loadAchievementNameCache();
+                    const std::vector<uint32_t> tracked = getTrackedAchievements();
+                    for (const uint32_t id : tracked) {
+                        if (id == idx.achievementId || getAchievementShared(id) == idx.achievementId)
+                            fireAddonEvent("TRACKED_ACHIEVEMENT_UPDATE", {std::to_string(id)});
+                    }
                 }
             }
         }
