@@ -11712,11 +11712,17 @@ void registerSystemLuaAPI(lua_State* L) {
             // Insecure code only inside a hardware event.
             if (!taint::allowedInHardwareEvent(L)) return 0;
             // More than ten within a minute (0x00acc600 / 0x00bd0cb8):
-            // ERR_CLIENT_LOCKED_OUT (0x88) and nothing sent.
+            // ERR_CLIENT_LOCKED_OUT (0x88) and nothing sent. As 0x00522e30
+            // counts it: the stamp starts at 0 and is set only by the call
+            // that finds the count past ten and the minute over; the clock
+            // is the machine's (0x0086d400: GetTickCount / QPC, seconds since
+            // boot), not the game's - so a session's first eleven go out and
+            // the window counts from the eleventh (T562, as 12340).
             static int sends = 0;
             static double windowStart = 0.0;
             if (++sends > 10) {
-                const double now = core::appTimeSeconds();
+                const double now = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
                 if (now - windowStart < 60.0) {
                     gh->playGameErrorSound("ERR_CLIENT_LOCKED_OUT");
                     gh->addUIError(game::interfaceString("ERR_CLIENT_LOCKED_OUT",
