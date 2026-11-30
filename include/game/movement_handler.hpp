@@ -394,6 +394,10 @@ public:
 
     /// A movement packet for the mover, in server coordinates.
     [[nodiscard]] MovementInfo moverWireInfo();
+    /// The flags as the wire has them (0x006e90e0 -> 0x00987140): 0x80000000
+    /// never goes, and SPLINE_ENABLED (0x8000000) goes while a spline the
+    /// client has not yet marked over (0x400) carries the unit.
+    void splineFlagToWire(MovementInfo& wire, uint64_t guid) const;
 
     /// MSG_MOVE_TELEPORT_ACK goes out once the place teleported to is in
     /// (TeleportAckGate): the world-entry callback holds it when it queues

@@ -1189,6 +1189,7 @@ void MovementHandler::sendMovement(Opcode opcode, std::optional<uint32_t> traile
 
     // Convert canonical → server coordinates for the wire
     MovementInfo wireInfo = movementInfo;
+    splineFlagToWire(wireInfo, mover);
     glm::vec3 serverPos = core::coords::canonicalToServer(glm::vec3(wireInfo.x, wireInfo.y, wireInfo.z));
     wireInfo.x = serverPos.x;
     wireInfo.y = serverPos.y;
@@ -1478,6 +1479,7 @@ network::Packet MovementHandler::buildForceAck(Opcode ackOpcode, uint32_t counte
     ack.writeUInt32(counter);
 
     MovementInfo wire = movementNow(guid);
+    splineFlagToWire(wire, guid);
     wire.time = nextMovementTimestampMs();
     if (guid == owner_.getPlayerGuid()) noteOutgoingPlace(wireOpcode(ackOpcode), wire);
     if (wire.hasFlag(MovementFlags::ONTRANSPORT)) {
@@ -5394,8 +5396,21 @@ float MovementHandler::transportFacingToWire(uint64_t transportGuid, float canon
     return facing ? transport_local::localFacing(*facing, canonicalYaw) : kept;
 }
 
+void MovementHandler::splineFlagToWire(MovementInfo& wire, uint64_t guid) const {
+    if (isPreWotlk()) return;
+    // 0x006e90e0 masks the stored flags with 0x77fffdff; 0x00987140 then
+    // sets 0x8000000 where the unit's spline (+0xbc) is not marked over
+    // (its +0x20 lacks 0x400) - the answers 0x00990420 lets by and the swim
+    // 0x009904e0 lets by say that a spline carries the unit.
+    wire.flags &= 0x77ffffffu;
+    if (const auto splineFlags = keptMoveSplineFlags(guid); splineFlags && (*splineFlags & 0x400u) == 0)
+        wire.flags |= 0x08000000u;
+}
+
 MovementInfo MovementHandler::moverWireInfo() {
-    MovementInfo wire = movementNow(moverInfoOwner_ != 0 ? moverInfoOwner_ : owner_.getPlayerGuid());
+    const uint64_t owner = moverInfoOwner_ != 0 ? moverInfoOwner_ : owner_.getPlayerGuid();
+    MovementInfo wire = movementNow(owner);
+    splineFlagToWire(wire, owner);
     wire.time = nextMovementTimestampMs();
     const glm::vec3 serverPos = core::coords::canonicalToServer(glm::vec3(wire.x, wire.y, wire.z));
     wire.x = serverPos.x;

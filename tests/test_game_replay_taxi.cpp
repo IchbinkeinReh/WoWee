@@ -543,7 +543,8 @@ TEST_CASE("a forced change is answered from where the spline has the player now"
     s.setConnected(true);
     spawn(s, kTaxiFlag, 1149, kBorder530);
     auto& gh = s.handler();
-    const auto height = [&s](uint32_t counter) {
+    uint32_t lastFlags = 0;
+    const auto height = [&s, &lastFlags](uint32_t counter) {
         wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_MOVE_SET_COLLISION_HGT));
         p.writePackedGuid(Session::kPlayerGuid);
         p.writeUInt32(counter);
@@ -556,6 +557,7 @@ TEST_CASE("a forced change is answered from where the spline has the player now"
         REQUIRE(ack.readUInt32() == counter);
         const uint32_t flags = ack.readUInt32();
         CHECK((flags & 0x200u) == 0);
+        lastFlags = flags;
         ack.readUInt16();
         ack.readUInt32();
         glm::vec3 at;
@@ -574,6 +576,8 @@ TEST_CASE("a forced change is answered from where the spline has the player now"
     s.receive(p);
     // Before the next frame has moved anybody on: six seconds along it.
     CHECK(glm::length(height(1) - kBorder530) == Catch::Approx(150.0f).margin(5.0f));
+    // A spline carries the player: SPLINE_ENABLED goes with it (0x00987140).
+    CHECK((lastFlags & 0x08000000u) != 0);
     CHECK(glm::length(height(2) - kBorder530) == Catch::Approx(150.0f).margin(5.0f));
     // The frames go on from there and count nothing twice.
     gh.setUnitClock(handled + 2s);
@@ -587,6 +591,8 @@ TEST_CASE("a forced change is answered from where the spline has the player now"
     q.setReceivedMs(steadyMs() - 60000);
     s.receive(q);
     CHECK(closeTo(height(3), way.back()));
+    // One marked over (0x400) carries it no more.
+    CHECK((lastFlags & 0x08000000u) == 0);
 }
 
 TEST_CASE("an aura's time counts from when its packet came", "[replay][taxi]") {
