@@ -7905,10 +7905,9 @@ static int lua_JoinBattlefield(lua_State* L) {
     if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: JoinBattlefield(index)");   // 0x0054d990
     auto* gh = getGameHandler(L);
     if (!gh) return 0;
-    const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
+    const int index = static_cast<int>(std::llround(lua_tonumber(L, 1)));   // ROUND, 0x0054d990
     const bool asGroup = luaClientSwitchArg(L, 2, false);
 
-    const auto& bgs = gh->getAvailableBgs();
     const uint32_t bgTypeId = currentBattlefieldType(gh);   // 0x00bea53c
     if (bgTypeId == 0) {
         LOG_WARNING("JoinBattlefield: no battleground has been listed, so there is "
@@ -7916,18 +7915,16 @@ static int lua_JoinBattlefield(lua_State* L) {
         return 0;
     }
 
-    uint32_t instanceId = 0;
-    for (const auto& bg : bgs) {
-        if (bg.bgTypeId != bgTypeId) continue;
-        if (index > 0 && index <= static_cast<int>(bg.instanceIds.size())) {
-            instanceId = bg.instanceIds[static_cast<size_t>(index) - 1];
-        }
-        break;
-    }
-
     // The battlemaster the list came from (0x00bea568), none for the panel's.
     const auto* list = gh->lastBattlefieldList();
     const uint64_t battlemaster = list ? list->battlemasterGuid : 0;
+
+    // The instance (0x0054cc70): entry index - 1 of the last list (0x00bea5c4,
+    // count 0x00bea5c0), and only while that list came from a battlemaster -
+    // with the PvP panel's own list (guid 0) it is always 0, first available.
+    uint32_t instanceId = 0;
+    if (list && battlemaster != 0 && index > 0 && index <= static_cast<int>(list->instanceIds.size()))
+        instanceId = list->instanceIds[static_cast<size_t>(index) - 1];
     // An arena (BattlemasterList InstanceType 4, the record 0x0054cc70 reads
     // by 0x00bea53c): CMSG_BATTLEMASTER_JOIN_ARENA with index - 1 as the
     // bracket byte (ArenaFrame passes selection - 3 for a skirmish,

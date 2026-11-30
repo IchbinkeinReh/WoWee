@@ -5445,6 +5445,51 @@ TEST_CASE("an arena is joined with the arena's packet (T467)", "[replay][interfa
     CHECK(s.sent().of(Opcode::CMSG_BATTLEMASTER_JOIN_ARENA).size() == 2);
 }
 
+// 0x0054cc70: a battleground's join names the list's instance index - 1
+// (0x00bea5c4) only while the list came from a battlemaster; the PvP panel's
+// list (guid 0) always joins instance 0.
+TEST_CASE("a battleground instance is joined only from a battlemaster's list (0x0054cc70)",
+          "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::UNIT_FIELD_LEVEL, 80}});
+    Interface ui(s);
+    s.setConnected(true);
+    wowee::game::GameHandlerTestAccess::addBattlemaster(s.handler(), 2, 3);
+    constexpr uint64_t kMaster = 0xF130004DC8001132ull;
+    const auto list = [&](uint64_t master) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_BATTLEFIELD_LIST));
+        p.writeUInt64(master);
+        p.writeUInt8(0);
+        p.writeUInt32(2);
+        p.writeUInt8(0); p.writeUInt8(0);
+        p.writeUInt8(0);
+        p.writeUInt32(0); p.writeUInt32(0); p.writeUInt32(0);
+        p.writeUInt8(0);
+        p.writeUInt32(2);
+        p.writeUInt32(11); p.writeUInt32(12);
+        s.receive(p);
+    };
+    const auto lastJoin = [&](uint64_t master, uint32_t instance) {
+        auto j = s.sent().of(Opcode::CMSG_BATTLEMASTER_JOIN).back();
+        CHECK(j.readUInt64() == master);
+        CHECK(j.readUInt32() == 2);
+        CHECK(j.readUInt32() == instance);
+        CHECK(j.readUInt8() == 0);
+        CHECK(j.getRemainingSize() == 0);
+    };
+    list(kMaster);
+    ui.run("JoinBattlefield(2)");
+    REQUIRE(s.sent().of(Opcode::CMSG_BATTLEMASTER_JOIN).size() == 1);
+    lastJoin(kMaster, 12);
+    ui.run("JoinBattlefield(3)");   // past the list: first available
+    REQUIRE(s.sent().of(Opcode::CMSG_BATTLEMASTER_JOIN).size() == 2);
+    lastJoin(kMaster, 0);
+    list(0);
+    ui.run("JoinBattlefield(2)");
+    REQUIRE(s.sent().of(Opcode::CMSG_BATTLEMASTER_JOIN).size() == 3);
+    lastJoin(0, 0);
+}
+
 // T552: RequestInspectHonorData (0x005e9140) asks for the inspect target
 // NotifyInspect set (0x00c24220) - the honour and the arena teams - even
 // before any inspect answer is in.
