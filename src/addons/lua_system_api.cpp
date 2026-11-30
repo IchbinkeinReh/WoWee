@@ -4324,15 +4324,13 @@ static int lua_ReturnNothing(lua_State*) { return 0; }
 /// counterpart in the game, kept here so the getter and setter agree.
 static int& selectedDisplayChannel() { static int selected = 0; return selected; }
 
-/// The channel pane's roster request (0x004fe530 with 0x3d2): the channel's
-/// name on CMSG_CHANNEL_DISPLAY_LIST, sent when the pane turns to a channel
-/// other than the one it last asked about - not on every redraw.
+/// The channel pane's roster request (0x00504490): the channel's name on
+/// CMSG_CHANNEL_DISPLAY_LIST, sent when the pane turns to a channel other
+/// than the one it shows - not on every redraw. The chat handler keeps which
+/// one that is, as the SMSG_USERLIST_* handlers act for it alone.
 static void requestDisplayRoster(game::GameHandler* gh, const std::string& name) {
-    static std::string lastAsked;
-    if (!gh || name.empty() || name == lastAsked) return;
-    lastAsked = name;
-    if (auto* chat = gh->getChatHandler())
-        chat->sendChannelNameCommand(game::Opcode::CMSG_CHANNEL_DISPLAY_LIST, name);
+    if (!gh || name.empty()) return;
+    if (auto* chat = gh->getChatHandler()) chat->displayChannelRoster(name);
 }
 
 /// One row of the channel pane, as 0x00504840 lays them out (0x20 bytes each

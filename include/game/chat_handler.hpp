@@ -91,6 +91,13 @@ public:
     /// ChannelToggleAnnouncements and DeclineInvite - the opcode and the
     /// channel's name, nothing sent when the argument names no channel.
     void sendChannelNameCommand(Opcode op, const std::string& channel);
+    /// 0x00504490 with a chat channel: the channel pane's roster turns to
+    /// `channel` (0x00b743e0, kind 0x00b743dc = 0) and asks for it with
+    /// CMSG_CHANNEL_DISPLAY_LIST - nothing when it already shows that one.
+    void displayChannelRoster(const std::string& channel);
+    /// Whether the pane shows this channel's roster: SMSG_USERLIST_* act only
+    /// for that one (0x00504130 / 0x005042f0 / 0x00500380).
+    [[nodiscard]] bool isDisplayedChannel(const std::string& channel) const;
     /// CMSG_SET_CHANNEL_WATCH and CMSG_CLEAR_CHANNEL_WATCH (0x004ffc30,
     /// 0x004ffc50).
     void setChannelWatch(const std::string& channel);
@@ -373,6 +380,9 @@ private:
     std::deque<RememberedLine> chatLineSenders_;
     uint32_t nextChatLineId_ = 1;
     std::unordered_map<std::string, std::vector<ChannelMember>> channelRosters_;
+    /// The chat channel whose roster the pane shows (0x00b743e0); empty for
+    /// none (kind 4: at the start, 0x0050edd0, and when it is left, 0x00507900).
+    std::string displayedChannel_;
     /// The channel rosters waiting on names, and the guids still outstanding for
     /// each.
     ///

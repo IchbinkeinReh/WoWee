@@ -14,6 +14,7 @@
 #include "game/name_rules.hpp"
 #include "game/player_display_flags.hpp"
 #include "game/chat_gesture.hpp"
+#include "game/chat_handler.hpp"
 #include "game/client_text_copy.hpp"
 #include "game/quest_handler.hpp"
 #include "game/quest_link.hpp"
@@ -7411,6 +7412,44 @@ TEST_CASE("a channel's member list waits for its names before it is printed (0x0
     answer(0x51, "Aona");
     REQUIRE(lines() == 1);
     CHECK(s.handler().getChatHistory().back().message == "*Aona");
+}
+
+// 0x00504130 / 0x005042f0 / 0x00500380: a member joining, leaving or changing
+// is heard only for the channel the pane shows (0x00b743e0, set by 0x00504490
+// with CMSG_CHANNEL_DISPLAY_LIST); before, every channel's roster took them,
+// so a channel never shown counted the one joiner as all its members.
+TEST_CASE("member changes are heard only for the channel the pane shows (0x00504130)", "[replay][interface]") {
+    Session s;
+    s.setConnected(true);
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    auto* chat = s.handler().getChatHandler();
+    REQUIRE(chat != nullptr);
+    const auto userlist = [&](Opcode op, const char* channel, uint64_t guid) {
+        wowee::network::Packet p(wowee::game::wireOpcode(op));
+        p.writeUInt64(guid);
+        if (op != Opcode::SMSG_USERLIST_REMOVE) p.writeUInt8(0x00);
+        p.writeUInt8(0x18);
+        p.writeUInt32(1);
+        p.writeString(channel);
+        s.receive(p);
+    };
+    userlist(Opcode::SMSG_USERLIST_ADD, "Handel", 0x51);
+    CHECK(s.handler().getChannelRoster("Handel").empty());
+
+    chat->displayChannelRoster("Handel");
+    chat->displayChannelRoster("handel");   // the one it shows: not asked again
+    CHECK(s.sent().of(Opcode::CMSG_CHANNEL_DISPLAY_LIST).size() == 1);
+    userlist(Opcode::SMSG_USERLIST_ADD, "HANDEL", 0x51);
+    userlist(Opcode::SMSG_USERLIST_ADD, "Allgemein", 0x52);
+    CHECK(s.handler().getChannelRoster("HANDEL").size() == 1);
+    CHECK(s.handler().getChannelRoster("Allgemein").empty());
+    userlist(Opcode::SMSG_USERLIST_REMOVE, "HANDEL", 0x51);
+    CHECK(s.handler().getChannelRoster("HANDEL").empty());
+
+    chat->displayChannelRoster("Allgemein");
+    CHECK(s.sent().of(Opcode::CMSG_CHANNEL_DISPLAY_LIST).size() == 2);
+    CHECK_FALSE(chat->isDisplayedChannel("Handel"));
+    CHECK(chat->isDisplayedChannel("allgemein"));
 }
 
 // T404: GetBarberShopStyleInfo(4) answers nothing for a race without skin

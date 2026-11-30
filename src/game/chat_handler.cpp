@@ -1967,6 +1967,28 @@ void ChatHandler::sendChannelNameCommand(Opcode op, const std::string& channel) 
     owner_.getSocket()->send(packet);
 }
 
+namespace {
+// 0x0076ea40: channel names compared with ASCII letters folded.
+bool sameChannelName(const std::string& a, const std::string& b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+        return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+    });
+}
+}  // namespace
+
+void ChatHandler::displayChannelRoster(const std::string& channel) {
+    if (channel.empty() || sameChannelName(channel, displayedChannel_)) return;
+    displayedChannel_ = channel;
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    network::Packet packet(wireOpcode(Opcode::CMSG_CHANNEL_DISPLAY_LIST));
+    packet.writeString(channel);
+    owner_.getSocket()->send(packet);
+}
+
+bool ChatHandler::isDisplayedChannel(const std::string& channel) const {
+    return !displayedChannel_.empty() && sameChannelName(channel, displayedChannel_);
+}
+
 void ChatHandler::setChannelWatch(const std::string& channel) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     const std::string name = resolveChannelArg(channel);
@@ -2243,6 +2265,8 @@ void ChatHandler::handleChannelNotify(network::Packet& packet) {
         channelSlots_.left(data.zoneChannelId, data.channelName);
         slotId = data.zoneChannelId;
         ownedChannels_.erase(data.channelName);
+        // 0x00507900: the pane's roster was this channel's - it shows none now.
+        if (isDisplayedChannel(data.channelName)) displayedChannel_.clear();
         // Case 0x03 hands the row to 0x00507900, which marks it leaving and
         // ends in the refresh - and that is inside the case, before the line
         // the switch writes on the way out.  The channel suspending with its
@@ -2964,6 +2988,10 @@ void ChatHandler::handleUserlistAdd(network::Packet& packet, UserlistChange chan
     const uint8_t chanFlags = packet.readUInt8();  // the channel's own flags
     packet.readUInt32();   // how many are in it now
     const std::string chanName = packet.readString();
+    // 0x00504130 / 0x00500380: only for the channel the pane shows
+    // (0x00b743dc == 0, the name 0x00b743e0); any other is passed over
+    // whole, its flags byte included.
+    if (!isDisplayedChannel(chanName)) return;
     // The channel's byte goes onto the slot before the member row is touched,
     // which is the order 0x00500380 reads them in - and it is what a menu that
     // is already open is waiting to hear about.
@@ -2977,6 +3005,7 @@ void ChatHandler::handleUserlistRemove(network::Packet& packet) {
     const uint8_t chanFlags = packet.readUInt8();  // the channel's own flags
     packet.readUInt32();   // how many are in it now
     const std::string chanName = packet.readString();
+    if (!isDisplayedChannel(chanName)) return;     // 0x005042f0, as the add
     noteChannelFlags(chanName, chanFlags);         // same order as the add
     applyUserlistChange(chanName, guid, 0, UserlistChange::remove);
 }
