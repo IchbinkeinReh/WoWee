@@ -1395,7 +1395,30 @@ const std::array<GameHandler::TradeSlot, GameHandler::TRADE_SLOT_COUNT>& GameHan
         // Convert InventoryHandler::TradeSlot → GameHandler::TradeSlot (different struct layouts)
         static std::array<TradeSlot, TRADE_SLOT_COUNT> converted{};
         const auto& src = inventoryHandler_->getMyTradeSlots();
+        const auto& guids = inventoryHandler_->getMyTradeItemGuids();
         for (size_t i = 0; i < TRADE_SLOT_COUNT; i++) {
+            // The own half is the item put there (0x00587eb0 / 0x00586d00 read
+            // the item object of the guid 0x005869a0 kept, 0xbfa620): AC sends
+            // SMSG_TRADE_STATUS_EXTENDED for this side to the partner only, so
+            // a row from the realm alone left Locki's half empty and the bag
+            // item unlocked (T553).
+            const auto online = guids[i] ? onlineItems_.find(guids[i]) : onlineItems_.end();
+            if (online != onlineItems_.end()) {
+                TradeSlot row;
+                row.itemId = online->second.entry;
+                const auto* info = getItemInfo(row.itemId);
+                row.displayId = info ? info->displayInfoId : src[i].displayId;
+                row.stackCount = online->second.stackCount;
+                row.itemGuid = guids[i];
+                row.inst = itemLinkInstance(guids[i]);
+                row.creatorGuid = online->second.creatorGuid;
+                row.maxDurability = online->second.maxDurability;
+                row.durability = online->second.curDurability;
+                row.occupied = row.itemId != 0;
+                converted[i] = row;
+                continue;
+            }
+            converted[i] = TradeSlot{};
             converted[i].itemId = src[i].itemId;
             converted[i].displayId = src[i].displayId;
             converted[i].stackCount = src[i].stackCount;

@@ -6702,6 +6702,12 @@ void InventoryHandler::setTradeItem(uint8_t tradeSlot, uint8_t srcBag, uint8_t s
     if (tradeSlot == TRADE_SLOT_NONTRADED)
         owner_.fireAddonEvent("TRADE_POTENTIAL_BIND_ENCHANT",
                               {eventBool(enchantWouldBind(myTradeItemGuids_[tradeSlot]))});
+    // 0x005869a0 keeps the item's guid for the slot (0xbfa620) - the own half
+    // of the window is drawn from that item (0x00587eb0), the realm never
+    // sends this side's offer back (T553) - and says so: TRADE_PLAYER_ITEM_CHANGED
+    // (0x136) with slot + 1.
+    if (tradeSlot < TRADE_SLOT_COUNT)
+        owner_.fireAddonEvent("TRADE_PLAYER_ITEM_CHANGED", {std::to_string(tradeSlot + 1)});
 }
 
 const char* InventoryHandler::tradeBagRefusal(uint8_t bag, uint8_t slot) const {
@@ -6775,6 +6781,9 @@ void InventoryHandler::clearTradeItem(uint8_t tradeSlot) {
     // Emptied, the slot that is not traded says no (0x00586aa0).
     if (tradeSlot == TRADE_SLOT_NONTRADED)
         owner_.fireAddonEvent("TRADE_POTENTIAL_BIND_ENCHANT", {eventBool(false)});
+    // 0x005869a0 with no item: the slot's guid zeroed, TRADE_PLAYER_ITEM_CHANGED.
+    if (tradeSlot < TRADE_SLOT_COUNT)
+        owner_.fireAddonEvent("TRADE_PLAYER_ITEM_CHANGED", {std::to_string(tradeSlot + 1)});
 }
 
 void InventoryHandler::setTradeGold(uint64_t amount) {

@@ -159,6 +159,8 @@ public:
     /// if it is the one a trade request went to (0x00703c60).
     void onPlayerNameKnown(uint64_t guid, const std::string& name);
     const std::array<TradeSlot, TRADE_SLOT_COUNT>& getMyTradeSlots() const { return myTradeSlots_; }
+    /// The item put into each own trade slot (0xbfa620, 0x005869a0), 0 for none.
+    const std::array<uint64_t, TRADE_SLOT_COUNT>& getMyTradeItemGuids() const { return myTradeItemGuids_; }
     const std::array<TradeSlot, TRADE_SLOT_COUNT>& getPeerTradeSlots() const { return peerTradeSlots_; }
     uint64_t getMyTradeGold() const { return myTradeGold_; }
     uint64_t getPeerTradeGold() const { return peerTradeGold_; }

@@ -11055,6 +11055,40 @@ TEST_CASE("a right-click offers a bag item to the trade, a bound one is refused 
     CHECK(offers().size() == 1);
 }
 
+// T553: the own half of the trade window is the item put there (0x005869a0
+// keeps its guid, 0x00587eb0 reads the item object) - the realm sends this
+// side's SMSG_TRADE_STATUS_EXTENDED to the partner only. The slot says
+// TRADE_PLAYER_ITEM_CHANGED, the bag item is locked, and clearing lets it go.
+TEST_CASE("an item put into the trade shows on the own side and is locked (T553)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    ui.run("ClearCursor()");
+    carryForAuction(s, 7, 0x4000000000000D01ull, 2589, 7);
+    wowee::network::Packet open(wowee::game::wireOpcode(Opcode::SMSG_TRADE_STATUS));
+    open.writeUInt32(2);
+    open.writeUInt32(0);
+    s.receive(open);
+    REQUIRE(s.handler().isTradeOpen());
+    ui.run("seen = {} local f = CreateFrame('Frame') f:RegisterEvent('TRADE_PLAYER_ITEM_CHANGED') "
+           "f:SetScript('OnEvent', function(self, event, a) seen[#seen + 1] = a end)");
+    ui.run("PickupContainerItem(0, 8)");
+    REQUIRE(ui.is("CursorHasItem()"));
+    ui.run("ClickTradeButton(1)");
+    REQUIRE(s.sent().of(Opcode::CMSG_SET_TRADE_ITEM).size() == 1);
+    CHECK(ui.is("#seen == 1 and tostring(seen[1]) == '1'"));
+    CHECK(s.handler().getMyTradeSlots()[0].itemId == 2589);
+    CHECK(ui.is("select(1, GetTradePlayerItemInfo(1)) == 'Item 2589'"));
+    CHECK(ui.is("select(3, GetTradePlayerItemInfo(1)) == 7"));
+    CHECK(ui.is("select(3, GetContainerItemInfo(0, 8))"));
+    ui.run("ClickTradeButton(1, true)");
+    REQUIRE(s.sent().of(Opcode::CMSG_CLEAR_TRADE_ITEM).size() == 1);
+    CHECK(ui.is("#seen == 2 and tostring(seen[2]) == '1'"));
+    CHECK(s.handler().getMyTradeSlots()[0].itemId == 0);
+    CHECK(ui.is("not select(3, GetContainerItemInfo(0, 8))"));
+}
+
 // T504 rest: ClickTradeButton lets a soulbound item still tradeable (0x100,
 // made within two hours of played time) into slots 1-6 (0x00708b40); with
 // the partner's slot 7 filled, a right-click on an item whose use spell
