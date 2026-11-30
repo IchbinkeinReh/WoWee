@@ -2837,8 +2837,14 @@ static int lua_ClickSendMailItemButton(lua_State* L) {
         // names an item whatever square it came from.  So the words are said
         // only for the two sources these attach paths can read at all: a
         // backpack square or a bag square, where it is the row and not the item
-        // that failed.
-        if (s_cursorBag >= 0) {
+        // that failed. A row the letter has - the one named, or a free one for
+        // a drop - means the item itself was refused (0x0056fff0 has said why
+        // and returned): no second line (T565).
+        const int limit = game::InventoryHandler::maxSendableMailAttachments();
+        bool rowThere = row >= 0 && row < limit;
+        for (int r = 0; row < 0 && r < limit && r < static_cast<int>(rows.size()); ++r)
+            if (!rows[static_cast<size_t>(r)].occupied()) rowThere = true;
+        if (s_cursorBag >= 0 && !rowThere) {
             gh->sayGameError(game::server_notice::kMailInvalidAttachmentSlot);
             gh->playGameErrorSound(game::server_notice::kMailInvalidAttachmentSlot.key);
         }
