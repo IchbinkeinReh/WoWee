@@ -3785,6 +3785,13 @@ void SocialHandler::handleGuildEvent(network::Packet& packet) {
             // The member removed, then who removed them - the order the server
             // sends and ERR_GUILD_REMOVE_SS reads them in.
             msg = interfaceFormat("ERR_GUILD_REMOVE_SS", "%s has been kicked out of the guild by %s.", {s(0), s(1)});
+            // 0x006d92d0 case 5: the player removed drops every guild name
+            // from the name completion (0x0057b0d0(2)), as a quit does - here
+            // the roster is that list, so it goes as at a quit.
+            if (!s(0).empty() && s(0) == ownName(owner_)) {
+                guildRoster_ = GuildRosterData{};
+                hasGuildRoster_ = false;
+            }
             break;
         case GuildEvent::LEADER_IS:
             msg = interfaceFormat("ERR_GUILD_LEADER_IS_S", "%s is the leader of your guild.", {s(0)});
@@ -3798,6 +3805,9 @@ void SocialHandler::handleGuildEvent(network::Packet& packet) {
             guildRankNames_.clear();
             guildRoster_ = GuildRosterData{};
             hasGuildRoster_ = false;
+            // 0x006d92d0 case 8: and the vault let go (0x005a4270(0):
+            // GUILDBANKFRAME_CLOSED), as at a quit.
+            if (auto* inv = owner_.getInventoryHandler()) inv->closeGuildBank();
             if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("PLAYER_GUILD_UPDATE", {});
             break;
         case GuildEvent::SIGNED_ON:

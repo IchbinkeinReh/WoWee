@@ -4324,6 +4324,54 @@ TEST_CASE("guild command results and invites as 12340 tells them (0x006cc590)", 
     CHECK(s.handler().getChatHistory().size() == before + 1);
 }
 
+// 0x006d92d0 case 5: the player kicked drops the guild's names from the
+// name completion (0x0057b0d0(2)) - here the roster, as at a quit; case 8
+// (disbanded) lets the vault go too (0x005a4270(0)).
+TEST_CASE("kicked or disbanded, the guild's names and vault go (0x006d92d0)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    auto& gh = s.handler();
+    wowee::game::GameHandlerTestAccess::setCharacter(gh, "A", "Locki", Session::kPlayerGuid);
+    std::vector<std::string> events;
+    gh.setAddonEventCallback([&](const std::string& name, const std::vector<std::string>&) { events.push_back(name); });
+    const auto roster = [&] {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_GUILD_ROSTER));
+        p.writeUInt32(1);
+        p.writeString("");
+        p.writeString("");
+        p.writeUInt32(1);
+        for (int i = 0; i < 14; ++i) p.writeUInt32(0);
+        p.writeUInt64(0x11);
+        p.writeUInt8(1);
+        p.writeString("Aona");
+        p.writeUInt32(0);
+        for (uint8_t v : {70, 9, 1}) p.writeUInt8(v);
+        p.writeUInt32(1637);
+        p.writeString("");
+        p.writeString("");
+        s.receive(p);
+    };
+    const auto event = [&](uint8_t type, std::vector<std::string> strings) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_GUILD_EVENT));
+        p.writeUInt8(type);
+        p.writeUInt8(static_cast<uint8_t>(strings.size()));
+        for (const auto& v : strings) p.writeString(v);
+        s.receive(p);
+    };
+    roster();
+    REQUIRE(gh.getGuildRoster().members.size() == 1);
+    event(5, {"Bern", "Aona"});    // someone else kicked: kept
+    CHECK(gh.getGuildRoster().members.size() == 1);
+    event(5, {"Locki", "Aona"});   // the player: gone
+    CHECK(gh.getGuildRoster().members.empty());
+    roster();
+    REQUIRE(gh.getGuildRoster().members.size() == 1);
+    events.clear();
+    event(8, {});
+    CHECK(gh.getGuildRoster().members.empty());
+    CHECK(std::count(events.begin(), events.end(), "GUILDBANKFRAME_CLOSED") == 1);
+}
+
 // 0x005a4800: types 4, 5, 6, 8, 9 are money, the rest an item and a count;
 // the log is told at once only while a vault is open (0x00c1dc10).
 TEST_CASE("a guild bank log reads its rows by type and is told with a vault open (0x005a4800)",
