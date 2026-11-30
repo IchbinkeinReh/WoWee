@@ -734,12 +734,22 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
             // WotLK packet carries after the id, then the honour (sent ten
             // times over), talent point and arena point lines in their own
             // chat types, then the reward items (below).
+            // 12340 takes the title from the quest cache (0x0067de90), so a
+            // quest already out of the log - or never in it, a turn-in - is
+            // named too: the log's title, else the queried one.
+            std::string completedTitle;
             for (const auto& q : questLog_) {
                 if (q.questId == questId && !q.title.empty()) {
-                    owner_.addSystemChatMessage(questTitleText("ERR_QUEST_COMPLETE_S", "%s completed.", q.title));
+                    completedTitle = q.title;
                     break;
                 }
             }
+            if (completedTitle.empty()) {
+                const auto known = queriedQuests_.find(questId);
+                if (known != queriedQuests_.end()) completedTitle = known->second.title;
+            }
+            if (!completedTitle.empty())
+                owner_.addSystemChatMessage(questTitleText("ERR_QUEST_COMPLETE_S", "%s completed.", completedTitle));
             if (!isClassicLikeExpansion() && !isActiveExpansion("tbc") && packet.hasRemaining(8)) {
                 const uint32_t rewardXp = packet.readUInt32();
                 const uint32_t rewardMoney = packet.readUInt32();

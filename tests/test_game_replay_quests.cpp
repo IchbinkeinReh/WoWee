@@ -595,6 +595,30 @@ TEST_CASE("the quest frame closes once, when the realm says so", "[replay][quest
     s.handler().setAddonEventCallback(nullptr);
 }
 
+// 0x006d0e10: the 'completed' line takes its title from the quest cache
+// (0x0067de90), so a quest that is not in the log is named as well.
+TEST_CASE("a quest completed outside the log is named from the quest cache", "[replay][quest]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181}});
+    const auto named = [&] {
+        size_t n = 0;
+        for (const auto& m : s.handler().getChatHistory())
+            if (m.message.find("Horde") != std::string::npos) ++n;
+        return n;
+    };
+    const auto complete = [&] {
+        wowee::network::Packet done(wowee::game::wireOpcode(Opcode::SMSG_QUESTGIVER_QUEST_COMPLETE));
+        for (uint32_t v : {9387u, 0u, 0u, 0u, 0u, 0u, 0u}) done.writeUInt32(v);
+        s.receive(done);
+    };
+    REQUIRE(questOf(s, 9387) == nullptr);
+    complete();
+    CHECK(named() == 0);   // nothing known of it
+    s.receive(questAnswer(9387, "wotlk"));
+    complete();
+    CHECK(named() == 1);
+}
+
 // 0x005e6240: a timer that has run out is marked failed by the client itself
 // (0x005e57e0, the row's 0x00c237bc that IsCurrentQuestFailed 0x005e43f0 and
 // GetQuestLogTitle read), named in chat and left out of the timers; the
