@@ -3811,7 +3811,7 @@ void InventoryHandler::swapContainerItems(uint8_t srcBag, uint8_t srcSlot,
 
     LOG_INFO("swapContainerItems: src(bag=", (int)srcBag, " slot=", (int)srcSlot,
              ") -> dst(bag=", (int)dstBag, " slot=", (int)dstSlot, ")");
-    auto packet = SwapItemPacket::build(dstBag, dstSlot, srcBag, srcSlot);
+    auto packet = SwapItemPacket::buildFor(dstBag, dstSlot, srcBag, srcSlot);
     owner_.getSocket()->send(packet);
 
     // Moved here as well as sent, which swapBagSlots directly below has always
@@ -3889,15 +3889,9 @@ void InventoryHandler::swapBagSlots(int srcBagIndex, int dstBagIndex) {
         // `push %edx` at 0x6dfbf0 so the shared write at 0x6dfbf4 emits the
         // value already pushed.  A bag on either side takes the leg at 0x6dfbbc
         // instead: four bytes, bag slot bag slot, each bag number read back from
-        // 0x006d29f0, which answers 0xff for a container that is not a bag.  The
-        // build below is that second shape with 0xff in both bag places - the
-        // bytes the client would have sent here, under the other opcode.
-        //
-        // Which cores answer which verb has not been compared: there is no server
-        // checkout on this machine (WOWEE_SERVER_SRC is unset), and
-        // WOWEE_NET_LOG_SWAP_ITEM is there for the day there is one.  So the send
-        // stays as it is.
-        auto packet = SwapItemPacket::build(255, dstSlot, 255, srcSlot);
+        // 0x006d29f0, which answers 0xff for a container that is not a bag.  Two
+        // bag-bar slots are both the player's: CMSG_SWAP_INV_ITEM (buildFor).
+        auto packet = SwapItemPacket::buildFor(255, dstSlot, 255, srcSlot);
         owner_.getSocket()->send(packet);
     }
 }
@@ -3919,7 +3913,7 @@ void InventoryHandler::unequipToBackpack(EquipSlot equipSlot) {
     LOG_INFO("UnequipToBackpack: equipSlot=", (int)srcSlot,
              " -> backpackIndex=", freeSlot, " (dstSlot=", (int)dstSlot, ")");
 
-    auto packet = SwapItemPacket::build(dstBag, dstSlot, srcBag, srcSlot);
+    auto packet = SwapItemPacket::buildFor(dstBag, dstSlot, srcBag, srcSlot);
     owner_.getSocket()->send(packet);
 }
 

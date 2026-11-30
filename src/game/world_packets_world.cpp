@@ -711,11 +711,24 @@ network::Packet SplitItemPacket::build(uint8_t srcBag, uint8_t srcSlot,
     return packet;
 }
 
-network::Packet SwapInvItemPacket::build(uint8_t srcSlot, uint8_t dstSlot) {
+network::Packet SwapInvItemPacket::build(uint8_t dstSlot, uint8_t srcSlot) {
+    // 0x006df890: push 0x10d, the destination's slot, then the shared write
+    // of the source's slot (0x6dfbf4).
     network::Packet packet(wireOpcode(Opcode::CMSG_SWAP_INV_ITEM));
-    packet.writeUInt8(srcSlot);
     packet.writeUInt8(dstSlot);
+    packet.writeUInt8(srcSlot);
     return packet;
+}
+
+network::Packet SwapItemPacket::buildFor(uint8_t dstBag, uint8_t dstSlot, uint8_t srcBag, uint8_t srcSlot) {
+    // 0x006df890 sends CMSG_SWAP_INV_ITEM when the source's and the
+    // destination's container are one and the same and the player's own -
+    // the equipment, the bag bar, the backpack, the bank's own slots and the
+    // keyring (0x005d7380 gives all of them the player's slot array, +0x18f0)
+    // - and CMSG_SWAP_ITEM, with each side's bag number (0x006d29f0, 0xff
+    // for the player's), otherwise.
+    if (dstBag == 0xFF && srcBag == 0xFF) return SwapInvItemPacket::build(dstSlot, srcSlot);
+    return build(dstBag, dstSlot, srcBag, srcSlot);
 }
 
 network::Packet LootMoneyPacket::build() {

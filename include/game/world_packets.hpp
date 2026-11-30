@@ -3172,6 +3172,9 @@ class SwapItemPacket {
 public:
     // Order matches AzerothCore handler: destBag, destSlot, srcBag, srcSlot.
     static network::Packet build(uint8_t dstBag, uint8_t dstSlot, uint8_t srcBag, uint8_t srcSlot);
+    /// The verb 0x006df890 picks: both sides the player's own slots (bag
+    /// 0xff on both) -> CMSG_SWAP_INV_ITEM, else CMSG_SWAP_ITEM.
+    static network::Packet buildFor(uint8_t dstBag, uint8_t dstSlot, uint8_t srcBag, uint8_t srcSlot);
 };
 
 /** CMSG_SPLIT_ITEM packet builder */
@@ -3186,8 +3189,9 @@ public:
 class SwapInvItemPacket {
 public:
     // WoW inventory: slots are in the "inventory" range (equipment 0-18, bags 19-22, backpack 23-38).
-    // This swaps two inventory slots directly.
-    static network::Packet build(uint8_t srcSlot, uint8_t dstSlot);
+    // This swaps two inventory slots directly: the destination's slot first,
+    // then the source's, as 0x006df890 writes them.
+    static network::Packet build(uint8_t dstSlot, uint8_t srcSlot);
 };
 
 /** CMSG_LOOT_MONEY packet builder (empty body) */

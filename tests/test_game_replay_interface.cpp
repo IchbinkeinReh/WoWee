@@ -9306,7 +9306,14 @@ TEST_CASE("a moved item stays locked until the realm answers (0x006df890)", "[re
     ui.run("PickupContainerItem(0, 1)");
     REQUIRE(ui.is("seen[1] == 'ITEM_LOCKED 0 1'"));
     ui.run("seen = {} PickupContainerItem(0, 3)");
-    REQUIRE(s.sent().of(Opcode::CMSG_SWAP_ITEM).size() == 1);
+    // Two backpack slots are both the player's: CMSG_SWAP_INV_ITEM, the
+    // destination's slot then the source's (0x006df890).
+    CHECK(s.sent().of(Opcode::CMSG_SWAP_ITEM).empty());
+    const auto moves = s.sent().of(Opcode::CMSG_SWAP_INV_ITEM);
+    REQUIRE(moves.size() == 1);
+    REQUIRE(moves.front().getSize() == 2);
+    CHECK(moves.front().getData()[0] == 25);       // backpack slot 3
+    CHECK(moves.front().getData()[1] == 23);       // from backpack slot 1
     CHECK(ui.is("not CursorHasItem()"));
     CHECK(ui.is("#seen == 0"));                    // no unlock at the drop
     ui.engine.dispatchOnUpdate(0.0f);
@@ -10074,7 +10081,8 @@ TEST_CASE("widget getters as 12340's (reviews)", "[replay][interface]") {
 // T422 (FIXER AD): a key lifted off the keyring (container -2) read as an
 // item off the action bar - the no-source marker was -2 too - so the drop
 // put it back and nothing was sent. 0x005d7ff0 swaps it like any bag item
-// (CMSG_SWAP_ITEM, the keyring's slots 86.. of the player's slot array).
+// (0x006df890; the keyring's slots 86.. are of the player's slot array, both
+// sides the player's, so CMSG_SWAP_INV_ITEM).
 TEST_CASE("a key moves inside the keyring (T422)", "[replay][interface]") {
     constexpr uint64_t kKey = 0x4000000000000B21ull;
     Session s;
@@ -10097,12 +10105,12 @@ TEST_CASE("a key moves inside the keyring (T422)", "[replay][interface]") {
     ui.run("PickupContainerItem(-2, 1)");
     REQUIRE(ui.is("CursorHasItem() == 1"));
     ui.run("PickupContainerItem(-2, 2)");
-    const auto swaps = s.sent().of(Opcode::CMSG_SWAP_ITEM);
+    CHECK(s.sent().of(Opcode::CMSG_SWAP_ITEM).empty());
+    const auto swaps = s.sent().of(Opcode::CMSG_SWAP_INV_ITEM);
     REQUIRE(swaps.size() == 1);
     auto p = swaps.front();
-    CHECK(p.readUInt8() == 0xFF);   // destination: the player's slots
-    CHECK(p.readUInt8() == 87);     // keyring slot 2
-    CHECK(p.readUInt8() == 0xFF);
+    REQUIRE(p.getSize() == 2);
+    CHECK(p.readUInt8() == 87);     // destination: keyring slot 2
     CHECK(p.readUInt8() == 86);     // from keyring slot 1
     CHECK(ui.is("not CursorHasItem()"));
 }
