@@ -1535,7 +1535,7 @@ private:
     /// A bid the realm tells of, in the search's and the bid on's rows - or,
     /// on one of the player's own auctions, the own list's (0x005a0790).
     void auctionBidIs(uint32_t auctionId, uint32_t bid, uint32_t increment, uint64_t bidder, bool inSearch,
-                      bool ownAuction = false);
+                      bool ownAuction = false, bool keepTime = false);
     /// The auctions the player was outbid on, their house and number (0xc0f478),
     /// which the bid on are asked for with.
     std::vector<std::pair<uint32_t, uint32_t>> auctionsOutbid_;

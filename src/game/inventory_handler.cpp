@@ -6189,14 +6189,15 @@ void InventoryHandler::requestBidderAuctions(uint32_t page) {
 }
 
 void InventoryHandler::auctionBidIs(uint32_t auctionId, uint32_t bid, uint32_t increment, uint64_t bidder,
-                                    bool inSearch, bool ownAuction) {
+                                    bool inSearch, bool ownAuction, bool keepTime) {
     const auto tell = [&](AuctionListResult& list, bool itemsDue, const char* event) {
         for (AuctionEntry& e : list.auctions) {
             if (e.auctionId != auctionId) continue;
             e.currentBid = bid;
             e.minBidIncrement = increment;
             e.bidderGuid = bidder;
-            stampAuction(e, static_cast<uint32_t>(std::max<int64_t>(auctionMsLeft(e), 90000)));
+            if (!keepTime)
+                stampAuction(e, static_cast<uint32_t>(std::max<int64_t>(auctionMsLeft(e), 90000)));
             // Not while the list still waits on an item (0x005a0480, 0x005a0790).
             if (!itemsDue && owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()(event, {});
             return;
@@ -6487,7 +6488,9 @@ void InventoryHandler::handleAuctionCommandResult(network::Packet& packet) {
                 if (packet.hasRemaining(16)) {
                     const uint64_t bidder = packet.readUInt64();
                     const uint32_t bid = packet.readUInt32();
-                    auctionBidIs(auctionId, bid, packet.readUInt32(), bidder, /*inSearch=*/true);
+                    // 0x0059ffb0 case 5 leaves the rows' time as it is.
+                    auctionBidIs(auctionId, bid, packet.readUInt32(), bidder, /*inSearch=*/true,
+                                 /*ownAuction=*/false, /*keepTime=*/true);
                 }
                 err = {"ERR_AUCTION_HIGHER_BID", "There is already a higher bid on that item."};
                 break;
