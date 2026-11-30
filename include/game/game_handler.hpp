@@ -1004,6 +1004,8 @@ public:
     /// the two agree, and keeps them agreeing.
     void faceCanonicalYaw(float canonicalYaw);
     void cancelLogout();
+    /// A new world drops a logout asked (0x00403b70 -> 0x006b1840).
+    void dropLogoutForNewWorld();
 
     // Instance difficulty
     void sendSetDifficulty(uint32_t difficulty, bool raid = false);

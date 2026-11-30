@@ -40,6 +40,7 @@
 #include <filesystem>
 #include <fstream>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace wowee {
@@ -2033,6 +2034,15 @@ void SocialHandler::cancelLogout() {
     exitAfterLogout_ = false;
     logoutCountdown_ = 0.0f;
     LOG_INFO("Cancelled logout");
+}
+
+void SocialHandler::dropLogoutForNewWorld() {
+    // 0x00403b70 -> 0x006b1840: a logout asked (+0x2f59) is over, told by
+    // LOGOUT_CANCEL; nothing is sent.
+    if (!std::exchange(loggingOut_, false)) return;
+    exitAfterLogout_ = false;
+    logoutCountdown_ = 0.0f;
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("LOGOUT_CANCEL", {});
 }
 
 // ============================================================

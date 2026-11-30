@@ -8114,6 +8114,38 @@ TEST_CASE("the battleground score is gone after a world load (T413)", "[replay][
     CHECK(ui.is("GetNumBattlefieldScores() == 1"));
 }
 
+// SMSG_NEW_WORLD's deferred body starts with 0x006b1840: a logout asked
+// (+0x2f59, set by CMSG_LOGOUT_REQUEST 0x006b1930) is over - LOGOUT_CANCEL,
+// nothing sent - so the next /logout asks again.
+TEST_CASE("a new world calls off a logout asked (0x006b1840)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    ui.run("cancels = 0 local f = CreateFrame('Frame') f:RegisterEvent('LOGOUT_CANCEL') "
+           "f:SetScript('OnEvent', function() cancels = cancels + 1 end)");
+    s.handler().setWorldEntryCallback([](uint32_t, float, float, float, bool) {});
+    const auto newWorld = [&] {
+        wowee::network::Packet world(wowee::game::wireOpcode(Opcode::SMSG_NEW_WORLD));
+        world.writeUInt32(1);
+        for (const float v : {-1431.29f, -68.57f, 156.87f, 0.4f}) world.writeFloat(v);
+        s.receive(world);
+        s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    };
+    // None asked: nothing told.
+    newWorld();
+    CHECK(ui.is("cancels == 0"));
+    s.handler().requestLogout(false);
+    REQUIRE(s.handler().isLoggingOut());
+    newWorld();
+    CHECK(ui.is("cancels == 1"));
+    CHECK_FALSE(s.handler().isLoggingOut());
+    CHECK(s.sent().of(Opcode::CMSG_LOGOUT_CANCEL).empty());
+    s.handler().requestLogout(false);
+    CHECK(s.sent().of(Opcode::CMSG_LOGOUT_REQUEST).size() == 2);
+    s.handler().setWorldEntryCallback({});
+}
+
 // Arena team review (found by Z in code): the roster's order is a list of the
 // seven columns (0x005a2e80): the clicked one to the front with its own
 // direction, the front one clicked again turns round, ties go to the next

@@ -192,7 +192,10 @@ public:
     // entirely, from /logout and /camp, which drop back to character select.
     void requestLogout(bool exitAfterLogout = false);
     void cancelLogout();
-    [[nodiscard]] bool  isLoggingOut()        const { return loggingOut_; }
+    /// SMSG_NEW_WORLD's body (0x00403b70 -> 0x006b1840): a logout asked is
+    /// dropped and LOGOUT_CANCEL raised, nothing sent.
+    void dropLogoutForNewWorld();
+    [[nodiscard]] bool  isLoggingOut()       const { return loggingOut_; }
     [[nodiscard]] float getLogoutCountdown()  const { return logoutCountdown_; }
     [[nodiscard]] bool  isLogoutToExit()      const { return exitAfterLogout_; }
 

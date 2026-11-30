@@ -2304,6 +2304,10 @@ void GameHandler::cancelLogout() {
     if (socialHandler_) socialHandler_->cancelLogout();
 }
 
+void GameHandler::dropLogoutForNewWorld() {
+    if (socialHandler_) socialHandler_->dropLogoutForNewWorld();
+}
+
 void GameHandler::sendSetDifficulty(uint32_t difficulty, bool raid) {
     if (socialHandler_) socialHandler_->sendSetDifficulty(difficulty, raid);
 }

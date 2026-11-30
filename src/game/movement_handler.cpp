@@ -3204,6 +3204,9 @@ void MovementHandler::handleNewWorld(network::Packet& packet) {
         }
     }
 
+    // The body's first step (0x00403b70 -> 0x006b1840): a logout asked is
+    // over, told by LOGOUT_CANCEL - else /logout stayed refused as running.
+    owner_.dropLogoutForNewWorld();
     // Every SMSG_NEW_WORLD, the same map's too (0x00403b70): a spell held on
     // the cursor for a place or a unit of the old world does not wait in the
     // new one, and the spell histories start again.
