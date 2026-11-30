@@ -5743,7 +5743,9 @@ void GameHandler::requestItemRefundInfo(uint64_t itemGuid) {
 }
 
 void GameHandler::noteItemObjectCreated(uint64_t itemGuid, uint32_t entry, uint64_t ownerGuid) {
-    // 0x0070aa40: only for an item the active player owns.
+    // 0x0070aa40: only once the world is entered (DAT_00bd0792, set by
+    // 0x00528010) and only for an item the active player owns.
+    if (!worldEntryListRun_) return;
     if (itemGuid == 0 || entry == 0 || ownerGuid != getPlayerGuid()) return;
     const auto it = itemInfoCache_.find(entry);
     if (it == itemInfoCache_.end()) {

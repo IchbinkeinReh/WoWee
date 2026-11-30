@@ -2364,14 +2364,17 @@ void EntityController::trackItemOnCreate(const UpdateBlock& block, bool& newItem
         owner_.queryItemInfo(info.entry, block.guid);
         // 0x0070aa40, as the item object is made: a refundable item of the
         // player's asks for its refund record. ITEM_FIELD_OWNER is the pair
-        // four fields before ITEM_FIELD_CREATOR in every layout.
+        // four fields before ITEM_FIELD_CREATOR in every layout. The new
+        // object's descriptor starts zeroed and a create block leaves zero
+        // fields out, so a player's owner guid comes without its high half
+        // (T559): a half the block lacks is 0, as 0x0070aa40 reads it.
         if (isNew && creatorField != 0xFFFF && creatorField >= 4) {
             const auto ownerLo = block.fields.find(static_cast<uint16_t>(creatorField - 4u));
             const auto ownerHi = block.fields.find(static_cast<uint16_t>(creatorField - 3u));
-            if (ownerLo != block.fields.end() && ownerHi != block.fields.end()) {
-                const uint64_t ownerGuid = ownerLo->second | (static_cast<uint64_t>(ownerHi->second) << 32);
-                owner_.noteItemObjectCreated(block.guid, info.entry, ownerGuid);
-            }
+            const uint64_t ownerGuid =
+                (ownerLo != block.fields.end() ? ownerLo->second : 0u) |
+                (ownerHi != block.fields.end() ? static_cast<uint64_t>(ownerHi->second) << 32 : 0ull);
+            owner_.noteItemObjectCreated(block.guid, info.entry, ownerGuid);
         }
     }
     // Extract container slot GUIDs for bags

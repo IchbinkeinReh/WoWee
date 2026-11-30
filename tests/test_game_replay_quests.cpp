@@ -293,6 +293,38 @@ TEST_CASE("quest givers are asked again as 12340's other watchers ask (0x006d50c
     CHECK(asked() == before + 1);
 }
 
+// T559: a log quest's item made as a new object of the player's (0x0070aa40 ->
+// 0x005e1250) asks too. The create block leaves zero fields out, so the
+// owner guid (ITEM_FIELD_OWNER, index 6 - the index UNIT_FIELD_CHARM names in
+// this layout) comes without its high half. Not before the world is entered
+// (DAT_00bd0792), and not for someone else's item.
+TEST_CASE("a new item object of a log quest asks the quest givers (T559)", "[replay][quest]") {
+    constexpr uint64_t kEarly = 0x40000000000000A0ull, kMine = 0x40000000000000A1ull,
+                       kTheirs = 0x40000000000000A2ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181}});
+    s.setConnected(true);
+    const auto asked = [&] { return s.sent().of(Opcode::CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY).size(); };
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_QUEST_LOG_START, 10120}}));
+    s.receive(questAnswer(10120, "wotlk", 0, 28024, 5));
+    s.handler().itemInfoCacheRef()[28024].entry = 28024;
+    const auto made = [&](uint64_t guid, uint64_t owner) {
+        s.receive(UpdateObject().create(guid, wowee::game::ObjectType::ITEM,
+                                        {{UF::OBJECT_FIELD_ENTRY, 28024}, {UF::ITEM_FIELD_STACK_COUNT, 1},
+                                         {UF::UNIT_FIELD_CHARM, static_cast<uint32_t>(owner)}}));
+    };
+    size_t before = asked();
+    made(kEarly, Session::kPlayerGuid);
+    CHECK(asked() == before);   // the world not entered yet
+    s.handler().setInterfaceLoaded(true);
+    REQUIRE(s.handler().worldEntryListRun());
+    before = asked();
+    made(kMine, Session::kPlayerGuid);
+    CHECK(asked() == before + 1);
+    made(kTheirs, Session::kPlayerGuid + 1);
+    CHECK(asked() == before + 1);
+}
+
 // Not a quest's, but of the same kind: what the client asks by itself. The time
 // played went to the chat at every press of the character window's key.
 TEST_CASE("the time played is asked for quietly as the player is made", "[replay][played]") {
