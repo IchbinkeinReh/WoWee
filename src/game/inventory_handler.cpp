@@ -1227,12 +1227,13 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
         // list. This printed "Your auction of [item] has sold!" in English
         // for every one of them.
         if (packet.hasRemaining(28)) {
-            /*uint32_t auctionId =*/ packet.readUInt32();
+            const uint32_t auctionId = packet.readUInt32();
             const uint32_t bid = packet.readUInt32();
-            /*uint32_t unk       =*/ packet.readUInt32();
+            const uint32_t increment = packet.readUInt32();
             const uint64_t bidderGuid = packet.readUInt64();
             const uint32_t itemEntry = packet.readUInt32();
             const int32_t randomProp = static_cast<int32_t>(packet.readUInt32());
+            const float delay = packet.hasRemaining(4) ? packet.readFloat() : 0.0f;
             if (bidderGuid == 0) {
                 if (bid != 0)
                     auctionItemLine(owner_, itemEntry, randomProp, "ERR_AUCTION_SOLD_S",
@@ -1240,6 +1241,17 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
                 else
                     auctionItemLine(owner_, itemEntry, randomProp, "ERR_AUCTION_EXPIRED_S",
                                     "Your auction of %s has expired.");
+                // 0x005a0790 -> 0x005704d0: the mail is looked at again, a
+                // sale's money after the packet's delay, an expired item's
+                // return at once; then the auction is in no list any more
+                // (0x0059f2f0). Both were left out: the mail icon waited for
+                // the next mail-time answer and the sold row stayed listed.
+                checkForMail(bid != 0 ? delay : 0.0f);
+                forgetAuction(auctionId);
+            } else if (auctioneerGuid_ != 0) {
+                // A new bid on an own auction while a house is open: its own
+                // row and the search's take it (0x005a0790; AC never sends).
+                auctionBidIs(auctionId, bid, increment, bidderGuid, /*inSearch=*/true, /*ownAuction=*/true);
             }
         }
         packet.skipAll();
@@ -5921,6 +5933,8 @@ void InventoryHandler::closeAuctionHouse() {
     // Their waits with them (0x0059dfb0 zeroes 0xc0f424 / 0xc0f430).
     auctionBrowseItemsDue_.clear();
     auctionBidderItemsDue_.clear();
+    auctionOwnerItemsDue_.clear();    // 0x0059dfb0: 0xc0f428 / 0xc0f42c too
+    auctionPendingItemsDue_.clear();
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("AUCTION_HOUSE_CLOSED", {});
     // 0x0059f150: a multisell under way is given up with the house.
     if (multisell_.active) auctionMultisellGiveUp();
@@ -6175,21 +6189,27 @@ void InventoryHandler::requestBidderAuctions(uint32_t page) {
 }
 
 void InventoryHandler::auctionBidIs(uint32_t auctionId, uint32_t bid, uint32_t increment, uint64_t bidder,
-                                    bool inSearch) {
-    const auto tell = [&](AuctionListResult& list, const std::vector<uint32_t>& itemsDue, const char* event) {
+                                    bool inSearch, bool ownAuction) {
+    const auto tell = [&](AuctionListResult& list, bool itemsDue, const char* event) {
         for (AuctionEntry& e : list.auctions) {
             if (e.auctionId != auctionId) continue;
             e.currentBid = bid;
             e.minBidIncrement = increment;
             e.bidderGuid = bidder;
             stampAuction(e, static_cast<uint32_t>(std::max<int64_t>(auctionMsLeft(e), 90000)));
-            // Not while the list still waits on an item (0x005a0480).
-            if (itemsDue.empty() && owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()(event, {});
+            // Not while the list still waits on an item (0x005a0480, 0x005a0790).
+            if (!itemsDue && owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()(event, {});
             return;
         }
     };
-    tell(auctionBidderResults_, auctionBidderItemsDue_, "AUCTION_BIDDER_LIST_UPDATE");
-    if (inSearch) tell(auctionBrowseResults_, auctionBrowseItemsDue_, "AUCTION_ITEM_LIST_UPDATE");
+    // A bid on one of the player's own auctions changes its own row
+    // (0x005a0790, told with neither half waiting); else the bid on's.
+    if (ownAuction)
+        tell(auctionOwnerResults_, !auctionOwnerItemsDue_.empty() || !auctionPendingItemsDue_.empty(),
+             "AUCTION_OWNED_LIST_UPDATE");
+    else
+        tell(auctionBidderResults_, !auctionBidderItemsDue_.empty(), "AUCTION_BIDDER_LIST_UPDATE");
+    if (inSearch) tell(auctionBrowseResults_, !auctionBrowseItemsDue_.empty(), "AUCTION_ITEM_LIST_UPDATE");
 }
 
 // 0x0059cb70 / 0x0059cc10, the item cache's callbacks a list's rows wait
@@ -6203,6 +6223,13 @@ void InventoryHandler::auctionItemAnswered(uint32_t itemId) {
     };
     settle(auctionBrowseItemsDue_, "AUCTION_ITEM_LIST_UPDATE");
     settle(auctionBidderItemsDue_, "AUCTION_BIDDER_LIST_UPDATE");
+    // The own list's two halves wait each on their own count, and the last
+    // of both tells it - unless an answer is still due (0x0059cbb0 /
+    // 0x0059cbe0 -> 0x0059b9b0).
+    const bool owned = std::erase(auctionOwnerItemsDue_, itemId) != 0;
+    const bool pending = std::erase(auctionPendingItemsDue_, itemId) != 0;
+    if ((owned || pending) && ownerListMayBeTold() && owner_.addonEventCallbackRef())
+        owner_.addonEventCallbackRef()("AUCTION_OWNED_LIST_UPDATE", {});
 }
 
 // 0x0059f2f0: an auction that is gone is in no list any more; of the own ones,
@@ -6227,12 +6254,17 @@ void InventoryHandler::replaceOwnerRows(std::vector<AuctionEntry> rows, bool pen
     ownerListAnswersDue_ = std::max(ownerListAnswersDue_ - 1, 0);
     auto& list = auctionOwnerResults_.auctions;
     std::erase_if(list, [pending](const AuctionEntry& e) { return e.pendingSale == pending; });
+    // 0x0059e480 / 0x0059e880: this half's old waits are given up, and each
+    // new row whose item is not known waits on it (0x0067ca30).
+    std::vector<uint32_t>& due = pending ? auctionPendingItemsDue_ : auctionOwnerItemsDue_;
+    due.clear();
     for (auto& row : rows) {
+        if (!owner_.itemInfoCacheRef().contains(row.itemEntry)) due.push_back(row.itemEntry);
         owner_.ensureItemInfo(row.itemEntry);
         if (row.timeLeftGivenMs == 0) stampAuction(row, row.timeLeftMs);
         list.push_back(std::move(row));
     }
-    if (ownerListAnswersDue_ < 1 && owner_.addonEventCallbackRef())
+    if (ownerListMayBeTold() && owner_.addonEventCallbackRef())
         owner_.addonEventCallbackRef()("AUCTION_OWNED_LIST_UPDATE", {});
 }
 
@@ -7726,19 +7758,9 @@ bool InventoryHandler::handleItemQueryRecord(network::Packet& packet) {
         // keeps it. Only while the house is open, and only for a row that is
         // actually waiting on this entry: the query runs hundreds of times
         // over a login and the rest of them are nothing to do with auctions.
-        // The search and the bid on are told by their waits instead, once
-        // the last item they wait on is in (auctionItemAnswered).
-        if (auctionOpen_ && owner_.addonEventCallbackRef()) {
-            auto listWants = [&data](const AuctionListResult& r) {
-                for (const auto& e : r.auctions) {
-                    if (e.itemEntry == data.entry) return true;
-                }
-                return false;
-            };
-            if (listWants(auctionOwnerResults_)) {
-                owner_.addonEventCallbackRef()("AUCTION_OWNED_LIST_UPDATE", {});
-            }
-        }
+        // All three lists are told by their waits, once the last item they
+        // wait on is in, found or not (auctionItemAnswered: 0x0059cb70,
+        // 0x0059cbb0 / 0x0059cbe0, 0x0059cc10).
 
         // The trade window, which asks the item cache for each slot it draws
         // and redraws on the answer (GetTradePlayerItemInfo /

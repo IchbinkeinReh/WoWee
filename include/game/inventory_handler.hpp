@@ -1515,6 +1515,15 @@ private:
     /// 0x0059cc10).
     std::vector<uint32_t> auctionBrowseItemsDue_;
     std::vector<uint32_t> auctionBidderItemsDue_;
+    /// The own list's two halves alike: the auctions (0xc0f428, callback
+    /// 0x0059cbb0) and the sales still to pay out (0xc0f42c, 0x0059cbe0).
+    /// AUCTION_OWNED_LIST_UPDATE waits for both and for the answers due
+    /// (0x0059b9b0).
+    std::vector<uint32_t> auctionOwnerItemsDue_;
+    std::vector<uint32_t> auctionPendingItemsDue_;
+    bool ownerListMayBeTold() const {
+        return auctionOwnerItemsDue_.empty() && auctionPendingItemsDue_.empty() && ownerListAnswersDue_ < 1;
+    }
     void auctionItemAnswered(uint32_t itemId);
     void requestPendingSales();
 public:
@@ -1523,8 +1532,10 @@ public:
     /// clock): below 0 once it has run out.
     [[nodiscard]] int64_t auctionMsLeft(const AuctionEntry& e) const;
 private:
-    /// A bid the realm tells of, in the search's and the bid on's rows.
-    void auctionBidIs(uint32_t auctionId, uint32_t bid, uint32_t increment, uint64_t bidder, bool inSearch);
+    /// A bid the realm tells of, in the search's and the bid on's rows - or,
+    /// on one of the player's own auctions, the own list's (0x005a0790).
+    void auctionBidIs(uint32_t auctionId, uint32_t bid, uint32_t increment, uint64_t bidder, bool inSearch,
+                      bool ownAuction = false);
     /// The auctions the player was outbid on, their house and number (0xc0f478),
     /// which the bid on are asked for with.
     std::vector<std::pair<uint32_t, uint32_t>> auctionsOutbid_;

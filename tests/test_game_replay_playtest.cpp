@@ -3217,6 +3217,80 @@ TEST_CASE("an auction list waits for its items before it is told (0x0059e160)", 
     CHECK(told("AUCTION_BIDDER_LIST_UPDATE") == 1);
 }
 
+// 0x0059e480 / 0x0059e880: the own list waits as the others do, on both its
+// halves (0xc0f428 / 0xc0f42c, 0x0059cbb0 / 0x0059cbe0 -> 0x0059b9b0); and
+// SMSG_AUCTION_OWNER_NOTIFICATION (0x005a0790) changes an own row on a new
+// bid, and a sale takes it off the lists and looks at the mail again.
+TEST_CASE("the own auction list waits for its items, and a sale takes its row (0x005a0790)", "[replay][playtest]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    auto& gh = s.handler();
+    std::vector<std::string> events;
+    gh.setAddonEventCallback(
+        [&](const std::string& name, const std::vector<std::string>&) { events.push_back(name); });
+    const auto told = [&](const char* name) { return std::count(events.begin(), events.end(), name); };
+    wowee::network::Packet hello(wowee::game::wireOpcode(Opcode::MSG_AUCTION_HELLO));
+    hello.writeUInt64(0x77);
+    hello.writeUInt32(6);
+    hello.writeUInt8(1);
+    s.receive(hello);
+    wowee::network::Packet own(wowee::game::wireOpcode(Opcode::SMSG_AUCTION_OWNER_LIST_RESULT));
+    own.writeUInt32(2);
+    for (const auto& [id, item] : std::vector<std::pair<uint32_t, uint32_t>>{{7, 4004}, {8, 4005}}) {
+        own.writeUInt32(id);
+        own.writeUInt32(item);
+        for (int i = 0; i < 21; ++i) own.writeUInt32(0);
+        for (int i = 0; i < 2; ++i) own.writeUInt32(0);
+        own.writeUInt32(1);
+        for (int i = 0; i < 2; ++i) own.writeUInt32(0);
+        own.writeUInt64(Session::kPlayerGuid);
+        for (uint32_t v : {100u, 0u, 5000u, 60000u}) own.writeUInt32(v);
+        own.writeUInt64(0);
+        own.writeUInt32(0);
+    }
+    own.writeUInt32(2);
+    own.writeUInt32(300);
+    s.receive(own);
+    CHECK(told("AUCTION_OWNED_LIST_UPDATE") == 0);
+    const auto answer = [&](uint32_t entry) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_ITEM_QUERY_SINGLE_RESPONSE));
+        p.writeUInt32(entry);
+        for (int i = 0; i < 3; ++i) p.writeUInt32(0);
+        p.writeString("Ware");
+        for (int i = 0; i < 3; ++i) p.writeString("");
+        for (int i = 0; i < 160; ++i) p.writeUInt32(0);
+        s.receive(p);
+    };
+    const auto notice = [&](uint32_t id, uint32_t bid, uint64_t bidder, uint32_t item) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_AUCTION_OWNER_NOTIFICATION));
+        for (uint32_t v : {id, bid, 40u}) p.writeUInt32(v);
+        p.writeUInt64(bidder);
+        for (uint32_t v : {item, 0u}) p.writeUInt32(v);
+        p.writeFloat(0.0f);
+        s.receive(p);
+    };
+    // A new bid while it waits: the row takes it, nothing is told.
+    notice(7, 400, 0x1003, 4004);
+    const auto& owned = gh.getInventoryHandler()->getAuctionOwnerResults().auctions;
+    REQUIRE(owned.size() == 2);
+    CHECK(owned[0].currentBid == 400);
+    CHECK(owned[0].minBidIncrement == 40);
+    CHECK(owned[0].bidderGuid == 0x1003);
+    CHECK(told("AUCTION_OWNED_LIST_UPDATE") == 0);
+    answer(4004);
+    CHECK(told("AUCTION_OWNED_LIST_UPDATE") == 0);
+    answer(4005);   // the last of them tells it
+    CHECK(told("AUCTION_OWNED_LIST_UPDATE") == 1);
+    answer(4005);   // and an answer after that nothing
+    CHECK(told("AUCTION_OWNED_LIST_UPDATE") == 1);
+    // Sold: off the list (0x0059f2f0), the mail looked at again (0x005704d0).
+    const size_t mailAsked = s.sent().of(Opcode::MSG_QUERY_NEXT_MAIL_TIME).size();
+    notice(8, 500, 0, 4005);
+    REQUIRE(owned.size() == 1);
+    CHECK(owned[0].auctionId == 7);
+    CHECK(s.sent().of(Opcode::MSG_QUERY_NEXT_MAIL_TIME).size() == mailAsked + 1);
+}
+
 // SetLFGBootVote (0x00554960): sent only while a vote runs; past the third
 // press one more only when ten seconds have gone since the last let through;
 // the player's vote is taken at once.
