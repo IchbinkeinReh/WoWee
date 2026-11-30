@@ -3665,13 +3665,14 @@ void SocialHandler::handleGuildRoster(network::Packet& packet) {
         // it the frame has a roster and no idea it is meant to draw one.
         owner_.addonEventCallbackRef()("PLAYER_GUILD_UPDATE", {});
     }
-    // False: the roster in hand is the fresh one, so nothing should ask again.
-    // The argument is "you may request a roster", and every reader answers it
-    // with `if arg1 then GuildRoster() end` - friendsframe, the guild bank and
-    // the calendar all do exactly that. Sending true here would have each of
-    // them request a roster, whose reply would fire this again, forever.
+    // With no argument (0x0081b530(400, 0)): the roster in hand is the fresh
+    // one, so nothing should ask again. The argument elsewhere is "you may
+    // request a roster", and every reader answers it with
+    // `if arg1 then GuildRoster() end` - friendsframe, the guild bank and the
+    // calendar all do exactly that. Sending 1 here would have each of them
+    // request a roster, whose reply would fire this again, forever.
     if (owner_.addonEventCallbackRef())
-        owner_.addonEventCallbackRef()("GUILD_ROSTER_UPDATE", {eventBool(false)});
+        owner_.addonEventCallbackRef()("GUILD_ROSTER_UPDATE", {});
 }
 
 // CMSG_GUILD_RANK rewrites the rank whole: id, rights, name, gold per day, then
