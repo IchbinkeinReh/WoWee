@@ -5505,11 +5505,13 @@ void registerActionLuaAPI(lua_State* L) {
             auto* gh = getGameHandler(L);
             // Through CGPetInfo::SendPetAction (0x005d4210), kind 2. A unit
             // token or name in the first argument names the victim
-            // (0x005d55b0); without one, the target.
+            // (0x005d55b0); without one, the target (petAttackAt).
             if (gh && gh->hasPet() && !taint::allowed(L, 2)) return 0;
             if (!gh || !gh->hasPet()) return 0;
-            uint64_t victim = gh->getTargetGuid();
+            uint64_t victim = 0;
+            bool givenName = false;
             if (const char* named = lua_tostring(L, 1); named && *named) {
+                givenName = true;
                 std::string u(named);
                 toLowerInPlace(u);
                 victim = resolveUnitGuid(gh, u);
@@ -5523,9 +5525,9 @@ void registerActionLuaAPI(lua_State* L) {
                     if (!n.empty() && n == u) victim = guid;
                 }
             }
-            if (victim)
-                gh->sendPetAction(
-                    game::pet::packPetAction(game::pet::ActionType::Command, game::pet::kAttack), victim);
+            // A name that finds nobody is no unit and no target (param_3 1).
+            gh->petAttackAt(game::pet::packPetAction(game::pet::ActionType::Command, game::pet::kAttack), victim,
+                            givenName);
             return 0;
         }},
                 // PetStopAttack() (0x005d5640 -> 0x005d4650): only while the

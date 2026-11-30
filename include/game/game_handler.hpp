@@ -1854,6 +1854,16 @@ public:
     /// The pet bar's slot used (0x005d4210) at a unit, or none for the
     /// target's place.
     void usePetSlot(uint32_t packed, uint64_t targetGuid);
+    /// The attack command (0x005d4210 case 7, id 2): sent only where the pet
+    /// may attack now (0x0072bdb0 asked silently of it) or is attacking
+    /// already. `named` is PetAttack's unit argument (its param_3): without
+    /// one the unit asked, else the target, becomes the target - a friendly
+    /// one or none gives way to the nearest enemy (0x00524fc0).
+    void petAttackAt(uint32_t packed, uint64_t asked, bool named);
+    /// CastSpellByName of a pet's spell (0x00540310): with "!" as
+    /// CastSpellByID does; else its book entry (0x0053bc40) or its bar's slot
+    /// (0x005d3560) through 0x005d4210. False when the pet has neither.
+    bool castPetSpellByName(uint32_t spell, bool outright, uint64_t targetGuid);
     /// CastSpellByID of a spell the player does not know (0x0053e060): the
     /// pet's, where its bar or its book has it - nothing otherwise.
     void castSpellByIdThroughPet(uint32_t spell, uint64_t targetGuid);

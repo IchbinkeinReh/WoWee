@@ -144,9 +144,9 @@ public:
 class PetAttackCommand : public IChatCommand {
 public:
     ChatCommandResult execute(ChatCommandContext& ctx) override {
-        uint64_t target = ctx.gameHandler.hasTarget() ? ctx.gameHandler.getTargetGuid() : 0;
-        ctx.gameHandler.sendPetAction(
-            game::pet::packPetAction(game::pet::ActionType::Command, game::pet::kAttack), target);
+        // PetAttack() with no unit (0x005d55b0 -> 0x005d4210).
+        ctx.gameHandler.petAttackAt(
+            game::pet::packPetAction(game::pet::ActionType::Command, game::pet::kAttack), 0, false);
         return {};
     }
     [[nodiscard]] std::vector<std::string> aliases() const override { return {"petattack"}; }

@@ -3660,6 +3660,11 @@ bool GameHandler::unitSpellInEffect(uint64_t guid, uint32_t spell, const std::ve
 }
 
 void GameHandler::usePetSlot(uint32_t packed, uint64_t targetGuid) {
+    // 0x005d4210 case 7, id 2: the attack command asks the pet first.
+    if (((packed >> 24) & 0x3Fu) == 7 && (packed & 0x00FFFFFFu) == pet::kAttack) {
+        petAttackAt(packed, unit_target::askedNoUnit(targetGuid) ? 0 : targetGuid, false);
+        return;
+    }
     // 0x005d4210: a spell the pet casts itself - AttributesEx4 0x20, or the
     // pet is the unit it possesses (0x006dd060) - goes as the player's casts do
     // (0x0080cce0) at the unit asked; anything else is CMSG_PET_ACTION.
@@ -3701,7 +3706,83 @@ void GameHandler::usePetSlot(uint32_t packed, uint64_t targetGuid) {
         if (unit_target::askedNoUnit(targetGuid)) return;
         if (spellHandler_) spellHandler_->notePetActionCast(spell, petGuid_);
     }
-    sendPetAction(packed, targetGuid != 0 && !unit_target::askedNoUnit(targetGuid) ? targetGuid : petGuid_);
+    // The unit asked, else the target - none is 0 (0x005d4210 writes
+    // DAT_00bd07b0 as it is); the pet itself was put in its place.
+    sendPetAction(packed, unit_target::askedNoUnit(targetGuid) ? 0 : targetGuid);
+}
+
+void GameHandler::petAttackAt(uint32_t packed, uint64_t asked, bool named) {
+    if (petGuid_ == 0) return;   // 0x005d3e80
+    // 0x005d4210 asks 0x0072bdb0(&unit, param_3, 1, 1, 0) of every pet in
+    // view - silent, so nothing is said where it refuses.
+    uint64_t unit = asked;
+    if (!named && unit == 0) unit = targetGuid;
+    bool may = false;
+    if (auto petUnit = std::dynamic_pointer_cast<Unit>(getEntityManager().getEntity(petGuid_))) {
+        bool able = true;
+        // Charmed by someone other than the player.
+        const uint64_t charmer = guidFieldOf(*petUnit, UF::UNIT_FIELD_CHARMEDBY);
+        if (charmer != 0 && charmer != playerGuid) able = false;
+        // Stunned (0x40000), pacified (0x20000), fleeing (0x800000), confused
+        // (0x400000).
+        if ((petUnit->getUnitFlags() & 0x00C60000u) != 0) able = false;
+        // A channel of a known spell.
+        if (able) {
+            const uint16_t channelIdx = fieldIndex(UF::UNIT_CHANNEL_SPELL);
+            if (const uint32_t channel = channelIdx == 0xFFFF ? 0 : petUnit->getField(channelIdx); channel != 0) {
+                loadSpellNameCache();
+                if (spellNameCache_.count(channel) != 0) able = false;
+            }
+        }
+        if (able) {
+            if (!named) {
+                // A unit the pet regards as friendly (0x00514050 -> 0x007251c0
+                // at 4 or more) is dropped; none gives way to the nearest
+                // enemy (0x00524fc0(0, 1)), a unit to its targeting
+                // (0x00524bf0). Then the target is the unit attacked.
+                auto victim = unit != 0 ? getEntityManager().getEntity(unit) : nullptr;
+                if (victim && victim->isUnit() && unitReaction(*petUnit, *victim) >= 4) unit = 0;
+                if (unit == 0) {
+                    targetEnemy(false);
+                    unit = targetGuid;
+                } else if (victim) {
+                    if (unit != targetGuid) setTarget(unit);
+                    unit = targetGuid;
+                }
+            }
+            auto victim = unit != 0 ? std::dynamic_pointer_cast<Unit>(getEntityManager().getEntity(unit)) : nullptr;
+            // 0x00729a70 of the pet: alive, at a unit with health or flagged
+            // dead, one it may attack (0x00729740).
+            may = victim && unit_target::mayAttackNow(petUnit->getHealth() == 0, false, true, victim->getHealth(),
+                                                      victim->getDynamicFlags(), unitMayAttack(petGuid_, unit));
+        }
+    }
+    // Nothing at all where no pet may and none is attacking (0x00c234dc).
+    if (!may && !petAttacking_) return;
+    sendPetAction(packed, unit);
+}
+
+bool GameHandler::castPetSpellByName(uint32_t spell, bool outright, uint64_t targetGuid) {
+    if (spell == 0) return false;
+    // "!Name": the bar's slot, else the book, as CastSpellByID (0x00540310's
+    // own copy of 0x0053e060's branch).
+    if (outright) {
+        castSpellByIdThroughPet(spell, targetGuid);
+        return true;
+    }
+    // Its book entry (0x0053b4e0 -> 0x0053bc40): the spell as state 1.
+    if (const auto book = getPetBookSpells(); std::find(book.begin(), book.end(), spell) != book.end()) {
+        usePetSlot(spell | 0x1000000u, targetGuid);
+        return true;
+    }
+    // Else the bar's slot holding it (0x005d3560).
+    for (const uint32_t slot : petActionSlots_) {
+        if (pet::petSlotSpell(slot) == spell) {
+            usePetSlot(slot, targetGuid);
+            return true;
+        }
+    }
+    return false;
 }
 
 void GameHandler::castSpellByIdThroughPet(uint32_t spell, uint64_t targetGuid) {

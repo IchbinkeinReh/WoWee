@@ -77,7 +77,15 @@ public:
             return {};
         }
 
-        // Name-based lookup
+        // Name-based lookup. A pet's spell goes to the pet (0x00540310).
+        bool ofPet = false;
+        if (const uint32_t petSpell = ctx.gameHandler.spellByName(spellArg, &ofPet); petSpell != 0 && ofPet) {
+            const uint64_t targetGuid = (castTargetOverride != static_cast<uint64_t>(-1))
+                ? castTargetOverride
+                : (ctx.gameHandler.hasTarget() ? ctx.gameHandler.getTargetGuid() : 0);
+            ctx.gameHandler.castPetSpellByName(petSpell, outright, targetGuid);
+            return {};
+        }
         uint32_t bestSpellId = resolveSpellByName(ctx.gameHandler, spellArg);
         if (bestSpellId) {
             uint64_t targetGuid = (castTargetOverride != static_cast<uint64_t>(-1))

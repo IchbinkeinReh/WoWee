@@ -6825,6 +6825,76 @@ TEST_CASE("CastSpellByID casts the pet's spell through the pet (0x0053e060)", "[
     CHECK(actions().size() == 2);
 }
 
+// CMSG review 6: the pet's attack (0x005d4210 case 7, id 2) asks 0x0072bdb0
+// of the pet first and sends nothing where it may not attack and is not
+// attacking; other actions name the unit or the target, 0 for none (the pet
+// itself was sent). A pet's spell named (0x00540310) or clicked in its book
+// (0x0053bc40) goes through 0x005d4210 as state 1, not as the player's cast.
+TEST_CASE("the pet attacks only what it may and its spells go through it (0x005d4210)", "[replay][interface]") {
+    constexpr uint64_t kImp = 0xCD, kFoe = 0xF130000299000003ull;
+    constexpr uint32_t kBook = 7812;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::UNIT_FIELD_LEVEL, 80},
+                   {UF::UNIT_FIELD_FLAGS, 0x8}});
+    s.setConnected(true);
+    Interface ui(s);
+    s.handler().spellNameCacheRef()[kBook].name = "Sacrifice";
+    s.receive(UpdateObject().create(kImp, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100},
+                                     {UF::UNIT_FIELD_FLAGS, 0x8}}));
+    s.receive(UpdateObject().create(kFoe, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 5}, {UF::UNIT_FIELD_MAXHEALTH, 5},
+                                     {UF::UNIT_FIELD_FACTIONTEMPLATE, 14}}));
+    wowee::network::Packet bar(wowee::game::wireOpcode(Opcode::SMSG_PET_SPELLS));
+    bar.writeUInt64(kImp);
+    bar.writeUInt16(0);
+    bar.writeUInt32(0);
+    bar.writeUInt8(0);
+    bar.writeUInt8(0);
+    bar.writeUInt16(0);
+    for (int i = 0; i < 10; ++i) bar.writeUInt32(i == 0 ? 0x07000002u : 0u);
+    bar.writeUInt8(1);
+    bar.writeUInt32(0x01000000u | kBook);
+    bar.writeUInt8(0);
+    s.receive(bar);
+    REQUIRE(s.handler().getPetGuid() == kImp);
+    REQUIRE(s.handler().unitMayAttack(kImp, kFoe));
+    const auto actions = [&] { return s.sent().of(Opcode::CMSG_PET_ACTION); };
+    const auto at = [&](size_t i) {
+        auto p = actions().at(i);
+        p.setReadPos(8);
+        const uint32_t value = p.readUInt32();
+        return std::make_pair(value, p.readUInt64());
+    };
+    // A name that finds nobody: nothing.
+    ui.run("PetAttack('Nobody Here')");
+    CHECK(actions().empty());
+    // Stunned: nothing, and the attack flag stays off.
+    s.receive(UpdateObject().values(kImp, {{UF::UNIT_FIELD_FLAGS, 0x40008}}));
+    s.handler().setTarget(kFoe);
+    ui.run("PetAttack()");
+    CHECK(actions().empty());
+    CHECK_FALSE(s.handler().isPetAttacking());
+    // Able: at the target.
+    s.receive(UpdateObject().values(kImp, {{UF::UNIT_FIELD_FLAGS, 0x8}}));
+    ui.run("PetAttack()");
+    REQUIRE(actions().size() == 1);
+    CHECK(at(0) == std::make_pair(0x07000002u, kFoe));
+    // Stay with no target names no unit.
+    s.handler().clearTarget();
+    s.handler().usePetSlot(0x07000000u, 0);
+    REQUIRE(actions().size() == 2);
+    CHECK(at(1) == std::make_pair(0x07000000u, uint64_t{0}));
+    // The pet's spell by name and from its book.
+    ui.run("CastSpellByName('Sacrifice')");
+    REQUIRE(actions().size() == 3);
+    CHECK(at(2).first == (0x01000000u | kBook));
+    ui.run("CastSpell(1, 'pet')");
+    REQUIRE(actions().size() == 4);
+    CHECK(at(3).first == (0x01000000u | kBook));
+    CHECK(s.sent().of(Opcode::CMSG_CAST_SPELL).empty());
+}
+
 // V674 (b): the reagent -2 is one free bag slot (0x00754d00 -> 0x00754470).
 // With every slot full 0x008091d0 fails REAGENTS naming -2, which 0x00808200
 // says as the game error 0 with an empty argument: ERR_INV_FULL, and no item

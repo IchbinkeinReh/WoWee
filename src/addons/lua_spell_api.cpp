@@ -978,6 +978,15 @@ static int lua_CastSpellByName(lua_State* L) {
     const bool outright = *name == '!';
     if (outright) ++name;
 
+    // A pet's spell (0x00540200's second answer) goes to the pet: with "!"
+    // as CastSpellByID's pet branch, else its book entry (0x0053bc40) or its
+    // bar's slot through 0x005d4210, which asks the taint check (kind 2).
+    bool ofPet = false;
+    if (const uint32_t petSpell = gh->spellByName(name, &ofPet); petSpell != 0 && ofPet) {
+        const auto target = unitAskedOrTarget(L, gh, 2);
+        if (target && (outright || taint::allowed(L, 2))) gh->castPetSpellByName(petSpell, outright, *target);
+        return 0;
+    }
     const uint32_t bestId = highestKnownRankByName(gh, name);
     if (bestId != 0) {
         // The same second argument, and the same branch of SECURE_ACTIONS.spell
@@ -1188,7 +1197,13 @@ static int lua_CastSpell(lua_State* L) {
     // Same resolver, and here it decides what is cast: clicking a pet spell
     // resolved through the player's tabs cast whichever of the player's spells
     // sat at that index.
-    const uint32_t id = spellArgs(L, gh, false, false).spell;
+    const SpellArgs args = spellArgs(L, gh, false, false);
+    const uint32_t id = args.spell;
+    // The pet's book: 0x0053bc40 sends the entry as state 1 through
+    // 0x005d4210 at the target (the player with the third argument), which
+    // asks the taint check (kind 2) - not a cast of the player's.
+    if (args.pet && id != 0 && gh && gh->hasPet() && taint::allowed(L, 2))
+        gh->usePetSlot(id | 0x1000000u, luaClientSwitchArg(L, 3, false) ? gh->getPlayerGuid() : gh->getTargetGuid());
     // The third argument is the ALT-click of spellbookframe.lua's
     // IsModifiedClick("SELFCAST") branch.  0x00541250 takes the target off the
     // client's own pair (DAT_00bd07b0/b4, the pair that elsewhere is looked up
@@ -1201,7 +1216,7 @@ static int lua_CastSpell(lua_State* L) {
     const bool selfCast = luaClientSwitchArg(L, 3, false);
     // 0x00541250 -> 0x0053bc40 -> 0x0080da80 -> 0x0080cce0, which asks the
     // taint check.
-    if (id != 0 && spellCastAllowed(L, gh, id))
+    if (!args.pet && id != 0 && spellCastAllowed(L, gh, id))
         gh->useSpell(id, selfCast ? gh->getPlayerGuid() : gh->getTargetGuid());
     return 0;
 }
