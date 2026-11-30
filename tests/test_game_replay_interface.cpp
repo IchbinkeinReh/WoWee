@@ -4498,6 +4498,43 @@ TEST_CASE("the auction sell box refuses and swaps as 0x0059d410", "[replay][inte
     ui.run("ClearCursor()");
 }
 
+// MSG_AUCTION_HELLO (0x0059ff40 -> 0x0059f000) lets a filled sell box go
+// with NEW_AUCTION_UPDATE before AUCTION_HOUSE_SHOW, and any close of the
+// house (0x0059f150) ends in the same 0x0059a560 - an empty box says nothing.
+TEST_CASE("an auction hello or close lets the sell box go (0x0059f000, 0x0059a560)", "[replay][interface][auction]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    const auto hello = [&] {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::MSG_AUCTION_HELLO));
+        p.writeUInt64(0x77);
+        p.writeUInt32(2);
+        p.writeUInt8(1);
+        s.receive(p);
+    };
+    ui.run("ah = '' local f = CreateFrame('Frame') f:RegisterEvent('NEW_AUCTION_UPDATE') "
+           "f:RegisterEvent('AUCTION_HOUSE_SHOW') f:RegisterEvent('AUCTION_HOUSE_CLOSED') "
+           "f:SetScript('OnEvent', function(_, e) ah = ah .. e .. ';' end)");
+    hello();
+    CHECK(ui.is("ah == 'AUCTION_HOUSE_SHOW;'"));
+    carryForAuction(s, 0, 0x4000000000000A11ull, 2589, 5);
+    ui.run("ClearCursor() PickupContainerItem(0, 1) ClickAuctionSellItemButton() ah = ''");
+    REQUIRE(ui.is("GetAuctionSellItemInfo() == 'Item 2589'"));
+    hello();   // a hello while the house is open
+    CHECK(ui.is("ah:match('NEW_AUCTION_UPDATE;AUCTION_HOUSE_SHOW;$') ~= nil"));
+    CHECK(ui.is("GetAuctionSellItemInfo() == nil"));
+    ui.run("ClearCursor() PickupContainerItem(0, 1) ClickAuctionSellItemButton() ah = ''");
+    REQUIRE(ui.is("GetAuctionSellItemInfo() == 'Item 2589'"));
+    s.handler().closeAuctionHouse();   // not through CloseAuctionHouse()
+    CHECK(ui.is("ah == 'AUCTION_HOUSE_CLOSED;NEW_AUCTION_UPDATE;'"));
+    hello();
+    ui.run("ah = ''");
+    ui.run("CloseAuctionHouse()");   // empty box: the close alone
+    CHECK(ui.is("ah == 'AUCTION_HOUSE_CLOSED;'"));
+    ui.run("ClearCursor()");
+}
+
 // FIXER S: StartAuction (0x0059f990) - the first three arguments are required;
 // a buyout under the bid is raised to it; a runTime outside 1..3 is 24 hours;
 // one auction the boxed stack covers goes out from that stack alone.

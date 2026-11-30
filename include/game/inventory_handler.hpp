@@ -892,7 +892,7 @@ public:
     }
 
     // ---- Auction House ----
-    void openAuctionHouse(uint64_t guid);
+    void openAuctionHouse(uint64_t guid, uint32_t houseId = 0);
     void closeAuctionHouse();
     void auctionSearch(const std::string& name, uint8_t levelMin, uint8_t levelMax,
                        uint32_t quality, uint32_t itemClass, uint32_t itemSubClass,
@@ -913,7 +913,7 @@ public:
     /// before (SMSG_AUCTION_COMMAND_RESULT, 0x0059ffb0), each answer raising
     /// AUCTION_MULTISELL_UPDATE done/total. A refusal, sources running out or
     /// the house closing give up (0x0059ab20: AUCTION_MULTISELL_FAILURE). The
-    /// end and a give-up let the sell box go (auctionSellSlotEpoch).
+    /// end and a give-up let the sell box go (releaseAuctionSellSlot).
     void auctionMultisellStart(std::vector<std::pair<uint64_t, uint32_t>> sources, uint32_t stackSize,
                                uint32_t stacks, uint32_t bid, uint32_t buyout, uint32_t duration);
     [[nodiscard]] bool auctionMultisellActive() const { return multisell_.active; }
@@ -929,10 +929,19 @@ public:
         for (const auto& src : multisell_.sources) out.push_back(src.first);
         return out;
     }
-    /// Raised whenever the auction state lets the sell box go by itself (a
-    /// multisell's end or give-up, 0x0059ab20/0x0059ba80); the box remembers
-    /// the value it was filled at.
-    [[nodiscard]] uint32_t auctionSellSlotEpoch() const { return sellSlotEpoch_; }
+    /// The sell box (0x00c0f3f8): the item dropped on it, as the flat
+    /// (container, slot) pair the cursor speaks in. Filled by the interface's
+    /// ClickAuctionSellItemButton; let go by releaseAuctionSellSlot.
+    struct AuctionSellBox {
+        bool    held = false;
+        uint8_t bag  = 0;
+        uint8_t slot = 0;
+    };
+    [[nodiscard]] AuctionSellBox& auctionSellBox() { return sellBox_; }
+    /// 0x0059a560: the box let go, NEW_AUCTION_UPDATE when it held an item -
+    /// at a post, a multisell's end or give-up, the house closing
+    /// (0x0059f150) and the house opening (0x0059f000).
+    void releaseAuctionSellSlot();
     /// PlaceAuctionBid's checks and request (0x0059da40).
     void auctionBid(const AuctionEntry& auction, uint32_t bid);
     /// 0x00754dd0: whether `count` more of the item fit its MaxCount and its
@@ -1483,10 +1492,9 @@ private:
         std::vector<std::pair<uint64_t, uint32_t>> sources;
         uint32_t stackSize = 0, total = 0, remaining = 0, bid = 0, buyout = 0, duration = 0;
     } multisell_;
-    uint32_t sellSlotEpoch_ = 0;
+    AuctionSellBox sellBox_;
     void auctionMultisellStep();
     void auctionMultisellGiveUp();
-    void releaseAuctionSellSlot();
     AuctionListResult auctionBrowseResults_;
     AuctionListResult auctionOwnerResults_;
     AuctionListResult auctionBidderResults_;

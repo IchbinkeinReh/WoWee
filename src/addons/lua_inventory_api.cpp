@@ -5246,16 +5246,16 @@ static int auctionListIndex(const char* type) {
 /// The item sitting in the sell box, as the flat (container, slot) pair the
 /// cursor speaks in. Kept in that form rather than as a backpack index so a
 /// worn bag can hold the item too - the send takes a guid, and every container
-/// can produce one.
-struct AuctionSellSlot {
-    bool    held = false;
-    uint8_t bag  = 0;
-    uint8_t slot = 0;
-    /// GameHandler::auctionSellSlotEpoch when the box was filled: a later one
-    /// means the auction state let it go (a multisell's end or give-up).
-    uint32_t epoch = 0;
-};
-static AuctionSellSlot& auctionSellSlot() { static AuctionSellSlot s; return s; }
+/// can produce one. Held by the inventory handler (0x00c0f3f8), which lets it
+/// go itself at a multisell's end, the house closing and the house opening
+/// (0x0059a560); without one, an empty box.
+using AuctionSellSlot = game::InventoryHandler::AuctionSellBox;
+static AuctionSellSlot& auctionSellSlot(game::GameHandler* gh) {
+    if (auto* inv = gh ? gh->getInventoryHandler() : nullptr) return inv->auctionSellBox();
+    static AuctionSellSlot none;
+    none = AuctionSellSlot{};
+    return none;
+}
 
 /// Say the sell slot changed.
 ///
@@ -5267,6 +5267,12 @@ static AuctionSellSlot& auctionSellSlot() { static AuctionSellSlot s; return s; 
 /// nil as zero.
 static void fireAuctionSellUpdate(game::GameHandler* gh) {
     if (gh) gh->fireAddonEvent("NEW_AUCTION_UPDATE", {});
+}
+
+/// 0x0059a560, the end of every path out of StartAuction: the box let go,
+/// NEW_AUCTION_UPDATE when it held an item.
+static void releaseSellBox(game::GameHandler* gh) {
+    if (auto* inv = gh ? gh->getInventoryHandler() : nullptr) inv->releaseAuctionSellSlot();
 }
 
 /// The item a wire (container, slot) pair names, and its guid. Null when the
@@ -5373,13 +5379,10 @@ const game::ItemSlot* auctionSellHeldItem(game::GameHandler* gh) {
 static const game::ItemSlot* auctionSellItemSlot(game::GameHandler* gh,
                                                  uint64_t* guidOut) {
     if (guidOut) *guidOut = 0;
-    // The sell box empties with the house (0x0059f150 -> 0x0059a560), however
-    // the house was closed.
-    if (gh && !gh->isAuctionHouseOpen() && auctionSellSlot().held) auctionSellSlot() = AuctionSellSlot{};
-    // A multisell's end or give-up let it go (0x0059ba80, 0x0059ab20).
-    if (gh && auctionSellSlot().held && auctionSellSlot().epoch != gh->auctionSellSlotEpoch())
-        auctionSellSlot() = AuctionSellSlot{};
-    const AuctionSellSlot& sel = auctionSellSlot();
+    // The sell box empties with the house (0x0059f150 -> 0x0059a560, done
+    // by the inventory handler); one never in an open house holds nothing.
+    if (gh && !gh->isAuctionHouseOpen() && auctionSellSlot(gh).held) auctionSellSlot(gh) = AuctionSellSlot{};
+    const AuctionSellSlot& sel = auctionSellSlot(gh);
     if (!gh || !sel.held) return nullptr;
     const auto& inv = gh->getInventory();
     if (sel.bag == 0xFF) {
@@ -8221,8 +8224,7 @@ void registerInventoryLuaAPI(lua_State* L) {
             const uint32_t held = item->item.stackCount ? item->item.stackCount : 1;
             if (stack <= held && stacks < 2) {
                 gh->auctionSellItems({{guid, stack}}, bid, buy, dur);
-                auctionSellSlot() = AuctionSellSlot{};
-                fireAuctionSellUpdate(gh);
+                releaseSellBox(gh);
                 return 0;
             }
             // The sources: every stack of that item the player carries, not the
@@ -8245,8 +8247,7 @@ void registerInventoryLuaAPI(lua_State* L) {
                 // makes is script event 0x1a1, NEW_AUCTION_UPDATE, with no
                 // arguments.
                 gh->sayGameError(server_notice::kAuctionNotEnoughItems);
-                auctionSellSlot() = AuctionSellSlot{};
-                fireAuctionSellUpdate(gh);
+                releaseSellBox(gh);
                 return 0;
             }
             std::vector<std::pair<uint64_t, uint32_t>> walk;
@@ -8272,8 +8273,7 @@ void registerInventoryLuaAPI(lua_State* L) {
                 if (src.second == 0) walk.pop_back();
             }
             gh->auctionSellItems(parts, bid, buy, dur);
-            auctionSellSlot() = AuctionSellSlot{};
-            fireAuctionSellUpdate(gh);
+            releaseSellBox(gh);
             return 0;
         }},
                 // The sell slot: the item the player dropped on it, held here
@@ -8291,12 +8291,12 @@ void registerInventoryLuaAPI(lua_State* L) {
             if (!gh) return 0;
             AuctionSellSlot candidate{};
             if (uint8_t bag = 0, slot = 0; wowee::ui::frameXmlCursorWireSlot(bag, slot)) {
-                candidate = {.held = true, .bag = bag, .slot = slot, .epoch = gh->auctionSellSlotEpoch()};
-                const AuctionSellSlot previous = auctionSellSlot();
-                auctionSellSlot() = candidate;
+                candidate = {.held = true, .bag = bag, .slot = slot};
+                const AuctionSellSlot previous = auctionSellSlot(gh);
+                auctionSellSlot(gh) = candidate;
                 uint64_t guid = 0;
                 const auto* offered = auctionSellItemSlot(gh, &guid);
-                auctionSellSlot() = previous;
+                auctionSellSlot(gh) = previous;
                 // Equipment and the bank produce wire pairs too, and neither
                 // can be auctioned from here.
                 if (!offered || guid == 0) return 0;
@@ -8305,14 +8305,14 @@ void registerInventoryLuaAPI(lua_State* L) {
                     return 0;
                 }
             }
-            const AuctionSellSlot previous = auctionSellSlot();
+            const AuctionSellSlot previous = auctionSellSlot(gh);
             const bool previousHeld = auctionSellItemSlot(gh) != nullptr;
             if (candidate.held == previousHeld &&
                 (!candidate.held || (candidate.bag == previous.bag && candidate.slot == previous.slot))) {
                 clearCursor(L);
                 return 0;
             }
-            auctionSellSlot() = candidate;
+            auctionSellSlot(gh) = candidate;
             clearCursor(L);
             if (previousHeld) {
                 // The wire pair back to the interface's (bag, slot).
@@ -8359,7 +8359,7 @@ void registerInventoryLuaAPI(lua_State* L) {
                 // ITEM_QUALITY_COLORS with the quality, which has a -1 row
                 // and no nil one - so after a post emptied the slot it raised
                 // "attempt to index local 'color'".
-                auctionSellSlot() = AuctionSellSlot{};
+                auctionSellSlot(gh) = AuctionSellSlot{};
                 lua_pushnil(L);
                 lua_pushnil(L);
                 lua_pushnumber(L, 1);
@@ -8397,15 +8397,11 @@ void registerInventoryLuaAPI(lua_State* L) {
         }},
                 {"CloseAuctionHouse", [](lua_State* L) -> int {
             // 0x0059f750 -> 0x0059f150: AUCTION_HOUSE_CLOSED, then the sell box
-            // let go with NEW_AUCTION_UPDATE (0x0059a560) when it held an item.
+            // let go with NEW_AUCTION_UPDATE (0x0059a560) when it held an item
+            // - both in closeAuctionHouse, as for any other close.
             auto* gh = getGameHandler(L);
             if (!gh) return 0;
-            const bool held = auctionSellItemSlot(gh) != nullptr;
             gh->closeAuctionHouse();
-            if (held) {
-                auctionSellSlot() = AuctionSellSlot{};
-                fireAuctionSellUpdate(gh);
-            }
             return 0;
         }},
                 // SetAuctionsTabShowing(showing) - a *boolean*, not a tab index.

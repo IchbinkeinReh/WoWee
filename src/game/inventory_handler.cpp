@@ -5851,18 +5851,27 @@ void InventoryHandler::itemStackChanged(uint64_t guid, uint32_t entry, bool stac
 // Auction House
 // ============================================================
 
-void InventoryHandler::openAuctionHouse(uint64_t guid) {
+void InventoryHandler::openAuctionHouse(uint64_t guid, uint32_t houseId) {
     // AUCTION_HOUSE_SHOW opens with the auctioneer (0x0059f000), set as the
     // interaction object before the window takes it (0x0051fce0): one open
     // with that auctioneer already closes first (AUCTION_HOUSE_CLOSED).
     owner_.setInteractionObject(guid);
     auctioneerGuid_ = guid;
+    auctionHouseId_ = houseId;   // 0x00c0f3f0, before the show
     auctionOpen_ = true;
     ownerListAnswersDue_ = bidderListAnswersDue_ = 0;  // 0x0059f000
     ownerListWanted_ = bidderListWanted_ = true;
     auctionAskedMs_ = {};
     auctionListDelayMs_ = 5000;
     auctionActiveTab_ = 0;
+    // 0x0059f000 frees the three lists (0xc0f448 / 0xc0f458 / 0xc0f468) -
+    // a hello while the house is open starts it empty too - and lets the
+    // sell box go (its 0x0059a560 part: NEW_AUCTION_UPDATE when it held an
+    // item), all before AUCTION_HOUSE_SHOW.
+    auctionBrowseResults_ = AuctionListResult{};
+    auctionOwnerResults_ = AuctionListResult{};
+    auctionBidderResults_ = AuctionListResult{};
+    releaseAuctionSellSlot();
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("AUCTION_HOUSE_SHOW", {});
 }
 
@@ -5938,6 +5947,9 @@ void InventoryHandler::closeAuctionHouse() {
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("AUCTION_HOUSE_CLOSED", {});
     // 0x0059f150: a multisell under way is given up with the house.
     if (multisell_.active) auctionMultisellGiveUp();
+    // And it ends in 0x0059a560, however the house was closed: the sell box
+    // let go, NEW_AUCTION_UPDATE when it held an item.
+    releaseAuctionSellSlot();
 }
 
 void InventoryHandler::auctionSearch(const std::string& name, uint8_t levelMin, uint8_t levelMax,
@@ -6013,8 +6025,10 @@ void InventoryHandler::auctionMultisellStart(std::vector<std::pair<uint64_t, uin
 }
 
 void InventoryHandler::releaseAuctionSellSlot() {
-    // 0x0059a560's part: the box let go, NEW_AUCTION_UPDATE.
-    ++sellSlotEpoch_;
+    // 0x0059a560: only a box holding an item is let go and told
+    // (NEW_AUCTION_UPDATE 0x1a1); an empty one says nothing.
+    if (!sellBox_.held) return;
+    sellBox_ = AuctionSellBox{};
     owner_.fireAddonEvent("NEW_AUCTION_UPDATE", {});
 }
 
@@ -6327,8 +6341,7 @@ void InventoryHandler::handleAuctionHello(network::Packet& packet) {
         if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("AUCTION_HOUSE_DISABLED", {});
         return;
     }
-    openAuctionHouse(data.auctioneerGuid);
-    auctionHouseId_ = data.auctionHouseId;
+    openAuctionHouse(data.auctioneerGuid, data.auctionHouseId);
     if (owner_.isGossipWindowOpen()) owner_.closeGossip();   // if 0x00512e60 has not already
 }
 
