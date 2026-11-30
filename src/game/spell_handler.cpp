@@ -6300,11 +6300,51 @@ bool isLegacyStanceBarSpell(uint8_t classId, uint32_t spellId) {
 }
 }  // namespace
 
+void SpellHandler::rankUpActionButtons(uint32_t oldSpell, uint32_t newSpell) {
+    const auto& cache = owner_.spellNameCacheRef();
+    const auto newIt = cache.find(newSpell);
+    // 0x0053b5a0: the rank text's number, else the spell's level.
+    const auto rankOf = [](const GameHandler::SpellNameEntry& e) {
+        const uint32_t n = spell_rank::rankNumber(e.rank);
+        return n != 0 ? n : e.spellLevel;
+    };
+    const uint32_t newRank = newIt != cache.end() ? rankOf(newIt->second) : 0;
+    for (int slot = 0; slot < GameHandler::ACTION_BAR_SLOTS; ++slot) {
+        const ActionBarSlot& action = owner_.actionBarRef()[static_cast<size_t>(slot)];
+        // Only a spell button takes it (0x005aafd0, action bits 0xf0000000
+        // clear); a macro's spell is left to the macro.
+        if (action.type != ActionBarSlot::SPELL || action.id == 0) continue;
+        bool takes = oldSpell != 0 && action.id == oldSpell;
+        if (!takes && newIt != cache.end()) {
+            const auto had = cache.find(action.id);
+            takes = had != cache.end() && had->second.name == newIt->second.name &&
+                    newRank == rankOf(had->second) + 1;
+        }
+        // 0x005aae80(slot, new, 1, 0): CMSG_SET_ACTION_BUTTON and
+        // ACTIONBAR_SLOT_CHANGED for the slot, nothing on a locked bar.
+        if (takes) owner_.setActionBarSlot(slot, ActionBarSlot::SPELL, newSpell);
+    }
+}
+
+void SpellHandler::clearActionButtonsOf(uint32_t spellId) {
+    if (spellId == 0) return;
+    for (int slot = 0; slot < GameHandler::ACTION_BAR_SLOTS; ++slot) {
+        const ActionBarSlot& action = owner_.actionBarRef()[static_cast<size_t>(slot)];
+        // 0x005aaa90(slot): emptied, told and sent, nothing on a locked bar.
+        if (action.type == ActionBarSlot::SPELL && action.id == spellId)
+            owner_.setActionBarSlot(slot, ActionBarSlot::EMPTY, 0);
+    }
+}
+
 void SpellHandler::handleLearnedSpell(network::Packet& packet) {
     const bool classicSpellId = isClassicLikeExpansion();
     const size_t minSz = classicSpellId ? 2u : 4u;
     if (packet.getRemainingSize() < minSz) return;
     uint32_t spellId = classicSpellId ? packet.readUInt16() : packet.readUInt32();
+
+    // 0x006e7d60 -> 0x006e7b00(spell, _, 1, 1) -> 0x005aafd0(0, spell): the
+    // buttons of the rank below move up to it, before the book takes it.
+    rankUpActionButtons(0, spellId);
 
     const bool alreadyKnown = knownSpells_.count(spellId) > 0;
     knownSpells_.insert(spellId);
@@ -6489,14 +6529,11 @@ void SpellHandler::handleRemovedSpell(network::Packet& packet) {
                                                     {spellNameWithRank(owner_, spellId)}));
     }
 
-    bool barChanged = false;
-    for (auto& slot : owner_.actionBarRef()) {
-        if (slot.type == ActionBarSlot::SPELL && slot.id == spellId) {
-            slot = ActionBarSlot{};
-            barChanged = true;
-        }
-    }
-    if (barChanged) owner_.saveCharacterConfig();
+    // 0x006e71d0 -> 0x005aab90: its buttons emptied one by one, each sent
+    // (CMSG_SET_ACTION_BUTTON 0) and told (ACTIONBAR_SLOT_CHANGED). They were
+    // emptied quietly, so the bar kept drawing the spell and the server kept
+    // the button.
+    clearActionButtonsOf(spellId);
 }
 
 void SpellHandler::handleSupercededSpell(network::Packet& packet) {
@@ -6505,6 +6542,13 @@ void SpellHandler::handleSupercededSpell(network::Packet& packet) {
     if (packet.getRemainingSize() < minSz) return;
     uint32_t oldSpellId = classicSpellId ? packet.readUInt16() : packet.readUInt32();
     uint32_t newSpellId = classicSpellId ? packet.readUInt16() : packet.readUInt32();
+
+    // 0x006e7e00 -> 0x005aafd0(old, new) first: the old rank's buttons, and
+    // those of the rank right below the new one, take the new rank - each
+    // sent (CMSG_SET_ACTION_BUTTON) and told (ACTIONBAR_SLOT_CHANGED with its
+    // slot). They were changed here without telling the server, so the next
+    // login brought the old rank back.
+    rankUpActionButtons(oldSpellId, newSpellId);
 
     knownSpells_.erase(oldSpellId);
     // 0x006e7e00: the old rank forgotten (0x0053fad0), the new one learned
@@ -6525,25 +6569,6 @@ void SpellHandler::handleSupercededSpell(network::Packet& packet) {
     syncPreWotlkTalentsFromKnownSpells();
 
     LOG_INFO("Spell superceded: ", oldSpellId, " -> ", newSpellId);
-
-    bool barChanged = false;
-    for (auto& slot : owner_.actionBarRef()) {
-        if (slot.type == ActionBarSlot::SPELL && slot.id == oldSpellId) {
-            slot.id = newSpellId;
-            barChanged = true;
-            LOG_DEBUG("Action bar slot upgraded: spell ", oldSpellId, " -> ", newSpellId);
-        }
-    }
-    if (barChanged) {
-        owner_.saveCharacterConfig();
-        // Zero, not nothing. The slot is the argument, and zero is how the
-        // event says "all of them" - ActionButton_OnEvent reads
-        // `arg1 == 0 or arg1 == tonumber(self.action)`, so an absent one
-        // matches neither and not a single button redraws. Which slots a
-        // rank upgrade touched is not tracked here, and every slot is the
-        // honest answer as well as the working one.
-        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("ACTIONBAR_SLOT_CHANGED", {"0"});
-    }
 
     // No line: 0x006e7e00 only swaps the rank in the book. The new rank is
     // announced by the SMSG_LEARNED_SPELL that follows. This printed

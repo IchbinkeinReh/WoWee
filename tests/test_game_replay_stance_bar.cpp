@@ -399,3 +399,77 @@ TEST_CASE("the player's auras are the target's where the player is the target", 
     book.s.handler().clearTarget();
     CHECK(book.s.handler().getTargetAuras().empty());
 }
+
+// 0x005aafd0 from SMSG_SUPERCEDED_SPELL (0x006e7e00) and SMSG_LEARNED_SPELL
+// (0x006e7d60), 0x005aab90 from SMSG_REMOVED_SPELL (0x006e7840 -> 0x006e71d0):
+// each button changed is sent and told by its slot.
+TEST_CASE("a new rank takes the buttons of the rank below it, a forgotten spell its own", "[replay][actionbar]") {
+    constexpr uint32_t kBolt1 = 116, kBolt2 = 205, kBolt3 = 837, kFireball = 133;
+    Session s;
+    s.setConnected(true);
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::UNIT_FIELD_LEVEL, 80},
+                   {UF::UNIT_FIELD_BYTES_0, 1u | (8u << 8)}});
+    auto& cache = s.handler().spellNameCacheRef();
+    cache[kBolt1].name = cache[kBolt2].name = cache[kBolt3].name = "Frostblitz";
+    cache[kBolt1].rank = "Rang 1";
+    cache[kBolt2].rank = "Rang 2";
+    cache[kBolt3].rank = "Rang 3";
+    cache[kFireball].name = "Feuerball";
+    cache[kFireball].rank = "Rang 1";
+    using wowee::game::ActionBarSlot;
+    auto& buttons = s.handler().actionBarRef();
+    buttons[0] = {ActionBarSlot::SPELL, kBolt1};
+    buttons[1] = {ActionBarSlot::SPELL, kBolt2};
+    buttons[2] = {ActionBarSlot::SPELL, kFireball};
+    buttons[12] = {ActionBarSlot::SPELL, kBolt1};
+    std::vector<std::string> slots;
+    s.handler().setAddonEventCallback([&](const std::string& event, const std::vector<std::string>& args) {
+        if (event == "ACTIONBAR_SLOT_CHANGED" && !args.empty()) slots.push_back(args[0]);
+    });
+    const auto sentActions = [&] {
+        std::vector<std::pair<int, uint32_t>> out;
+        for (auto p : s.sent().of(Opcode::CMSG_SET_ACTION_BUTTON)) {
+            const int slot = p.readUInt8();
+            out.emplace_back(slot, p.readUInt32());
+        }
+        return out;
+    };
+    const auto& bar = s.handler().getActionBar();
+    using Sent = std::vector<std::pair<int, uint32_t>>;
+    using Slots = std::vector<std::string>;
+
+    // The old rank's buttons; the one already on rank 2 stays.
+    wowee::network::Packet sup(wowee::game::wireOpcode(Opcode::SMSG_SUPERCEDED_SPELL));
+    sup.writeUInt32(kBolt1);
+    sup.writeUInt32(kBolt2);
+    s.receive(sup);
+    CHECK(sentActions() == Sent{{0, kBolt2}, {12, kBolt2}});
+    CHECK(slots == Slots{"1", "13"});
+    CHECK(bar[0].id == kBolt2);
+    CHECK(bar[1].id == kBolt2);
+    CHECK(bar[12].id == kBolt2);
+
+    // Learned alone: whatever holds rank 2 of the name moves up; another
+    // name's rank 1 does not.
+    slots.clear();
+    wowee::network::Packet learned(wowee::game::wireOpcode(Opcode::SMSG_LEARNED_SPELL));
+    learned.writeUInt32(kBolt3);
+    learned.writeUInt16(0);
+    s.receive(learned);
+    CHECK(sentActions() == Sent{{0, kBolt2}, {12, kBolt2}, {0, kBolt3}, {1, kBolt3}, {12, kBolt3}});
+    CHECK(slots == Slots{"1", "2", "13"});
+    CHECK(bar[2].id == kFireball);
+
+    // Forgotten: its buttons emptied, each sent as 0.
+    slots.clear();
+    wowee::network::Packet removed(wowee::game::wireOpcode(Opcode::SMSG_REMOVED_SPELL));
+    removed.writeUInt32(kBolt3);
+    s.receive(removed);
+    const Sent all = sentActions();
+    REQUIRE(all.size() == 8);
+    CHECK(Sent(all.begin() + 5, all.end()) == Sent{{0, 0u}, {1, 0u}, {12, 0u}});
+    CHECK(slots == Slots{"1", "2", "13"});
+    CHECK(bar[0].isEmpty());
+    CHECK(bar[2].id == kFireball);
+    s.handler().setAddonEventCallback({});
+}

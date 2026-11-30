@@ -1027,6 +1027,12 @@ private:
     /// A spell forgotten, or (`replaced`) one another takes the place of,
     /// which keeps its button until then; true when the stance bar changed.
     bool noteBookRemoved(uint32_t spellId, bool replaced = false);
+    /// 0x005aafd0: the action buttons of `oldSpell`, and those of the rank
+    /// right below `newSpell` (same name, rank number one less), take
+    /// `newSpell`.
+    void rankUpActionButtons(uint32_t oldSpell, uint32_t newSpell);
+    /// 0x005aab90: the action buttons of a forgotten spell are emptied.
+    void clearActionButtonsOf(uint32_t spellId);
     void clearBookRecords();
     // Mutable: a refusal said from a const check takes its count too.
     mutable uint8_t castCount_ = 0;
