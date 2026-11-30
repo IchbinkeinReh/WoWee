@@ -1633,7 +1633,20 @@ void MovementHandler::handleForceMoveFlagChange(network::Packet& packet, const c
 
     if (!owner_.getSocket()) return;
     if (wireOpcode(ackOpcode) == 0xFFFF) return;
-    owner_.getSocket()->send(buildForceAck(ackOpcode, counter, guid));
+    auto ack = buildForceAck(ackOpcode, counter, guid);
+    // 0x0071ef80: after the movement block, the acks 0x007151f0 names - hover
+    // 0xf6, feather fall 0x2cf, water walk 0x2d0, swim/fly transition 0x340
+    // and can fly 0x345 - carry a float, 1.0 for a flag set and 0.0 for one
+    // taken (0x006ed160 cases 0x23-0x30, 0x38/0x39). Root, unroot and gravity
+    // carry none. Without it the server's reader (AzerothCore
+    // HandleMoveFlagChangeOpcode, `>> isApplied`) ran past the end and
+    // skipped the whole ack, so the realm never learned the flag was taken.
+    if (!isPreWotlk() &&
+        (ackOpcode == Opcode::CMSG_MOVE_HOVER_ACK || ackOpcode == Opcode::CMSG_MOVE_FEATHER_FALL_ACK ||
+         ackOpcode == Opcode::CMSG_MOVE_WATER_WALK_ACK || ackOpcode == Opcode::CMSG_MOVE_SET_CAN_FLY_ACK ||
+         ackOpcode == Opcode::CMSG_MOVE_SET_CAN_TRANSITION_BETWEEN_SWIM_AND_FLY_ACK))
+        ack.writeFloat(set ? 1.0f : 0.0f);
+    owner_.getSocket()->send(ack);
 }
 
 void MovementHandler::handleMoveSetCollisionHeight(network::Packet& packet) {

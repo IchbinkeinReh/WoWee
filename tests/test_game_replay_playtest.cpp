@@ -1796,6 +1796,51 @@ TEST_CASE("a forced movement change is answered by a unit that is there", "[repl
     CHECK(s.sent().of(forced.ack).size() == 1);
 }
 
+// 0x0071ef80 / 0x007151f0: the flag acks end with 1.0 for a flag set and 0.0
+// for one taken; root's carries nothing after the movement. AzerothCore reads
+// that word and skipped the whole ack without it.
+TEST_CASE("a movement flag's ack says whether the flag is on", "[replay][movement]") {
+    Session s;
+    spawnPlayer(s);
+    const auto force = [&](Opcode op) {
+        wowee::network::Packet p(wowee::game::wireOpcode(op));
+        p.writePackedGuid(Session::kPlayerGuid);
+        p.writeUInt32(3);
+        s.receive(p);
+    };
+    const auto last = [&](Opcode ack) {
+        auto sent = s.sent().of(ack);
+        REQUIRE_FALSE(sent.empty());
+        return sent.back();
+    };
+    const auto tail = [](wowee::network::Packet p) {
+        p.setReadPos(p.getSize() - 4);
+        return p.readFloat();
+    };
+    force(Opcode::SMSG_FORCE_MOVE_ROOT);
+    const size_t rootSize = last(Opcode::CMSG_FORCE_MOVE_ROOT_ACK).getSize();
+    force(Opcode::SMSG_FORCE_MOVE_UNROOT);
+
+    struct Case {
+        Opcode op, ack;
+        float applied;
+    };
+    for (const Case& c : {Case{Opcode::SMSG_MOVE_SET_CAN_FLY, Opcode::CMSG_MOVE_SET_CAN_FLY_ACK, 1.0f},
+                          Case{Opcode::SMSG_MOVE_UNSET_CAN_FLY, Opcode::CMSG_MOVE_SET_CAN_FLY_ACK, 0.0f},
+                          Case{Opcode::SMSG_MOVE_WATER_WALK, Opcode::CMSG_MOVE_WATER_WALK_ACK, 1.0f},
+                          Case{Opcode::SMSG_MOVE_LAND_WALK, Opcode::CMSG_MOVE_WATER_WALK_ACK, 0.0f},
+                          Case{Opcode::SMSG_MOVE_SET_HOVER, Opcode::CMSG_MOVE_HOVER_ACK, 1.0f},
+                          Case{Opcode::SMSG_MOVE_UNSET_HOVER, Opcode::CMSG_MOVE_HOVER_ACK, 0.0f},
+                          Case{Opcode::SMSG_MOVE_FEATHER_FALL, Opcode::CMSG_MOVE_FEATHER_FALL_ACK, 1.0f},
+                          Case{Opcode::SMSG_MOVE_NORMAL_FALL, Opcode::CMSG_MOVE_FEATHER_FALL_ACK, 0.0f}}) {
+        INFO("opcode " << static_cast<int>(c.op));
+        force(c.op);
+        const auto ack = last(c.ack);
+        CHECK(ack.getSize() == rootSize + 4);
+        CHECK(tail(ack) == c.applied);
+    }
+}
+
 // P49: a creature with a path of over 256 points took the rest of the packet
 // with it.
 TEST_CASE("a long walk in a create block loses nothing after it", "[replay][playtest]") {
