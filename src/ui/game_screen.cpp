@@ -1995,37 +1995,25 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
                     engine && engine->worldLeftClickTakenByCursor(closestGuid != 0))
                     return;
 
-                // Money held and dropped on a player: a trade asked for with
-                // it, or added to the open one (0x005274f0); the click then
-                // goes on to the player as any other.
+                // An item or money held by the interface's cursor and dropped
+                // on a player (0x005274f0): the bag, dead, side and
+                // already-trading refusals, else a trade asked for with it (it
+                // goes in as the window opens, 0x005870a0) or an item onto the
+                // open one; the click then goes on to the player as any other.
                 if (auto* engine = services_.addonManager ? services_.addonManager->getLuaEngine() : nullptr;
                     engine && closestGuid != 0)
-                    engine->worldClickDropsCursorMoney(closestGuid);
+                    engine->worldClickDropsCursorOnPlayer(closestGuid);
 
-                // Dropping what the cursor is carrying onto another player
-                // opens a trade with them, which is how a trade begins in WoW
-                // and was reachable here only by typing /trade.
-                // Either cursor again: the item being offered usually comes
-                // from FrameXML's bags now, and asking only the bag window's
-                // meant a drag onto a player did nothing.
-                const bool carrying = inventoryScreen.isHoldingItem() ||
-                                      !frameXmlCursorItem().empty();
-                if (closestGuid != 0 && carrying) {
+                // Without FrameXML's bags: the bag window's own held item
+                // dropped onto another player opens a trade with them.
+                if (closestGuid != 0 && inventoryScreen.isHoldingItem()) {
                     auto entity = gameHandler.getEntityManager().getEntity(closestGuid);
                     if (entity && entity->getType() == game::ObjectType::PLAYER) {
                         uint8_t srcBag = 0xFF, srcSlot = 0;
-                        const bool haveSource =
-                            inventoryScreen.isHoldingItem()
-                                ? inventoryScreen.heldItemSource(srcBag, srcSlot)
-                                : frameXmlCursorWireSlot(srcBag, srcSlot);
-                        if (haveSource) {
+                        if (inventoryScreen.heldItemSource(srcBag, srcSlot)) {
                             pendingTradeItem_ = PendingTradeItem{.active = true, .bag = srcBag, .slot = srcSlot};
                             gameHandler.initiateTrade(closestGuid);
-                            // Whichever cursor was carrying it.
-                            if (inventoryScreen.isHoldingItem())
-                                inventoryScreen.releaseHeldItem();
-                            else
-                                frameXmlPutCursorDown();
+                            inventoryScreen.releaseHeldItem();
                             return;
                         }
                     }

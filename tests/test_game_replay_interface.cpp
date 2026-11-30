@@ -11184,10 +11184,10 @@ TEST_CASE("money dropped on a player asks for a trade and goes onto the offer (0
            "f:RegisterEvent(e) end "
            "f:SetScript('OnEvent', function(self, event, a) "
            "if event == 'UI_ERROR_MESSAGE' then errors[#errors + 1] = a else seen[#seen + 1] = event end end)");
-    ui.engine.worldClickDropsCursorMoney(kFoe);
+    ui.engine.worldClickDropsCursorOnPlayer(kFoe);
     CHECK(s.sent().of(Opcode::CMSG_INITIATE_TRADE).empty());
     CHECK(ui.is("#errors == 1 and GetCursorMoney() == 300"));
-    ui.engine.worldClickDropsCursorMoney(kFriend);
+    ui.engine.worldClickDropsCursorOnPlayer(kFriend);
     REQUIRE(s.sent().of(Opcode::CMSG_INITIATE_TRADE).size() == 1);
     CHECK(ui.is("GetCursorMoney() == 300 and #seen == 0"));
     wowee::network::Packet open(wowee::game::wireOpcode(Opcode::SMSG_TRADE_STATUS));
@@ -11198,6 +11198,59 @@ TEST_CASE("money dropped on a player asks for a trade and goes onto the offer (0
     CHECK(s.sent().of(Opcode::CMSG_SET_TRADE_GOLD).size() == 1);
     CHECK(ui.is("GetCursorMoney() == 0 and GetPlayerTradeMoney() == 300"));
     CHECK(ui.is("seen[1] == 'PLAYER_TRADE_MONEY' and seen[2] == 'PLAYER_MONEY' and seen[3] == 'TRADE_SHOW'"));
+    // With the window open to them, 0x00586b50 places only an item: money
+    // dropped on them again stays held and the offer is unchanged.
+    ui.run("PickupPlayerMoney(200)");
+    ui.engine.worldClickDropsCursorOnPlayer(kFriend);
+    CHECK(s.sent().of(Opcode::CMSG_SET_TRADE_GOLD).size() == 1);
+    CHECK(ui.is("GetCursorMoney() == 200 and GetPlayerTradeMoney() == 300"));
+}
+
+// An item held by the interface's cursor and clicked onto a player in the
+// world (0x005274f0): refused for an unfriendly one; for a friendly one a
+// trade is asked for and the item stays held until the window opens, when it
+// goes into the first slot (0x005870a0) and the cursor is put down.
+TEST_CASE("an item dropped on a player waits on the cursor for the trade (0x005274f0)",
+          "[replay][interface]") {
+    constexpr uint64_t kFriend = 0x1001, kFoe = 0x1002;
+    Session s;
+    s.setConnected(true);
+    s.handler().setFactionTemplates({{35u, {.id = 35, .faction = 31, .factionGroup = 1, .friendGroup = 1}},
+                                     {36u, {.id = 36, .faction = 32, .factionGroup = 2, .friendGroup = 2}}});
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100},
+                   {UF::UNIT_FIELD_FACTIONTEMPLATE, 35}});
+    s.receive(UpdateObject().create(kFriend, wowee::game::ObjectType::PLAYER,
+                                    {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10},
+                                     {UF::UNIT_FIELD_FACTIONTEMPLATE, 35}}));
+    s.receive(UpdateObject().create(kFoe, wowee::game::ObjectType::PLAYER,
+                                    {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10},
+                                     {UF::UNIT_FIELD_FACTIONTEMPLATE, 36}}));
+    Interface ui(s);
+    ui.run("ClearCursor()");
+    carryForAuction(s, 7, 0x4000000000000D01ull, 2589, 7);
+    ui.run("errors = {} local f = CreateFrame('Frame') f:RegisterEvent('UI_ERROR_MESSAGE') "
+           "f:SetScript('OnEvent', function(self, event, a) errors[#errors + 1] = a end)");
+    ui.run("PickupContainerItem(0, 8)");
+    REQUIRE(ui.is("CursorHasItem()"));
+    ui.engine.worldClickDropsCursorOnPlayer(kFoe);
+    CHECK(s.sent().of(Opcode::CMSG_INITIATE_TRADE).empty());
+    CHECK(ui.is("#errors == 1 and CursorHasItem()"));
+    ui.engine.worldClickDropsCursorOnPlayer(kFriend);
+    REQUIRE(s.sent().of(Opcode::CMSG_INITIATE_TRADE).size() == 1);
+    CHECK(ui.is("CursorHasItem()"));
+    CHECK(s.sent().of(Opcode::CMSG_SET_TRADE_ITEM).empty());
+    wowee::network::Packet open(wowee::game::wireOpcode(Opcode::SMSG_TRADE_STATUS));
+    open.writeUInt32(2);
+    open.writeUInt32(0);
+    s.receive(open);
+    REQUIRE(s.handler().isTradeOpen());
+    REQUIRE(s.sent().of(Opcode::CMSG_SET_TRADE_ITEM).size() == 1);
+    CHECK(ui.is("not CursorHasItem()"));
+    // Already on the table: picked up again and dropped on them, it is not
+    // placed a second time (0x00586b50).
+    ui.run("PickupContainerItem(0, 8)");
+    ui.engine.worldClickDropsCursorOnPlayer(kFriend);
+    CHECK(s.sent().of(Opcode::CMSG_SET_TRADE_ITEM).size() == 1);
 }
 
 // T504 rest: ClickTradeButton lets a soulbound item still tradeable (0x100,

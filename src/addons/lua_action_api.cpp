@@ -159,26 +159,73 @@ bool dropCursorMoneyOnTrade(lua_State* L) {
     return true;
 }
 
-bool dropCursorMoneyOnPlayer(lua_State* L, uint64_t guid) {
+/// 0x00586b50: the held item into the open trade - a bound one (0x00708520)
+/// only into the slot that is not traded and only while that is empty, any
+/// other into the first free of the six unless it is on the table already -
+/// and the cursor put down when it went in.
+static void offerCursorItemToOpenTrade(lua_State* L, game::GameHandler* gh, uint8_t bag, uint8_t slot) {
+    auto* inv = gh->getInventoryHandler();
+    const uint64_t itemGuid = inv ? inv->itemGuidAtWire(bag, slot) : 0;
+    if (itemGuid == 0) return;
+    // The own side's item guids (0x00bfa620), not the server's echo of them.
+    const auto& mine = inv->getMyTradeItemGuids();
+    int target = -1;
+    if (inv->itemBound(itemGuid)) {
+        if (mine[6] == 0) target = 6;
+    } else {
+        for (int i = 0; i < 6; ++i) {
+            if (mine[static_cast<size_t>(i)] == itemGuid) return;
+            if (target < 0 && mine[static_cast<size_t>(i)] == 0) target = i;
+        }
+    }
+    if (target < 0) return;
+    gh->setTradeItem(static_cast<uint8_t>(target), bag, slot);
+    // setTradeItem refuses a bag with anything in it or a worn one; the item
+    // is then still held.
+    if (inv->itemInTrade(itemGuid)) clearCursorItem(L);
+}
+
+bool dropCursorOnPlayer(lua_State* L, uint64_t guid) {
     auto* gh = getGameHandler(L);
-    if (!gh || guid == 0 || cursorMoney() == 0 || cursorMoneyFromGuildBank()) return false;
+    if (!gh || guid == 0 || guid == gh->getPlayerGuid()) return false;
     const auto entity = gh->getEntityManager().getEntity(guid);
     if (!entity || entity->getType() != game::ObjectType::PLAYER) return false;
-    // 0x005274f0: not while dead (ERR_PLAYER_DEAD 0x87), only with a player
-    // of the own side (0x00729b30, else ERR_PLAYER_WRONG_FACTION 0x10d); no
-    // trade window open -> a trade is asked for with the drop flag
-    // (0x00703cf0(.., 1)); open with this player -> the money goes on the
-    // offer as AddTradeMoney would; open with another -> ERR_ALREADY_TRADING
-    // (0xd3). The click then goes on to the unit (0x00524bf0).
+    // 0x005274f0 acts for an item held from somewhere (0x00bd0768 and its
+    // container 0x00bd0760) or the player's money held (0x00bd079c).
+    const bool money = cursorMoney() != 0 && !cursorMoneyFromGuildBank();
+    uint8_t bag = 0, slot = 0;
+    const bool item = !money && s_cursorType == CursorType::ITEM && s_cursorId != 0 && cursorWireSlot(bag, slot);
+    if (!money && !item) return false;
+    // An item that is a bag: one with anything in it is ERR_TRADE_BAG (0x2f,
+    // 0x005125b0), an empty one worn in bag slots 19-22 (0x00754040)
+    // ERR_TRADE_EQUIPPED_BAG (0x10); no trade then.
+    if (auto* inv = gh->getInventoryHandler(); item && inv) {
+        if (const char* key = inv->tradeBagRefusal(bag, slot)) {
+            const bool full = std::string_view(key) == "ERR_TRADE_BAG";
+            gh->addUIError(game::interfaceString(key, full ? "You can't trade non-empty bags."
+                                                          : "You can't trade equipped bags."));
+            return true;
+        }
+    }
+    // Not while dead (ERR_PLAYER_DEAD 0x87), only with a player of the own
+    // side (0x00729b30, else ERR_PLAYER_WRONG_FACTION 0x10d); no trade window
+    // open -> a trade is asked for with the drop flag (0x00703cf0(.., 1));
+    // open with this player -> a held item goes onto the table (0x00586b50 -
+    // which takes only an item: money stays held); open with another ->
+    // ERR_ALREADY_TRADING (0xd3). The click then goes on to the unit
+    // (0x00524bf0).
     if (gh->isPlayerDead() || gh->isPlayerGhost()) {
         gh->addUIError(game::interfaceString("ERR_PLAYER_DEAD", "You can't do that when you're dead."));
     } else if (!gh->unitsCooperate(gh->getPlayerGuid(), guid)) {
         gh->addUIError(game::interfaceString("ERR_PLAYER_WRONG_FACTION", "Target is unfriendly."));
     } else if (!gh->isTradeOpen()) {
+        // The drop flag only with a request that went out (0x00703cf0 sets
+        // 0x00ca0fe4 beside the send; refused or too soon, nothing).
+        const bool none = gh->getTradePeerGuid() == 0;
         gh->initiateTrade(guid);
-        s_tradeDropPending = true;
+        if (none && gh->getTradePeerGuid() == guid) s_tradeDropPending = true;
     } else if (gh->getTradePeerGuid() == guid) {
-        dropCursorMoneyOnTrade(L);
+        if (item) offerCursorItemToOpenTrade(L, gh, bag, slot);
     } else {
         gh->addUIError(game::interfaceString("ERR_ALREADY_TRADING", "You are already trading."));
     }
@@ -3251,8 +3298,7 @@ void onTradeShown(lua_State* L) {
     auto* inv = gh->getInventoryHandler();
     const uint64_t itemGuid = inv ? inv->itemGuidAtWire(bag, slot) : 0;
     if (itemGuid == 0) return;
-    const bool bound = (gh->getItemFieldFlags(itemGuid) & 0x1u) != 0;
-    gh->setTradeItem(static_cast<uint8_t>(bound ? 6 : 0), bag, slot);
+    gh->setTradeItem(static_cast<uint8_t>(inv->itemBound(itemGuid) ? 6 : 0), bag, slot);
     clearCursorItem(L);
 }
 
@@ -3271,20 +3317,8 @@ static void dropCursorItemOnUnit(lua_State* L, game::GameHandler* gh, uint64_t g
         if (gh->getTradePeerGuid() == 0) {
             gh->initiateTrade(guid);
             s_tradeDropPending = true;
-        } else if (gh->getTradePeerGuid() == guid && itemGuid != 0 && !inv->itemInTrade(itemGuid)) {
-            const auto& mine = gh->getMyTradeSlots();
-            const bool bound = (gh->getItemFieldFlags(itemGuid) & 0x1u) != 0;
-            int target = -1;
-            if (bound) {
-                if (mine[6].itemId == 0) target = 6;
-            } else {
-                for (int i = 0; i < 6 && target < 0; ++i)
-                    if (mine[static_cast<size_t>(i)].itemId == 0) target = i;
-            }
-            if (target >= 0) {
-                gh->setTradeItem(static_cast<uint8_t>(target), bag, slot);
-                clearCursorItem(L);
-            }
+        } else if (gh->getTradePeerGuid() == guid && fromBags) {
+            offerCursorItemToOpenTrade(L, gh, bag, slot);
         }
     }
     if (guid == gh->getPetGuid() && gh->feedPetWithItem(itemGuid)) clearCursorItem(L);

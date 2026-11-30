@@ -19680,10 +19680,10 @@ bool LuaEngine::worldLeftClickTakenByCursor(bool onObject) {
     return false;
 }
 
-void LuaEngine::worldClickDropsCursorMoney(uint64_t guid) {
+void LuaEngine::worldClickDropsCursorOnPlayer(uint64_t guid) {
     if (!L_) return;
     taint::Quiet quiet;
-    (void)dropCursorMoneyOnPlayer(L_, guid);
+    (void)dropCursorOnPlayer(L_, guid);
 }
 
 void LuaEngine::dispatchMouse(float x, float y, float screenH, MouseButtons buttons) {

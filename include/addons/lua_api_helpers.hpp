@@ -1704,11 +1704,12 @@ bool cursorMoneyFromGuildBank();
 /// otherwise the money stays held. AddTradeMoney and ClickTargetTradeButton
 /// both drop it this way. True when it went onto the offer.
 bool dropCursorMoneyOnTrade(lua_State* L);
-/// A click into the world on a player with the player's money on the cursor
-/// (0x005274f0): a trade asked for (the money goes in as it opens,
-/// 0x005870a0), or the money onto the open trade with them, or the refusal.
-/// False when nothing of that applies (no money held, not a player).
-bool dropCursorMoneyOnPlayer(lua_State* L, uint64_t guid);
+/// A click into the world on a player with an item (from the bags or worn)
+/// or the player's money on the cursor (0x005274f0): a trade asked for (what
+/// is held goes in as it opens, 0x005870a0), an item onto the open trade with
+/// them (0x00586b50; money stays held), or the refusal. False when nothing of
+/// that applies (nothing held, not another player).
+bool dropCursorOnPlayer(lua_State* L, uint64_t guid);
 /// PickupStablePet's cursor (0x00520c60: kind 10, the slot at 0x00bd07ec):
 /// -1 for the pet that is out, else the stable slot counted from 0.
 void pickupStablePetCursor(lua_State* L, int slot, const std::string& icon);
