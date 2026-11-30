@@ -7026,13 +7026,10 @@ void SpellHandler::handleListStabledPets(network::Packet& packet) {
         LOG_DEBUG("  Pet: number=", p.petNumber, " entry=", p.entry,
                   " level=", p.level, " name='", p.name, "' active=", p.isActive);
     }
-    // This packet both opens the stable window and is the only thing that
-    // refreshes it, so it carries both events. Neither was fired, which is why
-    // the original interface's stable could not appear.
-    if (owner_.addonEventCallbackRef()) {
-        owner_.addonEventCallbackRef()("PET_STABLE_SHOW", {});
-        owner_.addonEventCallbackRef()("PET_STABLE_UPDATE", {});
-    }
+    // This packet opens the stable window and refreshes it: 0x005a11a0 ends
+    // with PET_STABLE_SHOW (0x1af) alone, which PetStableFrame answers with
+    // its own PetStable_Update - no PET_STABLE_UPDATE beside it.
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("PET_STABLE_SHOW", {});
 }
 
 // ============================================================
