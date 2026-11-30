@@ -5000,7 +5000,11 @@ void MovementHandler::updateMoverTimeSkip(float deltaTime) {
     // mover the frame's time is sent as skipped (0x00717d90) and added to
     // the base its movement times count from, so the next move's time
     // leaves the stall out. Not while it rides a transport (0x00717d90).
-    if (isPreWotlk() || owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) {
+    // A teleport whose acknowledgement waits for its place's load: 12340 runs
+    // no frame then (0x006ecf80 blocks in 0x0074b620 before 0x006ed0f0 sends
+    // 0xC7), so nothing is skipped before MSG_MOVE_TELEPORT_ACK.
+    if (isPreWotlk() || owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() ||
+        teleportAck_.held()) {
         timeSkipCarryMs_ = 0.0f;
         return;
     }
