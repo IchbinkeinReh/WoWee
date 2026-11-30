@@ -279,3 +279,42 @@ TEST_CASE("account data that is held back is the realm's at the next start", "[r
     CHECK(config.read("account_data_times.txt").find("ACC:0=1000") != std::string::npos);
     s.handler().setAccountDataBridge({});
 }
+
+// 0x006b9730: a character's copy is taken only for the player's guid; one for
+// another guid is passed over and the copy still awaited.
+TEST_CASE("a character's account data for another guid is passed over (0x006b9730)", "[replay][macros]") {
+    ConfigSandbox config;
+    Session s;
+    s.setConnected(true);
+    become(s, "ACC", "Anna", 66);
+    int applied = 0;
+    GameHandler::AccountDataBridge bridge;
+    bridge.applyConfig = [&](bool perCharacter, const std::string&) {
+        CHECK(perCharacter);
+        ++applied;
+    };
+    s.handler().setAccountDataBridge(std::move(bridge));
+    wowee::network::Packet times(wowee::game::wireOpcode(Opcode::SMSG_ACCOUNT_DATA_TIMES));
+    times.writeUInt32(1000);
+    times.writeUInt8(1);
+    times.writeUInt32(0x02);
+    times.writeUInt32(900);
+    s.receive(times);
+    REQUIRE(s.sent().of(Opcode::CMSG_REQUEST_ACCOUNT_DATA).size() == 1);
+    const auto update = [&](uint64_t guid) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_UPDATE_ACCOUNT_DATA));
+        p.writeUInt64(guid);
+        p.writeUInt32(1);
+        p.writeUInt32(900);
+        p.writeUInt32(0);
+        s.receive(p);
+    };
+    update(67);
+    CHECK(applied == 0);
+    update(66);
+    CHECK(applied == 1);
+    // Taken once: a second copy is not awaited any more.
+    update(66);
+    CHECK(applied == 1);
+    s.handler().setAccountDataBridge({});
+}

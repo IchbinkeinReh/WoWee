@@ -320,11 +320,17 @@ void GameHandler::handleAccountDataTimes(network::Packet& packet) {
 void GameHandler::handleUpdateAccountData(network::Packet& packet) {
     // 0x006b9730: the guid, the type, the time, the size and the zlib'd text.
     if (!packet.hasRemaining(8 + 4 + 4 + 4)) return;
-    packet.readUInt64();
+    const uint64_t guid = packet.readUInt64();
     const uint32_t type = packet.readUInt32();
     const uint32_t time = packet.readUInt32();
     const uint32_t size = packet.readUInt32();
     if (type >= kAccountDataTypes || !accountDataAwaited_[type]) {
+        packet.skipAll();
+        return;
+    }
+    // A character's copy for another guid than the player's (0x004d80a0) is
+    // passed over and still awaited; the account's come with any guid.
+    if (!kTypes[type].global && guid != playerGuid) {
         packet.skipAll();
         return;
     }
