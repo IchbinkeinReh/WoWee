@@ -5232,7 +5232,9 @@ void registerQuestLuaAPI(lua_State* L) {
                 {"UnstablePet", [](lua_State* L) -> int {
             if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: UnstablePet(index)");
             auto* gh = getGameHandler(L);
-            if (!gh || gh->getPetGuid() != 0) return 0;
+            // The player's UNIT_FIELD_CHARM, else its SUMMON, empty.
+            if (!gh || !gh->getEntityManager().getEntity(gh->getPlayerGuid()) || gh->petUnitGuid() != 0)
+                return 0;
             const auto& pets = gh->getStabledPets();
             const int64_t index = std::llround(lua_tonumber(L, 1)) - 1;
             if (index < 0 || index >= static_cast<int64_t>(pets.size())) return 0;
