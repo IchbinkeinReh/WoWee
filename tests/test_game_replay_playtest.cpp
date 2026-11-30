@@ -4250,6 +4250,49 @@ TEST_CASE("guild command results and invites as 12340 tells them (0x006cc590)", 
     CHECK(s.handler().getChatHistory().size() == before + 1);
 }
 
+// 0x005a4800: types 4, 5, 6, 8, 9 are money, the rest an item and a count;
+// the log is told at once only while a vault is open (0x00c1dc10).
+TEST_CASE("a guild bank log reads its rows by type and is told with a vault open (0x005a4800)",
+          "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    size_t told = 0;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>&) {
+        if (name == "GUILDBANKLOG_UPDATE") ++told;
+    });
+    const auto log = [&] {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::MSG_GUILD_BANK_LOG_QUERY));
+        p.writeUInt8(0);   // tab
+        p.writeUInt8(2);
+        p.writeUInt8(9);   // a slot bought: money
+        p.writeUInt64(0);
+        p.writeUInt32(500);
+        p.writeUInt32(60);
+        p.writeUInt8(10);  // a type not named: an item and a count
+        p.writeUInt64(0);
+        p.writeUInt32(0);
+        p.writeUInt32(3);
+        p.writeUInt32(30);
+        s.receive(p);
+    };
+    log();
+    const auto& rows = s.handler().getGuildBankLog(0);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].count == 500);
+    CHECK(rows[1].count == 3);
+    CHECK(rows[1].secondsAgo == 30);
+    CHECK(told == 0);
+    wowee::game::Character self;
+    self.guid = Session::kPlayerGuid;
+    self.guildId = 7;
+    s.handler().charactersRef().push_back(self);
+    s.handler().setActiveCharacterGuid(self.guid);
+    s.handler().getInventoryHandler()->openGuildBank(0xF1100000000000AAull);
+    REQUIRE(s.handler().getInventoryHandler()->getGuildBankerGuid() != 0);
+    log();
+    CHECK(told == 1);
+}
+
 // 0x006cfef0: the two bytes set EnableVoiceChat / EnableMicrophone; voice
 // switched off from on is said (0x24c), else the microphone off from on (0x24d).
 TEST_CASE("parental voice controls set the voice CVars and say what they switch off (0x006cfef0)",

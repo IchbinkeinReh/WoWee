@@ -8084,21 +8084,22 @@ void SocialHandler::handleGuildBankLog(network::Packet& packet) {
         GuildBankLogEntry e;
         e.type = packet.readUInt8();
         e.playerGuid = packet.readUInt64();
+        // 0x005a4800: 4, 5, 6, 8 and 9 are money, in copper; every other
+        // type an item and a count, 3 and 7 (moved between tabs) the other
+        // tab after them.
         switch (e.type) {
-            case 1: case 2:                 // deposit / withdraw an item
+            case 4: case 5: case 6: case 8: case 9:
+                if (!packet.hasRemaining(4)) { packet.skipAll(); return; }
+                e.count = packet.readUInt32();
+                break;
+            default:
                 if (!packet.hasRemaining(8)) { packet.skipAll(); return; }
                 e.itemId = packet.readUInt32();
                 e.count  = packet.readUInt32();
-                break;
-            case 3: case 7:                 // moved between tabs
-                if (!packet.hasRemaining(9)) { packet.skipAll(); return; }
-                e.itemId   = packet.readUInt32();
-                e.count    = packet.readUInt32();
-                e.otherTab = packet.readUInt8();
-                break;
-            default:                        // money, in copper
-                if (!packet.hasRemaining(4)) { packet.skipAll(); return; }
-                e.count = packet.readUInt32();
+                if (e.type == 3 || e.type == 7) {
+                    if (!packet.hasRemaining(1)) { packet.skipAll(); return; }
+                    e.otherTab = packet.readUInt8();
+                }
                 break;
         }
         if (!packet.hasRemaining(4)) break;
@@ -8136,7 +8137,11 @@ void SocialHandler::handleGuildBankLog(network::Packet& packet) {
                                [answered](bool, const std::string&) { answered(); });
         }
     }
-    if (guildBankLogPending_ == 0 && owner_.addonEventCallbackRef()) {
+    // At once only while a guild vault is open (0x00c1dc10, its banker);
+    // the last answer tells it whatever is open (0x005a47d0).
+    const auto* inventory = owner_.getInventoryHandler();
+    const bool vaultOpen = inventory && inventory->getGuildBankerGuid() != 0;
+    if (guildBankLogPending_ == 0 && vaultOpen && owner_.addonEventCallbackRef()) {
         owner_.addonEventCallbackRef()("GUILDBANKLOG_UPDATE", {});
     }
 }
