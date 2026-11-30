@@ -3060,7 +3060,10 @@ void MovementHandler::handleTransferPending(network::Packet& packet) {
     transferPendingOnTransport_ = false;
     if (!packet.hasRemaining(4)) { packet.skipAll(); return; }
     const uint32_t pendingMapId = packet.readUInt32();
+    // 0x005194c0: the cursor put down (0x00519280(1, 1)) and the player's
+    // own pending casts cancelled (0x00809ac0).
     owner_.dropCursor();
+    if (auto* spells = owner_.getSpellHandler()) spells->cancelOwnCasts();
     if (packet.hasRemaining(8)) {
         const uint32_t transportEntry = packet.readUInt32();
         const uint32_t transportMapId = packet.readUInt32();
@@ -5283,6 +5286,11 @@ void MovementHandler::applyControlUpdate(uint64_t guid, bool allow) {
                 owner_.sendMovement(Opcode::MSG_MOVE_STOP_TURN);
                 owner_.sendMovement(Opcode::MSG_MOVE_STOP_SWIM);
             }
+            // 0x00520fe0(0): the cursor put down (0x00519280(1, 1)) and the
+            // player's own pending casts cancelled (0x00809ac0) before
+            // PLAYER_CONTROL_LOST (0x9f).
+            owner_.dropCursor();
+            if (auto* spells = owner_.getSpellHandler()) spells->cancelOwnCasts();
             owner_.fireAddonEvent("PLAYER_CONTROL_LOST", {});
         } else if (changed && allow) {
             owner_.fireAddonEvent("PLAYER_CONTROL_GAINED", {});

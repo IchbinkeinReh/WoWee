@@ -4321,6 +4321,35 @@ void SpellHandler::cancelCastsOfItem(uint64_t itemGuid) {
     if (running) cancelCast(kCancelDontReport);
 }
 
+void SpellHandler::cancelOwnCasts() {
+    // 0x00806390 with the player's guid: a cast without an item keeps its
+    // caster at +0x8 (0x0080cce0), so every one of the player's own goes
+    // through 0x00806200(cast, 1, 1, 0x1b) - the next-swing spell too, which
+    // is in the same list - and with it the trade skill repeat (0x005d9ff0).
+    std::vector<std::pair<uint8_t, uint32_t>> pending;
+    for (const auto& [count, cast] : sentCasts_)
+        if (cast.item == 0) pending.emplace_back(count, cast.spellId);
+    if (pendingSwing_.spellId != 0 &&
+        std::none_of(pending.begin(), pending.end(),
+                     [&](const auto& p) { return p.first == pendingSwing_.castCount; }))
+        pending.emplace_back(pendingSwing_.castCount, pendingSwing_.spellId);
+    const bool repeating = craftQueueSpellId_ != 0 || craftQueueRemaining_ != 0;
+    bool ended = false;
+    for (const auto& [count, spellId] : pending) {
+        if (casting_ && runningCastCount_ == count) continue;  // below
+        endOwnCast(count, spellId, kCancelDontReport);
+        ended = true;
+    }
+    if (casting_ && !castIsChannel_ && castItemGuid_ == 0) {
+        cancelCast(kCancelDontReport);
+        ended = true;
+    }
+    if (!ended) return;
+    craftQueueSpellId_ = 0;
+    craftQueueRemaining_ = 0;
+    if (repeating) owner_.fireAddonEvent("UPDATE_TRADESKILL_RECAST", {});
+}
+
 void SpellHandler::cancelPendingCasts(uint32_t attributeMask) {
     // 0x00806480 / 0x00806550: each pending cast whose Spell Attributes meet
     // the mask goes through 0x00806200(cast, 0, 1, 0x1b), which sends

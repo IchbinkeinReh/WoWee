@@ -500,6 +500,25 @@ TEST_CASE("a cast's events carry its count", "[replay][playtest]") {
         s.handler().cancelCast();
         CHECK(events.take() == Heard{"FAILED_QUIET Fireball 4", "STOP Fireball 4"});
     }
+    // 0x00401480 / 0x00520fe0 -> 0x00809ac0: the player's own casts go, the
+    // server told of the one with a cast time.
+    SECTION("a far teleport cancels it") {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_TRANSFER_PENDING));
+        p.writeUInt32(571);
+        s.receive(p);
+        CHECK(events.take() == Heard{"FAILED_QUIET Fireball 4", "STOP Fireball 4"});
+        CHECK_FALSE(s.handler().isCasting());
+        CHECK(s.sent().of(Opcode::CMSG_CANCEL_CAST).size() == 1);
+    }
+    SECTION("losing control cancels it") {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_CLIENT_CONTROL_UPDATE));
+        p.writePackedGuid(Session::kPlayerGuid);
+        p.writeUInt8(0);
+        s.receive(p);
+        CHECK(events.take() == Heard{"FAILED_QUIET Fireball 4", "STOP Fireball 4"});
+        CHECK_FALSE(s.handler().isCasting());
+        CHECK(s.sent().of(Opcode::CMSG_CANCEL_CAST).size() == 1);
+    }
 }
 
 // A failure ended the channel without a word, and its bar ran on.

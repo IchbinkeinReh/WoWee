@@ -1153,6 +1153,8 @@ void EntityController::markPlayerDead(const char* source) {
     // of 0x006dc0f0), and the interface reads it from its PLAYER_DEAD handler,
     // which this fires further out.
     owner_.decideReleaseTimer();
+    // The same branch cancels the player's own pending casts (0x00809ac0).
+    if (auto* spells = owner_.getSpellHandler()) spells->cancelOwnCasts();
     LOG_INFO("Player died (", source, ")");
 }
 
