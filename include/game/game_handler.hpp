@@ -1869,8 +1869,9 @@ public:
     void castSpellByIdThroughPet(uint32_t spell, uint64_t targetGuid);
     /// A pet spell's autocast turned over by the spell (0x005d5e10): only
     /// one the pet may cast by itself, every bar slot holding it along, then
-    /// CMSG_PET_SPELL_AUTOCAST and PET_BAR_UPDATE.
-    void togglePetSpellAutocast(uint32_t spellId);
+    /// CMSG_PET_SPELL_AUTOCAST and PET_BAR_UPDATE. `state` 1 / 0 puts it on
+    /// or off (sent even when it already is), below 0 turns it over.
+    void togglePetSpellAutocast(uint32_t spellId, int state = -1);
     /// The same by a bar slot, 0-based (0x005d5d20): only a slot whose
     /// action carries the autocastable bit (0x80000000) - its autocast bit
     /// (0x40000000) turned over in the slot and in the pet's spell list,

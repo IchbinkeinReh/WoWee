@@ -246,3 +246,32 @@ TEST_CASE("a pet's learned or unlearned spell leaves its list alone (0x005d4c30)
     CHECK(s.handler().petAutocastSpellsRef().count(3110) == 1);
     CHECK(heard.count("PET_BAR_UPDATE") == 0);
 }
+
+// CMSG review 7: 0x005d5e10 with 1 or 0 (Enable/DisableSpellAutocast) sets
+// the state and sends it even when it already is; -1 turns it over.
+TEST_CASE("a pet spell's autocast is sent as the state asked (0x005d5e10)", "[replay][pet]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    s.receive(UpdateObject().create(kImp, ObjectType::UNIT, {{UF::UNIT_FIELD_HEALTH, 100}}));
+    s.receive(petSpells(kImp));
+    s.handler().petAutocastableSpellsRef().insert(3110);
+    const auto states = [&] {
+        std::vector<int> out;
+        for (auto p : s.sent().of(Opcode::CMSG_PET_SPELL_AUTOCAST)) {
+            REQUIRE(p.getSize() == 13);
+            CHECK(p.readUInt64() == kImp);
+            CHECK(p.readUInt32() == 3110u);
+            out.push_back(p.readUInt8());
+        }
+        return out;
+    };
+    s.handler().togglePetSpellAutocast(3110, 1);
+    s.handler().togglePetSpellAutocast(3110, 1);
+    s.handler().togglePetSpellAutocast(3110, -1);
+    s.handler().togglePetSpellAutocast(3110, 0);
+    CHECK(states() == std::vector<int>{1, 1, 0, 0});
+    CHECK(s.handler().petAutocastSpellsRef().count(3110) == 0);
+    s.handler().togglePetSpellAutocast(7799, 1);   // not one the pet may cast by itself
+    CHECK(states().size() == 4);
+}

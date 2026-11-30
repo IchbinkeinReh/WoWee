@@ -6995,13 +6995,15 @@ void SpellHandler::sendPetAction(uint32_t action, uint64_t targetGuid) {
               " action=0x", action, " target=0x", targetGuid, std::dec);
 }
 
-void SpellHandler::togglePetSpellAutocast(uint32_t spellId) {
+void SpellHandler::togglePetSpellAutocast(uint32_t spellId, int state) {
     if (owner_.petGuidRef() == 0 || spellId == 0 || owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     // 0x005d5e10: only a spell the pet may cast by itself - its entry's top
     // bit in the spell list.
     if (owner_.petAutocastableSpellsRef().count(spellId) == 0) return;
     bool currentlyOn = owner_.petAutocastSpellsRef().count(spellId) != 0;
-    uint8_t newState = currentlyOn ? 0 : 1;
+    // A state below 0 turns the entry's bit over; 1 or 0 sets it, and the
+    // packet goes out either way (EnableSpellAutocast of one already on).
+    uint8_t newState = state < 0 ? (currentlyOn ? 0 : 1) : (state != 0 ? 1 : 0);
     // Every bar slot holding the spell goes along with it.
     for (int i = 0; i < GameHandler::PET_ACTION_BAR_SLOTS; ++i) {
         uint32_t& slot = owner_.petActionSlotsRef()[i];

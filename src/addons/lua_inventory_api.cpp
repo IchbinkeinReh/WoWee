@@ -7723,21 +7723,21 @@ void registerInventoryLuaAPI(lua_State* L) {
             return 0;
         }},
                 {"DepositGuildBankMoney", [](lua_State* L) -> int {
-            // 0x005a5e20
+            // 0x005a5e20: the amount ROUNDed (fistp) and taken unsigned.
             if (!lua_isnumber(L, 1))
                 return luaL_error(L, "Usage: DepositGuildBankMoney(money)");
             auto* gh = getGameHandler(L);
             if (gh) gh->depositGuildBankMoney(
-                static_cast<uint32_t>(luaL_optnumber(L, 1, 0)));
+                static_cast<uint32_t>(static_cast<int64_t>(std::nearbyint(lua_tonumber(L, 1)))));
             return 0;
         }},
                 {"WithdrawGuildBankMoney", [](lua_State* L) -> int {
-            // 0x005a5ef0
+            // 0x005a5ef0, rounded as the deposit.
             if (!lua_isnumber(L, 1))
                 return luaL_error(L, "Usage: WithdrawGuildBankMoney(money)");
             auto* gh = getGameHandler(L);
             if (gh) gh->withdrawGuildBankMoney(
-                static_cast<uint32_t>(luaL_optnumber(L, 1, 0)));
+                static_cast<uint32_t>(static_cast<int64_t>(std::nearbyint(lua_tonumber(L, 1)))));
             return 0;
         }},
                 {"AutoStoreGuildBankItem", [](lua_State* L) -> int {

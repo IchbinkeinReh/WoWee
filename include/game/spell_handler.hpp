@@ -679,7 +679,7 @@ public:
 
     // Pet spells
     void sendPetAction(uint32_t action, uint64_t targetGuid = 0);
-    void togglePetSpellAutocast(uint32_t spellId);
+    void togglePetSpellAutocast(uint32_t spellId, int state = -1);
     void renamePet(const std::string& newName);
 
     // Spell DBC accessors

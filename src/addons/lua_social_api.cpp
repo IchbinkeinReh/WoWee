@@ -2092,12 +2092,13 @@ static int lua_GetGuildEventInfo(lua_State* L) {
 
 namespace {
 
-/// A spell of the pet's book (0x005410e0 ...) put into a state, or toggled.
+/// A spell of the pet's book (0x005410e0 ...) put into a state, or toggled:
+/// 0x005d5e10 with -1, 1 or 0, which sends the state even when it already is.
 int setPetAutocast(lua_State* L, int state) {
     auto* gh = getGameHandler(L);
     const SpellArgs args = spellArgs(L, gh);
-    if (args.pet && args.spell != 0 && (state < 0 || gh->isPetSpellAutocast(args.spell) != (state != 0)))
-        gh->togglePetSpellAutocast(args.spell);
+    if (args.pet && args.spell != 0)
+        gh->togglePetSpellAutocast(args.spell, state);
     return 0;
 }
 
@@ -5697,23 +5698,14 @@ void registerSocialLuaAPI(lua_State* L) {
                 {"BNIsFriend", lua_BNNothing},
                 {"BNIsToonBlocked", lua_BNNothing},
                 {"BNGetNumFriendInvites", [](lua_State* L) -> int { lua_pushnumber(L, 0); return 1; }},
-                // Pet autocast is left alone deliberately rather than wired to
-                // togglePetSpellAutocast: these two say enable and disable, the
-                // client can only toggle, and nothing reads back which state a
-                // pet spell is in - so "enable" on an already-autocasting spell
-                // would turn it off. Doing nothing beats doing the opposite.
                 // The three pet-autocast slash commands. They pass the spell by
                 // *name*, since that is what the player typed and what
                 // SecureCmdOptionParse hands back - the pet bar's own toggle
                 // takes a slot and is bound separately.
                 //
-                // Only sent when the state would actually change: the wire has
-                // a toggle and nothing else, so asking to enable something
-                // already on would turn it off, which is the opposite of what
-                // was typed.
-                //
-                // All three through 0x005d5e10, which asks the taint check
-                // (kind 2) before it toggles anything.
+                // All three through 0x005d5e10 (-1 turns over, 1 / 0 set),
+                // which asks the taint check (kind 2) first; the packet carries
+                // the state, so enabling one already on sends 1 again.
                 {"EnableSpellAutocast",  [](lua_State* L) -> int {
             if (!taint::allowed(L, 2)) return 0;
             return setPetAutocast(L, 1);
@@ -5785,11 +5777,15 @@ void registerSocialLuaAPI(lua_State* L) {
             // 0x004fe720: two strings, or the usage error.
             if (!lua_isstring(L, 1) || !lua_isstring(L, 2))
                 return luaL_error(L, "Usage: SetChannelPassword(\"name\", \"password\")");
+            // The channel as 0x004fe160 makes it: a number is the joined
+            // channel with that number, one naming none sends nothing.
             auto* gh = getGameHandler(L);
+            auto* chat = gh ? gh->getChatHandler() : nullptr;
             const char* ch = lua_tostring(L, 1);
             const char* pass = lua_tostring(L, 2);
-            if (gh && ch && *ch)
-                gh->channelModeration(game::Opcode::CMSG_CHANNEL_PASSWORD, ch,
+            const std::string channel = chat && ch ? chat->resolveChannelArg(ch) : std::string();
+            if (!channel.empty())
+                gh->channelModeration(game::Opcode::CMSG_CHANNEL_PASSWORD, channel,
                                       pass ? pass : "", /*allowEmptyTarget=*/true);
             return 0;
         }},

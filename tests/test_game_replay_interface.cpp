@@ -11212,6 +11212,31 @@ TEST_CASE("BattlefieldMgrExitRequest sends the number it is given", "[replay][in
     }
 }
 
+// CMSG review 7: SetChannelPassword (0x004fe720) takes its channel through
+// 0x004fe160 - a number naming no joined channel sends nothing; a name goes
+// as it is, an empty password too. DepositGuildBankMoney (0x005a5e20)
+// rounds its amount (fistp) before the money test.
+TEST_CASE("SetChannelPassword's channel and the deposit's amount as 12340's", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    ui.run("SetChannelPassword('7', 'geheim')");
+    CHECK(s.sent().of(Opcode::CMSG_CHANNEL_PASSWORD).empty());
+    ui.run("SetChannelPassword('Handel', '')");
+    auto sent = s.sent().of(Opcode::CMSG_CHANNEL_PASSWORD);
+    REQUIRE(sent.size() == 1);
+    CHECK(sent[0].readString() == "Handel");
+    CHECK(sent[0].readString().empty());
+    // GetMoney() + 0.4 rounds to the money held: no error said.
+    ui.run("said = nil local f = CreateFrame('Frame') f:RegisterEvent('UI_ERROR_MESSAGE') "
+           "f:SetScript('OnEvent', function(self, e, msg) said = msg end)");
+    ui.run("DepositGuildBankMoney(GetMoney() + 0.4)");
+    CHECK(ui.is("said == nil"));
+    ui.run("DepositGuildBankMoney(GetMoney() + 0.6)");
+    CHECK_FALSE(ui.is("said == nil"));
+}
+
 // T500: alone, SetRaidTarget (0x00574ab0) with the icon the unit already wears
 // takes it off; another icon moves it. Nothing is sent.
 TEST_CASE("alone, the same raid icon again takes it off (T500)", "[replay][interface]") {

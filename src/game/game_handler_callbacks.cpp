@@ -3931,8 +3931,8 @@ void GameHandler::dismissPet() {
     }
 }
 
-void GameHandler::togglePetSpellAutocast(uint32_t spellId) {
-    if (spellHandler_) spellHandler_->togglePetSpellAutocast(spellId);
+void GameHandler::togglePetSpellAutocast(uint32_t spellId, int state) {
+    if (spellHandler_) spellHandler_->togglePetSpellAutocast(spellId, state);
 }
 
 void GameHandler::renamePet(const std::string& newName) {

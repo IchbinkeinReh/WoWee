@@ -7851,6 +7851,9 @@ void SocialHandler::declineSummon() {
 void SocialHandler::sendBfMgrResponse(Opcode op, uint32_t battleId, bool accept,
                                       bool withFlag) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    // 0x0054d4f0 / 0x0054d590 / 0x0054d630 / 0x0054d6d0: only with the
+    // active player's object (0x004d4db0).
+    if (!owner_.getEntityManager().getEntity(owner_.getPlayerGuid())) return;
     network::Packet pkt(wireOpcode(op));
     pkt.writeUInt32(battleId);
     if (withFlag) pkt.writeUInt8(accept ? 1 : 0);
