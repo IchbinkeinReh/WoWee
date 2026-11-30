@@ -892,22 +892,34 @@ bool EntitySpawner::dressUnitWeapons(uint32_t instanceId, const UnitWeaponEntrie
     constexpr WeaponSlot kSlots[3] = {WeaponSlot::MainHand, WeaponSlot::OffHand, WeaponSlot::Ranged};
     UnitWeaponItems present{};
     for (size_t i = 0; i < 3; ++i) present[i] = entries[i] != 0 ? &items[i] : nullptr;
+    // What each slot came to, for the log (T564: no creature showed its weapon).
+    std::string trace;
+    auto note = [&](size_t i, uint32_t point, const char* what) {
+        trace += " [" + std::to_string(i) + "] item " + std::to_string(entries[i]) + " display " +
+                 std::to_string(displays[i]) + " sheath " + std::to_string(items[i].sheath) + " point " +
+                 (point == attachment::kNone ? std::string("none") : std::to_string(point)) + ": " + what;
+    };
     for (size_t i = 0; i < 3; ++i) {
-        if (entries[i] == 0 || displays[i] == 0) continue;
+        if (entries[i] == 0) continue;
+        if (displays[i] == 0) { note(i, attachment::kNone, "no Item.dbc row / display"); continue; }
         const uint32_t point = unitWeaponPoint(kSlots[i], present, dress);
-        if (point == attachment::kNone) continue;
+        if (point == attachment::kNone) { note(i, point, "not shown in this state"); continue; }
         const int32_t rec = displayDbc->findRecordById(displays[i]);
-        if (rec < 0) continue;
+        if (rec < 0) { note(i, point, "no ItemDisplayInfo row"); continue; }
         const auto art = pipeline::readItemDisplayArt(*displayDbc, static_cast<uint32_t>(rec));
-        if (art.modelFile.empty()) continue;
+        if (art.modelFile.empty()) { note(i, point, "display has no model"); continue; }
         // A shield (inventory type 14) is a shield model; the rest weapons.
         const bool shield = items[i].inventoryType == 14;
         const std::string dir = shield ? "Item\\ObjectComponents\\Shield\\" : "Item\\ObjectComponents\\Weapon\\";
         pipeline::M2Model model;
-        if (!loadWeaponM2(dir + art.modelFile, model)) continue;
+        if (!loadWeaponM2(dir + art.modelFile, model)) { note(i, point, ("model not loaded " + art.modelFile).c_str()); continue; }
         std::string texturePath;
         if (!art.textureName.empty()) texturePath = dir + art.textureName + ".blp";
-        if (!charRenderer->attachWeapon(instanceId, point, model, nextWeaponModelId_++, texturePath)) continue;
+        if (!charRenderer->attachWeapon(instanceId, point, model, nextWeaponModelId_++, texturePath)) {
+            note(i, point, ("attach failed " + art.modelFile).c_str());
+            continue;
+        }
+        note(i, point, ("attached " + art.modelFile).c_str());
         // The display's own item visual - a staff's glowing crystal - which
         // the client puts on any unit's item model, a creature's included
         // (ItemDisplayInfo column 23); a player's main and off hand show
@@ -918,6 +930,10 @@ bool EntitySpawner::dressUnitWeapons(uint32_t instanceId, const UnitWeaponEntrie
                                     ? pipeline::itemVisualOf(*assetManager_, displays[i], enchants)
                                     : pipeline::displayItemVisual(*displayDbc, displays[i]);
         attachDisplayItemVisual(instanceId, point, visual);
+    }
+    if (!dress.isPlayer && !trace.empty()) {
+        LOG_INFO("Unit weapons: instance ", instanceId, " model ", charRenderer->getInstanceModelId(instanceId),
+                 " state ", static_cast<int>(dress.state), trace);
     }
     return true;
 }
