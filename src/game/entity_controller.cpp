@@ -214,7 +214,13 @@ void EntityController::processOutOfRangeObjects(const std::vector<uint64_t>& gui
         // exactly that case.
         owner_.containerContentsRef().erase(guid);
         owner_.forgetItemEnchantExpiry(guid);
-        if (owner_.onlineItemsRef().erase(guid)) inventoryChanged = true;
+        if (const auto held = owner_.onlineItemsRef().find(guid); held != owner_.onlineItemsRef().end()) {
+            const uint32_t entry = held->second.entry;
+            owner_.onlineItemsRef().erase(held);
+            inventoryChanged = true;
+            // 0x0070afc0 -> 0x005e1250: an item a quest of the log wants.
+            if (auto* quests = owner_.getQuestHandler()) quests->questItemMoved(entry);
+        }
 
         auto entity = entityManager.getEntity(guid);
         if (!entity) continue;
@@ -2353,6 +2359,7 @@ void EntityController::trackItemOnCreate(const UpdateBlock& block, bool& newItem
                 const auto* itemTemplate = owner_.getItemInfo(info.entry);
                 inv->itemStackChanged(block.guid, info.entry, itemTemplate && itemTemplate->maxStack > 1);
             }
+            if (auto* quests = owner_.getQuestHandler()) quests->questItemMoved(info.entry);   // 0x005e1250
         }
         owner_.queryItemInfo(info.entry, block.guid);
         // 0x0070aa40, as the item object is made: a refundable item of the
@@ -2424,6 +2431,8 @@ void EntityController::updateItemOnValuesUpdate(const UpdateBlock& block,
                     const auto* info = owner_.getItemInfo(it->second.entry);
                     inv->itemStackChanged(block.guid, it->second.entry, info && info->maxStack > 1);
                 }
+                // 0x00707720 -> 0x005e1250: an item a quest of the log wants.
+                if (auto* quests = owner_.getQuestHandler()) quests->questItemMoved(it->second.entry);
             }
         } else if (key == itemDurField && isItemInInventory) {
             if (it->second.curDurability != val) {
@@ -3719,11 +3728,30 @@ void EntityController::onValuesUpdatePlayer(const UpdateBlock& block, std::share
                 }
                 return false;
             };
+            // 0x006da4a0 asks only for a skill whose SkillLine.dbc category
+            // (+4) is 9, the secondary skills, or 11, the professions - a
+            // weapon or class skill's rise asks nothing.
+            const auto professionSkillMoved = [&]() {
+                const uint16_t base = fieldIndex(UF::PLAYER_SKILL_INFO_START);
+                if (base == 0xFFFF) return false;
+                for (uint16_t i = 0; i < 128; ++i) {
+                    const uint16_t idKey = static_cast<uint16_t>(base + i * 3);
+                    if (!moved(static_cast<uint16_t>(idKey + 1), 0x0000FFFFu)) continue;
+                    const auto now = block.fields.find(idKey);
+                    const auto was = lastFields.find(idKey);
+                    const uint32_t skillId = (now != block.fields.end()   ? now->second
+                                              : was != lastFields.end() ? was->second
+                                                                        : 0u) & 0xFFFFu;
+                    if (skillId == 0) continue;
+                    const uint32_t category = owner_.getSkillCategory(skillId);
+                    if (category == 9 || category == 11) return true;
+                }
+                return false;
+            };
             dailyQuestsMoved = range(UF::PLAYER_FIELD_DAILY_QUESTS_1, kDailyQuests, 1, 0, 0xFFFFFFFFu);
             questStatusMoved =
                 range(UF::PLAYER_QUEST_LOG_START, 25 * 5, 1, 0, 0xFFFFFFFFu) || dailyQuestsMoved ||
-                range(UF::PLAYER_FIELD_COINAGE, 1, 1, 0, 0xFFFFFFFFu) ||
-                range(UF::PLAYER_SKILL_INFO_START, 128, 3, 1, 0x0000FFFFu);
+                range(UF::PLAYER_FIELD_COINAGE, 1, 1, 0, 0xFFFFFFFFu) || professionSkillMoved();
         }
 
         // The player's appearance bytes, each watched one byte wide (kind 4,
@@ -4698,8 +4726,12 @@ void EntityController::handleDestroyObject(network::Packet& packet) {
     // Remove online item/container tracking
     owner_.containerContentsRef().erase(data.guid);
     owner_.forgetItemEnchantExpiry(data.guid);
-    if (owner_.onlineItemsRef().erase(data.guid)) {
+    if (const auto held = owner_.onlineItemsRef().find(data.guid); held != owner_.onlineItemsRef().end()) {
+        const uint32_t entry = held->second.entry;
+        owner_.onlineItemsRef().erase(held);
         owner_.rebuildOnlineInventory();
+        // 0x0070afc0 -> 0x005e1250: an item a quest of the log wants.
+        if (auto* quests = owner_.getQuestHandler()) quests->questItemMoved(entry);
     }
 
     // Clean up quest giver status

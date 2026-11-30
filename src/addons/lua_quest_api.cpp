@@ -7091,8 +7091,10 @@ void registerQuestLuaAPI(lua_State* L) {
                 lua_pushnumber(L, -static_cast<double>(time(nullptr)));
                 return 1;
             }
-            // 0x005e6de0: a due re-ask (DAT_00c23af8) goes out first.
-            gh->reAskServerTimeIfDue();
+            // 0x005e6de0: with the re-ask due (DAT_00c23af8), the quest log
+            // rebuild 0x005e6940(1) first - it sends CMSG_QUERY_TIME at its
+            // end, and nothing while quest records are awaited.
+            gh->runQuestLogRebuildIfClockDue();
             lua_pushnumber(L, gh->questResetTimeLeft());
             return 1;
         }},

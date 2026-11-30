@@ -262,6 +262,20 @@ void QuestHandler::queryAllQuestGiverStatuses() {
     owner_.getSocket()->send(packet);
 }
 
+void QuestHandler::questItemMoved(uint32_t itemEntry) {
+    if (itemEntry == 0) return;
+    for (const auto& q : questLog_) {
+        if (q.questId == 0) continue;
+        const bool wants = std::any_of(q.itemObjectives.begin(), q.itemObjectives.end(),
+                                       [&](const QuestLogEntry::ItemObjective& o) { return o.itemId == itemEntry; });
+        if (!wants) continue;
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
+        // The status ask only with the player's object (0x004d4db0).
+        if (owner_.getEntityManager().getEntity(owner_.getPlayerGuid())) queryAllQuestGiverStatuses();
+        return;
+    }
+}
+
 static bool isPlaceholderQuestTitle(const std::string& s) {
     return s.rfind("Quest #", 0) == 0;
 }
@@ -594,8 +608,12 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
                 if (q.questId != questId) continue;
                 questTitle = q.title;
                 already = q.failedInLog();
-                // 0x005e5840: the row is marked failed unless it is complete.
-                if (!q.complete) q.timerFailed = true;
+                // 0x005e5840: the row is marked failed unless it is complete,
+                // and then every quest giver's status asked again (0x006d50c0).
+                if (!q.complete) {
+                    q.timerFailed = true;
+                    queryAllQuestGiverStatuses();
+                }
                 break;
             }
             // The same ERR_QUEST_FAILED_S as a failed quest: case 0x197 of
@@ -1296,6 +1314,15 @@ void QuestHandler::flushQuestPoiQueries() {
     owner_.reAskServerTimeIfDue();
 }
 
+void QuestHandler::runQuestLogRebuild() {
+    if (owner_.getPacketParsers() && owner_.getPacketParsers()->questLogStride() == 5) {
+        poiLogRebuildWanted_ = true;
+        flushQuestPoiQueries();
+        return;
+    }
+    owner_.reAskServerTimeIfDue();
+}
+
 void QuestHandler::acceptQuest() {
     if (!questDetailsOpen_ || owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     const uint32_t questId = currentQuestDetails_.questId;
@@ -1842,6 +1869,8 @@ void QuestHandler::expireQuestTimers() {
                 !q.complete) {
                 q.timerFailed = true;
                 marked = true;
+                // 0x005e57e0 asks every quest giver's status again as it marks.
+                queryAllQuestGiverStatuses();
                 // ERR_QUEST_FAILED_S (0x94) with the quest's name from the
                 // quest cache (0x0067de90); nothing while it is not known.
                 if (!q.title.empty()) {

@@ -5750,6 +5750,8 @@ void GameHandler::noteItemObjectCreated(uint64_t itemGuid, uint32_t entry, uint6
         refundCheckAwaitingTemplate_[entry].push_back(itemGuid);
         return;
     }
+    // 0x0070aa40 -> 0x005e1250: an item a quest of the log wants.
+    if (questHandler_) questHandler_->questItemMoved(entry);
     // ItemTemplate Flags 0x1000, refundable: CMSG_ITEM_REFUND_INFO (0x007089e0),
     // which asks only once per item.
     constexpr uint32_t kItemFlagRefundable = 0x1000u;

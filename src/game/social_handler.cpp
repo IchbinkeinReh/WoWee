@@ -2142,7 +2142,20 @@ void SocialHandler::setGuildInfoText(const std::string& text) {
     network::Packet packet(wireOpcode(Opcode::CMSG_GUILD_INFO_TEXT));
     packet.writeString(text);
     owner_.getSocket()->send(packet);
-    requestGuildRoster();
+    // SetGuildInfoText (0x005cb820) sends this alone; the roster is the
+    // interface's to ask for (GuildRoster), not this.
+}
+
+void SocialHandler::playerInvalidated(uint64_t guid) {
+    // 0x00635400 -> 0x00513da0 -> 0x005caaf0: a member of the guild roster
+    // has its roster asked again at once, the ten seconds GuildRoster()
+    // waits restarted.
+    if (guid == 0) return;
+    for (const auto& m : guildRoster_.members) {
+        if (m.guid != guid) continue;
+        requestGuildRoster();
+        return;
+    }
 }
 
 // Turn a letter into a readable item, which is what "take" does to a mail whose
@@ -3191,6 +3204,13 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
     // A raid's list builds its roster (0x006d8870 -> 0x00574f10), which
     // triggers tutorial 0x2d.
     if (nowInGroup && groupIsRaid(partyData.groupType)) owner_.triggerTutorial(0x2d);
+    // 0x006d8870 :7114-7131: the raid roster's count (DAT_00beb608) gone from
+    // none to some or back - a raid made or left - asks every quest giver's
+    // status again, with the player's object (a raid takes no normal quests).
+    if ((nowInGroup && groupIsRaid(partyData.groupType)) != wasRaid &&
+        owner_.getEntityManager().getEntity(owner_.getPlayerGuid())) {
+        if (auto* quests = owner_.getQuestHandler()) quests->queryAllQuestGiverStatuses();
+    }
     // A member new to the roster whose player is not here is asked about
     // (0x0052d410 for the party's, 0x00574f10 for the raid's): a member
     // already listed keeps the stats it had.
@@ -4467,8 +4487,12 @@ void SocialHandler::handleQueryTimeResponse(network::Packet& packet) {
     owner_.addSystemChatMessage("Server time: " + std::string(timeStr));
 }
 
+bool SocialHandler::serverTimeReAskDue() const {
+    return serverTimeReAskAt_ != 0 && serverTimeReAskAt_ <= time(nullptr);
+}
+
 void SocialHandler::reAskServerTimeIfDue() {
-    if (serverTimeReAskAt_ == 0 || serverTimeReAskAt_ > time(nullptr)) return;
+    if (!serverTimeReAskDue()) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     serverTimeReAskAt_ = 0;
     queryServerTime(false);

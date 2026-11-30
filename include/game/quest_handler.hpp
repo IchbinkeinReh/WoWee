@@ -144,6 +144,9 @@ public:
     /// order that are cached and have no POI table entry (0x005e28b0) go in
     /// one CMSG_QUEST_POI_QUERY, and the uncached ones are awaited (T491).
     void flushQuestPoiQueries();
+    /// 0x005e6940(1) now (the flush above with the rebuild owed); a log
+    /// without the WotLK slot layout only re-asks the clock.
+    void runQuestLogRebuild();
     /// The client's 25-entry quest POI icon list, filled from
     /// SMSG_QUEST_POI_QUERY_RESPONSE (0x005e7370) for every map.
     [[nodiscard]] QuestPoiIconList& questPoiIcons() { return questPoiIcons_; }
@@ -470,6 +473,12 @@ public:
     /// 0x006d50c0: every quest giver's status asked at once, a bare
     /// CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY.
     void queryAllQuestGiverStatuses();
+    /// 0x005e1250: an item object of the player's made (0x0070aa40), gone
+    /// (0x0070afc0) or with a new stack count (0x00707720). When a quest of
+    /// the log wants that item (its record's six item words, +0x1c44),
+    /// QUEST_LOG_UPDATE and every quest giver's status asked again - once,
+    /// for the first such quest.
+    void questItemMoved(uint32_t itemEntry);
 
 private:
 

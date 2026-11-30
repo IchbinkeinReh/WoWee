@@ -2648,7 +2648,13 @@ void GameHandler::registerRemainingOpcodes() {
     dispatchTable_[Opcode::SMSG_INVALIDATE_PLAYER] = [this](network::Packet& packet) {
         if (packet.hasRemaining(8)) {
             uint64_t guid = packet.readUInt64();
+            // 0x00635400: a guild's guid (high word 0x1ff.....) only drops
+            // the guild's record; a player's its name, then 0x00513da0 -
+            // a guild roster member's roster asked again (0x005caaf0).
+            const uint32_t hi = static_cast<uint32_t>(guid >> 32);
+            if ((hi & 0xf0000000u) == 0x10000000u && (hi & 0x0ff00000u) == 0x0ff00000u) return;
             entityController_->invalidatePlayerName(guid);
+            if (socialHandler_) socialHandler_->playerInvalidated(guid);
         }
     };
     // uint32 movieId (0x005235b0): the movie's file for this screen width

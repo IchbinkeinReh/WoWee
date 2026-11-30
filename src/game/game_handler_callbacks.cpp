@@ -2246,6 +2246,12 @@ void GameHandler::reAskServerTimeIfDue() {
     if (socialHandler_) socialHandler_->reAskServerTimeIfDue();
 }
 
+void GameHandler::runQuestLogRebuildIfClockDue() {
+    if (!socialHandler_ || !socialHandler_->serverTimeReAskDue()) return;
+    if (questHandler_) questHandler_->runQuestLogRebuild();
+    else socialHandler_->reAskServerTimeIfDue();
+}
+
 double GameHandler::questResetTimeLeft() const {
     return socialHandler_ ? socialHandler_->questResetTimeLeft() : -static_cast<double>(time(nullptr));
 }

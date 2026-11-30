@@ -244,6 +244,55 @@ TEST_CASE("item objectives are counted off the bags and leave out the quest's ow
     CHECK(lines[0].finished);
 }
 
+// CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY's other askers (0x006d50c0): an item a
+// log quest wants changing stack or going (0x00707720 / 0x0070afc0 ->
+// 0x005e1250), a timed quest failed (0x005e5840), and a skill's rise only on
+// a profession or secondary skill line (0x006da4a0, SkillLine category 11/9).
+TEST_CASE("quest givers are asked again as 12340's other watchers ask (0x006d50c0)", "[replay][quest]") {
+    constexpr uint64_t kItem = 0x4000000000000099ull, kOther = 0x400000000000009Aull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181}});
+    s.setConnected(true);
+    const auto asked = [&] { return s.sent().of(Opcode::CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY).size(); };
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_QUEST_LOG_START, 10120}}));
+    s.receive(questAnswer(10120, "wotlk", 0, 28024, 5));
+    s.receive(UpdateObject().create(kItem, wowee::game::ObjectType::ITEM,
+                                    {{UF::OBJECT_FIELD_ENTRY, 28024}, {UF::ITEM_FIELD_STACK_COUNT, 1}}));
+    s.receive(UpdateObject().create(kOther, wowee::game::ObjectType::ITEM,
+                                    {{UF::OBJECT_FIELD_ENTRY, 2589}, {UF::ITEM_FIELD_STACK_COUNT, 1}}));
+    size_t before = asked();
+    s.receive(UpdateObject().values(kOther, {{UF::ITEM_FIELD_STACK_COUNT, 2}}));
+    CHECK(asked() == before);   // nobody's quest item
+    s.receive(UpdateObject().values(kItem, {{UF::ITEM_FIELD_STACK_COUNT, 2}}));
+    CHECK(asked() == before + 1);
+    wowee::network::Packet gone(wowee::game::wireOpcode(Opcode::SMSG_DESTROY_OBJECT));
+    gone.writeUInt64(kItem);
+    gone.writeUInt8(0);
+    s.receive(gone);
+    CHECK(asked() == before + 2);
+
+    // A timed-out quest the realm fails: asked, the row not complete.
+    before = asked();
+    wowee::network::Packet failed(wowee::game::wireOpcode(Opcode::SMSG_QUESTUPDATE_FAILEDTIMER));
+    failed.writeUInt32(10120);
+    s.receive(failed);
+    CHECK(asked() == before + 1);
+
+    // A skill's value: a weapon skill (category 6) asks nothing, Cooking
+    // (category 9) does.
+    s.handler().skillLineCategoriesRef()[44] = 6;
+    s.handler().skillLineCategoriesRef()[185] = 9;
+    const uint16_t skills = wowee::game::fieldIndex(UF::PLAYER_SKILL_INFO_START);
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{skills, 44}, {static_cast<uint16_t>(skills + 1), 1},
+                                                             {static_cast<uint16_t>(skills + 3), 185},
+                                                             {static_cast<uint16_t>(skills + 4), 1}}));
+    before = asked();
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{static_cast<uint16_t>(skills + 1), 2}}));
+    CHECK(asked() == before);
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{static_cast<uint16_t>(skills + 4), 2}}));
+    CHECK(asked() == before + 1);
+}
+
 // Not a quest's, but of the same kind: what the client asks by itself. The time
 // played went to the chat at every press of the character window's key.
 TEST_CASE("the time played is asked for quietly as the player is made", "[replay][played]") {
@@ -741,4 +790,30 @@ TEST_CASE("quest POIs are asked for the log's cached, unanswered quests (T491)",
     CHECK(third.readUInt32() == 9388);
     CHECK(third.readUInt32() == 9389);
     CHECK(third.getRemainingSize() == 0);
+}
+
+// GetQuestResetTime (0x005e6de0) with the clock's re-ask due (DAT_00c23af8)
+// runs the whole log rebuild 0x005e6940(1), which sends CMSG_QUERY_TIME at its
+// end - and does nothing at all while a quest record is awaited (0x00c23af4).
+TEST_CASE("a due clock re-ask waits for the quest log rebuild (0x005e6de0)", "[replay][quest]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181}});
+    s.setConnected(true);
+    auto* qh = s.handler().getQuestHandler();
+    const auto clockAsks = [&] { return s.sent().of(Opcode::CMSG_QUERY_TIME).size(); };
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{slotField(0, 0, 5), 9387}}));
+    qh->flushQuestPoiQueries();   // 9387 uncached: awaited
+    const size_t before = clockAsks();
+    wowee::network::Packet t(wowee::game::wireOpcode(Opcode::SMSG_QUERY_TIME_RESPONSE));
+    t.writeUInt32(1700000000);
+    t.writeUInt32(0);   // the reset is now: the re-ask due at once
+    s.receive(t);
+    s.handler().runQuestLogRebuildIfClockDue();
+    CHECK(clockAsks() == before);   // a record still awaited
+    s.receive(questAnswer(9387, "wotlk"));
+    s.handler().runQuestLogRebuildIfClockDue();
+    CHECK(clockAsks() == before + 1);
+    CHECK(s.sent().of(Opcode::CMSG_QUEST_POI_QUERY).size() == 1);
+    s.handler().runQuestLogRebuildIfClockDue();
+    CHECK(clockAsks() == before + 1);   // asked once
 }

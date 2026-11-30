@@ -6094,13 +6094,18 @@ TEST_CASE("a raid list with no one else is a raid of one (T518)", "[replay][inte
         p.writeUInt64(0x5555);   // a leader elsewhere
         s.receive(p);
     };
+    // 0x006d8870 :7114: a raid made or left asks the quest givers again.
+    const auto asked = [&] { return s.sent().of(Opcode::CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY).size(); };
+    const size_t before = asked();
     list(0x03);   // a battleground raid, as Wintergrasp's
+    CHECK(asked() == before + 1);
     CHECK(s.handler().isInGroup());
     CHECK(ui.is("GetNumRaidMembers() == 1"));
     CHECK(ui.is("UnitInRaid('player') ~= nil"));
     CHECK(ui.is("UnitIsUnit('raid1', 'player')"));
     CHECK(ui.is("GetNumPartyMembers() == 0"));
     list(0x00);   // a party naming nobody: no group
+    CHECK(asked() == before + 2);
     CHECK_FALSE(s.handler().isInGroup());
     CHECK(ui.is("GetNumRaidMembers() == 0"));
 }
@@ -8657,6 +8662,51 @@ TEST_CASE("a guild rank event names the rank (0x006d92d0 case 10)", "[replay][in
     REQUIRE_FALSE(api.empty());
     CHECK(api.find("m.zoneId != 0 && m.online") == std::string::npos);
     CHECK(api.find("localizedClassName(gh, m.classId, m.gender)") != std::string::npos);
+}
+
+// SMSG_INVALIDATE_PLAYER (0x00635400 -> 0x00513da0 -> 0x005caaf0): a guild
+// roster member's roster asked again at once, anybody else's not; a guild's
+// guid only drops the guild's record. SetGuildInfoText (0x005cb820) sends
+// the text alone, no roster.
+TEST_CASE("an invalidated guild member asks the roster again (0x005caaf0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    wowee::network::Packet members(wowee::game::wireOpcode(Opcode::SMSG_GUILD_ROSTER));
+    members.writeUInt32(1);
+    members.writeString("");
+    members.writeString("");
+    members.writeUInt32(1);
+    for (int i = 0; i < 14; ++i) members.writeUInt32(0);
+    members.writeUInt64(0x12);
+    members.writeUInt8(1);
+    members.writeString("Aona");
+    members.writeUInt32(0);
+    members.writeUInt8(70);
+    members.writeUInt8(9);
+    members.writeUInt8(1);
+    members.writeUInt32(1637);
+    members.writeString("");
+    members.writeString("");
+    s.receive(members);
+    REQUIRE(s.handler().getGuildRoster().members.size() == 1);
+    const auto rosters = [&] { return s.sent().of(Opcode::CMSG_GUILD_ROSTER).size(); };
+    const size_t before = rosters();
+    const auto invalidate = [&](uint64_t guid) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_INVALIDATE_PLAYER));
+        p.writeUInt64(guid);
+        s.receive(p);
+    };
+    invalidate(0x99);
+    CHECK(rosters() == before);
+    invalidate(0x12);
+    CHECK(rosters() == before + 1);
+    invalidate(0x1FF6000000000012ull);   // a guild's guid
+    CHECK(rosters() == before + 1);
+    ui.run("SetGuildInfoText('Neu')");
+    CHECK(s.sent().of(Opcode::CMSG_GUILD_INFO_TEXT).size() == 1);
+    CHECK(rosters() == before + 1);
 }
 
 // T414 (FIXER AA, found in code beside it): GetMapLandmarkInfo for an index

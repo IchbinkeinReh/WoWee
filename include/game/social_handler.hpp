@@ -114,10 +114,11 @@ public:
     /// reply DAT_00c23aec is still 0, so it is minus the time.
     [[nodiscard]] double questResetTimeLeft() const;
     /// DAT_00c23af8: an answer asks again an hour later, or at the reset if
-    /// that is sooner (0x005dff40). Once due, the quest log's rebuild
-    /// (0x005e6940) or GetQuestResetTime (0x005e6de0) sends CMSG_QUERY_TIME,
-    /// once (opcode 0x1ce).
+    /// that is sooner (0x005dff40). Once due, the end of the quest log's
+    /// rebuild (0x005e6940) sends CMSG_QUERY_TIME, once (opcode 0x1ce).
     void reAskServerTimeIfDue();
+    /// DAT_00c23af8 set and reached.
+    [[nodiscard]] bool serverTimeReAskDue() const;
     /// CMSG_PLAYED_TIME: for the chat (/played) or, as the player's unit is
     /// made, to know it only (0x006e6b40 sends the byte as 0).
     void requestPlayedTime(bool forChat);
@@ -211,6 +212,9 @@ public:
     void requestGuildRoster();
     /// GuildRoster() from the interface: at most one request in ten seconds.
     void requestGuildRosterThrottled();
+    /// SMSG_INVALIDATE_PLAYER's guild part (0x005caaf0): a roster member's
+    /// roster asked again.
+    void playerInvalidated(uint64_t guid);
     /// MSG_GUILD_PERMISSIONS, empty: the rights of the player's rank, asked
     /// for by 0x005caa40.
     void requestGuildPermissions();

@@ -911,6 +911,10 @@ public:
     double questResetTimeLeft() const;
     /// SocialHandler::reAskServerTimeIfDue (DAT_00c23af8).
     void reAskServerTimeIfDue();
+    /// GetQuestResetTime (0x005e6de0): with the re-ask due, the whole quest
+    /// log rebuild 0x005e6940(1) - so nothing while quest records are still
+    /// awaited, and the POIs owed go out with the clock.
+    void runQuestLogRebuildIfClockDue();
     void requestPlayedTime(bool forChat = true);
     void queryWho(const std::string& playerName = "");
     uint32_t getTotalTimePlayed() const;
