@@ -4889,3 +4889,41 @@ TEST_CASE("a battleground joiner not met before is named when the answer comes (
     s.receive(joined);
     CHECK(s.handler().getChatHistory().size() == chat + 2);
 }
+
+// 0x006e9980 before a dismiss or a seat change: the fall landed where the
+// mover is (0x00988490), the pending bits, ASCENDING / DESCENDING and
+// SPLINE_ELEVATION off (0xfb303fff), the turn stopped with its packet - which
+// already carries none of them - then forward / back / PENDING_STOP and both
+// falls off; the request's own block has none.
+TEST_CASE("a vehicle request first clears the fall and the climb (0x006e9980)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    auto& m = s.handler().movementInfoRef();
+    m.flags |= static_cast<uint32_t>(MovementFlags::FALLING) | static_cast<uint32_t>(MovementFlags::FALLINGFAR) |
+               static_cast<uint32_t>(MovementFlags::ASCENDING) | static_cast<uint32_t>(MovementFlags::TURN_LEFT) |
+               static_cast<uint32_t>(MovementFlags::FORWARD) | 0x4000u;
+    s.handler().getMovementHandler()->sendDismissControlledVehicle();
+    const auto flagsOf = [](wowee::network::Packet p) {
+        p.readPackedGuid();
+        return p.readUInt32();
+    };
+    REQUIRE(s.sent().of(Opcode::MSG_MOVE_STOP_TURN).size() == 1);
+    const uint32_t stop = flagsOf(s.sent().of(Opcode::MSG_MOVE_STOP_TURN).at(0));
+    CHECK((stop & 0x3000u) == 0);
+    CHECK((stop & 0x400000u) == 0);
+    CHECK((stop & 0x30u) == 0);
+    REQUIRE(s.sent().of(Opcode::CMSG_DISMISS_CONTROLLED_VEHICLE).size() == 1);
+    const uint32_t dismiss = flagsOf(s.sent().of(Opcode::CMSG_DISMISS_CONTROLLED_VEHICLE).at(0));
+    CHECK((dismiss & (0x3000u | 0x400000u | 0x4000u | 0x31u)) == 0);
+}
+
+// 0x00633020: SMSG_SUSPEND_COMMS is acked only with a redirect connection
+// waiting (+0x2e3c); this client has none, so nothing is answered.
+TEST_CASE("a suspend with no redirect waiting is not acked (0x00633020)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    wowee::network::Packet suspend(wowee::game::wireOpcode(Opcode::SMSG_SUSPEND_COMMS));
+    suspend.writeUInt32(7);
+    s.receive(suspend);
+    CHECK(s.sent().of(Opcode::CMSG_SUSPEND_COMMS_ACK).empty());
+}

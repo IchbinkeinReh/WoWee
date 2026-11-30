@@ -5539,11 +5539,24 @@ void MovementHandler::stopMoverForRequest() {
                                    static_cast<uint32_t>(MovementFlags::PITCH_DOWN);
     constexpr uint32_t kStrafing = static_cast<uint32_t>(MovementFlags::STRAFE_LEFT) |
                                    static_cast<uint32_t>(MovementFlags::STRAFE_RIGHT);
+    constexpr uint32_t kFalls = static_cast<uint32_t>(MovementFlags::FALLING) |
+                                static_cast<uint32_t>(MovementFlags::FALLINGFAR);
+    // 0x006e9980, before the dismiss or the seat change: first the land
+    // 0x00988490 - a fall ends where the mover is, a root held over it is
+    // taken (endFall) - then the pending bits, ASCENDING / DESCENDING and
+    // SPLINE_ELEVATION off (& 0xfb303fff), so the stops below carry none.
+    if ((movementInfo.flags & (static_cast<uint32_t>(MovementFlags::FALLING) |
+                               static_cast<uint32_t>(MovementFlags::PENDING_ROOT))) != 0)
+        endFall(movementInfo, std::nullopt);
+    movementInfo.flags &= 0xfb303fffu;
     if (movementInfo.flags & kTurning) sendMovement(Opcode::MSG_MOVE_STOP_TURN);
     if (movementInfo.flags & kPitching) sendMovement(Opcode::MSG_MOVE_STOP_PITCH);
     if (movementInfo.flags & kStrafing) sendMovement(Opcode::MSG_MOVE_STOP_STRAFE);
+    // 0x0098bd10(0): forward, backward and PENDING_STOP (& 0xffffbffc); then
+    // both falls (& 0xffffcfff).
     movementInfo.flags &= ~(static_cast<uint32_t>(MovementFlags::FORWARD) |
-                            static_cast<uint32_t>(MovementFlags::BACKWARD) | kTurning | kPitching | kStrafing);
+                            static_cast<uint32_t>(MovementFlags::BACKWARD) | kTurning | kPitching | kStrafing |
+                            0x4000u | kFalls);
     pitchingToTarget_ = false;
 }
 

@@ -2861,6 +2861,16 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
         owner_.getSpellHandler()->reportLocalCastFailure(useSpellId, kSpellFailedCantDoThatRightNow);
         return;
     }
+    // 0x0080ac90 (0x0080b252): something worn (0x00707280) is used only from
+    // the equipment slots 0-18. One in a bag-bar slot (19-22) - a bag with a
+    // use - passes the checks above and fails its cast here with 0x1c,
+    // nothing sent.
+    if (useSpellId != 0 && itemInfo && itemInfo->valid && itemInfo->inventoryType != 0 && wowBag == 0xFF &&
+        wowSlot > 18 && wowSlot <= 22 && owner_.getSpellHandler()) {
+        constexpr uint8_t kSpellFailedEquippedItem = 0x1c;   // SPELL_FAILED_EQUIPPED_ITEM
+        owner_.getSpellHandler()->reportLocalCastFailure(useSpellId, kSpellFailedEquippedItem);
+        return;
+    }
 
     // Pre-WotLK mounts are items, so the same rule applies to them: using the
     // one you are riding dismounts you rather than re-summoning it.

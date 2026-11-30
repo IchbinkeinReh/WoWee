@@ -2212,9 +2212,9 @@ bool mailIsComplainable(game::GameHandler* gh, const game::MailMessage& mail) {
 /// reproduced as its own commands, each documented where it is implemented; the
 /// client's own spelling is kept in the comment where it differs.
 ///
-/// What is deliberately not here: the graphics and debug knobs, the two
-/// allocator reports and UpdatePOI, because nothing in this client corresponds
-/// to them, and `quit`/`logout`, whose console handlers (0x00768410, 0x006b2030)
+/// What is deliberately not here: the graphics and debug knobs and the two
+/// allocator reports, because nothing in this client corresponds to them, and
+/// `quit`/`logout`, whose console handlers (0x00768410, 0x006b2030)
 /// are the client's exit and logout flows while this client answers those names
 /// through FrameXML's own /quit and /logout. `reloadui` and
 /// `changePlayerDifficulty` are answered by the binding itself, in front of this
@@ -2232,6 +2232,7 @@ static bool consoleCommandHere(const std::string& name) {
         "memusage", "heapusage2", "setmap",        // all three one stub, 0x008c8de0
         "worldport", "charmport", "setrawpos",     // 0x00407210 / 0x004071f0 / 0x00407520
         "showdetaildoodads",                       // "showDetailDoodads", 0x0077f5b0
+        "updatepoi",                               // "UpdatePOI", 0x005e7170 (V769 (b))
     };
     for (const char* candidate : kNames)
         if (name == candidate) return true;

@@ -3134,15 +3134,17 @@ void GameHandler::registerRemainingOpcodes() {
         }
         packet.skipAll();
     };
+    // 0x00633020 acks (CMSG_SUSPEND_COMMS_ACK with the serial) only on the
+    // current connection, not yet suspended (+0x538), and with a redirect
+    // connection waiting (+0x2e3c, from SMSG_REDIRECT_CLIENT) - the hand-over
+    // to another world server. Without one it closes the connection the
+    // packet came on (0x006330d7 -> 0x00466b50: state 5 -> 7). This client
+    // opens no second connection, so it answers nothing and closes, as 12340
+    // would; the update loop then takes it as a connection the server closed.
     dispatchTable_[Opcode::SMSG_SUSPEND_COMMS] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(4)) {
-            uint32_t seqIdx = packet.readUInt32();
-            if (socket) {
-                network::Packet ack(wireOpcode(Opcode::CMSG_SUSPEND_COMMS_ACK));
-                ack.writeUInt32(seqIdx);
-                socket->send(ack);
-            }
-        }
+        packet.skipAll();
+        LOG_WARNING("SMSG_SUSPEND_COMMS with no redirect connection waiting; closing the connection");
+        if (socket) socket->disconnect();
     };
     // SMSG_PRE_RESURRECT: packed GUID of the player who can self-resurrect.
     // Sent when the dead player has Reincarnation (Shaman), Twisting Nether (Warlock),
