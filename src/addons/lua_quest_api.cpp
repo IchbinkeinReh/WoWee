@@ -7500,12 +7500,10 @@ void registerQuestLuaAPI(lua_State* L) {
             lua_pushstring(L, statisticText(L, gh, id).c_str());
             return 1;
         }},
-                // The comparison tab, which used to say the server is never
-                // asked for another player's achievements. It is: inspecting a
-                // player on Wrath sends CMSG_QUERY_INSPECT_ACHIEVEMENTS beside
-                // the inspect itself, and the reply has been parsed into a set
-                // per guid the whole time. What was missing was naming whose
-                // set to read.
+                // The comparison tab: naming the unit asks the server for its
+                // achievements (CMSG_QUERY_INSPECT_ACHIEVEMENTS, packed guid) -
+                // the one place 12340 asks; an inspect does not. The reply is
+                // kept as a set per guid.
                 {"SetAchievementComparisonUnit", [](lua_State* L) -> int {
             // 0x005b1ab0
             if (!lua_isstring(L, 1))

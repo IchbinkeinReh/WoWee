@@ -1569,15 +1569,6 @@ RowSelection<uint64_t>& selectedGuildMember() {
 }
 uint64_t guildMemberKey(const game::GuildRosterMember* m) { return m ? m->guid : 0; }
 
-/// The name in a guild roster row, or empty. The note calls take an index and
-/// the client's own verbs take a name, so this is where the two meet.
-std::string guildRosterNameAt(game::GameHandler* gh, int index) {
-    if (!gh || index < 1) return {};
-    const auto view = guildRosterView(gh);
-    if (index > static_cast<int>(view.size())) return {};
-    return view[static_cast<size_t>(index) - 1]->name;
-}
-
 /// Whether the player has opted out of loot rolls. The server is told and
 /// keeps the real state; nothing sends it back, so it is remembered here for
 /// the menu that shows a tick beside it.
@@ -4028,22 +4019,34 @@ void registerSocialLuaAPI(lua_State* L) {
                 // this client's own verbs take a name, so the row is resolved
                 // here. Neither was bound at all, so both dialogs accepted
                 // text and threw it away.
+                // 0x005cad00 / 0x005cae20: the index rounded, the note cut
+                // as 0x007e1830 cuts it (32 characters, 128 bytes, one line),
+                // and sent only where the text given differs from the row's
+                // note (0x0076e760).
                 {"GuildRosterSetPublicNote", [](lua_State* L) -> int {
-            // 0x005cad00
             if (!lua_isnumber(L, 1) || !lua_isstring(L, 2))
                 return luaL_error(L, "Usage: GuildRosterSetPublicNote(index, note)");
             auto* gh = getGameHandler(L);
-            const std::string name = guildRosterNameAt(gh, static_cast<int>(luaL_optnumber(L, 1, 0)));
-            if (!name.empty()) gh->setGuildPublicNote(name, luaL_optstring(L, 2, ""));
+            const auto view = guildRosterView(gh);
+            const long index = std::lrint(lua_tonumber(L, 1));
+            if (index < 1 || index > static_cast<long>(view.size())) return 0;
+            const auto* member = view[static_cast<size_t>(index - 1)];
+            const std::string note = lua_tostring(L, 2);
+            if (note == member->publicNote) return 0;
+            gh->setGuildPublicNote(member->name, game::clientTextCopy(note, 32, 128, true));
             return 0;
         }},
                 {"GuildRosterSetOfficerNote", [](lua_State* L) -> int {
-            // 0x005cae20
             if (!lua_isnumber(L, 1) || !lua_isstring(L, 2))
                 return luaL_error(L, "Usage: GuildRosterSetOfficerNote(index, note)");
             auto* gh = getGameHandler(L);
-            const std::string name = guildRosterNameAt(gh, static_cast<int>(luaL_optnumber(L, 1, 0)));
-            if (!name.empty()) gh->setGuildOfficerNote(name, luaL_optstring(L, 2, ""));
+            const auto view = guildRosterView(gh);
+            const long index = std::lrint(lua_tonumber(L, 1));
+            if (index < 1 || index > static_cast<long>(view.size())) return 0;
+            const auto* member = view[static_cast<size_t>(index - 1)];
+            const std::string note = lua_tostring(L, 2);
+            if (note == member->officerNote) return 0;
+            gh->setGuildOfficerNote(member->name, game::clientTextCopy(note, 32, 128, true));
             return 0;
         }},
                 {"GetGuildRosterMOTD",      lua_GetGuildRosterMOTD},

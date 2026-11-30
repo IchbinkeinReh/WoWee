@@ -2654,7 +2654,11 @@ void GameHandler::registerRemainingOpcodes() {
             const uint32_t hi = static_cast<uint32_t>(guid >> 32);
             if ((hi & 0xf0000000u) == 0x10000000u && (hi & 0x0ff00000u) == 0x0ff00000u) return;
             entityController_->invalidatePlayerName(guid);
+            // The roster, the calendar (0x005bde60), then the name asked
+            // again at once (0x0057b5e0 -> 0x0067d770, whose answer the
+            // contact list takes, 0x0057b580).
             if (socialHandler_) socialHandler_->playerInvalidated(guid);
+            if (guid != 0) entityController_->queryPlayerName(guid);
         }
     };
     // uint32 movieId (0x005235b0): the movie's file for this screen width

@@ -1445,12 +1445,10 @@ void SocialHandler::inspectUnit(uint64_t guid) {
     if (guid == 0) return;
     auto entity = owner_.getEntityManager().getEntity(guid);
     if (!entity || entity->getType() != ObjectType::PLAYER) return;
+    // CMSG_INSPECT alone (0x114): the achievements are asked only by
+    // SetAchievementComparisonUnit (0x005b1ab0), the one writer of 0x46b.
     auto packet = InspectPacket::build(guid);
     owner_.getSocket()->send(packet);
-    if (isActiveExpansion("wotlk")) {
-        auto achPkt = QueryInspectAchievementsPacket::build(guid);
-        owner_.getSocket()->send(achPkt);
-    }
     // 0x005e76b0: a new inspect target forgets the honour figures and asks.
     if (guid != inspectTarget_) {
         inspectResult_.hasHonorData = false;
@@ -2154,6 +2152,16 @@ void SocialHandler::playerInvalidated(uint64_t guid) {
     for (const auto& m : guildRoster_.members) {
         if (m.guid != guid) continue;
         requestGuildRoster();
+        break;
+    }
+    // Then 0x005bde60: with the player there, an event of the calendar that
+    // player made has the calendar asked for again (0x005bbb40, which marks
+    // it asked) - whether or not it was asked before.
+    if (!owner_.getEntityManager().getEntity(owner_.getPlayerGuid()) || !owner_.getSocket()) return;
+    for (const auto& ev : owner_.getCalendarData().events) {
+        if (ev.creatorGuid != guid) continue;
+        owner_.getSocket()->send(network::Packet(wireOpcode(Opcode::CMSG_CALENDAR_GET_CALENDAR)));
+        calendarAsked_ = true;
         return;
     }
 }

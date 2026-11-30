@@ -8813,6 +8813,78 @@ TEST_CASE("an invalidated guild member asks the roster again (0x005caaf0)", "[re
     ui.run("SetGuildInfoText('Neu')");
     CHECK(s.sent().of(Opcode::CMSG_GUILD_INFO_TEXT).size() == 1);
     CHECK(rosters() == before + 1);
+    // CMSG review 6: each player's name asked again at once (0x0057b5e0),
+    // the guild's not; and the maker of a calendar event has the calendar
+    // asked for again (0x005bde60), anybody else not.
+    const auto names = [&] { return s.sent().of(Opcode::CMSG_NAME_QUERY).size(); };
+    const auto calendars = [&] { return s.sent().of(Opcode::CMSG_CALENDAR_GET_CALENDAR).size(); };
+    wowee::network::Packet cal(wowee::game::wireOpcode(Opcode::SMSG_CALENDAR_SEND_CALENDAR));
+    cal.writeUInt32(0);                  // invites
+    cal.writeUInt32(1);                  // events
+    cal.writeUInt64(1001);
+    cal.writeString("Naxx");
+    cal.writeUInt32(1);
+    cal.writeUInt32(0x09E1C000u);
+    cal.writeUInt32(0x40);               // a guild announcement: listed with no invite
+    cal.writeUInt32(533);
+    cal.writePackedGuid(0x55);
+    for (uint32_t v : {1290000000u, 0x09E1C000u, 0u, 0u, 0u, 0u}) cal.writeUInt32(v);
+    s.receive(cal);
+    REQUIRE(s.handler().getCalendarData().events.size() == 1);
+    const size_t namesBefore = names();
+    const size_t calendarsBefore = calendars();
+    invalidate(0x98);
+    CHECK(names() == namesBefore + 1);
+    CHECK(calendars() == calendarsBefore);
+    invalidate(0x55);
+    CHECK(calendars() == calendarsBefore + 1);
+    CHECK(names() == namesBefore + 2);
+    invalidate(0x1FF6000000000013ull);
+    CHECK(names() == namesBefore + 2);
+}
+
+// CMSG review 6: GuildRosterSetPublicNote / SetOfficerNote (0x005cad00 /
+// 0x005cae20) send nothing for the note the row has, and cut a longer one as
+// 0x007e1830 cuts it with 32 (31 characters and the end).
+TEST_CASE("a guild note is sent only when it changes, cut as 0x007e1830 cuts it", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    wowee::network::Packet members(wowee::game::wireOpcode(Opcode::SMSG_GUILD_ROSTER));
+    members.writeUInt32(1);
+    members.writeString("");
+    members.writeString("");
+    members.writeUInt32(1);
+    for (int i = 0; i < 14; ++i) members.writeUInt32(0);
+    members.writeUInt64(0x12);
+    members.writeUInt8(1);
+    members.writeString("Aona");
+    members.writeUInt32(0);
+    members.writeUInt8(70);
+    members.writeUInt8(9);
+    members.writeUInt8(1);
+    members.writeUInt32(1637);
+    members.writeString("Alt");
+    members.writeString("");
+    s.receive(members);
+    REQUIRE(s.handler().getGuildRoster().members.size() == 1);
+    const auto publics = [&] { return s.sent().of(Opcode::CMSG_GUILD_SET_PUBLIC_NOTE); };
+    const auto officers = [&] { return s.sent().of(Opcode::CMSG_GUILD_SET_OFFICER_NOTE); };
+    ui.run("GuildRosterSetPublicNote(1, 'Alt')");
+    CHECK(publics().empty());
+    ui.run("GuildRosterSetPublicNote(1.4, 'Main')");
+    REQUIRE(publics().size() == 1);
+    auto p = publics().back();
+    CHECK(p.readString() == "Aona");
+    CHECK(p.readString() == "Main");
+    ui.run("GuildRosterSetOfficerNote(1, '')");
+    CHECK(officers().empty());
+    ui.run("GuildRosterSetOfficerNote(1, string.rep('x', 40))");
+    REQUIRE(officers().size() == 1);
+    auto o = officers().back();
+    CHECK(o.readString() == "Aona");
+    CHECK(o.readString() == std::string(31, 'x'));   // the 32nd place is the end
 }
 
 // T414 (FIXER AA, found in code beside it): GetMapLandmarkInfo for an index

@@ -1293,10 +1293,35 @@ void QuestHandler::flushQuestPoiQueries() {
     poiLogRebuildWanted_ = false;
     if (!poiAwaitedQuests_.empty()) return;
     std::vector<uint32_t> ask;
+    // The walk marks a cached quest whose timer has run out (slot word 4),
+    // where the server has not failed it (state 0x2) and the log does not
+    // call it complete - silently, every giver asked again (0x005e6940 ->
+    // 0x005e57e0 -> 0x006d50c0).
+    const auto& fields = owner_.lastPlayerFieldsRef();
+    const uint16_t ufQuestStart = fieldIndex(UF::PLAYER_QUEST_LOG_START);
+    const auto now = static_cast<int64_t>(std::time(nullptr));
+    const auto slotWord = [&](size_t slot, uint16_t word) -> uint32_t {
+        if (ufQuestStart == 0xFFFF) return 0;
+        const auto it = fields.find(static_cast<uint16_t>(ufQuestStart + slot * 5 + word));
+        return it != fields.end() ? it->second : 0u;
+    };
     for (const uint32_t id : inLog) {
         if (!questCacheRecord(id)) {
             poiAwaitedQuests_.insert(id);   // 0x0067de90 with 0x005de8f0 to call
             continue;
+        }
+        for (size_t slot = 0; slot < slotQuestIds_.size(); ++slot) {
+            if (slotQuestIds_[slot] != id) continue;
+            const int64_t timer = slotWord(slot, 4);
+            if (timer == 0 || timer > now || (slotWord(slot, 1) & 0x2u) != 0) break;
+            for (auto& q : questLog_) {
+                // The rebuild's rows are new, so a row marked before is
+                // marked - and the givers asked - again.
+                if (q.questId != id || q.complete) continue;
+                q.timerFailed = true;
+                queryAllQuestGiverStatuses();
+            }
+            break;
         }
         if (!questPoiIcons_.contains(static_cast<int32_t>(id)) &&
             std::find(ask.begin(), ask.end(), id) == ask.end())

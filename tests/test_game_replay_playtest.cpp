@@ -4376,6 +4376,9 @@ TEST_CASE("a naked player in sight is never inspected on his own", "[replay][ins
     wowee::network::Packet inspect = s.sent().of(Opcode::CMSG_INSPECT).front();
     CHECK(inspect.getSize() == 8);
     CHECK(inspect.readUInt64() == 0x61);
+    // CMSG review 6: and nothing beside it - the achievements are asked by
+    // SetAchievementComparisonUnit alone (0x005b1ab0).
+    CHECK(s.sent().of(Opcode::CMSG_QUERY_INSPECT_ACHIEVEMENTS).empty());
 }
 
 // T539: a resurrection accepted at the corpse ends when the health comes back

@@ -737,6 +737,34 @@ TEST_CASE("a complete quest's timer does not fail it", "[replay][quest]") {
     CHECK_FALSE(questOf(s, 9387)->timerFailed);
 }
 
+// CMSG review 6: the log rebuild marks a cached quest whose timer has run out
+// itself (0x005e6940 -> 0x005e57e0) - silently, with every giver asked again
+// (0x006d50c0) - unless the server has failed it already (state 0x2).
+TEST_CASE("the quest log rebuild marks a run-out timer (0x005e6940)", "[replay][quest]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181}});
+    s.setConnected(true);
+    const auto now = static_cast<uint32_t>(std::time(nullptr));
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_QUEST_LOG_START, 9387}}));
+    s.receive(questAnswer(9387, "wotlk"));
+    auto* quests = s.handler().getQuestHandler();
+    REQUIRE(questOf(s, 9387));
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{slotField(0, 4, 5), now - 5}}));
+    CHECK_FALSE(questOf(s, 9387)->failedInLog());   // a timer field alone runs no rebuild
+    const auto asks = [&] { return s.sent().of(Opcode::CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY).size(); };
+    const size_t chat = s.handler().getChatHistory().size();
+    const size_t before = asks();
+    quests->runQuestLogRebuild();
+    CHECK(questOf(s, 9387)->timerFailed);
+    CHECK(asks() == before + 1);
+    CHECK(s.handler().getChatHistory().size() == chat);
+    // Failed by the server: the rebuild leaves it.
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{slotField(0, 1, 5), 2}}));
+    const size_t after = asks();
+    quests->runQuestLogRebuild();
+    CHECK(asks() == after);
+}
+
 // T491: 0x005e6940 asks for the POIs of the log's quests that are in the quest
 // cache and have no POI table entry (0x005e28b0), all in one packet; while
 // quests it found uncached are awaited it does not run, and the last of them
