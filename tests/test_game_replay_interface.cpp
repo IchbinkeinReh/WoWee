@@ -7969,6 +7969,45 @@ TEST_CASE("a dungeon proposal answers as the client holds it (T408)", "[replay][
     CHECK(gh.getLfgProposalId() == 0);
 }
 
+// 0x0055bdc0 case 0x363: a role check that is only starting names every
+// member who has chosen already (LFG_ROLE_CHECK_ROLE_CHOSEN, 0x1fe), by the
+// name cache - an unknown name says nothing; a later restatement says none.
+TEST_CASE("a role check as it starts names who has chosen", "[replay][interface]") {
+    constexpr uint64_t kLeader = 0x0000000000000B01ull, kStranger = 0x0000000000000B02ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    wowee::network::Packet answer(wowee::game::wireOpcode(Opcode::SMSG_NAME_QUERY_RESPONSE));
+    answer.writePackedGuid(kLeader);
+    answer.writeUInt8(0);
+    answer.writeString("Palala");
+    answer.writeString("");
+    for (int i = 0; i < 4; ++i) answer.writeUInt8(i == 0 ? 2 : 0);
+    s.receive(answer);
+    ui.run("chosen = {} local f = CreateFrame('Frame') f:RegisterEvent('LFG_ROLE_CHECK_ROLE_CHOSEN') "
+           "f:SetScript('OnEvent', function(_, _, n, t, h, d) "
+           "chosen[#chosen + 1] = n .. (t and 'T' or 'F') .. (h and 'T' or 'F') .. (d and 'T' or 'F') end)");
+    const auto check = [&](bool starting) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_LFG_ROLE_CHECK_UPDATE));
+        p.writeUInt32(2);                    // beginning
+        p.writeUInt8(starting ? 1 : 0);
+        p.writeUInt8(1);
+        p.writeUInt32(261u | (1u << 24));
+        p.writeUInt8(3);
+        const auto member = [&](uint64_t guid, bool picked, uint32_t roles) {
+            p.writeUInt64(guid); p.writeUInt8(picked ? 1 : 0); p.writeUInt32(roles); p.writeUInt8(80);
+        };
+        member(kLeader, true, 0x01 | 0x04);      // leader + healer
+        member(kStranger, true, 0x02);           // name unknown
+        member(Session::kPlayerGuid, false, 0);
+        s.receive(p);
+    };
+    check(true);
+    CHECK(ui.is("#chosen == 1 and chosen[1] == 'PalalaFTF'"));
+    check(false);
+    CHECK(ui.is("#chosen == 1"));
+}
+
 // T407 (FIXER Y): AcceptBattlefieldPort (0x0054da10) only sends; the slot
 // stays as the realm last described it until its next status - a queue left
 // from the minimap menu read as gone at once while the realm kept it.

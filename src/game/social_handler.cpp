@@ -5922,6 +5922,24 @@ void SocialHandler::handleLfgRoleCheckUpdate(network::Packet& packet) {
     if (initiating) {
         gameError(owner_, ErrTo::Chat, "ERR_LFG_ROLE_CHECK_INITIATED", "A role check has been initiated. Your group will be queued when all members have selected a role.");
         playLfgSound(lfg_sound::kDungeonReady);
+        // Then, still in case 0x363, LFG_ROLE_CHECK_ROLE_CHOSEN (0x1fe) for each
+        // member who has chosen already - the one who queued the group - with
+        // the name from the name cache (0x0067d770, none: nothing) and the
+        // tank / healer / damage bits 1, 2, 3. The role-check window learns
+        // the leader's choice from this alone.
+        if (owner_.addonEventCallbackRef()) {
+            for (const auto& m : lfgRoleCheckMemberList_) {
+                if (!m.chosen) continue;
+                const std::string name = owner_.lookupName(m.guid);
+                if (name.empty()) continue;
+                owner_.addonEventCallbackRef()("LFG_ROLE_CHECK_ROLE_CHOSEN", {
+                    name,
+                    eventBool((m.roles & 0x02) != 0),
+                    eventBool((m.roles & 0x04) != 0),
+                    eventBool((m.roles & 0x08) != 0)
+                });
+            }
+        }
     }
     constexpr uint32_t kRoleCheckBeginning = 2;
     const bool showPopup = roleCheckState == kRoleCheckBeginning && !selfChosen;
