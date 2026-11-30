@@ -375,7 +375,16 @@ public:
  */
 class WotlkPacketParsers : public PacketParsers {
     // All methods use the defaults from PacketParsers base class,
-    // which delegate to the existing WotLK static parsers.
+    // which delegate to the existing WotLK static parsers - except:
+public:
+    /// CMSG_ITEM_QUERY_SINGLE is the entry alone: 12340's item cache is built
+    /// without the guid flag (0x009cb710 -> 0x00676010 with +0x44 = 0), so its
+    /// query writer (0x00668970..) puts no guid after the id.
+    network::Packet buildItemQuery(uint32_t entry, uint64_t /*guid*/) override {
+        network::Packet packet(wireOpcode(Opcode::CMSG_ITEM_QUERY_SINGLE));
+        packet.writeUInt32(entry);
+        return packet;
+    }
 };
 
 /**

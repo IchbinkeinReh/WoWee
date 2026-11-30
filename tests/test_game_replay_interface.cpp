@@ -7456,7 +7456,10 @@ TEST_CASE("a spell whose reagent is not carried is refused before it is sent (T4
     // The reagent is neither carried nor cached: its name is asked for and
     // the line comes with the answer (0x00808200 -> 0x0067ca30, 0x007fea80) -
     // V581: nothing was said at all.
-    CHECK(s.sent().of(Opcode::CMSG_ITEM_QUERY_SINGLE).size() >= 1);
+    REQUIRE(s.sent().of(Opcode::CMSG_ITEM_QUERY_SINGLE).size() >= 1);
+    // The entry alone: 12340's item cache writes no guid after it (its
+    // +0x44 flag is 0, 0x009cb710).
+    CHECK(s.sent().of(Opcode::CMSG_ITEM_QUERY_SINGLE)[0].getSize() == 4);
     CHECK(ui.is("#errs == 0"));
     answerItem(s, kShard, "Soul Shard");
     CHECK(ui.is("#errs == 1"));
