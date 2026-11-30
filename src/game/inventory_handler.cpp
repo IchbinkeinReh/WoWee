@@ -5363,18 +5363,11 @@ void InventoryHandler::handleBuyBankSlotResult(network::Packet& packet) {
 // ============================================================
 
 void InventoryHandler::openGuildBank(uint64_t guid) {
-    // A vault belongs to a guild, and a player in none has nothing to open. The
-    // server answers CMSG_GUILD_BANKER_ACTIVATE from a guildless player with an
-    // error and sends no bank list, so the window this raised at the moment the
-    // object was clicked had nothing behind it and never would: tabs to click,
-    // no contents, and no way to tell that from a vault that had not loaded yet.
-    if (!owner_.isInGuild()) {
-        // What the server would answer - ERR_GUILD_PLAYER_NOT_IN_GUILD, a
-        // guild command result, which 0x006cc590 prints as system chat. This
-        // said "You are not in a guild." in English, on screen.
-        owner_.addSystemChatMessage(uiText("ERR_GUILD_PLAYER_NOT_IN_GUILD", "You are not in a guild."));
-        return;
-    }
+    // 0x006d23c0: nothing while the vault is already open at this banker
+    // (0x00c1dc10, set as its list opens the frame, 0x005a4270); no refusal
+    // of its own otherwise - a player in no guild is answered by the realm
+    // (ERR_GUILD_PLAYER_NOT_IN_GUILD, a guild command result).
+    if (guid != 0 && guildBankOpen_ && guildBankerGuid_ == guid) return;
     guildBankerGuid_ = guid;
     guildBankActiveTab_ = 0;
     // The window opens when the vault answers, not when it is asked.

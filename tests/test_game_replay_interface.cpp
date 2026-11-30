@@ -9449,6 +9449,9 @@ TEST_CASE("the guild bank asks for a tab's list and text as 12340 asks (0x005a58
         CHECK(p.readUInt8() == 1);
     }
     CHECK(sent(Opcode::CMSG_GUILD_BANK_QUERY_TAB).empty());
+    // 0x006d23c0: the vault already open at this banker asks nothing more.
+    s.handler().openGuildBank(0x77);
+    CHECK(sent(Opcode::CMSG_GUILD_BANKER_ACTIVATE).size() == 1);
     const auto lastFull = [&] {
         auto p = sent(Opcode::CMSG_GUILD_BANK_QUERY_TAB).back();
         p.readUInt64();
