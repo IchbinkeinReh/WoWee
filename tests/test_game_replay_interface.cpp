@@ -6108,6 +6108,23 @@ TEST_CASE("a raid list with no one else is a raid of one (T518)", "[replay][inte
     CHECK(asked() == before + 2);
     CHECK_FALSE(s.handler().isInGroup());
     CHECK(ui.is("GetNumRaidMembers() == 0"));
+    // V771 (b): SMSG_GROUP_DESTROYED before the empty list does not hide the
+    // raid left - the count is the list's own (0x00beb608).
+    const auto listAgain = [&](uint8_t type) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+        p.writeUInt8(type);
+        for (int i = 0; i < 3; ++i) p.writeUInt8(0);
+        p.writeUInt64(0x1234);
+        p.writeUInt32(2);        // a later copy of the group
+        p.writeUInt32(0);
+        p.writeUInt64(0x5555);
+        s.receive(p);
+    };
+    listAgain(0x03);
+    CHECK(asked() == before + 3);
+    s.receive(wowee::network::Packet(wowee::game::wireOpcode(Opcode::SMSG_GROUP_DESTROYED)));
+    listAgain(0x00);
+    CHECK(asked() == before + 4);
 }
 
 // SMSG review (FIXER BX), second batch: SMSG_SET_FORCED_REACTIONS 0x005d15d0

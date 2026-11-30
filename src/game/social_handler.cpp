@@ -3215,10 +3215,13 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
     // 0x006d8870 :7114-7131: the raid roster's count (DAT_00beb608) gone from
     // none to some or back - a raid made or left - asks every quest giver's
     // status again, with the player's object (a raid takes no normal quests).
-    if ((nowInGroup && groupIsRaid(partyData.groupType)) != wasRaid &&
-        owner_.getEntityManager().getEntity(owner_.getPlayerGuid())) {
+    // The count is the list's own: SMSG_GROUP_DESTROYED before an empty list
+    // left it as it was.
+    const bool raidNow = nowInGroup && groupIsRaid(partyData.groupType);
+    if (raidNow != raidRosterHeld_ && owner_.getEntityManager().getEntity(owner_.getPlayerGuid())) {
         if (auto* quests = owner_.getQuestHandler()) quests->queryAllQuestGiverStatuses();
     }
+    raidRosterHeld_ = raidNow;
     // A member new to the roster whose player is not here is asked about
     // (0x0052d410 for the party's, 0x00574f10 for the raid's): a member
     // already listed keeps the stats it had.
@@ -7342,6 +7345,7 @@ void SocialHandler::resetForWorldEntry() {
     lfgJoinedListId_ = 0;
     realGroup_ = RealGroup{};
     groupListSeen_ = {};
+    raidRosterHeld_ = false;
     lfgSortKeys_ = defaultLfgSortKeys();
     lfgListingsFirst_ = true;
 }

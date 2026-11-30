@@ -1307,6 +1307,10 @@ private:
         int64_t at = 0;
     };
     std::array<GroupListSeen, 2> groupListSeen_{};
+    /// The raid roster's count (0x00beb608) non-zero: set by the group list
+    /// alone (0x006d8870), so SMSG_GROUP_DESTROYED emptying the party first
+    /// does not hide a raid left from the list that follows.
+    bool raidRosterHeld_ = false;
     /// Which list those rows belong to, the id of the last packet actually read -
     /// the client's 0x00beaa98, which is also what it tests to decide whether the
     /// rows changed enough to report. Zero when none is held.
