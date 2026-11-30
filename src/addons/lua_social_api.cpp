@@ -1359,8 +1359,12 @@ static int lua_GetAutoCompleteResults(lua_State* L) {
     // of the lists below carry.
     for (const auto& mbr : gh->getPartyData().members)
         if (mbr.guid != self) note(mbr.name, kInGroup, mbr.isOnline != 0);
-    for (const auto& mbr : gh->getGuildRoster().members)
-        if (mbr.guid != self) note(mbr.name, kInGuild, mbr.online);
+    // The guild's names are the completion's own (every roster's members, a
+    // join added, a leave or removal dropped - 0x005cc5d0, 0x006d92d0), not
+    // the last roster alone.
+    gh->forEachGuildCompletionName([&](const std::string& name, uint64_t guid, bool online) {
+        if (guid != self) note(name, kInGuild, online);
+    });
     for (const auto& c : gh->getContacts()) {
         if (c.isFriend()) note(c.name, kFriend, c.isOnline());
     }

@@ -4372,6 +4372,65 @@ TEST_CASE("kicked or disbanded, the guild's names and vault go (0x006d92d0)", "[
     CHECK(std::count(events.begin(), events.end(), "GUILDBANKFRAME_CLOSED") == 1);
 }
 
+// The name completion's guild names (0x00aceb70, source bit 2): a roster adds
+// its members (0x005cc5d0), a join adds one online (0x006d92d0 case 3), a
+// leave drops one by guid (case 4, 0x0057b000), a removal by name (case 5,
+// 0x0057b080), signing off clears the online bit (0xd); the roster itself is
+// not touched by any of them.
+TEST_CASE("guild names leave the name completion with their member (0x0057b000, 0x0057b080)",
+          "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    auto& gh = s.handler();
+    wowee::game::GameHandlerTestAccess::setCharacter(gh, "A", "Locki", Session::kPlayerGuid);
+    const auto roster = [&] {
+        wowee::network::Packet r(wowee::game::wireOpcode(Opcode::SMSG_GUILD_ROSTER));
+        r.writeUInt32(1);
+        r.writeString("");
+        r.writeString("");
+        r.writeUInt32(1);
+        for (int i = 0; i < 14; ++i) r.writeUInt32(0);
+        r.writeUInt64(0x11);
+        r.writeUInt8(1);
+        r.writeString("Aona");
+        r.writeUInt32(0);
+        for (uint8_t v : {70, 9, 1}) r.writeUInt8(v);
+        r.writeUInt32(1637);
+        r.writeString("");
+        r.writeString("");
+        s.receive(r);
+    };
+    roster();
+    const auto event = [&](uint8_t type, std::vector<std::string> strings, uint64_t guid) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_GUILD_EVENT));
+        p.writeUInt8(type);
+        p.writeUInt8(static_cast<uint8_t>(strings.size()));
+        for (const auto& v : strings) p.writeString(v);
+        if (guid) p.writeUInt64(guid);
+        s.receive(p);
+    };
+    const auto names = [&] {
+        std::string out;
+        gh.forEachGuildCompletionName([&](const std::string& n, uint64_t, bool online) {
+            out += n + (online ? "+" : "-") + ";";
+        });
+        return out;
+    };
+    CHECK(names() == "Aona+;");
+    event(3, {"Bern"}, 0x12);
+    event(3, {"Cira"}, 0x13);
+    CHECK(names() == "Aona+;Bern+;Cira+;");
+    event(0xd, {"Bern"}, 0x12);
+    CHECK(names() == "Aona+;Bern-;Cira+;");
+    event(4, {"Bern"}, 0x12);
+    CHECK(names() == "Aona+;Cira+;");
+    event(5, {"Aona", "Cira"}, 0);
+    CHECK(names() == "Cira+;");
+    CHECK(gh.getGuildRoster().members.size() == 1);   // the roster as it was
+    roster();   // a roster adds, and drops nobody
+    CHECK(names() == "Aona+;Cira+;");
+}
+
 // 0x005a4800: types 4, 5, 6, 8, 9 are money, the rest an item and a count;
 // the log is told at once only while a vault is open (0x00c1dc10).
 TEST_CASE("a guild bank log reads its rows by type and is told with a vault open (0x005a4800)",

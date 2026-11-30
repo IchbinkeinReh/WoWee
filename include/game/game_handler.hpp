@@ -1308,6 +1308,10 @@ public:
     bool isInGuild() const override;
     const std::string& getGuildName() const override;
     const GuildRosterData& getGuildRoster() const override;
+    /// The name completion's guild names (SocialHandler::guildCompletionNames):
+    /// name, guid, online.
+    void forEachGuildCompletionName(
+        const std::function<void(const std::string&, uint64_t, bool)>& fn) const;
 
     /// Where the player sits in the guild: PLAYER_GUILDRANK, as the client
     /// reads it. Rank zero is the guild master, which is what IsGuildLeader

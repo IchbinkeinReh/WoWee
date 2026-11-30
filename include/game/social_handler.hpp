@@ -16,6 +16,7 @@
 #include "game/arena_roster_sort.hpp"
 #include <chrono>
 #include <functional>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -272,6 +273,21 @@ public:
     [[nodiscard]] const std::string& getGuildName() const { return guildName_; }
     [[nodiscard]] const GuildRosterData& getGuildRoster() const { return guildRoster_; }
     [[nodiscard]] bool hasGuildRoster() const { return hasGuildRoster_; }
+    /// One guild name of the name completion (0x00aceb70 nodes with source
+    /// bit 2), with its online bit (0x20) and guid.
+    struct GuildCompletionName {
+        uint64_t guid = 0;
+        bool online = false;
+    };
+    /// The name completion's guild names, by name. Every roster adds its
+    /// members (0x005cc5d0: 0x22 online, else 2 and 0x20 cleared) and drops
+    /// nobody; a join adds one online (0x006d92d0 case 3), a leave or a
+    /// removal drops one (cases 4 / 5: 0x0057b000 / 0x0057b080), signing on
+    /// and off sets the online bit of one known (0xc / 0xd); a quit, the
+    /// player's own removal and a disband drop them all (0x0057b0d0(2)).
+    [[nodiscard]] const std::map<std::string, GuildCompletionName>& guildCompletionNames() const {
+        return guildCompletion_;
+    }
 
     /// Membership the server has confirmed this session, for a guild joined
     /// after login - which no record built at login can know about.
@@ -313,6 +329,7 @@ public:
         guildRankNames_.clear();
         guildRoster_ = GuildRosterData{};
         hasGuildRoster_ = false;
+        guildCompletion_.clear();
         guildQueryData_ = GuildQueryResponseData{};
     }
     [[nodiscard]] const std::vector<std::string>& getGuildRankNames() const { return guildRankNames_; }
@@ -1094,6 +1111,7 @@ private:
     std::string guildName_;
     std::vector<std::string> guildRankNames_;
     GuildRosterData guildRoster_;
+    std::map<std::string, GuildCompletionName> guildCompletion_;
     /// The rank table (0x00c21e60): ten rows of rights, gold a day, six tab
     /// flags and six items a day. The roster fills its ranks' rows and zeroes
     /// the rest (0x005cc5d0); MSG_GUILD_PERMISSIONS writes the row of the

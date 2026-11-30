@@ -5554,6 +5554,12 @@ const GuildRosterData& GameHandler::getGuildRoster() const {
     return empty;
 }
 
+void GameHandler::forEachGuildCompletionName(
+    const std::function<void(const std::string&, uint64_t, bool)>& fn) const {
+    if (!socialHandler_) return;
+    for (const auto& [name, c] : socialHandler_->guildCompletionNames()) fn(name, c.guid, c.online);
+}
+
 bool GameHandler::hasGuildRoster() const {
     return socialHandler_ ? socialHandler_->hasGuildRoster() : false;
 }

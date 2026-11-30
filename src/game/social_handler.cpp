@@ -3616,6 +3616,15 @@ void SocialHandler::handleGuildRoster(network::Packet& packet) {
     if (!owner_.getPacketParsers()->parseGuildRoster(packet, data)) return;
     guildRoster_ = std::move(data);
     hasGuildRoster_ = true;
+    // Each member into the name completion (0x005cc5d0 -> 0x0057b7c0): bit 2,
+    // with 0x20 online or 0x20 cleared (0x0057b000) offline. Names no longer
+    // listed are not dropped here.
+    for (const auto& m : guildRoster_.members) {
+        if (m.name.empty()) continue;
+        auto& c = guildCompletion_[m.name];
+        c.guid = m.guid;
+        c.online = m.online;
+    }
     // Its ranks' rows of the rank table, and the rest of the ten zeroed
     // (0x005cc5d0).
     for (size_t i = 0; i < guildRankTable_.size(); ++i)
@@ -3777,20 +3786,31 @@ void SocialHandler::handleGuildEvent(network::Packet& packet) {
             break;
         case GuildEvent::JOINED:
             msg = interfaceFormat("ERR_GUILD_JOIN_S", "%s has joined the guild.", {s(0)});
+            // Case 3: the newcomer into the name completion, guild and online
+            // (0x0057b7c0(guid, 0x22)).
+            if (!s(0).empty()) guildCompletion_[s(0)] = GuildCompletionName{data.guid, true};
             break;
         case GuildEvent::LEFT:
             msg = interfaceFormat("ERR_GUILD_LEAVE_S", "%s has left the guild.", {s(0)});
+            // Case 4: the leaver's guild bit dropped (0x0057b000(guid, 2)) -
+            // by the guid, the name where the guid is not known.
+            std::erase_if(guildCompletion_, [&](const auto& e) {
+                return data.guid != 0 && e.second.guid != 0 ? e.second.guid == data.guid : e.first == s(0);
+            });
             break;
         case GuildEvent::REMOVED:
             // The member removed, then who removed them - the order the server
             // sends and ERR_GUILD_REMOVE_SS reads them in.
             msg = interfaceFormat("ERR_GUILD_REMOVE_SS", "%s has been kicked out of the guild by %s.", {s(0), s(1)});
-            // 0x006d92d0 case 5: the player removed drops every guild name
-            // from the name completion (0x0057b0d0(2)), as a quit does - here
-            // the roster is that list, so it goes as at a quit.
+            // 0x006d92d0 case 5: the one removed loses the guild bit, by name
+            // (0x0057b080(name, 2)); the player removed drops every guild name
+            // from the name completion (0x0057b0d0(2)), and the roster goes as
+            // at a quit.
+            guildCompletion_.erase(s(0));
             if (!s(0).empty() && s(0) == ownName(owner_)) {
                 guildRoster_ = GuildRosterData{};
                 hasGuildRoster_ = false;
+                guildCompletion_.clear();
             }
             break;
         case GuildEvent::LEADER_IS:
@@ -3805,6 +3825,7 @@ void SocialHandler::handleGuildEvent(network::Packet& packet) {
             guildRankNames_.clear();
             guildRoster_ = GuildRosterData{};
             hasGuildRoster_ = false;
+            guildCompletion_.clear();   // case 8: 0x0057b0d0(2)
             // 0x006d92d0 case 8: and the vault let go (0x005a4270(0):
             // GUILDBANKFRAME_CLOSED), as at a quit.
             if (auto* inv = owner_.getInventoryHandler()) inv->closeGuildBank();
@@ -3821,6 +3842,12 @@ void SocialHandler::handleGuildEvent(network::Packet& packet) {
             // no GUILD_ROSTER_UPDATE follows: cases 0xc/0xd return before
             // 0x005ca0f0.
             const bool on = data.eventType == GuildEvent::SIGNED_ON;
+            // The name completion's online bit of a known name, by the guid
+            // (0x0057b7c0(guid, 0x20) / 0x0057b000(guid, 0x20)); a name it
+            // holds no guild bit for stays out of the guild names.
+            for (auto& [name, c] : guildCompletion_) {
+                if (data.guid != 0 && c.guid != 0 ? c.guid == data.guid : name == s(0)) c.online = on;
+            }
             // Registered off (0x00510000 "0" - "Receive notification when guild
             // members log on/off"), so the arrival line is the player's to ask
             // for; the friends-list notices above are not behind it.
@@ -4034,6 +4061,7 @@ void SocialHandler::handleGuildCommandResult(network::Packet& packet) {
                 }
                 guildName_.clear(); guildRankNames_.clear();
                 guildRoster_ = GuildRosterData{}; hasGuildRoster_ = false;
+                guildCompletion_.clear();   // 0x006cc590 case 3: 0x0057b0d0(2)
                 membershipChanged = true;
                 break;
             case 0x0E:
