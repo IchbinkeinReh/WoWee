@@ -196,6 +196,35 @@ TEST_CASE("GetItemInfo of a link keeps what it rolled", "[replay][interface]") {
     CHECK(ui.is("strfind(select(2, GetItemInfo(12047)), 'item:12047:0:0:0:0:0:0:0:', 1) ~= nil"));
 }
 
+// 0x006351f0 -> 0x0067cbd0(data, 0): a count byte, then that many records,
+// each read as the single answer's - a not-found id is the whole record.
+TEST_CASE("an item answer of many is a count and then its records (0x006351f0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    answerItem(s, 7002, "Gone Soon");
+    REQUIRE(ui.is("GetItemInfo(7002) == 'Gone Soon'"));
+    // One whole record, exactly as long as 0x0098d910 reads it.
+    const auto record = [](wowee::network::Packet& p, uint32_t entry, const char* name) {
+        p.writeUInt32(entry);
+        for (int i = 0; i < 3; ++i) p.writeUInt32(0);
+        p.writeString(name);
+        for (int i = 0; i < 3; ++i) p.writeString("");
+        for (int i = 0; i < 71; ++i) p.writeUInt32(0);
+        p.writeString("");  // description
+        for (int i = 0; i < 29; ++i) p.writeUInt32(0);
+    };
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_ITEM_QUERY_MULTIPLE_RESPONSE));
+    p.writeUInt8(3);
+    record(p, 7001, "Alpha");
+    p.writeUInt32(7002u | 0x80000000u);
+    record(p, 7003, "Gamma");
+    s.receive(p);
+    CHECK(ui.is("GetItemInfo(7001) == 'Alpha'"));
+    CHECK(ui.is("GetItemInfo(7002) == nil"));
+    CHECK(ui.is("GetItemInfo(7003) == 'Gamma'"));
+}
+
 // 0x0058a5d0 / 0x0058a6c0: a gossip quest with icon 3 or 4 is active, any
 // other icon available - the counts and the lists split them alike.
 TEST_CASE("the gossip quest lists split by icons 3 and 4", "[replay][interface]") {

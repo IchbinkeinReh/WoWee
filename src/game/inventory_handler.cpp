@@ -454,7 +454,7 @@ void InventoryHandler::tickLootMoneyFallback(float deltaTime) {
 void InventoryHandler::registerOpcodes(DispatchTable& table) {
     // ---- Item query response ----
     table[Opcode::SMSG_ITEM_QUERY_SINGLE_RESPONSE] = [this](network::Packet& packet) { handleItemQueryResponse(packet); };
-    table[Opcode::SMSG_ITEM_QUERY_MULTIPLE_RESPONSE] = [this](network::Packet& packet) { handleItemQueryResponse(packet); };
+    table[Opcode::SMSG_ITEM_QUERY_MULTIPLE_RESPONSE] = [this](network::Packet& packet) { handleItemQueryMultipleResponse(packet); };
 
     // ---- Loot ----
     table[Opcode::SMSG_LOOT_RESPONSE] = [this](network::Packet& packet) { handleLootResponse(packet); };
@@ -7509,6 +7509,23 @@ void InventoryHandler::sendItemQuery(uint32_t entry, uint64_t guid) {
 }
 
 void InventoryHandler::handleItemQueryResponse(network::Packet& packet) {
+    handleItemQueryRecord(packet);
+}
+
+void InventoryHandler::handleItemQueryMultipleResponse(network::Packet& packet) {
+    // 0x006351f0 -> 0x0067cbd0(data, 0): a count byte (none: nothing), then
+    // that many records, each read as the single answer reads its one - an
+    // id with the high bit (not found) is the whole record. A record that
+    // cannot be read leaves the rest unknown, so the walk ends there.
+    if (!packet.hasRemaining(1)) return;
+    uint8_t count = packet.readUInt8();
+    for (; count != 0; --count) {
+        if (!handleItemQueryRecord(packet)) break;
+    }
+}
+
+bool InventoryHandler::handleItemQueryRecord(network::Packet& packet) {
+    const size_t recordStart = packet.getReadPos();
     ItemQueryResponseData data;
     bool parsed = owner_.getPacketParsers()
         ? owner_.getPacketParsers()->parseItemQueryResponse(packet, data)
@@ -7516,8 +7533,8 @@ void InventoryHandler::handleItemQueryResponse(network::Packet& packet) {
     if (!parsed) {
         // Extract entry from raw packet so we can clear the pending query even on parse failure.
         // Without this, the entry stays in pendingItemQueries_ forever, blocking retries.
-        if (packet.getSize() >= 4) {
-            packet.setReadPos(0);
+        if (packet.getSize() >= recordStart + 4) {
+            packet.setReadPos(recordStart);
             // High bit indicates a negative (invalid/missing) item entry response;
             // mask it off so we can still clear the pending query by entry ID.
             uint32_t rawEntry = packet.readUInt32() & ~0x80000000u;
@@ -7529,7 +7546,7 @@ void InventoryHandler::handleItemQueryResponse(network::Packet& packet) {
             merchantItemAnswered(rawEntry);
         }
         LOG_WARNING("handleItemQueryResponse: parse failed, size=", packet.getSize());
-        return;
+        return false;
     }
 
     owner_.pendingItemQueriesRef().erase(data.entry);
@@ -7786,6 +7803,7 @@ void InventoryHandler::handleItemQueryResponse(network::Packet& packet) {
             }
         }
     }
+    return true;
 }
 
 uint64_t InventoryHandler::resolveOnlineItemGuid(uint32_t itemId) const {

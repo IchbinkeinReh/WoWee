@@ -1065,6 +1065,11 @@ public:
                                 std::array<uint8_t, 19>& invTypes) const;
     void emitAllOtherPlayerEquipment();
     void handleItemQueryResponse(network::Packet& packet);
+    /// SMSG_ITEM_QUERY_MULTIPLE_RESPONSE (0x006351f0): a count byte, then records.
+    void handleItemQueryMultipleResponse(network::Packet& packet);
+    /// One item record read from where the packet stands; false when it
+    /// could not be read (its length then unknown).
+    bool handleItemQueryRecord(network::Packet& packet);
 
     /// The family a bag in inventory slot `slot` holds, by name, for
     /// ERR_WRONG_BAG_TYPE_SUBCLASS (0x006d6720); empty for none.
