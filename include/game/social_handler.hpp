@@ -704,10 +704,6 @@ public:
     }
 
     // LFG / Dungeon Finder
-    /// Queue for every dungeon the player ticked. CMSG_LFG_JOIN carries a
-    /// list, and the server queues for all of them at once.
-    void lfgJoin(const std::vector<uint32_t>& dungeonIds, uint8_t roles);
-    void lfgLeave();
     void lfgSetRoles(uint8_t roles);
     /// CompleteLFGRoleCheck (0x00553e20): the role check answered with the
     /// roles kept (none when declined) - refused without a tank, healer or

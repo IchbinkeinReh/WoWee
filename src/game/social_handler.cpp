@@ -6471,17 +6471,6 @@ void SocialHandler::handleLfgTeleportDenied(network::Packet& packet) {
 // LFG Outgoing Packets
 // ============================================================
 
-void SocialHandler::lfgJoin(const std::vector<uint32_t>& dungeonIds, uint8_t roles) {
-    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    if (dungeonIds.empty()) return;   // the server drops a join with no slots
-    // The dungeon finder is Wrath's. Classic and TBC have no CMSG_LFG_JOIN at
-    // all - TBC's 0x35C is CMSG_LFG_SET_AUTOJOIN, an unrelated packet - so the
-    // logical opcode is unmapped there and wireOpcode answers 0xFFFF. Sending
-    // that would put a packet the server has no handler for on the wire.
-    if (wireOpcode(Opcode::CMSG_LFG_JOIN) == 0xFFFF) return;
-    owner_.getSocket()->send(LfgJoinPacket::build(dungeonIds, roles));
-}
-
 namespace {
 
 /// The client's send throttle (0x005572d0, 0x005539a0): two go out freely,
@@ -6592,16 +6581,6 @@ void SocialHandler::lfgSetComment(const std::string& comment) {
     if (!lfgThrottlePasses(lfgCommentSends_, lfgCommentWindowStart_, 2.0)) return;
     network::Packet pkt(wire);
     pkt.writeString(lfgLocalJoin_.comment);
-    owner_.getSocket()->send(pkt);
-}
-
-void SocialHandler::lfgLeave() {
-    if (!owner_.getSocket()) return;
-    lfgState_ = LfgState::None;
-    const uint16_t wire = wireOpcode(Opcode::CMSG_LFG_LEAVE);
-    if (wire == 0xFFFF) return;   // no dungeon finder before Wrath
-    network::Packet pkt(wire);
-    pkt.writeUInt32(0); pkt.writeUInt32(0); pkt.writeUInt32(0);
     owner_.getSocket()->send(pkt);
 }
 

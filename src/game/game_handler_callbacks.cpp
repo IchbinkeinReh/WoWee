@@ -3083,10 +3083,6 @@ void GameHandler::acceptBattlefield(uint32_t queueSlot) {
 // LFG outgoing packets
 // ---------------------------------------------------------------------------
 
-void GameHandler::lfgJoin(const std::vector<uint32_t>& dungeonIds, uint8_t roles) {
-    if (socialHandler_) socialHandler_->lfgJoin(dungeonIds, roles);
-}
-
 const LfgLocalJoin* GameHandler::getLfgLocalJoin() const {
     return socialHandler_ ? &socialHandler_->getLfgLocalJoin() : nullptr;
 }
@@ -3141,10 +3137,6 @@ void GameHandler::lfgLeaveLocal() {
 
 void GameHandler::lfgSetComment(const std::string& comment) {
     if (socialHandler_) socialHandler_->lfgSetComment(comment);
-}
-
-void GameHandler::lfgLeave() {
-    if (socialHandler_) socialHandler_->lfgLeave();
 }
 
 void GameHandler::requestLfgPlayerLockInfo() {
