@@ -5055,6 +5055,10 @@ void InventoryHandler::handleMailListResult(network::Packet& packet) {
             it = mailInbox_.erase(it);
         }
     }
+    // 0x00571c50 :1388: no letter listed while mail is said to be there now
+    // (next mail time 0) asks the time again (0x0056ff70), so the waiting
+    // mail sign goes once the realm says there is none.
+    if (mailInbox_.empty() && std::fabs(nextMailTime_) < kMailTimeEpsilon) queryNextMailTime();
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_INBOX_UPDATE", {});
     for (const auto& mail : mailInbox_) {
         // Player mail carries a GUID, not a name. Ask for it once here; the UI

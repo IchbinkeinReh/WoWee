@@ -7929,6 +7929,29 @@ TEST_CASE("the minimap mail senders are named as the inbox names them (T412)", "
     CHECK(ui.is("select(3, GetLatestThreeSenders()) ~= 'Unknown'"));
 }
 
+// 0x00571c50 :1388 -> 0x0056ff70: an empty inbox while mail is said to be
+// there now asks the next mail time again; otherwise nothing is asked.
+TEST_CASE("an empty mail list while mail is waiting asks the next mail time (0x00571c50)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    wowee::network::Packet next(wowee::game::wireOpcode(Opcode::MSG_QUERY_NEXT_MAIL_TIME));
+    next.writeFloat(0.0f);   // mail there now
+    next.writeUInt32(0);
+    s.receive(next);
+    const auto emptyList = [&]() {
+        wowee::network::Packet list(wowee::game::wireOpcode(Opcode::SMSG_MAIL_LIST_RESULT));
+        list.writeUInt32(0);
+        list.writeUInt8(0);
+        s.receive(list);
+    };
+    const size_t asked = s.sent().of(Opcode::MSG_QUERY_NEXT_MAIL_TIME).size();
+    emptyList();
+    CHECK(s.sent().of(Opcode::MSG_QUERY_NEXT_MAIL_TIME).size() == asked + 1);
+    emptyList();   // the time is unknown (-1) until the answer: nothing more
+    CHECK(s.sent().of(Opcode::MSG_QUERY_NEXT_MAIL_TIME).size() == asked + 1);
+}
+
 // T410 (FIXER Z): a battleground row has no side on the wire; 12340 gives
 // it one from the name cache (0x0054aa30: unknown player 0, else its race's
 // faction group) and the faction tabs count only that side's rows. Both
