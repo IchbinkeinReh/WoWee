@@ -11774,11 +11774,72 @@ TEST_CASE("buy and calendar status packets as 12340 writes them", "[replay][inte
     const auto& buy = s.sent().of(Opcode::CMSG_BUY_ITEM)[0];
     REQUIRE(buy.getSize() == 21);
     CHECK(buy.getData()[20] == 1);
-    s.handler().setCalendarInviteStatus(0x10, 5, 6, 2);
-    REQUIRE(s.sent().of(Opcode::CMSG_CALENDAR_EVENT_STATUS).size() == 1);
-    CHECK(s.sent().of(Opcode::CMSG_CALENDAR_EVENT_STATUS)[0].getSize() == 2 + 24 + 4);
-    s.handler().setCalendarActionPending(false);
-    s.handler().setCalendarInviteModerator(0x10, 5, 6, 1);
-    REQUIRE(s.sent().of(Opcode::CMSG_CALENDAR_EVENT_MODERATOR_STATUS).size() == 1);
-    CHECK(s.sent().of(Opcode::CMSG_CALENDAR_EVENT_MODERATOR_STATUS)[0].getSize() == 2 + 24 + 4);
+}
+
+// CMSG review (FIXER DI): CalendarEventSetStatus / SetModerator / ClearModerator
+// (0x005b8730 / 0x005b87d0 / 0x005b8840 -> 0x005b7d60 / 0x005b7dc0) send the
+// invitee (packed), the event, their invite, the invite id the event keeps
+// for the player (+0x28: their own row's, with a rank) and the status or rank
+// as a word (0x005f2750 / 0x005f2860); a status 0, 6, 7 or 9+ or the row's own
+// sends nothing (0x005f26f0), and neither marks a request pending.
+TEST_CASE("an invitee's status and rank carry the player's own invite id (0x005f2750)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    wowee::game::GameHandlerTestAccess::setCharacter(s.handler(), "A", "Locki", Session::kPlayerGuid);
+    s.setConnected(true);
+    Interface ui(s);
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_CALENDAR_SEND_EVENT));
+    p.writeUInt8(0);
+    p.writePackedGuid(0x99);   // made by another
+    p.writeUInt64(4545);
+    p.writeString("Raid");
+    p.writeString("");
+    p.writeUInt8(1);
+    p.writeUInt8(0);
+    p.writeUInt32(25);
+    p.writeUInt32(static_cast<uint32_t>(-1));
+    p.writeUInt32(0);
+    p.writeUInt32((15u) | (20u << 6) | (4u << 11) | (23u << 14) | (11u << 20) | (26u << 24));
+    p.writeUInt32(0x1FFFFFFFu);
+    p.writeUInt32(0);
+    p.writeUInt32(2);
+    const auto row = [&p](uint64_t guid, uint8_t status, uint8_t rank, uint64_t inviteId) {
+        p.writePackedGuid(guid);
+        p.writeUInt8(80);
+        p.writeUInt8(status);
+        p.writeUInt8(rank);
+        p.writeUInt8(0);
+        p.writeUInt64(inviteId);
+        p.writeUInt32(0);
+        p.writeString("");
+    };
+    row(Session::kPlayerGuid, 1, 1, 777);   // the player, a moderator
+    row(0x55, 0, 0, 778);
+    s.receive(p);
+    // Invited (1 -> 0), out (7 -> 6) and past the list: nothing.
+    ui.run("CalendarEventSetStatus(2, 1) CalendarEventSetStatus(2, 7) CalendarEventSetStatus(3, 3)");
+    CHECK(s.sent().of(Opcode::CMSG_CALENDAR_EVENT_STATUS).empty());
+    ui.run("CalendarEventSetStatus(2, 3)");
+    auto status = s.sent().of(Opcode::CMSG_CALENDAR_EVENT_STATUS);
+    REQUIRE(status.size() == 1);
+    REQUIRE(status[0].getSize() == 2 + 24 + 4);
+    CHECK(status[0].readPackedGuid() == 0x55);
+    CHECK(status[0].readUInt64() == 4545);
+    CHECK(status[0].readUInt64() == 778);
+    CHECK(status[0].readUInt64() == 777);
+    CHECK(status[0].readUInt32() == 2);
+    CHECK_FALSE(s.handler().isCalendarActionPending());
+    // The rank: already 0 is nothing, 1 goes.
+    ui.run("CalendarEventClearModerator(2)");
+    CHECK(s.sent().of(Opcode::CMSG_CALENDAR_EVENT_MODERATOR_STATUS).empty());
+    ui.run("CalendarEventSetModerator(2)");
+    auto rank = s.sent().of(Opcode::CMSG_CALENDAR_EVENT_MODERATOR_STATUS);
+    REQUIRE(rank.size() == 1);
+    REQUIRE(rank[0].getSize() == 2 + 24 + 4);
+    CHECK(rank[0].readPackedGuid() == 0x55);
+    CHECK(rank[0].readUInt64() == 4545);
+    CHECK(rank[0].readUInt64() == 778);
+    CHECK(rank[0].readUInt64() == 777);
+    CHECK(rank[0].readUInt32() == 1);
+    CHECK_FALSE(s.handler().isCalendarActionPending());
 }

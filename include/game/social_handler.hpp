@@ -584,10 +584,11 @@ public:
                                bool isGuildEvent);
     /// Set another invitee's status, or their moderator rank. Both act on
     /// someone else; the player's own answer is respondToCalendarInvite.
+    /// `ownInviteId` is the invite id the event keeps for the player (+0x28).
     void setCalendarInviteStatus(uint64_t inviteeGuid, uint64_t eventId,
-                                 uint64_t inviteId, uint8_t status);
+                                 uint64_t inviteId, uint64_t ownInviteId, uint32_t status);
     void setCalendarInviteModerator(uint64_t inviteeGuid, uint64_t eventId,
-                                    uint64_t inviteId, uint8_t rank);
+                                    uint64_t inviteId, uint64_t ownInviteId, uint32_t rank);
     /// Edit an existing event: CMSG_CALENDAR_UPDATE_EVENT.
     void updateCalendarEvent(uint64_t eventId, uint64_t inviteId,
                              const CalendarEventDraft& draft);

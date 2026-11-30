@@ -12878,46 +12878,33 @@ void registerSystemLuaAPI(lua_State* L) {
                 //
                 // The index is into the open event's invite list, and the
                 // status arrives one-based from the interface where the wire
-                // counts from zero.
+                // counts from zero. Both rounded and less one (0x005b8730);
+                // the checks are 0x005b7d60 / 0x005f2750's.
                 {"CalendarEventSetStatus", [](lua_State* L) -> int {
-            // 0x005b8730
             if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2))
                 return luaL_error(L, "Usage: CalendarEventSetStatus(index, status)");
             auto* gh = getGameHandler(L);
-            const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
-            const int uiStatus = static_cast<int>(luaL_optnumber(L, 2, 1));
-            if (!gh) return 0;
-            const auto& ev = gh->getCalendarEventDetail();
-            if (index < 1 || static_cast<size_t>(index) > ev.invitees.size()) return 0;
-            const auto& inv = ev.invitees[static_cast<size_t>(index) - 1];
-            gh->setCalendarInviteStatus(inv.guid, ev.eventId, inv.inviteId,
-                                        static_cast<uint8_t>(uiStatus > 0 ? uiStatus - 1 : 0));
+            const int index = static_cast<int>(std::llround(lua_tonumber(L, 1))) - 1;
+            const int status = static_cast<int>(std::llround(lua_tonumber(L, 2))) - 1;
+            if (gh) gh->calendarSetOpenInviteStatus(index, status);
             return 0;
         }},
                 {"CalendarEventSetModerator", [](lua_State* L) -> int {
-            // 0x005b87d0
+            // 0x005b87d0 -> 0x005b7dc0(index - 1, 1)
             if (!lua_isnumber(L, 1))
                 return luaL_error(L, "Usage: CalendarEventSetModerator(index)");
             auto* gh = getGameHandler(L);
-            const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
-            if (!gh) return 0;
-            const auto& ev = gh->getCalendarEventDetail();
-            if (index < 1 || static_cast<size_t>(index) > ev.invitees.size()) return 0;
-            const auto& inv = ev.invitees[static_cast<size_t>(index) - 1];
-            gh->setCalendarInviteModerator(inv.guid, ev.eventId, inv.inviteId, 1);
+            const int index = static_cast<int>(std::llround(lua_tonumber(L, 1))) - 1;
+            if (gh) gh->calendarSetOpenInviteModerator(index, 1);
             return 0;
         }},
                 {"CalendarEventClearModerator", [](lua_State* L) -> int {
-            // 0x005b8840
+            // 0x005b8840 -> 0x005b7dc0(index - 1, 0)
             if (!lua_isnumber(L, 1))
                 return luaL_error(L, "Usage: CalendarEventClearModerator(index)");
             auto* gh = getGameHandler(L);
-            const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
-            if (!gh) return 0;
-            const auto& ev = gh->getCalendarEventDetail();
-            if (index < 1 || static_cast<size_t>(index) > ev.invitees.size()) return 0;
-            const auto& inv = ev.invitees[static_cast<size_t>(index) - 1];
-            gh->setCalendarInviteModerator(inv.guid, ev.eventId, inv.inviteId, 0);
+            const int index = static_cast<int>(std::llround(lua_tonumber(L, 1))) - 1;
+            if (gh) gh->calendarSetOpenInviteModerator(index, 0);
             return 0;
         }},
                 // CalendarEventInvite(name) - invite someone to the open event

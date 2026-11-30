@@ -1237,11 +1237,12 @@ public:
     /// CalendarEventInvite (0x005bc360 -> 0x005f2070): invite someone to the
     /// open event.
     void calendarEventInvite(const std::string& name);
-    /// Set another invitee's status or moderator rank.
-    void setCalendarInviteStatus(uint64_t inviteeGuid, uint64_t eventId,
-                                 uint64_t inviteId, uint8_t status);
-    void setCalendarInviteModerator(uint64_t inviteeGuid, uint64_t eventId,
-                                    uint64_t inviteId, uint8_t rank);
+    /// CalendarEventSetStatus (0x005b8730 -> 0x005b7d60 -> 0x005f2750): row
+    /// `index` (from 0) of the open event given wire status `status`.
+    void calendarSetOpenInviteStatus(int index, int status);
+    /// CalendarEventSetModerator / ClearModerator (0x005b87d0 / 0x005b8840
+    /// -> 0x005b7dc0 -> 0x005f2860): row `index` (from 0) given `rank`.
+    void calendarSetOpenInviteModerator(int index, int rank);
     /// Edit an existing event, and delete one.
     void updateCalendarEvent(uint64_t eventId, uint64_t inviteId,
                              const CalendarEventDraft& draft);

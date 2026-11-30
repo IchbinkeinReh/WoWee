@@ -5279,18 +5279,61 @@ void GameHandler::removeCalendarEventRow(uint64_t eventId, uint64_t inviteId, ui
     setCalendarActionPending(true);
 }
 
-void GameHandler::setCalendarInviteStatus(uint64_t inviteeGuid, uint64_t eventId,
-                                          uint64_t inviteId, uint8_t status) {
-    if (!calendarActionAllowed()) return;
-    socialHandler_->setCalendarInviteStatus(inviteeGuid, eventId, inviteId, status);
-    setCalendarActionPending(true);
+void GameHandler::calendarSetOpenInviteStatus(int index, int status) {
+    // 0x005b7d60: an event open that the player may edit (a guild
+    // announcement by the rank's 0x100000 right, else 0x005f1b30), and a new
+    // one or no request pending. It marks nothing pending itself.
+    if (!calendarCanEditOpenEvent()) return;
+    if (!calendarDraftOpen_ && calendarActionPending_) return;
+    CalendarEventDetail& open = calendarEventDetail_;
+    // 0x005f26f0: the player may invite (0x005f1b30), a row of the list, a
+    // status below 9 other than 0, 6 and 7 - on a guild event (0x400) not 1
+    // or 2 either - and not the row's own (+0x15).
+    const uint64_t ownInviteId = calendarDraftOpen_ ? 1 : calendarOwnInviteId(open, playerGuid);
+    if (!calendarMayInvite(ownInviteId, open.creatorGuid, playerGuid)) return;
+    if (index < 0 || static_cast<size_t>(index) >= open.invitees.size()) return;
+    const auto wire = static_cast<uint32_t>(status);
+    if (wire >= 9 || wire == 0 || wire == 6 || wire == 7) return;
+    if ((open.flags & calendar_flag::kGuildEvent) != 0 && (wire == 1 || wire == 2)) return;
+    CalendarEventInvitee& row = open.invitees[static_cast<size_t>(index)];
+    if (wire == row.status) return;
+    // 0x005f2750: a new event's list is the client's own - the row changes
+    // and the list is redrawn; else the realm is asked, with the invite id
+    // the event keeps for the player (+0x28).
+    if (calendarDraftOpen_) {
+        row.status = static_cast<uint8_t>(wire);
+        fireAddonEvent("CALENDAR_UPDATE_INVITE_LIST", {});
+        return;
+    }
+    if (!socialHandler_ || !isInWorld()) return;
+    socialHandler_->setCalendarInviteStatus(row.guid, open.eventId, row.inviteId, ownInviteId, wire);
 }
 
-void GameHandler::setCalendarInviteModerator(uint64_t inviteeGuid, uint64_t eventId,
-                                             uint64_t inviteId, uint8_t rank) {
-    if (!calendarActionAllowed()) return;
-    socialHandler_->setCalendarInviteModerator(inviteeGuid, eventId, inviteId, rank);
-    setCalendarActionPending(true);
+void GameHandler::calendarSetOpenInviteModerator(int index, int rank) {
+    // 0x005b7dc0: the same gate as the status.
+    if (!calendarCanEditOpenEvent()) return;
+    if (!calendarDraftOpen_ && calendarActionPending_) return;
+    CalendarEventDetail& open = calendarEventDetail_;
+    // 0x005f2860: one who may not invite is told so.
+    const uint64_t ownInviteId = calendarDraftOpen_ ? 1 : calendarOwnInviteId(open, playerGuid);
+    if (!calendarMayInvite(ownInviteId, open.creatorGuid, playerGuid)) {
+        calendarErrorDialog("CALENDAR_ERROR_PERMISSIONS", "You do not have permission to do that.");
+        return;
+    }
+    // A row of the list, a rank below 2, one that may be a moderator
+    // (0x005f16e0, CALENDAR_ERROR_NO_MODERATOR), and not the row's own (+0x16).
+    if (index < 0 || static_cast<size_t>(index) >= open.invitees.size() || rank >= 2) return;
+    if (!calendarCanModerate(static_cast<size_t>(index))) return;
+    CalendarEventInvitee& row = open.invitees[static_cast<size_t>(index)];
+    if (static_cast<uint8_t>(rank) == row.rank) return;
+    if (calendarDraftOpen_) {
+        row.rank = static_cast<uint8_t>(rank);
+        fireAddonEvent("CALENDAR_UPDATE_INVITE_LIST", {});
+        return;
+    }
+    if (!socialHandler_ || !isInWorld()) return;
+    socialHandler_->setCalendarInviteModerator(row.guid, open.eventId, row.inviteId, ownInviteId,
+                                               static_cast<uint32_t>(rank));
 }
 
 void GameHandler::requestCalendarEvent(uint64_t eventId) {

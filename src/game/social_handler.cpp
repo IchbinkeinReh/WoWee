@@ -7956,7 +7956,7 @@ void SocialHandler::removeCalendarEvent(uint64_t eventId, uint64_t inviteId, uin
 
 void SocialHandler::setCalendarInviteStatus(uint64_t inviteeGuid,
                                             uint64_t eventId, uint64_t inviteId,
-                                            uint8_t status) {
+                                            uint64_t ownInviteId, uint32_t status) {
     if (!owner_.isInWorld()) return;
     // packedGuid invitee, eventId, inviteId, ownerInviteId, status
     // (CalendarHandler.cpp:695). Setting someone *else's* status, which is what
@@ -7966,7 +7966,7 @@ void SocialHandler::setCalendarInviteStatus(uint64_t inviteeGuid,
     pkt.writePackedGuid(inviteeGuid);
     pkt.writeUInt64(eventId);
     pkt.writeUInt64(inviteId);
-    pkt.writeUInt64(0);   // ownerInviteId
+    pkt.writeUInt64(ownInviteId);   // the event's +0x28 (0x005f2750)
     // A word, as 0x005f2750 writes it (0x0047b0a0) - not a byte.
     pkt.writeUInt32(status);
     owner_.getSocket()->send(pkt);
@@ -7975,7 +7975,8 @@ void SocialHandler::setCalendarInviteStatus(uint64_t inviteeGuid,
 
 void SocialHandler::setCalendarInviteModerator(uint64_t inviteeGuid,
                                                uint64_t eventId,
-                                               uint64_t inviteId, uint8_t rank) {
+                                               uint64_t inviteId, uint64_t ownInviteId,
+                                               uint32_t rank) {
     if (!owner_.isInWorld()) return;
     // The same shape with a rank in place of the status
     // (CalendarHandler.cpp:727).
@@ -7983,7 +7984,7 @@ void SocialHandler::setCalendarInviteModerator(uint64_t inviteeGuid,
     pkt.writePackedGuid(inviteeGuid);
     pkt.writeUInt64(eventId);
     pkt.writeUInt64(inviteId);
-    pkt.writeUInt64(0);   // ownerInviteId
+    pkt.writeUInt64(ownInviteId);   // the event's +0x28 (0x005f2860)
     // A word, as 0x005f2860 writes it (0x0047b0a0) - not a byte.
     pkt.writeUInt32(rank);
     owner_.getSocket()->send(pkt);
