@@ -6028,14 +6028,48 @@ static int lua_PutItemInBag(lua_State* L) {
         lua_pushboolean(L, 0);
         return 1;
     }
-    if (!gh || (!isWorn && !isBank) || !heldWireSlot(srcBag, srcSlot)) {
+    // 0x005e8d30: a bank bag slot (0x43..0x49) only while a banker is open.
+    if (!gh || (!isWorn && !isBank) || (isBank && !gh->isBankOpen())) {
         lua_pushboolean(L, 0);
         return 1;
     }
     const int bagIndex = isWorn ? wornIndex : bankIndex;
     const auto& inv = gh->getInventory();
+    const int targetContainer = isWorn ? game::slots::wornBagContainer(bagIndex)
+                                       : game::slots::bankBagContainer(bagIndex);
+    const uint64_t targetBagGuid =
+        gh->getInventoryHandler() ? gh->getInventoryHandler()->containerGuid(static_cast<uint8_t>(targetContainer)) : 0;
+    // 0x005e8d30 with a bag in the slot and no item on the cursor but a
+    // vendor's (cursor type 5): bought into that bag (0x005e79d0 ->
+    // 0x006d2ea0, CMSG_BUY_ITEM_IN_SLOT, slot 255, one), the cursor put
+    // down, and false - the button goes on to its own click.
+    if (targetBagGuid != 0 && !itemObjectLocked(gh, targetBagGuid)) {
+        if (const int merchantIndex = cursorMerchantIndex(); merchantIndex > 0) {
+            const auto& items = gh->getVendorItems().items;
+            if (gh->getVendorGuid() != 0 && merchantIndex <= static_cast<int>(items.size())) {
+                const auto& vi = items[static_cast<size_t>(merchantIndex - 1)];
+                gh->buyItemInSlot(gh->getVendorGuid(), vi.itemId, vi.slot, static_cast<uint8_t>(targetContainer),
+                                  0xFF, 1);
+            }
+            clearCursor(L);
+            lua_pushboolean(L, 0);
+            return 1;
+        }
+    }
+    if (!heldWireSlot(srcBag, srcSlot)) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
     // 0x005ea780 -> 0x005e8d30 -> SwapItems (0x006df890, kind 0x16).
     if (!taint::allowed(L, 0x16)) return 0;
+    // 0x005e8d30: a bag in the slot that is locked (+0x394 bit 0x1) - the
+    // one on the cursor itself among them - takes nothing: the cursor is put
+    // back (0x00519280(1, 1)) and the click counts as done.
+    if (targetBagGuid != 0 && itemObjectLocked(gh, targetBagGuid)) {
+        clearCursor(L);
+        lua_pushboolean(L, 1);
+        return 1;
+    }
 
     // A bag dropped on a bag slot changes places with what is worn there, it
     // does not go inside it. Without this the loop below found a free slot in
@@ -6079,8 +6113,6 @@ static int lua_PutItemInBag(lua_State* L) {
         lua_pushboolean(L, 1);
         return 1;
     }
-    const int targetContainer = isWorn ? game::slots::wornBagContainer(bagIndex)
-                                       : game::slots::bankBagContainer(bagIndex);
     // 0x005e8d30: an item already inside this bag is only put back
     // (0x00519280(1, 1)).
     if (srcBag == static_cast<uint8_t>(targetContainer)) {

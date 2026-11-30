@@ -1774,6 +1774,8 @@ void pickupSplitFromContainer(lua_State* L, game::GameHandler* gh,
                               int bag, int slot, int count);
 /// The part of the stack the cursor holds (0x00bd0770), 0 for the whole.
 uint32_t cursorSplitCount();
+/// The merchant row the cursor holds (cursor type 5, from one), 0 for none.
+int cursorMerchantIndex();
 
 
 /// The quest at a quest log index, or null when that row is a zone header or
