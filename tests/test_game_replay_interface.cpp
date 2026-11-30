@@ -11404,3 +11404,46 @@ TEST_CASE("a taxi reply says its error unasked (0x006cee90)", "[replay][interfac
     reply(0);
     CHECK(ui.is("#errs == 1"));
 }
+
+// SMSG_SHOWTAXINODES (0x006e2e90 case 0x1a9 -> 0x006d6050): a first word 0
+// carries the mask alone and opens nothing; with a window asked and fewer
+// than two nodes known, ERR_TAXINOPATHS and the held gossip let go
+// (0x0058a550(0) -> GOSSIP_CLOSED).
+TEST_CASE("a flight master with one known node lets the gossip go (0x006d6050)", "[replay][interface]") {
+    constexpr uint64_t kMaster = 0xF130000D2F000104ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    ui.run("errs = {} closed = 0 local g = CreateFrame('Frame') g:RegisterEvent('UI_ERROR_MESSAGE') "
+           "g:RegisterEvent('GOSSIP_CLOSED') "
+           "g:SetScript('OnEvent', function(_, e, m) if e == 'GOSSIP_CLOSED' then closed = closed + 1 "
+           "else errs[#errs + 1] = m end end)");
+    wowee::network::Packet gossip(wowee::game::wireOpcode(Opcode::SMSG_GOSSIP_MESSAGE));
+    gossip.writeUInt64(kMaster);
+    for (uint32_t v : {0u, 1u, 0u}) gossip.writeUInt32(v);
+    gossip.writeUInt32(0);
+    s.receive(gossip);
+    REQUIRE(s.handler().isGossipWindowOpen());
+    // No window: the mask follows the first word at once, nothing said.
+    wowee::network::Packet bare(wowee::game::wireOpcode(Opcode::SMSG_SHOWTAXINODES));
+    bare.writeUInt32(0);
+    bare.writeUInt32(1u);
+    for (int i = 1; i < 12; ++i) bare.writeUInt32(0);
+    s.receive(bare);
+    CHECK(ui.is("#errs == 0"));
+    CHECK(ui.is("closed == 0"));
+    CHECK(s.handler().isGossipWindowOpen());
+    // A window asked, one node known.
+    wowee::network::Packet one(wowee::game::wireOpcode(Opcode::SMSG_SHOWTAXINODES));
+    one.writeUInt32(1);
+    one.writeUInt64(kMaster);
+    one.writeUInt32(1);
+    one.writeUInt32(1u);
+    for (int i = 1; i < 12; ++i) one.writeUInt32(0);
+    s.receive(one);
+    REQUIRE(ui.is("#errs == 1"));
+    CHECK(ui.is("errs[1] == (ERR_TAXINOPATHS or \"You don't know any flight locations connected to this one.\")"));
+    CHECK(ui.is("closed == 1"));
+    CHECK_FALSE(s.handler().isGossipWindowOpen());
+}

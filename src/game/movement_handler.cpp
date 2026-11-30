@@ -3516,13 +3516,19 @@ void MovementHandler::handleShowTaxiNodes(network::Packet& packet) {
     }
     taxiMaskInitialized_ = true;
 
+    // No window asked (first word 0): 0x006d6050 only lists the known nodes
+    // on the console - no map, no error.
+    if (data.windowInfo == 0) return;
+
     // Fewer than two nodes known is nowhere to fly: ERR_TAXINOPATHS and no
-    // map (0x006d6050 counts the mask's bits before 0x005932e0 opens it).
+    // map (0x006d6050 counts the mask's bits before 0x005932e0 opens it),
+    // and the gossip held is let go (0x0058a550(0): GOSSIP_CLOSED).
     uint32_t knownNodes = 0;
     for (uint32_t i = 0; i < TLK_TAXI_MASK_SIZE; ++i) knownNodes += static_cast<uint32_t>(std::popcount(data.nodeMask[i]));
     if (knownNodes < 2) {
         owner_.raiseUiError(interfaceString("ERR_TAXINOPATHS",
             "You don't know any flight locations connected to this one."));
+        if (owner_.isGossipWindowOpen()) owner_.closeGossip();
         return;
     }
 

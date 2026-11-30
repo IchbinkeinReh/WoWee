@@ -114,15 +114,23 @@ bool parseAuctionMailBody(const std::string& body, AuctionMailInvoice& result) {
 }
 
 bool ShowTaxiNodesParser::parse(network::Packet& packet, ShowTaxiNodesData& data) {
-    // Minimum: windowInfo(4) + npcGuid(8) + nearestNode(4) + at least 1 mask uint32(4)
+    // Minimum: windowInfo(4) + at least 1 mask uint32(4); a window to show
+    // adds npcGuid(8) + nearestNode(4) before the mask - 0x006d6050 reads the
+    // two only when the first word is not 0.
     size_t remaining = packet.getRemainingSize();
-    if (remaining < 4 + 8 + 4 + 4) {
+    if (remaining < 4 + 4) {
         LOG_ERROR("ShowTaxiNodesParser: packet too short (", remaining, " bytes)");
         return false;
     }
     data.windowInfo = packet.readUInt32();
-    data.npcGuid = packet.readUInt64();
-    data.nearestNode = packet.readUInt32();
+    if (data.windowInfo != 0) {
+        if (!packet.hasRemaining(8 + 4 + 4)) {
+            LOG_ERROR("ShowTaxiNodesParser: packet too short (", remaining, " bytes)");
+            return false;
+        }
+        data.npcGuid = packet.readUInt64();
+        data.nearestNode = packet.readUInt32();
+    }
     // Read as many mask uint32s as available (Classic/Vanilla=4, WotLK=12)
     size_t maskBytes = packet.getRemainingSize();
     uint32_t maskCount = static_cast<uint32_t>(maskBytes / 4);
