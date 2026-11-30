@@ -6860,9 +6860,7 @@ void buildTooltipItemInstance(lua_State* L, game::GameHandler* gh, const game::I
     // Bought with honour or tokens: how long it can be handed back - not once
     // an enchant or a gem is on it (0x006277f0 tests 0x00708ac0 before the
     // line, as GetSocketItemRefundable does).
-    const auto refundSockets = gh->getItemSocketEnchantIds(instance.guid);
-    const bool refundModified = gh->getItemEnchantIds(instance.guid).first != 0 ||
-                                refundSockets[0] != 0 || refundSockets[1] != 0 || refundSockets[2] != 0;
+    const bool refundModified = gh->itemCarriesEnchant(instance.guid);
     if (const uint32_t left = refundModified ? 0u : gh->itemRefundLeft(instance.guid); left > 0) {
         lua_pushnumber(L, left);
         lua_setfield(L, -2, "refundLeft");

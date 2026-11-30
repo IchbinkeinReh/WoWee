@@ -584,6 +584,53 @@ TEST_CASE("how long a thing can be handed back", "[replay][playtest]") {
     CHECK(s.handler().itemRefundLeft(kItem) == 0);
 }
 
+// 0x0056fff0: an attached item asks MAIL_LOCK_SEND_ITEMS only with its refund
+// record inside the window and no enchant on it (0x00708ac0); an item without
+// a record asks nothing and nothing is queried.
+TEST_CASE("a mailed item warns of its refund only from its record", "[replay][playtest]") {
+    Session s;
+    s.setConnected(true);
+    spawnPlayer(s);
+    constexpr uint64_t kItem = 0x4000000000000124ull;
+    wowee::network::Packet info(wowee::game::wireOpcode(Opcode::SMSG_ITEM_QUERY_SINGLE_RESPONSE));
+    info.writeUInt32(29434);
+    for (int i = 0; i < 3; ++i) info.writeUInt32(0);
+    info.writeString("Badge Thing");
+    for (int i = 0; i < 3; ++i) info.writeString("");
+    for (int i = 0; i < 160; ++i) info.writeUInt32(0);
+    s.receive(info);
+    wowee::game::ItemDef item;
+    item.guid = kItem;
+    item.itemId = 29434;
+    item.name = "Badge Thing";
+    item.stackCount = 1;
+    s.handler().getInventory().setBackpackSlot(0, item);
+    s.handler().backpackSlotGuidsRef()[0] = kItem;
+    s.handler().onlineItemsRef()[kItem].entry = 29434;
+    int locks = 0;
+    s.handler().setAddonEventCallback([&](const std::string& ev, const std::vector<std::string>&) {
+        if (ev == "MAIL_LOCK_SEND_ITEMS") ++locks;
+    });
+    const size_t asked = s.sent().of(Opcode::CMSG_ITEM_REFUND_INFO).size();
+    REQUIRE(s.handler().attachItemFromBackpack(0, 0));
+    CHECK(locks == 0);
+    CHECK(s.sent().of(Opcode::CMSG_ITEM_REFUND_INFO).size() == asked);
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_ITEM_REFUND_INFO_RESPONSE));
+    p.writeUInt64(kItem);
+    for (int i = 0; i < 3 + 10; ++i) p.writeUInt32(0);
+    p.writeUInt32(0);
+    p.writeUInt32(100);
+    s.receive(p);
+    REQUIRE(s.handler().itemRefundLeft(kItem) > 0);
+    REQUIRE(s.handler().attachItemFromBackpack(0, 0));
+    CHECK(locks == 1);
+    // A gem in the second socket (slot 3): no warning any more.
+    s.handler().onlineItemsRef()[kItem].enchantIds[3] = 3448;
+    REQUIRE(s.handler().attachItemFromBackpack(0, 0));
+    CHECK(locks == 1);
+    s.handler().setAddonEventCallback({});
+}
+
 // T292: the state of a way out of a seat, written as the world was left, stayed.
 TEST_CASE("a seat's state goes with the world", "[replay][playtest]") {
     Session s;

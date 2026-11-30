@@ -364,12 +364,7 @@ int lua_GetSocketItemRefundable(lua_State* L) {
     const uint64_t guid = gh ? gh->getSocketItemGuid() : 0;
     const auto* refund = guid ? gh->getItemRefundInfo(guid) : nullptr;
     bool refundable = false;
-    if (refund) {
-        const auto sockets = gh->getItemSocketEnchantIds(guid);
-        const bool modified = gh->getItemEnchantIds(guid).first != 0 ||
-                              sockets[0] != 0 || sockets[1] != 0 || sockets[2] != 0;
-        refundable = !modified && gh->itemRefundLeft(guid) > 0;
-    }
+    if (refund) refundable = !gh->itemCarriesEnchant(guid) && gh->itemRefundLeft(guid) > 0;
     if (refundable) lua_pushnumber(L, 1.0);
     else lua_pushnil(L);
     return 1;

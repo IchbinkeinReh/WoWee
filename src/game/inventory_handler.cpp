@@ -4697,24 +4697,19 @@ int InventoryHandler::maxSendableMailAttachments() {
 
 /// Warn when an attached item still has a refund window, which posting it ends.
 ///
-/// Only tellable since the refund info is asked for and kept: this used to be
-/// recorded as correctly-unfired on the grounds that the window was a timer
-/// this client did not have. It has one now.
+/// 0x0056fff0 after the write: the item's refund record (+0x3d4) as
+/// SMSG_ITEM_REFUND_INFO_RESPONSE left it - asked for when a refundable item's
+/// object was made (0x0070aa40 -> 0x007089e0), never here - inside its two
+/// hours of played time, and no enchant on the item (0x00708ac0).
 ///
 /// The interface answers with RespondMailLockSendItem(slot, keep).
 void InventoryHandler::noteMailAttachRefundable(int attachIndex) {
     if (attachIndex < 0 || attachIndex >= maxSendableMailAttachments()) return;
     const auto& att = mailAttachments_[static_cast<size_t>(attachIndex)];
     if (!att.occupied()) return;
-    const auto* refund = owner_.getItemRefundInfo(att.itemGuid);
-    if (!refund) {
-        // Not asked yet. Ask, so the next attachment of the same item knows -
-        // and say nothing now rather than guess, which is what an item with no
-        // window looks like too.
-        owner_.requestItemRefundInfo(att.itemGuid);
-        return;
-    }
-    if (owner_.itemRefundLeft(att.itemGuid) == 0) return;   // window is over
+    if (!owner_.getItemRefundInfo(att.itemGuid)) return;      // no record: nothing asked
+    if (owner_.itemRefundLeft(att.itemGuid) == 0) return;     // window is over
+    if (owner_.itemCarriesEnchant(att.itemGuid)) return;      // 0x00708ac0
     if (!owner_.addonEventCallbackRef()) return;
     const auto* info = owner_.getItemInfo(att.item.itemId);
     // The attachment is an item this client has fields for, so its link is the

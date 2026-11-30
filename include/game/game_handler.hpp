@@ -5926,6 +5926,19 @@ public:
         auto it = onlineItems_.find(guid);
         return it != onlineItems_.end() ? it->second.enchantIds[6] : 0u;
     }
+    /// 0x00708ac0: an item that is not a charter (template flag 0x2000) with
+    /// an enchant in ITEM_FIELD_ENCHANTMENT slot 0, 2, 3 or 6 - the slots it
+    /// reads (+0x40, +0x58, +0x64, +0x88). Such an item's refund window no
+    /// longer counts (mail 0x0056fff0, tooltip 0x006277f0, socketing 0x005c50e0).
+    bool itemCarriesEnchant(uint64_t guid) const {
+        auto it = onlineItems_.find(guid);
+        if (it == onlineItems_.end()) return false;
+        if (const auto info = itemInfoCache_.find(it->second.entry);
+            info != itemInfoCache_.end() && (info->second.itemFlags & 0x2000u) != 0)
+            return false;
+        const auto& e = it->second.enchantIds;
+        return e[0] != 0 || e[2] != 0 || e[3] != 0 || e[6] != 0;
+    }
     std::array<uint32_t, 3> getItemSocketEnchantIds(uint64_t guid) const {
         auto it = onlineItems_.find(guid);
         if (it == onlineItems_.end()) return {};
