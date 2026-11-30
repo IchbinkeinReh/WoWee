@@ -7967,7 +7967,8 @@ void SocialHandler::setCalendarInviteStatus(uint64_t inviteeGuid,
     pkt.writeUInt64(eventId);
     pkt.writeUInt64(inviteId);
     pkt.writeUInt64(0);   // ownerInviteId
-    pkt.writeUInt8(status);
+    // A word, as 0x005f2750 writes it (0x0047b0a0) - not a byte.
+    pkt.writeUInt32(status);
     owner_.getSocket()->send(pkt);
     LOG_INFO("setCalendarInviteStatus: invitee ", inviteeGuid, " status ", status);
 }
@@ -7983,7 +7984,8 @@ void SocialHandler::setCalendarInviteModerator(uint64_t inviteeGuid,
     pkt.writeUInt64(eventId);
     pkt.writeUInt64(inviteId);
     pkt.writeUInt64(0);   // ownerInviteId
-    pkt.writeUInt8(rank);
+    // A word, as 0x005f2860 writes it (0x0047b0a0) - not a byte.
+    pkt.writeUInt32(rank);
     owner_.getSocket()->send(pkt);
     LOG_INFO("setCalendarInviteModerator: invitee ", inviteeGuid, " rank ", rank);
 }

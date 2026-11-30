@@ -11753,3 +11753,24 @@ TEST_CASE("a flight master with one known node lets the gossip go (0x006d6050)",
     CHECK(ui.is("closed == 1"));
     CHECK_FALSE(s.handler().isGossipWindowOpen());
 }
+
+// CMSG review: a purchase ends in the byte BuyMerchantItem passes as 1
+// (0x006d2de0); an invitee's status and moderator rank go as words
+// (0x005f2750 / 0x005f2860) after the packed invitee and three ids.
+TEST_CASE("buy and calendar status packets as 12340 writes them", "[replay][interface]") {
+    Session s;
+    s.setConnected(true);
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.handler().buyItem(0xF130000001000001ull, 25, 1, 1);
+    REQUIRE(s.sent().of(Opcode::CMSG_BUY_ITEM).size() == 1);
+    const auto& buy = s.sent().of(Opcode::CMSG_BUY_ITEM)[0];
+    REQUIRE(buy.getSize() == 21);
+    CHECK(buy.getData()[20] == 1);
+    s.handler().setCalendarInviteStatus(0x10, 5, 6, 2);
+    REQUIRE(s.sent().of(Opcode::CMSG_CALENDAR_EVENT_STATUS).size() == 1);
+    CHECK(s.sent().of(Opcode::CMSG_CALENDAR_EVENT_STATUS)[0].getSize() == 2 + 24 + 4);
+    s.handler().setCalendarActionPending(false);
+    s.handler().setCalendarInviteModerator(0x10, 5, 6, 1);
+    REQUIRE(s.sent().of(Opcode::CMSG_CALENDAR_EVENT_MODERATOR_STATUS).size() == 1);
+    CHECK(s.sent().of(Opcode::CMSG_CALENDAR_EVENT_MODERATOR_STATUS)[0].getSize() == 2 + 24 + 4);
+}

@@ -2282,7 +2282,8 @@ void InventoryHandler::buyItem(uint64_t vendorGuid, uint32_t itemId, uint32_t sl
     packet.writeUInt32(count);
     const bool isWotLk = isActiveExpansion("wotlk");
     if (isWotLk) {
-        packet.writeUInt8(0);
+        // BuyMerchantItem's one call of 0x006d2de0 passes 1 for this byte.
+        packet.writeUInt8(1);
     }
     owner_.getSocket()->send(packet);
 }
