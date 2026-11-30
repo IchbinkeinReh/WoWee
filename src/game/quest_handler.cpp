@@ -2709,6 +2709,15 @@ void QuestHandler::refreshQuestPois() {
         if (quests.size() < 25) quests.push_back(q.questId);
     }
     questPoiIcons_.clear();
+    // The console's UpdatePOI (0x005e7170 -> 0x005e70d0): the 25 icons
+    // emptied, then the log rebuild 0x005e6940(1) - which asks only for the
+    // cached quests, in slot order, and nothing while a quest record is
+    // still awaited.
+    if (owner_.getPacketParsers() && owner_.getPacketParsers()->questLogStride() == 5) {
+        poiLogRebuildWanted_ = true;
+        flushQuestPoiQueries();
+        return;
+    }
     const uint16_t wire = wireOpcode(Opcode::CMSG_QUEST_POI_QUERY);
     if (wire == 0xFFFF || quests.empty()) return;
     network::Packet pkt(wire);

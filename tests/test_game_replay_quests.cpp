@@ -731,4 +731,14 @@ TEST_CASE("quest POIs are asked for the log's cached, unanswered quests (T491)",
     auto second = queries().at(1);
     CHECK(second.readUInt32() == 1);
     CHECK(second.readUInt32() == 9389);
+    // The console's UpdatePOI (0x005e70d0): the icons emptied, then the same
+    // rebuild - every cached quest of the log again, in slot order.
+    qh->refreshQuestPois();
+    REQUIRE(queries().size() == 3);
+    auto third = queries().at(2);
+    CHECK(third.readUInt32() == 3);
+    CHECK(third.readUInt32() == 9387);
+    CHECK(third.readUInt32() == 9388);
+    CHECK(third.readUInt32() == 9389);
+    CHECK(third.getRemainingSize() == 0);
 }
