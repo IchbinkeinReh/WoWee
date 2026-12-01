@@ -4431,6 +4431,14 @@ void EntityController::handleValuesUpdate(const UpdateBlock& block) {
             }
         }
     }
+    // 0x0072cff0, the pet number moved: UNIT_CLASSIFICATION_CHANGED (0x94)
+    // for every token, and PET_UI_UPDATE (0x1a5, its one site) for the
+    // player's pet.
+    if (watchesPetNumber && entity->getField(petNumberAt) != oldPetNumber) {
+        for (const auto& uid : owner_.unitTokensForGuid(block.guid))
+            pendingEvents_.emit("UNIT_CLASSIFICATION_CHANGED", {uid});
+        if (block.guid != 0 && block.guid == owner_.petGuidRef()) pendingEvents_.emit("PET_UI_UPDATE", {});
+    }
     if (watchesPetName && entity->getField(petNameStamp) != oldPetNameStamp) {
         auto guidAt = [&](UF lo) -> uint64_t {
             const uint16_t i = fieldIndex(lo);

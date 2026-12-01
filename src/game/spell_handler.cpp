@@ -915,13 +915,13 @@ void SpellHandler::registerOpcodes(DispatchTable& table) {
         // unit has (0x00728ca0 -> 0x00512b00 -> 0x00512ab0, 0x0060bf10),
         // whoever's pet it is: a chair that became the player's kept its old
         // name on the target frame. A totem's slot is redrawn with the name
-        // (0x005139b0), and the pet bar from PET_UI_UPDATE.
+        // (0x005139b0). No PET_UI_UPDATE: that is the pet number's watcher's
+        // alone (0x0072cff0).
         owner_.announceUnitName(guid);
         for (int slot = 0; slot < GameHandler::NUM_TOTEM_SLOTS; ++slot) {
             if (owner_.getTotemSlot(slot).guid == guid)
                 owner_.fireAddonEvent("PLAYER_TOTEM_UPDATE", {std::to_string(slot + 1)});
         }
-        if (guid == owner_.petGuidRef()) owner_.fireAddonEvent("PET_UI_UPDATE", {});
     };
 
     table[Opcode::SMSG_INITIAL_SPELLS] = [this](network::Packet& packet) { handleInitialSpells(packet); };
@@ -6822,11 +6822,10 @@ void SpellHandler::handlePetSpells(network::Packet& packet) {
         owner_.petAutocastableSpellsRef().clear();
         memset(owner_.petActionSlotsRef(), 0, sizeof(owner_.petActionSlotsRef()));
         LOG_INFO("SMSG_PET_SPELLS: pet cleared");
-        owner_.fireAddonEvent("UNIT_PET", {"player"});
-        // The pet frame and the pet action bar both rebuild from this one;
-        // UNIT_PET alone tells them the pet changed but not that its interface
-        // should be redrawn.
-        owner_.fireAddonEvent("PET_UI_UPDATE", {});
+        // UNIT_PET 'player' only for a pet that changed (0x005d6900's
+        // local_8); PET_UI_UPDATE is the pet number's watcher's alone
+        // (0x0072cff0).
+        if (petBefore != 0) owner_.fireAddonEvent("UNIT_PET", {"player"});
         owner_.updatePetActionBar();  // 0x005d4ad0
         petChangedWhileDead(petBefore);
         return;
@@ -6846,11 +6845,7 @@ void SpellHandler::handlePetSpells(network::Packet& packet) {
         owner_.petAutocastableSpellsRef().clear();
         memset(owner_.petActionSlotsRef(), 0, sizeof(owner_.petActionSlotsRef()));
         LOG_INFO("SMSG_PET_SPELLS: pet cleared (guid=0)");
-        owner_.fireAddonEvent("UNIT_PET", {"player"});
-        // The pet frame and the pet action bar both rebuild from this one;
-        // UNIT_PET alone tells them the pet changed but not that its interface
-        // should be redrawn.
-        owner_.fireAddonEvent("PET_UI_UPDATE", {});
+        if (petBefore != 0) owner_.fireAddonEvent("UNIT_PET", {"player"});
         owner_.updatePetActionBar();  // 0x005d4ad0
         petChangedWhileDead(petBefore);
         return;
@@ -6954,8 +6949,11 @@ void SpellHandler::handlePetSpells(network::Packet& packet) {
              " spells=", owner_.petSpellListRef().size());
     // A hunter's pet (0x0071b630: a pet number, made by a hunter) closes the
     // pet dialogs before UNIT_PET - PET_UI_CLOSE, event 0x1a6 (0x005d6900).
-    if (const auto pet = owner_.getEntityManager().getEntity(owner_.petGuidRef()); pet && pet->isUnit() &&
-        entityField(*pet, UF::UNIT_FIELD_PETNUMBER) != 0) {
+    // Both only for a pet that changed (its local_8): the same pet's spells
+    // again say neither.
+    const bool petChanged = owner_.petGuidRef() != petBefore;
+    if (const auto pet = owner_.getEntityManager().getEntity(owner_.petGuidRef());
+        petChanged && pet && pet->isUnit() && entityField(*pet, UF::UNIT_FIELD_PETNUMBER) != 0) {
         const uint16_t createdBy = fieldIndex(UF::UNIT_FIELD_CREATEDBY);
         const uint64_t maker = createdBy == 0xFFFF ? 0
             : (static_cast<uint64_t>(pet->getField(static_cast<uint16_t>(createdBy + 1))) << 32) |
@@ -6965,11 +6963,7 @@ void SpellHandler::handlePetSpells(network::Packet& packet) {
             ((entityField(*creator, UF::UNIT_FIELD_BYTES_0) >> 8) & 0xFFu) == 3u)
             owner_.fireAddonEvent("PET_UI_CLOSE", {});
     }
-    owner_.fireAddonEvent("UNIT_PET", {"player"});
-        // The pet frame and the pet action bar both rebuild from this one;
-        // UNIT_PET alone tells them the pet changed but not that its interface
-        // should be redrawn.
-        owner_.fireAddonEvent("PET_UI_UPDATE", {});
+    if (petChanged) owner_.fireAddonEvent("UNIT_PET", {"player"});
     // The bonus bar takes the pet's actions or gives them back, and
     // PET_BAR_UPDATE (0x005d6xxx -> 0x005d4ad0).
     owner_.updatePetActionBar();

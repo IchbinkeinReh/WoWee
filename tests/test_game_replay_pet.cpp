@@ -108,6 +108,36 @@ TEST_CASE("a pet that comes into sight is told to its owner", "[replay][pet]") {
     CHECK(heard.count("UNIT_PET player") == 0);
 }
 
+// 0x005d6900: the pet's spells say UNIT_PET 'player' only for a pet that
+// changed; PET_UI_UPDATE is the pet number's watcher's alone (0x0072cff0),
+// with UNIT_CLASSIFICATION_CHANGED for the pet's tokens.
+TEST_CASE("the pet's spells tell UNIT_PET only for another pet", "[replay][pet]") {
+    Heard heard;
+    Session s;
+    heard.listen(s);
+    s.spawnPlayer({{UF::UNIT_FIELD_SUMMON, static_cast<uint32_t>(kImp)}});
+    s.receive(UpdateObject().create(kImp, ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 100},
+                                     {UF::UNIT_FIELD_SUMMONEDBY_LO, static_cast<uint32_t>(Session::kPlayerGuid)}}));
+    heard.events.clear();
+    s.receive(petSpells(kImp));
+    CHECK(heard.count("UNIT_PET player") == 1);
+    CHECK(heard.count("PET_UI_UPDATE") == 0);
+    heard.events.clear();
+    s.receive(petSpells(kImp));
+    CHECK(heard.count("UNIT_PET player") == 0);
+    heard.events.clear();
+    s.receive(UpdateObject().values(kImp, {{UF::UNIT_FIELD_PETNUMBER, 77}}));
+    CHECK(heard.count("PET_UI_UPDATE") == 1);
+    CHECK(heard.count("UNIT_CLASSIFICATION_CHANGED pet") == 1);
+    heard.events.clear();
+    s.receive(petSpells(0));
+    CHECK(heard.count("UNIT_PET player") == 1);
+    heard.events.clear();
+    s.receive(petSpells(0));
+    CHECK(heard.count("UNIT_PET player") == 0);
+}
+
 // UNIT_FLAG_IN_COMBAT, whoever is seen swinging (0x0060f860): set while only
 // the pet is fought, and with nobody swinging at the player at all.
 TEST_CASE("the player is in combat by its flag", "[replay][combat]") {
