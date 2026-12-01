@@ -543,6 +543,15 @@ public:
     void raiseQueuedAddonEvents();
     /// Whether 12340 raises `event` only through its once-a-frame queue.
     [[nodiscard]] static bool isQueuedAddonEvent(const std::string& event);
+    /// 0x006147b0: the queue emptied unraised, after PLAYER_LOGOUT on the way
+    /// out of the world (0x00528f00).
+    void clearQueuedAddonEvents() { queuedAddonEvents_.clear(); }
+    /// An event raised at once past the queue, for a site 12340 raises
+    /// directly although the same event is queued elsewhere (0x00616e80: a
+    /// waiting portrait's UNIT_PORTRAIT_UPDATE / UNIT_MODEL_CHANGED).
+    void fireAddonEventNow(const std::string& event, const std::vector<std::string>& args = {}) {
+        if (addonEventSink_) addonEventSink_(event, args);
+    }
 
     /// Something of a unit a tooltip tells has changed (0x00512ab0).
     using UnitTooltipCallback = std::function<void(uint64_t guid)>;

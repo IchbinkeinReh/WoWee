@@ -882,8 +882,12 @@ namespace {
 /// VOICE_STATUS_UPDATE 0x20f, VOICE_SELF_MUTE 0x22d,
 /// BARBER_SHOP_APPEARANCE_APPLIED 0x23d, PARTY_CONVERTED_TO_RAID 0x26d,
 /// UPDATE_MULTI_CAST_ACTIONBAR 0x281, QUEST_POI_UPDATE 0x297 - and by unit
-/// (0x006143f0): UNIT_AURA 0x8e. Events it also raises directly (mail,
-/// calendar, roles, portraits, threat) are not here.
+/// (0x006143f0): UNIT_AURA 0x8e, UNIT_PORTRAIT_UPDATE 0x91 and
+/// UNIT_MODEL_CHANGED 0x92 (0x00618110 from a model built 0x00730100, the
+/// helm/cloak flags 0x006e0fd0, a mirror image 0x00608540; 0x006144d0). The
+/// one direct site of those two, a waiting portrait's (0x00616e80), uses
+/// fireAddonEventNow. Events it also raises directly (mail, calendar, roles,
+/// threat) are not here.
 constexpr std::array<std::string_view, 14> kQueuedWithoutUnit = {
     "QUEST_LOG_UPDATE", "PARTY_MEMBERS_CHANGED", "PARTY_LEADER_CHANGED", "PARTY_MEMBER_ENABLE",
     "PARTY_MEMBER_DISABLE", "PARTY_LOOT_METHOD_CHANGED", "MINIMAP_UPDATE_TRACKING", "UPDATE_SHAPESHIFT_FORMS",
@@ -898,7 +902,8 @@ bool queuedWithoutUnit(const std::string& event) {
 }  // namespace
 
 bool GameHandler::isQueuedAddonEvent(const std::string& event) {
-    return event == "UNIT_AURA" || queuedWithoutUnit(event);
+    return event == "UNIT_AURA" || event == "UNIT_PORTRAIT_UPDATE" || event == "UNIT_MODEL_CHANGED" ||
+           queuedWithoutUnit(event);
 }
 
 void GameHandler::setAddonEventCallback(AddonEventCallback cb) {

@@ -4842,6 +4842,8 @@ void Application::fireInterfaceLeaving() {
         // accepted the logout, twenty seconds early and also for a logout
         // then cancelled.
         addonManager_->fireEvent("PLAYER_LOGOUT");
+        // Then the once-a-frame queue is emptied unraised (0x006147b0).
+        if (gameHandler) gameHandler->clearQueuedAddonEvents();
     }
 }
 

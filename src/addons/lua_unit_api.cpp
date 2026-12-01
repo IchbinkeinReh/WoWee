@@ -3039,8 +3039,9 @@ static int lua_SetPortraitTexture(lua_State* L) {
     if (race == 0 || gender > 1) {
         gh->askNameThen(guid, "portrait", [gh, guid](bool found, const std::string&) {
             if (!found) return;
+            // A waiting portrait is told directly, past the queue (0x00616e80).
             for (const auto& token : gh->unitTokensForGuid(guid))
-                gh->fireAddonEvent("UNIT_PORTRAIT_UPDATE", {token});
+                gh->fireAddonEventNow("UNIT_PORTRAIT_UPDATE", {token});
         });
         return answer(false);
     }

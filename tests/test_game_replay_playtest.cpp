@@ -1390,6 +1390,46 @@ TEST_CASE("queued events are raised once a frame with their arguments (0x0061476
     gh.setAddonEventCallback({});
 }
 
+// UNIT_PORTRAIT_UPDATE / UNIT_MODEL_CHANGED go through the queue by unit
+// (0x00618110 -> 0x006143f0 with 0x91 / 0x92) except for a waiting portrait,
+// raised directly (0x00616e80); the queue is emptied unraised on the way out
+// of the world (0x006147b0).
+TEST_CASE("portrait and model events are queued by unit, a waiting portrait is told at once (0x00618110)",
+          "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        std::string line = name;
+        for (const auto& a : args) line += " " + a;
+        events.push_back(line);
+    });
+    auto& gh = s.handler();
+    gh.fireAddonEvent("UNIT_PORTRAIT_UPDATE", {"player"});
+    gh.fireAddonEvent("UNIT_MODEL_CHANGED", {"player"});
+    gh.fireAddonEvent("UNIT_MODEL_CHANGED", {"target"});
+    gh.fireAddonEvent("UNIT_MODEL_CHANGED", {"player"});
+    gh.fireAddonEvent("UNIT_PORTRAIT_UPDATE", {"player"});
+    gh.fireAddonEventNow("UNIT_PORTRAIT_UPDATE", {"party1"});
+    CHECK(events == std::vector<std::string>{"UNIT_PORTRAIT_UPDATE party1"});
+    gh.raiseQueuedAddonEvents();
+    CHECK(events == std::vector<std::string>{"UNIT_PORTRAIT_UPDATE party1", "UNIT_PORTRAIT_UPDATE player",
+                                             "UNIT_MODEL_CHANGED player", "UNIT_MODEL_CHANGED target"});
+    // The helm switch (0x006e0fd0, PLAYER_FLAGS 0x400): one of each.
+    events.clear();
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_FLAGS, 0x400}}));
+    CHECK(std::count(events.begin(), events.end(), std::string("UNIT_PORTRAIT_UPDATE player")) == 1);
+    CHECK(std::count(events.begin(), events.end(), std::string("UNIT_MODEL_CHANGED player")) == 1);
+    // Asked for, then the world left: nothing is raised.
+    events.clear();
+    gh.fireAddonEvent("UNIT_AURA", {"player"});
+    gh.fireAddonEvent("QUEST_LOG_UPDATE");
+    gh.clearQueuedAddonEvents();
+    gh.raiseQueuedAddonEvents();
+    CHECK(events.empty());
+    gh.setAddonEventCallback({});
+}
+
 // 0x00614190: every unit field whose index is an event id is watched, the
 // player's as any other unit's (0x0060c240 -> 0x0060bf10 with "player").
 TEST_CASE("the player's damage and swing fields redraw the character sheet (0x00614190)", "[replay][playtest]") {
