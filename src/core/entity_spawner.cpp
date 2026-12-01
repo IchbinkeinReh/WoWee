@@ -931,8 +931,10 @@ bool EntitySpawner::dressUnitWeapons(uint32_t instanceId, const UnitWeaponEntrie
                                     : pipeline::displayItemVisual(*displayDbc, displays[i]);
         attachDisplayItemVisual(instanceId, point, visual);
     }
+    // Debug level since T564 is settled (V779): a line per creature dressing
+    // is too much for the normal log.
     if (!dress.isPlayer && !trace.empty()) {
-        LOG_INFO("Unit weapons: instance ", instanceId, " model ", charRenderer->getInstanceModelId(instanceId),
+        LOG_DEBUG("Unit weapons: instance ", instanceId, " model ", charRenderer->getInstanceModelId(instanceId),
                  " state ", static_cast<int>(dress.state), trace);
     }
     return true;
