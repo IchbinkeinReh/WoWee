@@ -2939,7 +2939,9 @@ TEST_CASE("a unit's tokens hear of its fields", "[replay][fieldevents]") {
     };
     CHECK(heard(UF::UNIT_FIELD_HEALTH, 20) == "UNIT_HEALTH focus;UNIT_HEALTH target;");
     CHECK(heard(UF::UNIT_FIELD_HEALTH, 20).empty());
-    CHECK(heard(UF::UNIT_FIELD_FACTIONTEMPLATE, 35) == "UNIT_FACTION focus;UNIT_FACTION target;");
+    // The field's own watcher (0x00614190) and 0x00723680 -> 0x0071f8f0.
+    CHECK(heard(UF::UNIT_FIELD_FACTIONTEMPLATE, 35) ==
+          "UNIT_FACTION focus;UNIT_FACTION focus;UNIT_FACTION target;UNIT_FACTION target;");
     CHECK(heard(UF::UNIT_FIELD_FLAGS, 0x80000) == "UNIT_FLAGS focus;UNIT_FLAGS target;");
     CHECK(heard(UF::UNIT_DYNAMIC_FLAGS, 4) ==
           "UNIT_DYNAMIC_FLAGS focus;UNIT_DYNAMIC_FLAGS target;UNIT_FACTION focus;UNIT_FACTION target;");
@@ -2952,6 +2954,66 @@ TEST_CASE("a unit's tokens hear of its fields", "[replay][fieldevents]") {
     s.receive(aura);
     CHECK(std::count(events.begin(), events.end(), "UNIT_AURA target") == 1);
     CHECK(std::count(events.begin(), events.end(), "UNIT_AURA focus") == 1);
+    s.handler().setAddonEventCallback({});
+}
+
+// 0x0071f8f0 from the watchers 0x00723680, 0x00728d60, 0x0073c330, 0x00724d90,
+// 0x006d1b20 and 0x006d1b60: the unit's UNIT_FACTION; for the player the
+// quest givers asked again and every unit not answering to it (0x00718e50);
+// a player's duel team also the units answering to it (0x00718f00).
+TEST_CASE("a unit's reaction watchers judge it again (0x0071f8f0)", "[replay][fieldevents]") {
+    constexpr uint64_t kWolf = 0xF130000ABC000001ull;
+    constexpr uint64_t kImp = 0xF1400001A0000002ull;
+    constexpr uint64_t kOther = 0x0000000000000077ull;
+    constexpr uint64_t kTotem = 0xF130000ABC000003ull;
+    Session s;
+    spawnPlayer(s);
+    s.setConnected(true);
+    const uint32_t self = static_cast<uint32_t>(Session::kPlayerGuid);
+    s.receive(UpdateObject().create(kWolf, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 50}, {UF::UNIT_FIELD_FACTIONTEMPLATE, 32}}));
+    s.receive(UpdateObject().create(kImp, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 50}, {UF::UNIT_FIELD_CREATEDBY, self}}));
+    s.receive(UpdateObject().create(kOther, wowee::game::ObjectType::PLAYER, {{UF::UNIT_FIELD_HEALTH, 50}}));
+    s.receive(UpdateObject().create(kTotem, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 5}, {UF::UNIT_FIELD_CREATEDBY, 0x77}}));
+    s.handler().setTarget(kWolf);
+    s.handler().setFocus(kImp);
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name == "UNIT_FACTION" || name == "PET_BAR_UPDATE")
+            events.push_back(name + (args.empty() ? "" : " " + args[0]));
+    });
+    const auto asked = [&] { return s.sent().of(Opcode::CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY).size(); };
+    const auto heard = [&](uint64_t guid, UF field, uint32_t value) {
+        events.clear();
+        s.receive(UpdateObject().values(guid, {{field, value}}));
+        std::sort(events.begin(), events.end());
+        std::string out;
+        for (const auto& e : events) out += e + ";";
+        return out;
+    };
+    // Another unit: its own tokens only, nothing asked.
+    size_t before = asked();
+    CHECK(heard(kWolf, UF::UNIT_FIELD_CHARMEDBY, 0x99) == "UNIT_FACTION target;");
+    CHECK(heard(kWolf, UF::UNIT_FIELD_SUMMONEDBY_LO, 0x99) == "UNIT_FACTION target;");
+    CHECK(heard(kWolf, UF::UNIT_FIELD_FLAGS, 0x100) == "UNIT_FACTION target;");
+    CHECK(heard(kWolf, UF::UNIT_FIELD_BYTES_2, 0x100) == "UNIT_FACTION target;");
+    CHECK(asked() == before);
+    // The player: itself, the quest givers, and the wolf - not the imp it made.
+    CHECK(heard(Session::kPlayerGuid, UF::UNIT_FIELD_BYTES_2, 0x100) == "UNIT_FACTION player;UNIT_FACTION target;");
+    CHECK(asked() == before + 1);
+    // Its own CHARMEDBY: 0x00728d60 and 0x006d1b60, then PET_BAR_UPDATE.
+    CHECK(heard(Session::kPlayerGuid, UF::UNIT_FIELD_CHARMEDBY, 0x99) ==
+          "PET_BAR_UPDATE;UNIT_FACTION player;UNIT_FACTION player;UNIT_FACTION target;UNIT_FACTION target;");
+    CHECK(asked() == before + 3);
+    // Another player's duel team: it and the totem it made (no token: the
+    // totem targeted to hear it).
+    s.handler().setTarget(kTotem);
+    CHECK(heard(kOther, UF::PLAYER_DUEL_TEAM, 1) == "UNIT_FACTION target;");
+    s.handler().setTarget(kOther);
+    CHECK(heard(kOther, UF::PLAYER_DUEL_TEAM, 2) == "UNIT_FACTION target;");
+    CHECK(asked() == before + 3);
     s.handler().setAddonEventCallback({});
 }
 

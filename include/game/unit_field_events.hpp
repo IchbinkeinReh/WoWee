@@ -65,13 +65,18 @@ struct UnitSigns {
     uint8_t powerType = 0;   ///< UNIT_FIELD_BYTES_0's fourth
 };
 
-/// The events of the watchers: UNIT_FACTION as its attackability (flags 0x180,
-/// 0x0073c330), its PvP flags (0x00724d90) or its being tapped (0x4, 0x00740570)
-/// changes, UNIT_HEALTH and its power's as it feigns death or stops (0x20).
+/// How many of the watchers that hand the unit to 0x0071f8f0(0) (its reaction
+/// judged again, reaction_refresh.hpp) a change wakes: its attackability
+/// (flags 0x180, 0x0073c330) and its PvP flags (0x00724d90), one each.
+[[nodiscard]] inline int unitSignReactionCalls(const UnitSigns& was, const UnitSigns& is) {
+    return (((was.flags ^ is.flags) & 0x180u) != 0 ? 1 : 0) + (was.pvp != is.pvp ? 1 : 0);
+}
+
+/// The events the watchers raise themselves: UNIT_FACTION as its being tapped
+/// (0x4, 0x00740570) changes, UNIT_HEALTH and its power's as it feigns death
+/// or stops (0x20).
 [[nodiscard]] inline std::vector<const char*> unitSignEvents(const UnitSigns& was, const UnitSigns& is) {
     std::vector<const char*> events;
-    if (((was.flags ^ is.flags) & 0x180u) != 0) events.push_back("UNIT_FACTION");
-    if (was.pvp != is.pvp) events.push_back("UNIT_FACTION");
     if (((was.dynamic ^ is.dynamic) & 0x20u) != 0) {
         events.push_back("UNIT_HEALTH");
         if (is.powerType < 7 && power_prediction::kPowerEvents[is.powerType])

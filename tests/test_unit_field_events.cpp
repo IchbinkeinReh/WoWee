@@ -57,10 +57,15 @@ TEST_CASE("what a unit's state says of it", "[unit_field_events]") {
         for (const char* e : unitSignEvents(was, is)) out.emplace_back(e);
         return out;
     };
-    CHECK(events({.flags = 0x100}, {}) == Events{"UNIT_FACTION"});
-    CHECK(events({}, {.flags = 0x80}) == Events{"UNIT_FACTION"});
+    // Attackability and PvP flags go to 0x0071f8f0, which says UNIT_FACTION.
+    CHECK(events({.flags = 0x100}, {}).empty());
+    CHECK(unitSignReactionCalls({.flags = 0x100}, {}) == 1);
+    CHECK(unitSignReactionCalls({}, {.flags = 0x80}) == 1);
+    CHECK(unitSignReactionCalls({}, {.flags = 0x80000}) == 0);
+    CHECK(unitSignReactionCalls({}, {.pvp = 1}) == 1);
+    CHECK(unitSignReactionCalls({}, {.flags = 0x180, .pvp = 8}) == 2);
+    CHECK(unitSignReactionCalls({}, {.dynamic = 4}) == 0);
     CHECK(events({}, {.flags = 0x80000}).empty());
-    CHECK(events({}, {.pvp = 1}) == Events{"UNIT_FACTION"});
     CHECK(events({}, {.dynamic = 4}) == Events{"UNIT_FACTION"});
     CHECK(events({}, {.dynamic = 1}).empty());
     CHECK(events({}, {.dynamic = 0x20, .powerType = 1}) == Events{"UNIT_HEALTH", "UNIT_RAGE"});

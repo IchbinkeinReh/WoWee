@@ -1,6 +1,7 @@
 #include "game/unit_field_events.hpp"
 #include "game/mirror_image.hpp"
 #include "game/quest_status_requery.hpp"
+#include "game/reaction_refresh.hpp"
 #include "game/entity_controller.hpp"
 #include "core/app_clock.hpp"
 #include "core/env_flag.hpp"
@@ -4311,6 +4312,20 @@ void EntityController::handleValuesUpdate(const UpdateBlock& block) {
                          .pvp = static_cast<uint8_t>(at(bytes2At) >> 8),
                          .powerType = static_cast<uint8_t>(at(bytes0At) >> 24)};
     };
+    // The watchers that hand the unit to 0x0071f8f0 (reaction_refresh.hpp),
+    // read before the merge: its faction template (0x00723680), its
+    // CHARMEDBY and SUMMONEDBY under one watcher (0x00728d60), the flags and
+    // PvP byte (unitSignReactionCalls), a player's duel team (0x006d1b20,
+    // with the units answering to it) and the player's own CHARMEDBY
+    // (0x006d1b60, then PET_BAR_UPDATE).
+    const uint16_t factionAt = fieldIndex(UF::UNIT_FIELD_FACTIONTEMPLATE);
+    const uint16_t summonedByLo = fieldIndex(UF::UNIT_FIELD_SUMMONEDBY_LO);
+    const uint16_t duelTeamAt = entity->getType() == ObjectType::PLAYER ? fieldIndex(UF::PLAYER_DUEL_TEAM) : 0xFFFF;
+    const auto fieldOr0 = [&](uint16_t index) { return index == 0xFFFF ? 0u : entity->getField(index); };
+    const auto guidOr0 = [&](uint16_t low) -> uint64_t { return low == 0xFFFF ? 0 : guidAt(low); };
+    const uint32_t oldFaction = fieldOr0(factionAt), oldDuelTeam = fieldOr0(duelTeamAt);
+    const uint64_t oldCharmedBy = guidOr0(charmedByLo), oldSummonedBy = guidOr0(summonedByLo);
+    const UnitSigns reactionSignsWas = isUnit ? signsNow() : UnitSigns{};
     if (!tokens.empty()) {
         signs = signsNow();
         const UnitEventFields at{.bytes0 = bytes0At,
@@ -4426,6 +4441,18 @@ void EntityController::handleValuesUpdate(const UpdateBlock& block) {
     }
 
     flushPendingEvents();
+    if (isUnit) {
+        int reactionCalls = unitSignReactionCalls(reactionSignsWas, signsNow());
+        if (fieldOr0(factionAt) != oldFaction) ++reactionCalls;
+        const bool charmerMoved = guidOr0(charmedByLo) != oldCharmedBy;
+        if (charmerMoved || guidOr0(summonedByLo) != oldSummonedBy) ++reactionCalls;
+        for (int i = 0; i < reactionCalls; ++i) unitReactionChanged(owner_, block.guid, false);
+        if (fieldOr0(duelTeamAt) != oldDuelTeam) unitReactionChanged(owner_, block.guid, true);
+        if (charmerMoved && block.guid == owner_.getPlayerGuid()) {
+            unitReactionChanged(owner_, block.guid, false);
+            owner_.fireAddonEvent("PET_BAR_UPDATE", {});
+        }
+    }
     LOG_DEBUG("Updated entity fields: 0x", std::hex, block.guid, std::dec);
 }
 
