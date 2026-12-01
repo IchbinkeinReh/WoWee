@@ -5418,6 +5418,9 @@ std::vector<uint64_t> lockedItems(game::GameHandler* gh) {
         for (const uint64_t guid : inv->auctionMultisellSourceGuids()) add(guid);
         // The item used on the partner's non-traded slot (0x00586c00).
         add(inv->tradeEnchantItem());
+        // The wrapping paper taken up (0x006d67e0 -> 0x00513740), until
+        // wrapping ends (0x006cef80 -> 0x00513770) - T568.
+        add(inv->wrapPaperGuid());
         // Put down by a move the realm has not answered (0x006df890).
         for (const uint64_t guid : inv->itemsAwaitingRealm())
             if (placeOfItem(gh, guid)) add(guid);

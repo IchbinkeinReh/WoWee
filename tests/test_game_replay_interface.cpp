@@ -9894,6 +9894,54 @@ TEST_CASE("a moved item stays locked until the realm answers (0x006df890)", "[re
     CHECK_FALSE(s.handler().getInventoryHandler()->itemAwaitsRealm(kLinen));
 }
 
+// T569: the realm turns an item into another in place by its entry field - a
+// wrap makes it the gift (3207 -> 5043), opening turns it back. The bag reads
+// the new entry at once.
+TEST_CASE("an item whose entry the realm changes shows the new item (T569)", "[replay][interface]") {
+    constexpr uint64_t kItem = 0x4000000000000C01ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    for (const uint32_t entry : {3207u, 5043u}) {
+        auto& info = s.handler().itemInfoCacheRef()[entry];
+        info.entry = entry;
+        info.valid = true;
+        info.name = "Item " + std::to_string(entry);
+    }
+    s.receive(UpdateObject().create(kItem, wowee::game::ObjectType::ITEM,
+                                    {{UF::OBJECT_FIELD_ENTRY, 3207}, {UF::ITEM_FIELD_STACK_COUNT, 1}}));
+    const auto pack = static_cast<uint16_t>(wowee::game::fieldIndex(UF::PLAYER_FIELD_PACK_SLOT_1));
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid,
+                                      {{pack, static_cast<uint32_t>(kItem)},
+                                       {static_cast<uint16_t>(pack + 1), static_cast<uint32_t>(kItem >> 32)}}));
+    REQUIRE(ui.is("GetContainerItemID(0, 1) == 3207"));
+    const auto entry = static_cast<uint16_t>(wowee::game::fieldIndex(UF::OBJECT_FIELD_ENTRY));
+    s.receive(UpdateObject().valuesAt(kItem, {{entry, 5043u}}));
+    CHECK(ui.is("GetContainerItemID(0, 1) == 5043"));
+    s.receive(UpdateObject().valuesAt(kItem, {{entry, 3207u}}));
+    CHECK(ui.is("GetContainerItemID(0, 1) == 3207"));
+}
+
+// T568: the paper taken up to wrap is locked while wrapping lasts (0x006d67e0
+// -> 0x00513740), so a click on the paper itself sends nothing (0x006dcf20
+// wraps no locked item); a click on another item wraps it.
+TEST_CASE("wrapping paper does not wrap itself (T568, 0x006d67e0)", "[replay][interface]") {
+    constexpr uint64_t kPaper = 0x4000000000000C02ull, kBracers = 0x4000000000000C03ull;
+    Session s;
+    s.setConnected(true);
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    carryForAuction(s, 0, kPaper, 5042, 1, 0x200);
+    carryForAuction(s, 1, kBracers, 3207, 1);
+    ui.run("ClearCursor() UseContainerItem(0, 1)");
+    REQUIRE(s.handler().wrappingItem());
+    CHECK(ui.is("select(3, GetContainerItemInfo(0, 1))"));   // the paper locked
+    ui.run("PickupContainerItem(0, 1)");
+    CHECK(s.sent().of(Opcode::CMSG_WRAP_ITEM).empty());
+    ui.run("PickupContainerItem(0, 2)");
+    CHECK(s.sent().of(Opcode::CMSG_WRAP_ITEM).size() == 1);
+}
+
 // FIXER CJ: SMSG_INVENTORY_CHANGE_FAILURE naming the loot the player asked
 // for (+0x18e0) lets the open loot go (0x006e2e90 -> 0x00523640(1, 0, 0):
 // CMSG_LOOT_RELEASE, LOOT_CLOSED); a loot still waiting to be taken at once

@@ -490,6 +490,9 @@ public:
     [[nodiscard]] bool wrapping() const { return wrapPaperGuid_ != 0; }
     void wrapItemAt(uint8_t wireBag, uint8_t wireSlot);
     void cancelWrapping() { wrapPaperGuid_ = 0; }
+    /// The paper taken up: locked for as long as wrapping lasts (0x006d67e0
+    /// -> 0x00513740), so a click on the paper itself wraps nothing (T568).
+    [[nodiscard]] uint64_t wrapPaperGuid() const { return wrapPaperGuid_; }
     void openItemInBag(int bagIndex, int slotIndex);
     void readItemBySlot(int backpackIndex);
     void readItemInBag(int bagIndex, int slotIndex);

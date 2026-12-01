@@ -2434,13 +2434,26 @@ void EntityController::updateItemOnValuesUpdate(const UpdateBlock& block,
     bool isItemInInventory = (it != owner_.onlineItemsRef().end());
     bool enchantMoved = false;
 
+    const uint16_t itemEntryField = fieldIndex(UF::OBJECT_FIELD_ENTRY);
     for (const auto& [key, val] : block.fields) {
         // Every enchantment slot's id, the five the branches below read
         // included - the bind check walks all twelve (0x007073e0).
         if (isItemInInventory && itemEnchBase != 0xFFFF && key >= itemEnchBase &&
             key < itemEnchBase + 36u && (key - itemEnchBase) % 3u == 0)
             it->second.enchantIds[(key - itemEnchBase) / 3u] = val;
-        if (key == itemStackField && isItemInInventory) {
+        if (key == itemEntryField && isItemInInventory && val != 0) {
+            // T569: the realm turns an item into another in place - a wrap
+            // makes the item the gift (5042 paper -> 5043 ...), opening it
+            // turns it back - by its OBJECT_FIELD_ENTRY. The client's item
+            // reads its template from the entry field each time (Item_C
+            // +0x8 descriptor), so the bag, the tooltip and the right-click
+            // (CMSG_OPEN_ITEM for the gift) follow the new entry at once.
+            if (it->second.entry != val) {
+                it->second.entry = val;
+                owner_.queryItemInfo(val, block.guid);
+                inventoryChanged = true;
+            }
+        } else if (key == itemStackField && isItemInInventory) {
             if (it->second.stackCount != val) {
                 it->second.stackCount = val;
                 inventoryChanged = true;
