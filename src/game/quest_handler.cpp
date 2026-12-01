@@ -1315,7 +1315,12 @@ void QuestHandler::flushQuestPoiQueries() {
     };
     for (const uint32_t id : inLog) {
         if (!questCacheRecord(id)) {
-            poiAwaitedQuests_.insert(id);   // 0x0067de90 with 0x005de8f0 to call
+            // 0x0067de90 with 0x005de8f0 to call: a quest without a record
+            // gets one waiting and is asked for (0x00668e50), one already
+            // asked only gains the callback (T570: it was never asked, and
+            // the set held every later rebuild back).
+            poiAwaitedQuests_.insert(id);
+            requestQuestQuery(id);
             continue;
         }
         for (size_t slot = 0; slot < slotQuestIds_.size(); ++slot) {

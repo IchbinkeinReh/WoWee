@@ -852,6 +852,40 @@ TEST_CASE("quest POIs are asked for the log's cached, unanswered quests (T491)",
     CHECK(third.getRemainingSize() == 0);
 }
 
+// T570: 0x0067de90 asks for a quest the rebuild finds without a record
+// (0x00668e50) - WoWee only waited for it, so a log quest never asked
+// elsewhere held every later POI rebuild back until a relog.
+TEST_CASE("the POI rebuild asks for an uncached log quest (T570, 0x0067de90)", "[replay][quest]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181}});
+    const auto asked = [&](uint32_t id) {
+        size_t n = 0;
+        for (auto p : s.sent().of(Opcode::CMSG_QUEST_QUERY))
+            if (p.readUInt32() == id) ++n;
+        return n;
+    };
+    s.setConnected(true);
+    auto* qh = s.handler().getQuestHandler();
+    // In the log, its query out and then forgotten (a force-remove notice
+    // ends the wait for it, the slot stays): nothing more is owed for it.
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{slotField(0, 0, 5), 9390}}));
+    const size_t first = asked(9390);
+    wowee::network::Packet removed(wowee::game::wireOpcode(Opcode::SMSG_QUEST_FORCE_REMOVE));
+    removed.writeUInt32(9390);
+    s.receive(removed);
+    qh->flushQuestPoiQueries();
+    CHECK(asked(9390) == first + 1);
+    CHECK(s.sent().of(Opcode::CMSG_QUEST_POI_QUERY).empty());
+    // Its answer runs the rebuild again, which now asks for its POIs.
+    s.receive(questAnswer(9390, "wotlk"));
+    qh->flushQuestPoiQueries();
+    REQUIRE(s.sent().of(Opcode::CMSG_QUEST_POI_QUERY).size() == 1);
+    auto poi = s.sent().of(Opcode::CMSG_QUEST_POI_QUERY).at(0);
+    CHECK(poi.readUInt32() == 1);
+    CHECK(poi.readUInt32() == 9390);
+    CHECK(asked(9390) == first + 1);
+}
+
 // GetQuestResetTime (0x005e6de0) with the clock's re-ask due (DAT_00c23af8)
 // runs the whole log rebuild 0x005e6940(1), which sends CMSG_QUERY_TIME at its
 // end - and does nothing at all while a quest record is awaited (0x00c23af4).
