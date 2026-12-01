@@ -673,8 +673,10 @@ void EntityController::detectPlayerMountChange(uint32_t newMountDisplayId,
     }
     owner_.currentMountDisplayIdRef() = newMountDisplayId;
     if (newMountDisplayId != old && owner_.mountCallbackRef()) owner_.mountCallbackRef()(newMountDisplayId);
-    if (newMountDisplayId != old)
-        pendingEvents_.emit("UNIT_MODEL_CHANGED", {"player"});
+    // No UNIT_MODEL_CHANGED here: 12340's mount watcher 0x00740450 attaches or
+    // drops the mount (0x0073d5d0 / 0x0073d940) without setting the rebuild
+    // flag (+0xa30 0x400000) that leads to 0x00730100 -> 0x00618110, the only
+    // queued site of the portrait/model events (T573).
     // A flight's mount is no aura's: there is none to look for, nor one to take
     // off the player when the flight is over.
     const uint16_t flagsField = fieldIndex(UF::UNIT_FIELD_FLAGS);

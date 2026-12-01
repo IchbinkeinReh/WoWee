@@ -1506,6 +1506,12 @@ TEST_CASE("a unit's create raises no field events (0x00720960)", "[replay][playt
     // A later move is heard.
     s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_HEALTH, 90}}));
     CHECK(seen("UNIT_HEALTH player") == 1);
+    // T573: mounting and dismounting (0x00740450) raise no model event.
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_MOUNTDISPLAYID, 2410}}));
+    s.handler().raiseQueuedAddonEvents();
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_MOUNTDISPLAYID, 0}}));
+    s.handler().raiseQueuedAddonEvents();
+    CHECK(seen("UNIT_MODEL_CHANGED player") == 0);
     s.handler().setAddonEventCallback({});
 }
 
