@@ -25,6 +25,28 @@ void writeDword(std::ostream& out, uint32_t v) {
 
 }  // namespace
 
+WdbCache WdbCache::forKind(WdbKind kind) {
+    switch (kind) {
+        case WdbKind::Creature: return creatureCache();
+        case WdbKind::GameObject: return gameObjectCache();
+        case WdbKind::Quest: return questCache();
+        case WdbKind::NpcText: return npcCache();
+        case WdbKind::PageText: return pageTextCache();
+        default: return itemCache();
+    }
+}
+
+const char* WdbCache::fileName(WdbKind kind) {
+    switch (kind) {
+        case WdbKind::Creature: return "creaturecache.wdb";
+        case WdbKind::GameObject: return "gameobjectcache.wdb";
+        case WdbKind::Quest: return "questcache.wdb";
+        case WdbKind::NpcText: return "npccache.wdb";
+        case WdbKind::PageText: return "pagetextcache.wdb";
+        default: return "itemcache.wdb";
+    }
+}
+
 uint32_t WdbCache::localeConstant(const std::string& locale) {
     if (locale.size() != 4) return 0;
     return (static_cast<uint32_t>(static_cast<uint8_t>(locale[0])) << 24) |

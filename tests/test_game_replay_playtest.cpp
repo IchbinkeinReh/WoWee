@@ -19,7 +19,9 @@
 
 #include <array>
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
+#include <map>
 #include <utility>
 #include <vector>
 #include <zlib.h>
@@ -5078,7 +5080,7 @@ TEST_CASE("an item answered in an earlier run is known at once (T566)", "[replay
         for (int i = 0; i < 160; ++i) info.writeUInt32(0);
         s.receive(info);
         // Leaving writes it (the destructor's disconnect would as well).
-        s.handler().saveItemWdb();
+        s.handler().saveWdbCaches();
     }
     REQUIRE(fs::exists(dir / "enUS" / "itemcache.wdb"));
     {
@@ -5104,7 +5106,7 @@ TEST_CASE("an item answered in an earlier run is known at once (T566)", "[replay
         gone.writeUInt32(kStone | 0x80000000u);
         s.receive(gone);
         CHECK(s.handler().getItemInfo(kStone) == nullptr);
-        s.handler().saveItemWdb();
+        s.handler().saveWdbCaches();
     }
     {
         Session s;
@@ -5114,5 +5116,227 @@ TEST_CASE("an item answered in an earlier run is known at once (T566)", "[replay
         s.handler().loadItemWdb();
         CHECK(s.handler().getItemInfo(kStone) == nullptr);
     }
+    fs::remove_all(dir, ec);
+}
+
+namespace {
+
+// The answers as the realm writes them, for the WDB caches below.
+wowee::network::Packet wdbCreatureAnswer(uint32_t entry, const char* name) {
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_CREATURE_QUERY_RESPONSE));
+    p.writeUInt32(entry);
+    p.writeString(name);
+    for (int i = 0; i < 5; ++i) p.writeString("");
+    for (uint32_t v : {0u, 5u, 0u, 1u}) p.writeUInt32(v);
+    for (uint32_t v : {0u, 0u, 5988u, 0u, 0u, 0u}) p.writeUInt32(v);
+    p.writeFloat(1.0f);
+    p.writeFloat(1.0f);
+    p.writeUInt8(0);
+    for (int i = 0; i < 7; ++i) p.writeUInt32(0);
+    return p;
+}
+
+wowee::network::Packet wdbGameObjectAnswer(uint32_t entry, const char* name) {
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_GAMEOBJECT_QUERY_RESPONSE));
+    p.writeUInt32(entry);
+    p.writeUInt32(9);      // GAMEOBJECT_TYPE_TEXT
+    p.writeUInt32(2059);   // display
+    p.writeString(name);
+    for (int i = 0; i < 6; ++i) p.writeString("");
+    for (int i = 0; i < 24; ++i) p.writeUInt32(i == 0 ? 15u : 0u);
+    p.writeFloat(1.0f);
+    for (int i = 0; i < 6; ++i) p.writeUInt32(0);
+    return p;
+}
+
+wowee::network::Packet wdbQuestAnswer(uint32_t questId, const char* title) {
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_QUEST_QUERY_RESPONSE));
+    for (int i = 0; i < 65; ++i) p.writeUInt32(i == 0 ? questId : i == 1 ? 2u : i == 2 ? 10u : 0u);
+    p.writeString(title);
+    p.writeString("Ziele.");
+    p.writeString("Beschreibung.");
+    p.writeString("");
+    p.writeString("");
+    for (int i = 0; i < 16 + 12; ++i) p.writeUInt32(0);
+    for (int i = 0; i < 4; ++i) p.writeString("");
+    return p;
+}
+
+wowee::network::Packet wdbNpcTextAnswer(uint32_t textId, const char* text) {
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_NPC_TEXT_UPDATE));
+    p.writeUInt32(textId);
+    for (int i = 0; i < 8; ++i) {
+        p.writeFloat(i == 0 ? 1.0f : 0.0f);
+        p.writeString(i == 0 ? text : "");
+        p.writeString("");
+        p.writeUInt32(0);
+        for (int e = 0; e < 6; ++e) p.writeUInt32(0);
+    }
+    return p;
+}
+
+wowee::network::Packet wdbPageAnswer(uint32_t pageId, const char* text, uint32_t next) {
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_PAGE_TEXT_QUERY_RESPONSE));
+    p.writeUInt32(pageId);
+    p.writeString(text);
+    p.writeUInt32(next);
+    return p;
+}
+
+}  // namespace
+
+// The other WDB caches (0x0067ba40 creature, 0x0067c0e0 game object,
+// 0x0067e0e0 quest, 0x0067d470 npc text, 0x0067e740 page text): an answer kept
+// in one run answers the query in the next without asking the realm, handled
+// as the realm's answer would be; a not-found answer drops the kept record.
+TEST_CASE("creature, object, quest, npc and page answers are kept between runs", "[replay][playtest]") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "wowee_test_wdb_replay_kinds";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    constexpr uint32_t kCreature = 2748, kObject = 175730, kQuest = 700, kText = 50, kPage = 15;
+    constexpr uint64_t kSomeGuid = 0xF130000ABC000001ull;
+    {
+        Session s;
+        s.setConnected(true);
+        spawnPlayer(s);
+        s.handler().setWdbFolder(dir.string());
+        s.receive(wdbCreatureAnswer(kCreature, "Archaedas"));
+        s.receive(wdbGameObjectAnswer(kObject, "Schild"));
+        s.receive(wdbQuestAnswer(kQuest, "Die Probe"));
+        s.receive(wdbNpcTextAnswer(kText, "Seid gegruesst."));
+        s.receive(wdbPageAnswer(kPage, "Seite eins", 0));
+        s.handler().saveWdbCaches();
+    }
+    for (const char* name : {"creaturecache.wdb", "gameobjectcache.wdb", "questcache.wdb", "npccache.wdb",
+                             "pagetextcache.wdb"}) {
+        INFO(name);
+        CHECK(fs::exists(dir / "enUS" / name));
+    }
+    {
+        Session s;
+        s.setConnected(true);
+        spawnPlayer(s);
+        s.handler().setWdbFolder(dir.string());
+        std::vector<std::string> events;
+        s.handler().setAddonEventCallback(
+            [&](const std::string& name, const std::vector<std::string>&) { events.push_back(name); });
+
+        s.handler().queryCreatureInfo(kCreature, kSomeGuid);
+        s.handler().queryGameObjectInfo(kObject, kSomeGuid);
+        CHECK(s.handler().requestQuestQuery(kQuest));
+        s.handler().openBook(kPage, 0);
+        CHECK(s.handler().answerFromWdb(wowee::game::WdbKind::NpcText, kText));
+        // Answered on the next update, nothing asked.
+        CHECK(s.handler().getCachedCreatureName(kCreature).empty());
+        s.handler().answerKeptQueries();
+        CHECK(s.sent().of(Opcode::CMSG_CREATURE_QUERY).empty());
+        CHECK(s.sent().of(Opcode::CMSG_GAMEOBJECT_QUERY).empty());
+        CHECK(s.sent().of(Opcode::CMSG_QUEST_QUERY).empty());
+        CHECK(s.sent().of(Opcode::CMSG_PAGE_TEXT_QUERY).empty());
+        CHECK(s.handler().getCachedCreatureName(kCreature) == "Archaedas");
+        const auto* object = s.handler().getCachedGameObjectInfo(kObject);
+        REQUIRE(object != nullptr);
+        CHECK(object->name == "Schild");
+        CHECK(object->data[0] == 15u);
+        const auto* quest = s.handler().questCacheRecord(kQuest);
+        REQUIRE(quest != nullptr);
+        CHECK(quest->title == "Die Probe");
+        CHECK(s.handler().getNpcText(kText) == "Seid gegruesst.");
+        CHECK(std::find(events.begin(), events.end(), "ITEM_TEXT_READY") != events.end());
+
+        // Ones not kept are asked for.
+        s.handler().queryCreatureInfo(kCreature + 1, kSomeGuid);
+        CHECK(s.sent().of(Opcode::CMSG_CREATURE_QUERY).size() == 1);
+        CHECK_FALSE(s.handler().answerFromWdb(wowee::game::WdbKind::Quest, kQuest + 1));
+
+        // The realm has the creature no more: its record goes.
+        wowee::network::Packet gone(wowee::game::wireOpcode(Opcode::SMSG_CREATURE_QUERY_RESPONSE));
+        gone.writeUInt32(kCreature | 0x80000000u);
+        s.receive(gone);
+        s.handler().saveWdbCaches();
+        s.handler().setAddonEventCallback({});
+    }
+    {
+        Session s;
+        s.setConnected(true);
+        spawnPlayer(s);
+        s.handler().setWdbFolder(dir.string());
+        CHECK_FALSE(s.handler().answerFromWdb(wowee::game::WdbKind::Creature, kCreature));
+        CHECK(s.handler().answerFromWdb(wowee::game::WdbKind::GameObject, kObject));
+        // A new cache version from the realm empties every one of them.
+        wowee::network::Packet version(wowee::game::wireOpcode(Opcode::SMSG_CLIENTCACHE_VERSION));
+        version.writeUInt32(3);
+        s.receive(version);
+        CHECK_FALSE(s.handler().answerFromWdb(wowee::game::WdbKind::GameObject, kObject));
+        CHECK_FALSE(s.handler().answerFromWdb(wowee::game::WdbKind::Quest, kQuest));
+        s.handler().answerKeptQueries();
+        CHECK(s.handler().getCachedGameObjectInfo(kObject) == nullptr);
+    }
+    fs::remove_all(dir, ec);
+}
+
+// The original client's own files, answered through the handler record for
+// record: every creature, object and quest the deDE copy holds comes out as
+// the answer it was. Only where the folder is named
+// (WOWEE_ORIGINAL_WDB=<...>\Cache\WDB\deDE).
+TEST_CASE("the original client's creature, object and quest caches answer through the handler",
+          "[replay][playtest]") {
+    const char* original = std::getenv("WOWEE_ORIGINAL_WDB");
+    if (!original || !*original) SKIP("WOWEE_ORIGINAL_WDB not set");
+    namespace fs = std::filesystem;
+    using wowee::game::WdbCache;
+    using wowee::game::WdbKind;
+    const fs::path dir = fs::temp_directory_path() / "wowee_test_wdb_original";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    // Written again under this session's locale, records unchanged.
+    std::map<WdbKind, std::vector<uint32_t>> ids;
+    for (WdbKind kind : {WdbKind::Creature, WdbKind::GameObject, WdbKind::Quest}) {
+        WdbCache cache = WdbCache::forKind(kind);
+        REQUIRE(cache.load((fs::path(original) / WdbCache::fileName(kind)).string(), 12340,
+                           WdbCache::localeConstant("deDE")) == WdbCache::LoadResult::Loaded);
+        for (const auto& [id, payload] : cache.records()) ids[kind].push_back(id);
+        REQUIRE(cache.save((dir / "enUS" / WdbCache::fileName(kind)).string(), 12340,
+                           WdbCache::localeConstant("enUS")));
+    }
+    Session s;
+    s.setConnected(true);
+    spawnPlayer(s);
+    s.handler().setWdbFolder(dir.string());
+    size_t answered = 0;
+    for (uint32_t id : ids[WdbKind::Creature]) {
+        s.handler().queryCreatureInfo(id, 0);
+        s.handler().answerKeptQueries();
+        INFO("creature " << id);
+        CHECK_FALSE(s.handler().getCachedCreatureName(id).empty());
+        ++answered;
+    }
+    for (uint32_t id : ids[WdbKind::GameObject]) {
+        s.handler().queryGameObjectInfo(id, 0);
+        s.handler().answerKeptQueries();
+        INFO("object " << id);
+        // A nameless object (a spell focus, a destructible) is no record of
+        // WoWee's in-memory cache, from the server as from the file - but its
+        // kept record stays and answers again.
+        if (s.handler().getCachedGameObjectInfo(id) == nullptr) {
+            CHECK(s.handler().answerFromWdb(wowee::game::WdbKind::GameObject, id));
+            s.handler().answerKeptQueries();
+        }
+        ++answered;
+    }
+    for (uint32_t id : ids[WdbKind::Quest]) {
+        s.handler().requestQuestQuery(id);
+        s.handler().answerKeptQueries();
+        INFO("quest " << id);
+        const auto* quest = s.handler().questCacheRecord(id);
+        REQUIRE(quest != nullptr);
+        CHECK_FALSE(quest->title.empty());
+        ++answered;
+    }
+    CHECK(s.sent().of(Opcode::CMSG_CREATURE_QUERY).empty());
+    CHECK(s.sent().of(Opcode::CMSG_GAMEOBJECT_QUERY).empty());
+    CHECK(s.sent().of(Opcode::CMSG_QUEST_QUERY).empty());
+    CHECK(answered > 0);
     fs::remove_all(dir, ec);
 }

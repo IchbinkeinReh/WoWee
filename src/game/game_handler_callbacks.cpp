@@ -1011,46 +1011,90 @@ void GameHandler::handleClientCacheVersion(network::Packet& packet) {
     LOG_INFO("SMSG_CLIENTCACHE_VERSION: ", version);
     // 0x00464730 -> 0x00635710: each cache takes the realm's version; one
     // unlike its own empties it (0x0066fa90), what came from the file with it.
-    readItemWdbOnce();
-    if (!wdbFolder_.empty() && itemWdb_.setCacheVersion(version)) {
-        LOG_INFO("Item cache: the realm's cache version ", version, " is new - kept answers dropped");
-        itemInfoCache_.clear();
+    readWdbOnce();
+    if (wdbFolder_.empty()) return;
+    for (size_t i = 0; i < wdbCaches_.size(); ++i) {
+        if (!wdbCaches_[i].setCacheVersion(version)) continue;
+        LOG_INFO("WDB cache ", WdbCache::fileName(static_cast<WdbKind>(i)), ": the realm's cache version ",
+                 version, " is new - kept answers dropped");
+        if (static_cast<WdbKind>(i) == WdbKind::Item) itemInfoCache_.clear();
+    }
+    // An answer queued from a record just dropped is not given.
+    wdbAnswers_.clear();
+}
+
+void GameHandler::readWdbOnce() {
+    if (wdbFolder_.empty() || wdbRead_) return;
+    wdbRead_ = true;
+    const auto* profile = services_.expansionRegistry ? services_.expansionRegistry->getActive() : nullptr;
+    const std::string locale = profile ? profile->locale : std::string("enUS");
+    wdbLocale_ = WdbCache::localeConstant(locale);
+    for (size_t i = 0; i < wdbCaches_.size(); ++i) {
+        const char* name = WdbCache::fileName(static_cast<WdbKind>(i));
+        // Fixed now, so a later change of the working directory writes it
+        // back where it was read.
+        std::error_code ec;
+        std::filesystem::path file = std::filesystem::path(wdbFolder_) / locale / name;
+        if (const auto absolute = std::filesystem::absolute(file, ec); !ec) file = absolute;
+        wdbPaths_[i] = file.string();
+        WdbCache& cache = wdbCaches_[i];
+        switch (cache.load(wdbPaths_[i], build, wdbLocale_)) {
+            case WdbCache::LoadResult::Loaded:
+                LOG_INFO("WDB cache: ", cache.records().size(), " answers read from ", wdbPaths_[i]);
+                break;
+            case WdbCache::LoadResult::Missing:
+                LOG_INFO("WDB cache: no ", wdbPaths_[i], " yet");
+                break;
+            case WdbCache::LoadResult::Rejected:
+                LOG_INFO("WDB cache: ", wdbPaths_[i], " is of another build, locale or layout - not read");
+                break;
+            case WdbCache::LoadResult::Truncated:
+                LOG_WARNING("WDB cache: ", wdbPaths_[i], " is cut short - not read");
+                break;
+        }
     }
 }
 
-void GameHandler::readItemWdbOnce() {
-    if (wdbFolder_.empty() || itemWdbRead_) return;
-    itemWdbRead_ = true;
-    const auto* profile = services_.expansionRegistry ? services_.expansionRegistry->getActive() : nullptr;
-    const std::string locale = profile ? profile->locale : std::string("enUS");
-    itemWdbLocale_ = WdbCache::localeConstant(locale);
-    // Fixed now, so a later change of the working directory writes it back
-    // where it was read.
-    std::error_code ec;
-    std::filesystem::path file = std::filesystem::path(wdbFolder_) / locale / "itemcache.wdb";
-    if (const auto absolute = std::filesystem::absolute(file, ec); !ec) file = absolute;
-    itemWdbPath_ = file.string();
-    switch (itemWdb_.load(itemWdbPath_, build, itemWdbLocale_)) {
-        case WdbCache::LoadResult::Loaded:
-            LOG_INFO("Item cache: ", itemWdb_.records().size(), " answers read from ", itemWdbPath_);
-            break;
-        case WdbCache::LoadResult::Missing:
-            LOG_INFO("Item cache: no ", itemWdbPath_, " yet");
-            break;
-        case WdbCache::LoadResult::Rejected:
-            LOG_INFO("Item cache: ", itemWdbPath_, " is of another build, locale or layout - not read");
-            break;
-        case WdbCache::LoadResult::Truncated:
-            LOG_WARNING("Item cache: ", itemWdbPath_, " is cut short - not read");
-            break;
+bool GameHandler::answerFromWdb(WdbKind kind, uint32_t id) {
+    readWdbOnce();
+    if (wdbFolder_.empty() || id == 0) return false;
+    const auto& records = wdbCaches_[static_cast<size_t>(kind)].records();
+    const auto it = records.find(id);
+    if (it == records.end()) return false;
+    Opcode opcode = Opcode::SMSG_ITEM_QUERY_SINGLE_RESPONSE;
+    switch (kind) {
+        case WdbKind::Creature: opcode = Opcode::SMSG_CREATURE_QUERY_RESPONSE; break;
+        case WdbKind::GameObject: opcode = Opcode::SMSG_GAMEOBJECT_QUERY_RESPONSE; break;
+        case WdbKind::Quest: opcode = Opcode::SMSG_QUEST_QUERY_RESPONSE; break;
+        case WdbKind::NpcText: opcode = Opcode::SMSG_NPC_TEXT_UPDATE; break;
+        case WdbKind::PageText: opcode = Opcode::SMSG_PAGE_TEXT_QUERY_RESPONSE; break;
+        default: break;
     }
+    const uint16_t wire = wireOpcode(opcode);
+    if (wire == 0xFFFF) return false;
+    // The answer as it came: its id, then the record - or the record alone
+    // where it holds the id itself.
+    std::vector<uint8_t> bytes;
+    if (!WdbCache::payloadHoldsId(kind))
+        for (int i = 0; i < 4; ++i) bytes.push_back(static_cast<uint8_t>((id >> (8 * i)) & 0xff));
+    bytes.insert(bytes.end(), it->second.begin(), it->second.end());
+    wdbAnswers_.emplace_back(wire, std::move(bytes));
+    return true;
+}
+
+void GameHandler::answerKeptQueries() {
+    if (wdbAnswers_.empty()) return;
+    std::vector<network::Packet> answers;
+    answers.swap(wdbAnswers_);
+    for (auto& answer : answers) handlePacket(answer);
 }
 
 void GameHandler::loadItemWdb() {
-    readItemWdbOnce();
+    readWdbOnce();
     if (wdbFolder_.empty()) return;
+    WdbCache& itemWdb = wdbCaches_[static_cast<size_t>(WdbKind::Item)];
     std::vector<uint32_t> unreadable;
-    for (const auto& [entry, payload] : itemWdb_.records()) {
+    for (const auto& [entry, payload] : itemWdb.records()) {
         if (itemInfoCache_.count(entry)) continue;
         // The record as the answer carried it: its id, then the rest.
         std::vector<uint8_t> bytes(4 + payload.size());
@@ -1066,27 +1110,43 @@ void GameHandler::loadItemWdb() {
         }
         itemInfoCache_[entry] = std::move(data);
     }
-    for (uint32_t entry : unreadable) itemWdb_.erase(entry);
+    for (uint32_t entry : unreadable) itemWdb.erase(entry);
 }
 
-void GameHandler::keepItemRecord(uint32_t entry, std::vector<uint8_t> payload) {
-    readItemWdbOnce();
+void GameHandler::keepWdbRecord(WdbKind kind, uint32_t id, std::vector<uint8_t> payload) {
+    readWdbOnce();
     if (wdbFolder_.empty()) return;
-    itemWdb_.put(entry, std::move(payload));
+    wdbCaches_[static_cast<size_t>(kind)].put(id, std::move(payload));
 }
 
-void GameHandler::dropItemRecord(uint32_t entry) {
-    readItemWdbOnce();
+void GameHandler::dropWdbRecord(WdbKind kind, uint32_t id) {
+    readWdbOnce();
     if (wdbFolder_.empty()) return;
-    itemWdb_.erase(entry);
+    wdbCaches_[static_cast<size_t>(kind)].erase(id);
 }
 
-void GameHandler::saveItemWdb() {
-    if (wdbFolder_.empty() || !itemWdbRead_ || !itemWdb_.dirty()) return;
-    if (itemWdb_.save(itemWdbPath_, build, itemWdbLocale_)) {
-        LOG_INFO("Item cache: ", itemWdb_.records().size(), " answers written to ", itemWdbPath_);
-    } else {
-        LOG_WARNING("Item cache: could not write ", itemWdbPath_);
+void GameHandler::keepWdbAnswer(WdbKind kind, const network::Packet& packet, size_t start, size_t end,
+                                uint32_t id, bool found) {
+    if (!found) {
+        dropWdbRecord(kind, id);
+        return;
+    }
+    const auto& bytes = packet.getData();
+    const size_t from = start + (WdbCache::payloadHoldsId(kind) ? 0 : 4);
+    if (end > bytes.size() || from >= end) return;
+    keepWdbRecord(kind, id, std::vector<uint8_t>(bytes.begin() + from, bytes.begin() + end));
+}
+
+void GameHandler::saveWdbCaches() {
+    if (wdbFolder_.empty() || !wdbRead_) return;
+    for (size_t i = 0; i < wdbCaches_.size(); ++i) {
+        WdbCache& cache = wdbCaches_[i];
+        if (!cache.dirty()) continue;
+        if (cache.save(wdbPaths_[i], build, wdbLocale_)) {
+            LOG_INFO("WDB cache: ", cache.records().size(), " answers written to ", wdbPaths_[i]);
+        } else {
+            LOG_WARNING("WDB cache: could not write ", wdbPaths_[i]);
+        }
     }
 }
 
@@ -1588,7 +1648,8 @@ void GameHandler::openBook(uint32_t firstPage, uint64_t object) {
     bookPageWithSkill_ = true;
     book_.open(firstPage);
     if (const uint32_t page = book_.wanted()) {
-        if (socket && state == WorldState::IN_WORLD)
+        // pagetextcache.wdb: a page kept from an earlier run answers it.
+        if (socket && state == WorldState::IN_WORLD && !answerFromWdb(WdbKind::PageText, page))
             socket->send(PageTextQueryPacket::build(page, object != 0 ? object : playerGuid));
         return;
     }
@@ -1600,7 +1661,7 @@ void GameHandler::turnBookPage(bool on) {
     if (!(on ? book_.turnOn() : book_.turnBack())) return;
     bookPageWithSkill_ = true;
     if (const uint32_t page = book_.wanted()) {
-        if (socket && state == WorldState::IN_WORLD)
+        if (socket && state == WorldState::IN_WORLD && !answerFromWdb(WdbKind::PageText, page))
             socket->send(PageTextQueryPacket::build(page, bookObjectGuid_ != 0 ? bookObjectGuid_ : playerGuid));
         return;
     }

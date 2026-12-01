@@ -25,6 +25,13 @@
 // (0x0066cc90). A record read from the file stands as an answer until the
 // server says otherwise: a not-found answer drops it, and a cache version from
 // the realm unlike the file's empties the whole cache (0x0066fa90).
+//
+// The other answer caches are the same file with their own header constants
+// (see the factories below). Their payloads are the answer after its id as the
+// item cache's are - except the quest cache, whose payload is the whole answer,
+// its id first (the original's questcache.wdb: every payload starts with the
+// record's own id). wowcache.wdb is not one of these: it holds the Warden
+// modules, not query answers.
 
 #include <cstdint>
 #include <map>
@@ -34,13 +41,35 @@
 namespace wowee {
 namespace game {
 
+/// The answer caches kept between runs, in the order the client holds them.
+enum class WdbKind : uint8_t { Item, Creature, GameObject, Quest, NpcText, PageText, Count };
+
 class WdbCache {
 public:
+    /// The cache of one kind, its file name, and whether its payload holds the
+    /// answer's id too (the quest cache only).
+    static WdbCache forKind(WdbKind kind);
+    static const char* fileName(WdbKind kind);
+    static bool payloadHoldsId(WdbKind kind) { return kind == WdbKind::Quest; }
+
     WdbCache(uint32_t magic, uint32_t recordSize, uint32_t recordVersion)
         : magic_(magic), recordSize_(recordSize), recordVersion_(recordVersion) {}
 
     /// The item cache's header constants (0x0067cdd0 / 0x0066a980).
     static WdbCache itemCache() { return WdbCache(0x57494442u, 0x204u, 5u); }
+    /// The other answer caches, each as its loader checks the header
+    /// (magic as the original's own files start; record size and version
+    /// from the loader):
+    ///   creaturecache.wdb   'WMOB' (bytes BOMW) 0x6c   1  0x0067ba40
+    ///   gameobjectcache.wdb 'WGOB' (bytes BOGW) 0xa0   1  0x0067c0e0
+    ///   npccache.wdb        'WNPC' (bytes CPNW) 0x140  1  0x0067d470
+    ///   questcache.wdb      'WQST' (bytes TSQW) 0x28e4 3  0x0067e0e0
+    ///   pagetextcache.wdb   'WPTX' (bytes XTPW) 0xc    1  0x0067e740
+    static WdbCache creatureCache() { return WdbCache(0x574d4f42u, 0x6cu, 1u); }
+    static WdbCache gameObjectCache() { return WdbCache(0x57474f42u, 0xa0u, 1u); }
+    static WdbCache npcCache() { return WdbCache(0x574e5043u, 0x140u, 1u); }
+    static WdbCache questCache() { return WdbCache(0x57515354u, 0x28e4u, 3u); }
+    static WdbCache pageTextCache() { return WdbCache(0x57505458u, 0xcu, 1u); }
 
     /// 'deDE' -> 0x64654445, as the client holds its locale (DAT_00b38cd0).
     /// Anything but four characters is 0.

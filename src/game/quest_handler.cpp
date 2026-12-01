@@ -1023,6 +1023,9 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
                   texts.objectives.size(), "ch description=", texts.description.size(),
                   "ch objParse valid=", objs.valid);
         const QuestQueryRewardsData rwds = QuestQueryRewardsParser::parse(packet.getData(), questLogStride);
+        // questcache.wdb (0x0067e0e0): the whole answer, its id first, as the
+        // original's file holds it.
+        if (texts.valid) owner_.keepWdbAnswer(WdbKind::Quest, packet, 0, packet.getSize(), questId, true);
         if (!texts.endText.empty()) questEndTexts()[questId] = texts.endText;
         questNextInChain()[questId] = nextQuestInChain;
         const auto put = [&](QuestLogEntry& q) {
@@ -1270,6 +1273,11 @@ bool QuestHandler::requestQuestQuery(uint32_t questId, bool force) {
     if (questId == 0 || owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return false;
     if (!force && pendingQuestQueryIds_.count(questId)) return false;
 
+    // questcache.wdb: a quest kept from an earlier run answers it.
+    if (owner_.answerFromWdb(WdbKind::Quest, questId)) {
+        pendingQuestQueryIds_.insert(questId);
+        return true;
+    }
     network::Packet pkt(wireOpcode(Opcode::CMSG_QUEST_QUERY));
     pkt.writeUInt32(questId);
     owner_.getSocket()->send(pkt);
@@ -2460,7 +2468,10 @@ void QuestHandler::handleGossipMessage(network::Packet& packet) {
     gossipShowAwaitingText_ = false;
     if (currentGossip_.titleTextId > 0 && !npcTextCache_.count(currentGossip_.titleTextId)) {
         uint32_t wireOp = wireOpcode(Opcode::CMSG_NPC_TEXT_QUERY);
-        if (wireOp != 0xFFFF && owner_.getSocket()) {
+        // npccache.wdb: a text kept from an earlier run answers it.
+        if (owner_.getSocket() && owner_.answerFromWdb(WdbKind::NpcText, currentGossip_.titleTextId)) {
+            gossipShowAwaitingText_ = true;
+        } else if (wireOp != 0xFFFF && owner_.getSocket()) {
             network::Packet qPkt(static_cast<uint16_t>(wireOp));
             qPkt.writeUInt32(currentGossip_.titleTextId);
             qPkt.writeUInt64(currentGossip_.npcGuid);
@@ -2667,12 +2678,14 @@ void QuestHandler::handleGossipComplete(network::Packet& packet) {
 
 void QuestHandler::handleNpcTextUpdate(network::Packet& packet) {
     if (!packet.hasRemaining(4)) return;
+    const size_t recordStart = packet.getReadPos();
     uint32_t textId = packet.readUInt32();
     // 8 options, each probability(4) + male text + female text + lang(4) +
     // 3 x (emote delay, emote)(24) - all eight kept, both genders and their
     // weights, for 0x0058ac30 to choose from each time the window opens.
     npc_text::NpcText text;
-    for (int i = 0; i < 8; ++i) {
+    int whole = 0;
+    for (int i = 0; i < 8; ++i, ++whole) {
         if (!packet.hasRemaining(4)) break;
         auto& option = text.options[i];
         option.probability = packet.readFloat();
@@ -2687,6 +2700,8 @@ void QuestHandler::handleNpcTextUpdate(network::Packet& packet) {
             e.emote = packet.readUInt32();
         }
     }
+    // npccache.wdb (0x0067d470): the text kept as it came, all eight options.
+    if (whole == 8) owner_.keepWdbAnswer(WdbKind::NpcText, packet, recordStart, packet.getReadPos(), textId, true);
     npcTextCache_[textId] = std::move(text);
     LOG_DEBUG("NPC text update: id=", textId);
 

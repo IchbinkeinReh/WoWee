@@ -4811,6 +4811,8 @@ void EntityController::queryCreatureInfo(uint32_t entry, uint64_t guid) {
     if (!owner_.isInWorld()) return;
 
     pendingCreatureQueries.emplace(entry, guid);
+    // creaturecache.wdb: a record kept from an earlier run answers it.
+    if (owner_.answerFromWdb(WdbKind::Creature, entry)) return;
     auto packet = CreatureQueryPacket::build(entry, guid);
     owner_.getSocket()->send(packet);
 }
@@ -4820,6 +4822,8 @@ void EntityController::queryGameObjectInfo(uint32_t entry, uint64_t guid) {
     if (!owner_.isInWorld()) return;
 
     pendingGameObjectQueries_.emplace(entry, guid);
+    // gameobjectcache.wdb: a record kept from an earlier run answers it.
+    if (owner_.answerFromWdb(WdbKind::GameObject, entry)) return;
     auto packet = GameObjectQueryPacket::build(entry, guid);
     owner_.getSocket()->send(packet);
 }
@@ -4972,11 +4976,23 @@ static bool questObjectiveNames(const std::vector<GameHandler::QuestLogEntry>& l
     return false;
 }
 
+namespace {
+/// An answer the server had a record for: its id without the high bit
+/// (0x0067b840 / 0x0067bee0 drop the kept record on the high bit only).
+bool wdbAnswerFound(const network::Packet& packet, size_t recordStart) {
+    const auto& bytes = packet.getData();
+    return recordStart + 4 <= bytes.size() && (bytes[recordStart + 3] & 0x80u) == 0;
+}
+}  // namespace
+
 void EntityController::handleCreatureQueryResponse(network::Packet& packet) {
+    const size_t recordStart = packet.getReadPos();
     CreatureQueryResponseData data;
     if (!owner_.getPacketParsers()->parseCreatureQueryResponse(packet, data)) return;
 
     pendingCreatureQueries.erase(data.entry);
+    owner_.keepWdbAnswer(WdbKind::Creature, packet, recordStart, packet.getReadPos(), data.entry,
+                         wdbAnswerFound(packet, recordStart));
 
     if (data.isValid()) {
         creatureInfoCache[data.entry] = data;
@@ -5019,12 +5035,17 @@ void EntityController::handleCreatureQueryResponse(network::Packet& packet) {
 }
 
 void EntityController::handleGameObjectQueryResponse(network::Packet& packet) {
+    const size_t recordStart = packet.getReadPos();
     GameObjectQueryResponseData data;
     bool ok = owner_.getPacketParsers() ? owner_.getPacketParsers()->parseGameObjectQueryResponse(packet, data)
                              : GameObjectQueryResponseParser::parse(packet, data);
     if (!ok) return;
 
     pendingGameObjectQueries_.erase(data.entry);
+    // Kept unless the server has none (the id's high bit): an object without
+    // a name is a record all the same, as 12340's file holds them.
+    owner_.keepWdbAnswer(WdbKind::GameObject, packet, recordStart, packet.getReadPos(), data.entry,
+                         wdbAnswerFound(packet, recordStart));
     owner_.combatLogFeed().gameObjectAnswered(data.entry, data.name, data.isValid());
     // 0x0067bee0: a not-found answer drops a record already held.
     if (!data.isValid()) gameObjectInfoCache_.erase(data.entry);
@@ -5177,11 +5198,13 @@ void EntityController::handlePageTextQueryResponse(network::Packet& packet) {
         const uint32_t id = packet.readUInt32();
         if ((id & 0x80000000u) != 0) {
             owner_.bookRef().forget(id & 0x7FFFFFFFu);
+            owner_.dropWdbRecord(WdbKind::PageText, id & 0x7FFFFFFFu);
             packet.skipAll();
             return;
         }
         packet.setReadPos(start);
     }
+    const size_t recordStart = packet.getReadPos();
     PageTextQueryResponseData data;
     if (!PageTextQueryResponseParser::parse(packet, data)) {
         // The other two ways a read ends with an empty page, and the two that
@@ -5198,6 +5221,9 @@ void EntityController::handlePageTextQueryResponse(network::Packet& packet) {
                     "which is the server saying it has no such page");
         return;
     }
+
+    // pagetextcache.wdb: the page as it came (text and the next page's id).
+    owner_.keepWdbAnswer(WdbKind::PageText, packet, recordStart, packet.getReadPos(), data.pageId, true);
 
     data.text = resolveTextTokens(data.text, owner_);
 

@@ -5877,15 +5877,34 @@ public:
     void setWdbFolder(std::string folder) { wdbFolder_ = std::move(folder); }
     /// An item answer's record after its id, kept for the next run; a
     /// not-found answer (empty) drops the kept one (0x0067cbd0).
-    void keepItemRecord(uint32_t entry, std::vector<uint8_t> payload);
-    void dropItemRecord(uint32_t entry);
-    /// The item cache file read, the first time only (0x0067cdd0 reads it
-    /// once, at start-up).
-    void readItemWdbOnce();
-    /// The kept answers put into the item cache as if they had just come.
+    void keepItemRecord(uint32_t entry, std::vector<uint8_t> payload) {
+        keepWdbRecord(WdbKind::Item, entry, std::move(payload));
+    }
+    void dropItemRecord(uint32_t entry) { dropWdbRecord(WdbKind::Item, entry); }
+    /// The same for the other answer caches: the payload as the file holds it
+    /// (WdbCache::payloadHoldsId).
+    void keepWdbRecord(WdbKind kind, uint32_t id, std::vector<uint8_t> payload);
+    void dropWdbRecord(WdbKind kind, uint32_t id);
+    /// An answer just handled, kept as its record (the bytes from start to
+    /// end, less the id where the file does not hold it) - or, not found,
+    /// its kept record dropped.
+    void keepWdbAnswer(WdbKind kind, const network::Packet& packet, size_t start, size_t end, uint32_t id,
+                       bool found);
+    /// The cache files read, the first time only (0x0067ba40..0x0067f1c0
+    /// read each once, at start-up).
+    void readWdbOnce();
+    /// The kept item answers put into the item cache as if they had just come.
     void loadItemWdb();
-    /// The item cache file written, if anything changed (0x0066a980).
-    void saveItemWdb();
+    /// A query the client would send, answered from its kept record instead
+    /// (12340's caches hand a held record out without asking): the answer is
+    /// handled on the next update as the server's would be. False when no
+    /// record is kept - the caller asks the server.
+    bool answerFromWdb(WdbKind kind, uint32_t id);
+    /// The answers answerFromWdb queued, handled now.
+    void answerKeptQueries();
+    /// Every cache file written whose answers changed (0x0066a980 and its
+    /// siblings).
+    void saveWdbCaches();
     /// A trainer service's description waiting on the item it makes
     /// (0x005959d0 asks with 0x00593ca0 as the answer's callback), which
     /// says TRAINER_DESCRIPTION_UPDATE when the item arrives.
@@ -7411,11 +7430,18 @@ private:
     /// every answer's record as it came, read once from the file and written
     /// back on leaving the world. Nothing is read or written while
     /// wdbFolder_ is empty (tests, tools).
-    WdbCache itemWdb_ = WdbCache::itemCache();
+    /// The same for the creature, game object, quest, npc text and page text
+    /// answers (one file each, WdbKind order).
+    std::vector<WdbCache> wdbCaches_ = {WdbCache::itemCache(), WdbCache::creatureCache(),
+                                        WdbCache::gameObjectCache(), WdbCache::questCache(),
+                                        WdbCache::npcCache(), WdbCache::pageTextCache()};
+    std::vector<std::string> wdbPaths_ = std::vector<std::string>(wdbCaches_.size());
     std::string wdbFolder_;
-    bool itemWdbRead_ = false;
-    std::string itemWdbPath_;
-    uint32_t itemWdbLocale_ = 0;
+    bool wdbRead_ = false;
+    uint32_t wdbLocale_ = 0;
+    /// Queries answered from a kept record: the answer, as the server sent
+    /// it, handled on the next update as if it had just come.
+    std::vector<network::Packet> wdbAnswers_;
     std::unordered_set<uint32_t> pendingItemQueries_;
     std::unordered_set<uint32_t> trainerDescriptionItems_;
     std::vector<std::pair<uint32_t, uint32_t>> pendingQuestRewardItems_;

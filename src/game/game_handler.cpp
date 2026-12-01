@@ -242,11 +242,13 @@ void GameHandler::leaveWorldState(bool wasInWorld, const char* why) {
     // The combat and chat log files closed and their logging off (0x005072b0).
     if (combatLogFeed_) combatLogFeed_->closeLogFile();
     if (chatHandler_) chatHandler_->closeChatLog();
-    // The item answers kept for the next run. 12340 writes its caches at
+    // The query answers kept for the next run. 12340 writes its caches at
     // shutdown (0x00402910 -> 0x00635540 -> 0x0066fa60); every way out of
     // the world - shutdown among them, through the destructor's disconnect -
     // writes here, so a run that is killed later still keeps them.
-    saveItemWdb();
+    saveWdbCaches();
+    // Answers from them still queued were for the world left.
+    wdbAnswers_.clear();
     // A flight is of the world it was in, and so are the splines of its units.
     // The next character in glided on along the last one's way.
     if (movementHandler_) {
@@ -888,6 +890,9 @@ void GameHandler::update(float deltaTime) {
 
     updateNetworking();
     if (!socket) return;  // disconnect() may have been called
+    // Queries answered from the WDB caches, as if their answers had come.
+    answerKeptQueries();
+    if (!socket) return;
     if (state == WorldState::IN_WORLD) updatePredictedPower();
     tickAccountData(deltaTime);
     tickWorldStateUi();

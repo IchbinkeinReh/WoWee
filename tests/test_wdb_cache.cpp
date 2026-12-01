@@ -203,3 +203,129 @@ TEST_CASE("the original client's itemcache.wdb reads record for record", "[wdb]"
     }
     CHECK(parsed == in.records().size());
 }
+
+// Each answer cache's header as its loader checks it and the original's own
+// file starts (0x0067ba40 creature, 0x0067c0e0 game object, 0x0067d470 npc
+// text, 0x0067e0e0 quest, 0x0067e740 page text).
+TEST_CASE("each answer cache writes the header its 12340 loader reads", "[wdb]") {
+    using wowee::game::WdbKind;
+    struct Expect {
+        WdbKind kind;
+        const char* file;
+        const char* magic;
+        uint32_t recordSize;
+        uint32_t recordVersion;
+    };
+    const Expect expected[] = {
+        {WdbKind::Item, "itemcache.wdb", "BDIW", 0x204u, 5u},
+        {WdbKind::Creature, "creaturecache.wdb", "BOMW", 0x6cu, 1u},
+        {WdbKind::GameObject, "gameobjectcache.wdb", "BOGW", 0xa0u, 1u},
+        {WdbKind::Quest, "questcache.wdb", "TSQW", 0x28e4u, 3u},
+        {WdbKind::NpcText, "npccache.wdb", "CPNW", 0x140u, 1u},
+        {WdbKind::PageText, "pagetextcache.wdb", "XTPW", 0xcu, 1u},
+    };
+    for (const auto& e : expected) {
+        INFO(e.file);
+        CHECK(std::string(WdbCache::fileName(e.kind)) == e.file);
+        CHECK(WdbCache::payloadHoldsId(e.kind) == (e.kind == WdbKind::Quest));
+        const fs::path file = scratchFile(e.file);
+        WdbCache cache = WdbCache::forKind(e.kind);
+        REQUIRE(cache.save(file.string(), kBuild, WdbCache::localeConstant("deDE")));
+        const auto bytes = readAll(file);
+        REQUIRE(bytes.size() == 32u);
+        CHECK(std::string(bytes.begin(), bytes.begin() + 4) == e.magic);
+        CHECK(dwordAt(bytes, 12) == e.recordSize);
+        CHECK(dwordAt(bytes, 16) == e.recordVersion);
+        // And no other cache reads it.
+        for (const auto& other : expected) {
+            if (other.kind == e.kind) continue;
+            WdbCache wrong = WdbCache::forKind(other.kind);
+            CHECK(wrong.load(file.string(), kBuild, WdbCache::localeConstant("deDE")) ==
+                  WdbCache::LoadResult::Rejected);
+        }
+    }
+}
+
+namespace {
+
+std::vector<uint8_t> withId(uint32_t id, const std::vector<uint8_t>& payload) {
+    std::vector<uint8_t> record = {static_cast<uint8_t>(id & 0xff), static_cast<uint8_t>((id >> 8) & 0xff),
+                                   static_cast<uint8_t>((id >> 16) & 0xff), static_cast<uint8_t>(id >> 24)};
+    record.insert(record.end(), payload.begin(), payload.end());
+    return record;
+}
+
+}  // namespace
+
+// The original client's other caches read whole, and each record is the
+// realm's answer after its id (the quest cache's with its id) and ends where
+// the answer does. Only where the folder is named
+// (WOWEE_ORIGINAL_WDB=<...>\Cache\WDB\deDE).
+TEST_CASE("the original client's answer caches read record for record", "[wdb]") {
+    const char* dir = std::getenv("WOWEE_ORIGINAL_WDB");
+    if (!dir || !*dir) SKIP("WOWEE_ORIGINAL_WDB not set");
+    using wowee::game::WdbKind;
+    const uint32_t deDE = WdbCache::localeConstant("deDE");
+    const auto load = [&](WdbKind kind) {
+        WdbCache cache = WdbCache::forKind(kind);
+        INFO(WdbCache::fileName(kind));
+        REQUIRE(cache.load((fs::path(dir) / WdbCache::fileName(kind)).string(), kBuild, deDE) ==
+                WdbCache::LoadResult::Loaded);
+        return cache;
+    };
+
+    const WdbCache creatures = load(WdbKind::Creature);
+    CHECK_FALSE(creatures.records().empty());
+    for (const auto& [id, payload] : creatures.records()) {
+        const auto record = withId(id, payload);
+        wowee::network::Packet answer(0, record);
+        wowee::game::CreatureQueryResponseData data;
+        INFO("creature " << id);
+        REQUIRE(wowee::game::CreatureQueryResponseParser::parse(answer, data));
+        CHECK(data.entry == id);
+        CHECK(answer.getReadPos() == record.size());
+    }
+
+    const WdbCache objects = load(WdbKind::GameObject);
+    CHECK_FALSE(objects.records().empty());
+    for (const auto& [id, payload] : objects.records()) {
+        const auto record = withId(id, payload);
+        wowee::network::Packet answer(0, record);
+        wowee::game::GameObjectQueryResponseData data;
+        INFO("object " << id);
+        REQUIRE(wowee::game::GameObjectQueryResponseParser::parse(answer, data));
+        CHECK(data.entry == id);
+        CHECK(data.hasData);
+        CHECK(answer.getReadPos() == record.size());
+    }
+
+    // Npc text: eight options of probability, two texts, language and three
+    // emote pairs, as SMSG_NPC_TEXT_UPDATE after its id.
+    const WdbCache texts = load(WdbKind::NpcText);
+    CHECK_FALSE(texts.records().empty());
+    for (const auto& [id, payload] : texts.records()) {
+        wowee::network::Packet answer(0, payload);
+        INFO("npc text " << id);
+        for (int i = 0; i < 8; ++i) {
+            REQUIRE(answer.hasRemaining(4));
+            answer.readFloat();
+            answer.readString();
+            answer.readString();
+            REQUIRE(answer.hasRemaining(28));
+            for (int w = 0; w < 7; ++w) answer.readUInt32();
+        }
+        CHECK(answer.getReadPos() == payload.size());
+    }
+
+    // Quests: the payload starts with the quest's own id.
+    const WdbCache quests = load(WdbKind::Quest);
+    CHECK_FALSE(quests.records().empty());
+    for (const auto& [id, payload] : quests.records()) {
+        INFO("quest " << id);
+        REQUIRE(payload.size() >= 4);
+        CHECK(dwordAt(payload, 0) == id);
+    }
+
+    // The page text cache loads (the deDE copy holds no page).
+    load(WdbKind::PageText);
+}
