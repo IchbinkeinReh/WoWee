@@ -3116,6 +3116,23 @@ TEST_CASE("GrantLevel refuses or grants as 0x006de9e0 answers (T514)", "[replay]
     gh.setAddonEventCallback({});
 }
 
+// 0x005d3120 (SMSG_PET_BROKEN) only puts ERR_PET_BROKEN on screen.
+TEST_CASE("a broken pet bond only says so (0x005d3120)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>&) {
+        events.push_back(name);
+    });
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_PET_BROKEN));
+    s.receive(p);
+    s.handler().raiseQueuedAddonEvents();
+    CHECK(std::count(events.begin(), events.end(), std::string("UNIT_PET")) == 0);
+    CHECK(std::count(events.begin(), events.end(), std::string("PET_UI_UPDATE")) == 0);
+    CHECK(std::count(events.begin(), events.end(), std::string("UI_ERROR_MESSAGE")) == 1);
+    s.handler().setAddonEventCallback({});
+}
+
 // 0x006cf740 raises a member's stats events through 0x0060bf10 - every token
 // naming it, target too - UNIT_PET for a pet guid that moved, and the pet's
 // for every token naming the pet.

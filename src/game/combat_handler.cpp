@@ -1626,22 +1626,12 @@ void CombatHandler::handlePetCastFailed(network::Packet& packet) {
 }
 
 void CombatHandler::handlePetBroken(network::Packet& packet) {
-    // Pet bond broken (died or forcibly dismissed) - clear pet state
-    owner_.setActivePet(0);
-    owner_.petSpellListRef().clear();
-    owner_.petAutocastSpellsRef().clear();
-    owner_.petAutocastableSpellsRef().clear();
-    memset(owner_.petActionSlotsRef(), 0, sizeof(owner_.petActionSlotsRef()));
-    // ERR_PET_BROKEN on screen, which is all 0x005d3120 does. This was
-    // "Your pet has died." in English, in chat.
+    // ERR_PET_BROKEN on screen, which is all 0x005d3120 (opcode 0x2af,
+    // registered at 0x005d0000 page 0x006b0b80) does: push 0x1c4, call
+    // 0x005216f0, return 1. The pet's state and its events come from what
+    // the realm sends with the loss - SMSG_PET_SPELLS with guid 0 and the
+    // player's UNIT_FIELD_SUMMON (UNIT_PET by its watcher) - not from here.
     owner_.addUIError(interfaceString("ERR_PET_BROKEN", "Your pet has run away"));
-    // The same pair SMSG_PET_SPELLS fires, because the same two things have to
-    // be redrawn - the pet frame and the pet action bar. Losing the pet
-    // outright announced nothing while *learning one spell* announced
-    // PET_BAR_UPDATE, so a dead pet's frame and its whole ability bar stayed on
-    // screen until the next login.
-    owner_.fireAddonEvent("UNIT_PET", {"player"});
-    owner_.fireAddonEvent("PET_UI_UPDATE", {});
     LOG_INFO("SMSG_PET_BROKEN: pet bond broken");
     packet.skipAll();
 }
