@@ -1864,7 +1864,7 @@ SpellHandler::TrajectoryCast SpellHandler::buildTrajectoryCast(uint32_t spellId,
                                        shot.flight.impact);
     const uint8_t castCount = releasing ? *releasing : nextCastCount();
     out = CastSpellPacket::buildTrajectory(spellId, castCount, target, sent.launch, sent.impact, sent.pitch,
-                                           sent.speed, caster, shot.wire);
+                                           sent.speed, caster, shot.wire, movementGoesWith(caster));
     // 0x0080ac90 once it is sent: the mover's aimed cast is this spell, sent
     // now (0x006fbe30).
     aimState_.sent(spellId, clientMs());
@@ -2054,6 +2054,17 @@ void SpellHandler::releaseAimedMissiles() {
     launchAimedMissile(r.spellId, r.caster, r.castCount, queued, queuedAt);
 }
 
+bool SpellHandler::movementGoesWith(uint64_t unit) {
+    // 0x0071f060 asks 0x0071ef20 whether MSG_MOVE_STOP may go for the unit:
+    // only the active mover's, and not while a server spline carries it (a
+    // flight among them; 0x009904e0 does not let 0xb7 by).
+    if (unit == 0 || unit != owner_.activeMover()) return false;
+    auto* movement = owner_.getMovementHandler();
+    if (!movement) return true;
+    if (unit == owner_.getPlayerGuid() && movement->isOnTaxiFlight()) return false;
+    return !movement->onMoveSpline(unit);
+}
+
 bool SpellHandler::updateMissileTrajectory() {
     namespace mt = missile_trajectory;
     const uint32_t spellId = aimState_.spellId;
@@ -2070,7 +2081,8 @@ bool SpellHandler::updateMissileTrajectory() {
     const mt::Stamped sent = mt::stamp(trajectoryStampCount_, shot.aim.pitch, shot.aim.speed, shot.aim.launch,
                                        shot.flight.impact);
     owner_.getSocket()->send(UpdateMissileTrajectoryPacket::build(mover, spellId, sent.pitch, sent.speed,
-                                                                  sent.launch, sent.impact, mover, shot.wire));
+                                                                  sent.launch, sent.impact, mover, shot.wire,
+                                                                  movementGoesWith(mover)));
     LOG_INFO("Aimed cast ", spellId, " updated: pitch ", sent.pitch, " speed ", sent.speed, " lands in ",
              shot.flight.seconds, " s");
     // 0x00805180: the cast object of the mover's current cast. Target flag

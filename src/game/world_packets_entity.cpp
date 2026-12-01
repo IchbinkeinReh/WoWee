@@ -1406,7 +1406,8 @@ network::Packet CastSpellPacket::buildDestination(uint32_t spellId, float x, flo
 
 network::Packet CastSpellPacket::buildTrajectory(uint32_t spellId, uint8_t castCount, uint64_t targetGuid,
                                                  const glm::vec3& launch, const glm::vec3& impact, float pitch,
-                                                 float speed, uint64_t moverGuid, const MovementInfo& moverWire) {
+                                                 float speed, uint64_t moverGuid, const MovementInfo& moverWire,
+                                                 bool withMovement) {
     network::Packet packet(wireOpcode(Opcode::CMSG_CAST_SPELL));
     packet.writeUInt8(castCount);
     packet.writeUInt32(spellId);
@@ -1426,7 +1427,11 @@ network::Packet CastSpellPacket::buildTrajectory(uint32_t spellId, uint8_t castC
     packet.writeFloat(pitch);
     packet.writeFloat(speed);
     // 0x0071f060 -> 0x0071ef80: there is movement, its opcode, the mover and
-    // its movement.
+    // its movement - or, a spline carrying the mover, the byte 0 alone.
+    if (!withMovement) {
+        packet.writeUInt8(0);
+        return packet;
+    }
     packet.writeUInt8(1);
     packet.writeUInt32(wireOpcode(Opcode::MSG_MOVE_STOP));
     packet.writePackedGuid(moverGuid);
@@ -1436,7 +1441,8 @@ network::Packet CastSpellPacket::buildTrajectory(uint32_t spellId, uint8_t castC
 
 network::Packet UpdateMissileTrajectoryPacket::build(uint64_t casterGuid, uint32_t spellId, float pitch, float speed,
                                                      const glm::vec3& launch, const glm::vec3& impact,
-                                                     uint64_t moverGuid, const MovementInfo& moverWire) {
+                                                     uint64_t moverGuid, const MovementInfo& moverWire,
+                                                     bool withMovement) {
     // 0x006fd6b0: the guid whole, the spell, the pitch and speed, the
     // launch and impact points.
     network::Packet packet(wireOpcode(Opcode::CMSG_UPDATE_MISSILE_TRAJECTORY));
@@ -1451,7 +1457,12 @@ network::Packet UpdateMissileTrajectoryPacket::build(uint64_t casterGuid, uint32
     packet.writeFloat(impact.y);
     packet.writeFloat(impact.z);
     // 0x0071f060(unit, 0xb7, packet, 1) -> 0x0071ef80: there is movement,
-    // its opcode, the mover and its movement.
+    // its opcode, the mover and its movement - or, a spline carrying the
+    // mover (0x0071ef20), the byte 0 alone.
+    if (!withMovement) {
+        packet.writeUInt8(0);
+        return packet;
+    }
     packet.writeUInt8(1);
     packet.writeUInt32(wireOpcode(Opcode::MSG_MOVE_STOP));
     packet.writePackedGuid(moverGuid);

@@ -1176,7 +1176,9 @@ public:
     void calendarContextRemoveInvite(uint64_t eventId);
     /// CalendarContextEventSignUp (0x005bd130 -> 0x005bc5e0(row, 0)): a
     /// guild event (0x400) signed up for, where the row says not signed up.
-    void calendarContextSignUp(uint64_t eventId);
+    /// `tentative`: the byte after the event (0x005bc5e0's second argument) -
+    /// 0 to sign up, 1 for CalendarContextInviteTentative on a guild row.
+    void calendarContextSignUp(uint64_t eventId, uint8_t tentative = 0);
     /// CalendarEventHasPendingInvite (0x005bdd90): the open event among the
     /// invitations still waiting on an answer (0x005bd850).
     bool calendarOpenEventHasPendingInvite() const;
@@ -1549,7 +1551,10 @@ public:
     // Combat and Trade
     void proposeDuel(uint64_t targetGuid);
     void initiateTrade(uint64_t targetGuid);
-    void reportPlayer(uint64_t targetGuid, const std::string& reason);
+    /// ComplainChat (0x0050ed00 -> 0x0050dfd0): the remembered line that
+    /// matches (0x004fb300) reported as spam - see the definition for the
+    /// refusals.
+    void complainChat(const std::string& name, const std::string& text, uint32_t lineId);
     void stopCasting();
     void resetCastState();       // force-clear all cast/craft/queue state without sending packets
     void clearUnitCaches();      // clear per-unit cast states and aura caches

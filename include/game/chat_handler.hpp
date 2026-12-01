@@ -139,6 +139,23 @@ public:
     [[nodiscard]] bool ownsChannel(const std::string& name) const {
         return ownedChannels_.count(name) != 0;
     }
+    /// A line a player said, as the client keeps it to be reported
+    /// (0x00b75a60, 0x3c rows of 0x17c0; filled by 0x004fdd80).
+    struct RememberedLine {
+        uint32_t id = 0;            ///< +0x17b4, the line id the link carries
+        uint64_t guid = 0;          ///< +0x00
+        uint32_t senderFlags = 0;   ///< +0x08, the dword after the guid
+        std::string name;           ///< +0x0c
+        std::string text;           ///< +0xbf4, as shown
+        std::string description;    ///< +0x3c, "Type: [%d], Channel: ..."
+        uint32_t chatType = 0;      ///< +0x17ac
+        uint32_t zoneChannelId = 0; ///< +0x17b0, the channel's (+0x94), 0 for none
+        int64_t receivedAt = 0;     ///< +0x17b8, time() when it came
+    };
+    /// The newest remembered line that matches, as findChatLineSender finds
+    /// it; none when no line does.
+    [[nodiscard]] const RememberedLine* findChatLine(const std::string& name, const std::string& text,
+                                                     uint32_t lineId) const;
     /// Who sent the line with this id, or zero if it is not remembered.
     [[nodiscard]] uint64_t chatLineSender(uint32_t lineId) const {
         for (const auto& l : chatLineSenders_)
@@ -370,13 +387,7 @@ private:
     /// Bounded, because a session's chat is unbounded and only recent lines can
     /// be reported anyway.
     /// The client keeps the last 60 lines a player said (0x00b75a60, 0x3c
-    /// rows): what it can be asked about to report.
-    struct RememberedLine {
-        uint32_t id = 0;
-        uint64_t guid = 0;
-        std::string name;
-        std::string text;
-    };
+    /// rows): what it can be asked about to report (RememberedLine above).
     std::deque<RememberedLine> chatLineSenders_;
     uint32_t nextChatLineId_ = 1;
     std::unordered_map<std::string, std::vector<ChannelMember>> channelRosters_;

@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -1470,7 +1471,28 @@ void ChatHandler::deliverChatMessage(MessageChatData data, bool alreadyWaited) {
         // CanComplainChat is asked about the id before the entry is shown.
         const uint32_t lineId = nextChatLineId_++;
         if (data.senderGuid != 0) {
-            chatLineSenders_.push_back({lineId, data.senderGuid, data.senderName, data.message});
+            // 0x004fdd80: what a spam report sends back - the dword after the
+            // guid, the type, the channel's zone channel id (+0x94), when the
+            // line came, and the line described in one string.
+            RememberedLine line;
+            line.id = lineId;
+            line.guid = data.senderGuid;
+            line.senderFlags = data.senderFlags;
+            line.name = data.senderName;
+            line.text = data.message;
+            line.chatType = static_cast<uint32_t>(data.type);
+            if (!data.channelName.empty())
+                if (const auto* slot = channelSlots_.byName(data.channelName)) line.zoneChannelId = slot->zoneChannelId;
+            line.receivedAt = static_cast<int64_t>(std::time(nullptr));
+            std::vector<char> described(3000);
+            std::snprintf(described.data(), described.size(),
+                          "Type: [%d], Channel: [%s], Player Name: [%s], Sender GUID: [%016llX], "
+                          "Active player: [%016llX], Text: [%s]",
+                          static_cast<int>(line.chatType), data.channelName.c_str(), data.senderName.c_str(),
+                          static_cast<unsigned long long>(data.senderGuid),
+                          static_cast<unsigned long long>(owner_.getPlayerGuid()), data.message.c_str());
+            line.description = described.data();
+            chatLineSenders_.push_back(std::move(line));
             // Recent lines only, as many as the client keeps (60, 0x004fb300's
             // ring): a line older than that cannot be reported there either.
             constexpr size_t kRememberedLines = 60;
@@ -1942,6 +1964,12 @@ std::string ChatHandler::resolveChannelArg(const std::string& channel) const {
 
 uint64_t ChatHandler::findChatLineSender(const std::string& name, const std::string& text,
                                          uint32_t lineId) const {
+    const RememberedLine* line = findChatLine(name, text, lineId);
+    return line ? line->guid : 0;
+}
+
+const ChatHandler::RememberedLine* ChatHandler::findChatLine(const std::string& name, const std::string& text,
+                                                             uint32_t lineId) const {
     auto same = [](const std::string& a, const std::string& b) {
         if (a.size() != b.size()) return false;
         for (size_t i = 0; i < a.size(); ++i)
@@ -1953,9 +1981,9 @@ uint64_t ChatHandler::findChatLineSender(const std::string& name, const std::str
         if (!name.empty() && !same(name, it->name)) continue;
         if (!text.empty() && !same(text, it->text)) continue;
         if (lineId != 0 && lineId != it->id) continue;
-        return it->guid;
+        return &*it;
     }
-    return 0;
+    return nullptr;
 }
 
 void ChatHandler::sendChannelNameCommand(Opcode op, const std::string& channel) {

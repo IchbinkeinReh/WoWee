@@ -63,6 +63,28 @@ TEST_CASE("the trajectory update names the caster whole, then the spell and the 
     CHECK(Bytes(b.begin() + movementAt, b.end()) == movement.getData());
 }
 
+// 0x0071f060: where 0x0071ef20 refuses (not the active mover, or a server
+// spline carrying it) the byte 0 and nothing after it - for the update and
+// the aimed cast alike.
+TEST_CASE("a trajectory with no movement ends in the byte 0", "[missile]") {
+    MovementInfo wire;
+    const Bytes update = UpdateMissileTrajectoryPacket::build(0x42, 0xBEEF, 0.75f, 42.0f, glm::vec3(1, 2, 3),
+                                                              glm::vec3(4, 5, 6), 0x42, wire, false)
+                             .getData();
+    REQUIRE(update.size() == 45u);
+    CHECK(update[44] == 0);
+    const Bytes cast = CastSpellPacket::buildTrajectory(49872, 3, 0, glm::vec3(1, 2, 3), glm::vec3(4, 5, 6), 0.5f,
+                                                        20.0f, 0x42, wire, false)
+                           .getData();
+    REQUIRE_FALSE(cast.empty());
+    CHECK(cast.back() == 0);
+    const Bytes moving = CastSpellPacket::buildTrajectory(49872, 3, 0, glm::vec3(1, 2, 3), glm::vec3(4, 5, 6),
+                                                          0.5f, 20.0f, 0x42, wire)
+                             .getData();
+    CHECK(moving.size() > cast.size());
+    CHECK(moving[cast.size() - 1] == 1);
+}
+
 TEST_CASE("the projectile position is the caster, spell, cast count and point", "[missile]") {
     const Bytes b =
         UpdateProjectilePositionPacket::build(0x0000000000ABCDEFull, 61234, 7, glm::vec3(10.5f, -3.0f, 99.25f))

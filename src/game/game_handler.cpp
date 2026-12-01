@@ -5057,7 +5057,7 @@ void GameHandler::calendarContextRemoveInvite(uint64_t eventId) {
     setCalendarActionPending(true);
 }
 
-void GameHandler::calendarContextSignUp(uint64_t eventId) {
+void GameHandler::calendarContextSignUp(uint64_t eventId, uint8_t tentative) {
     // 0x005bd130: only a guild event; 0x005bc5e0: nothing pending, and the
     // row's status (+0xa8) 7, not signed up; the player in view.
     if (eventId == 0 || calendarActionPending_ || !socket ||
@@ -5068,7 +5068,7 @@ void GameHandler::calendarContextSignUp(uint64_t eventId) {
     if (row.invite && row.invite->status != kNotSignedUp) return;
     network::Packet packet(wireOpcode(Opcode::CMSG_CALENDAR_EVENT_SIGNUP));
     packet.writeUInt64(eventId);
-    packet.writeUInt8(0);
+    packet.writeUInt8(tentative);
     socket->send(packet);
     setCalendarActionPending(true);
 }

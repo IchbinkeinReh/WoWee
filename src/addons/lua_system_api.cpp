@@ -455,6 +455,23 @@ static int calendarInviteType(const CalendarRecord& rec) {
     return (rec.flags & wowee::game::calendar_flag::kGuildEvent) != 0 && (rec.invite.flags & 8u) != 0 ? 2 : 1;
 }
 
+/// CalendarContextInviteAvailable / Decline / Tentative (0x005bab50,
+/// 0x005bad00, 0x005bcf30): the RSVP (0x005b9860) - except on a guild event
+/// the player signed up to (flags 0x400, invite flags 8), which takes no
+/// RSVP: Tentative there is EVENT_SIGNUP with 1 (0x005bc5e0(row, 1)),
+/// Available and Decline send nothing.
+static int calendarRespondFromContext(lua_State* L, uint32_t status, const char* usage) {
+    std::optional<CalendarRecord> rec;
+    if (!calendarRecordArg(L, rec)) return luaL_error(L, "%s", usage);
+    auto* gh = getGameHandler(L);
+    if (!gh || !rec || !rec->event) return 0;
+    if (calendarInviteType(*rec) == 2) {
+        if (status == 8) gh->calendarContextSignUp(rec->event->eventId, 1);
+        return 0;
+    }
+    return calendarRespondToContextInvite(L, rec->event->eventId, status);
+}
+
 /// 0x005b8040: a holiday's (flags 8) day of a run of two or more - its
 /// first "START", its last "END", the rest "ONGOING" - else "".
 /// A Holidays.dbc row's name, description and texture (0x005b9430,
@@ -13161,26 +13178,18 @@ void registerSystemLuaAPI(lua_State* L) {
                 {"CalendarContextInviteAvailable", [](lua_State* L) -> int {
             // 0x005bab50: three numbers naming a row, or the row the menu
             // is about; with neither, the usage error.
-            uint64_t named = 0;
-            if (!calendarNamedOrContextEvent(L, named))
-                return luaL_error(L, "Usage: CalendarContextInviteAvailable([-1.0.1], monthDay, index)");
-            return calendarRespondToContextInvite(L, named, 1);   // accepted
+            return calendarRespondFromContext(L, 1,   // accepted
+                                              "Usage: CalendarContextInviteAvailable([-1.0.1], monthDay, index)");
         }},
                 {"CalendarContextInviteDecline", [](lua_State* L) -> int {
-            // 0x005bad00: three numbers naming a row, or the row the menu
-            // is about; with neither, the usage error.
-            uint64_t named = 0;
-            if (!calendarNamedOrContextEvent(L, named))
-                return luaL_error(L, "Usage: CalendarContextInviteDecline([-1.0.1], monthDay, index)");
-            return calendarRespondToContextInvite(L, named, 2);   // declined
+            // 0x005bad00: as Available.
+            return calendarRespondFromContext(L, 2,   // declined
+                                              "Usage: CalendarContextInviteDecline([-1.0.1], monthDay, index)");
         }},
                 {"CalendarContextInviteTentative", [](lua_State* L) -> int {
-            // 0x005bcf30: three numbers naming a row, or the row the menu
-            // is about; with neither, the usage error.
-            uint64_t named = 0;
-            if (!calendarNamedOrContextEvent(L, named))
-                return luaL_error(L, "Usage: Script_CalendarContextInviteTentative([-1.0.1], monthDay, index)");
-            return calendarRespondToContextInvite(L, named, 8);   // tentative
+            // 0x005bcf30: as Available.
+            return calendarRespondFromContext(
+                L, 8, "Usage: Script_CalendarContextInviteTentative([-1.0.1], monthDay, index)");   // tentative
         }},
                 {"CalendarContextInviteRemove", [](lua_State* L) -> int {
             // 0x005bd040: three numbers naming a row, or the row the menu

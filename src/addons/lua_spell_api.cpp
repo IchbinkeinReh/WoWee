@@ -1662,33 +1662,42 @@ static int lua_GetRaidTargetIndex(lua_State* L) {
     return 1;
 }
 
-// SetRaidTarget(unit, index) - set raid marker (1-8, or 0 to clear)
+// SetRaidTarget(unit, index) (0x00574ab0) - set a raid marker.
 static int lua_SetRaidTarget(lua_State* L) {
+    // A unit (a string) and an index (a number), or the usage error.
+    if (!lua_isstring(L, 1) || !lua_isnumber(L, 2)) return luaL_error(L, "Usage: SetRaidTarget(unit, index)");
     auto* gh = getGameHandler(L);
     if (!gh) return 0;
-    const char* uid = luaL_optstring(L, 1, "target");
-    int index = static_cast<int>(luaL_checknumber(L, 2));
-    std::string uidStr(uid);
+    std::string uidStr(lua_tostring(L, 1));
     toLowerInPlace(uidStr);
     uint64_t guid = resolveUnitGuid(gh, uidStr);
     if (guid == 0) return 0;
-    // SetRaidTarget (0x00574ab0): a mark for a player outside the group who
-    // is not of the player's side and peaceable (0x00729b30) is refused with
-    // ERR_INVALID_RAID_TARGET - enemy players are not marked.
-    if (index >= 1 && index <= 8 && guid != gh->getPlayerGuid() && !gh->isPlayerOrGroupUnit(guid)) {
+    // The index rounded and taken as a byte, less one: 0-7 is a mark; anything
+    // else (0, 9, -1, ...) clears the mark the unit wears.
+    const uint32_t slot = (static_cast<uint32_t>(std::lround(lua_tonumber(L, 2))) & 0xffu) - 1u;
+    if (slot >= 8) {
+        gh->setRaidMark(guid, 0xFF);
+        return 0;
+    }
+    // A unit outside the raid and party: it must be in view as a unit
+    // (ERR_GENERIC_NO_TARGET, error 199), and a player of it who is not of
+    // the player's side and peaceable (0x00729b30) is refused with
+    // ERR_INVALID_RAID_TARGET (0x1f2) - enemy players are not marked.
+    if (guid != gh->getPlayerGuid() && !gh->isPlayerOrGroupUnit(guid)) {
         auto entity = gh->getEntityManager().getEntity(guid);
-        if (entity && entity->getType() == game::ObjectType::PLAYER &&
-            !gh->unitsCooperate(gh->getPlayerGuid(), guid)) {
+        if (!entity || !entity->isUnit()) {
+            gh->playGameErrorSound("ERR_GENERIC_NO_TARGET");
+            gh->addUIError(game::interfaceString("ERR_GENERIC_NO_TARGET", "You have no target."));
+            return 0;
+        }
+        if (entity->getType() == game::ObjectType::PLAYER && !gh->unitsCooperate(gh->getPlayerGuid(), guid)) {
             gh->playGameErrorSound("ERR_INVALID_RAID_TARGET");
             gh->addUIError(game::interfaceString("ERR_INVALID_RAID_TARGET",
                                                  "You can't mark that target."));
             return 0;
         }
     }
-    if (index >= 1 && index <= 8)
-        gh->setRaidMark(guid, static_cast<uint8_t>(index - 1));
-    else if (index == 0)
-        gh->setRaidMark(guid, 0xFF); // clear
+    gh->setRaidMark(guid, static_cast<uint8_t>(slot));
     return 0;
 }
 

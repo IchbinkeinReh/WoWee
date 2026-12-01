@@ -99,8 +99,8 @@ bool MessageChatParser::parse(network::Packet& packet, MessageChatData& data, bo
     // Read sender GUID
     data.senderGuid = packet.readUInt64();
 
-    // Read unknown field
-    packet.readUInt32();
+    // The dword after the guid, which a spam report sends back (0x0050dfd0).
+    data.senderFlags = packet.readUInt32();
 
     // Type-specific data
     // WoW 3.3.5 SMSG_MESSAGECHAT format: after senderGuid+unk, most types
@@ -729,16 +729,19 @@ network::Packet DelVoiceIgnorePacket::build(uint64_t muteGuid) {
     return packet;
 }
 
-network::Packet ComplainPacket::build(uint64_t targetGuid, const std::string& reason) {
+network::Packet ComplainPacket::build(uint64_t targetGuid, uint32_t senderFlags, uint32_t chatType,
+                                      uint32_t zoneChannelId, uint32_t ageSeconds, const std::string& description) {
+    // 0x0050dfd0: 1 (a chat line), the sender, the record's +0x08, +0x17ac
+    // (type), +0x17b0 (channel), now less +0x17b8 (age), +0x3c (description).
     network::Packet packet(wireOpcode(Opcode::CMSG_COMPLAIN));
-    packet.writeUInt8(1);               // complaintType: 1 = spam
+    packet.writeUInt8(1);
     packet.writeUInt64(targetGuid);
-    packet.writeUInt32(0);              // unk
-    packet.writeUInt32(0);              // messageType
-    packet.writeUInt32(0);              // channelId
-    packet.writeUInt32(static_cast<uint32_t>(time(nullptr))); // timestamp
-    packet.writeString(reason);
-    LOG_DEBUG("Built CMSG_COMPLAIN: target=0x", std::hex, targetGuid, std::dec, " reason=", reason);
+    packet.writeUInt32(senderFlags);
+    packet.writeUInt32(chatType);
+    packet.writeUInt32(zoneChannelId);
+    packet.writeUInt32(ageSeconds);
+    packet.writeString(description);
+    LOG_DEBUG("Built CMSG_COMPLAIN: target=0x", std::hex, targetGuid, std::dec, " type=", chatType);
     return packet;
 }
 

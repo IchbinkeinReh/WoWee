@@ -362,13 +362,32 @@ int getSkirmishQueueCount(lua_State* L) {
 
 int getSkirmishQueuePlayerInfo(lua_State*) { return 0; }
 
-/// CommentatorStartSkirmishMatch(name1, name2[, n]) (0x0056b0b0): command 2
-/// with the two players by name (0x0074d120).
+/// A guid written in hex (0x0074d120): an optional "0x" (either case) and up
+/// to sixteen digits of either case, read until the first that is none.
+uint64_t hexGuid(const char* text) {
+    if (!text) return 0;
+    if (text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) text += 2;
+    uint64_t guid = 0;
+    for (int i = 0; i < 16; ++i) {
+        const char c = text[i];
+        uint64_t digit = 0;
+        if (c >= '0' && c <= '9') digit = static_cast<uint64_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') digit = static_cast<uint64_t>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') digit = static_cast<uint64_t>(c - 'A' + 10);
+        else break;
+        guid = (guid << 4) | digit;
+    }
+    return guid;
+}
+
+/// CommentatorStartSkirmishMatch(guid1, guid2[, n]) (0x0056b0b0): command 2
+/// with the two players' guids, each given as a hex string (0x0074d120) -
+/// not unit tokens or names.
 int startSkirmishMatch(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!isCommentator(gh) || !lua_isstring(L, 1) || !lua_isstring(L, 2)) return 0;
-    const uint64_t a = resolveUnitOrName(gh, lua_tostring(L, 1));
-    const uint64_t b = resolveUnitOrName(gh, lua_tostring(L, 2));
+    const uint64_t a = hexGuid(lua_tostring(L, 1));
+    const uint64_t b = hexGuid(lua_tostring(L, 2));
     const uint32_t n = lua_isnumber(L, 3) ? static_cast<uint32_t>(lua_tonumber(L, 3)) : 0xFFFFFFFFu;
     sendSkirmish(gh, 2, 1, a, b, n);
     return 0;

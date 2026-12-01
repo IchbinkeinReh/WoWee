@@ -6620,6 +6620,65 @@ TEST_CASE("whispers the client refuses itself (0x0050be70)", "[replay][interface
     CHECK(s.sent().of(Opcode::CMSG_CHAT_IGNORED).size() == 2);
 }
 
+// ComplainChat (0x0050dfd0): the line's record sent back - the dword after
+// the guid, the type, the channel, the age and its description - only with
+// complaints on, and once: a second report says COMPLAINT_ADDED and sends
+// nothing.
+TEST_CASE("a chat line reported as spam sends its record once (0x0050dfd0)", "[replay][interface]") {
+    Session s;
+    s.setConnected(true);
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    wowee::game::GameHandlerTestAccess::setCharacter(s.handler(), "A", "Locki", Session::kPlayerGuid);
+    Interface ui(s);
+    constexpr uint64_t kSpammer = 0x0000000000000999ull;
+    wowee::network::Packet name(wowee::game::wireOpcode(Opcode::SMSG_NAME_QUERY_RESPONSE));
+    name.writePackedGuid(kSpammer);
+    name.writeUInt8(0);
+    name.writeString("Hugo");
+    name.writeString("");
+    for (int i = 0; i < 4; ++i) name.writeUInt8(i == 0 ? 2 : 0);
+    s.receive(name);
+    wowee::network::Packet say(wowee::game::wireOpcode(Opcode::SMSG_MESSAGECHAT));
+    say.writeUInt8(0x01);
+    say.writeUInt32(1);
+    say.writeUInt64(kSpammer);
+    say.writeUInt32(0x55);
+    say.writeUInt64(kSpammer);
+    const std::string text = "billig gold";
+    say.writeUInt32(static_cast<uint32_t>(text.size() + 1));
+    say.writeString(text);
+    say.writeUInt8(0);
+    s.receive(say);
+    const auto complaints = [&] { return s.sent().of(Opcode::CMSG_COMPLAIN); };
+    // Complaints off: nothing.
+    ui.run("ComplainChat('Hugo')");
+    CHECK(complaints().empty());
+    wowee::network::Packet status(wowee::game::wireOpcode(Opcode::SMSG_FEATURE_SYSTEM_STATUS));
+    status.writeUInt8(2);
+    status.writeUInt8(0);
+    s.receive(status);
+    ui.run("ComplainChat('Hugo')");
+    REQUIRE(complaints().size() == 1);
+    const auto& b = complaints()[0].getData();
+    REQUIRE(b.size() > 1 + 8 + 16);
+    CHECK(b[0] == 1);
+    const auto u32 = [&](size_t at) {
+        return static_cast<uint32_t>(b[at]) | (static_cast<uint32_t>(b[at + 1]) << 8) |
+               (static_cast<uint32_t>(b[at + 2]) << 16) | (static_cast<uint32_t>(b[at + 3]) << 24);
+    };
+    CHECK(u32(1) == 0x999u);
+    CHECK(u32(9) == 0x55u);     // the dword after the guid
+    CHECK(u32(13) == 0x01u);    // SAY
+    CHECK(u32(17) == 0u);       // no channel
+    CHECK(u32(21) < 5u);        // seconds since it came
+    const std::string described(b.begin() + 25, b.end() - 1);
+    CHECK(described.rfind("Type: [1], Channel: [], Player Name: [Hugo], Sender GUID: [0000000000000999]", 0) == 0);
+    CHECK(described.find("Text: [billig gold]") != std::string::npos);
+    // Again: said, not sent.
+    ui.run("ComplainChat('Hugo')");
+    CHECK(complaints().size() == 1);
+}
+
 // T398: an incoming quest link is recoloured for the reader (0x00509dd0 with
 // 0x0061e540): a level-3 quest is grey at 80, -1 is the reader's own level,
 // an escaped '||Hquest:' is text.
@@ -11369,6 +11428,28 @@ TEST_CASE("alone, the same raid icon again takes it off (T500)", "[replay][inter
     CHECK(ui.is("GetRaidTargetIndex('player') == 5"));
     ui.run("SetRaidTarget('player', 5)");
     CHECK(ui.is("GetRaidTargetIndex('player') == nil"));
+    CHECK(s.sent().of(Opcode::MSG_RAID_TARGET_UPDATE).empty());
+}
+
+// SetRaidTarget (0x00574ab0): the index rounded and taken as a byte - 1-8 a
+// mark (257 is 1), anything else clears the unit's mark; the usage error
+// without a unit string and an index number.
+TEST_CASE("SetRaidTarget clears for an index outside 1-8 and rounds it", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("SetRaidTarget('player', 3)");
+    CHECK(ui.is("GetRaidTargetIndex('player') == 3"));
+    ui.run("SetRaidTarget('player', 9)");
+    CHECK(ui.is("GetRaidTargetIndex('player') == nil"));
+    ui.run("SetRaidTarget('player', 257)");
+    CHECK(ui.is("GetRaidTargetIndex('player') == 1"));
+    ui.run("SetRaidTarget('player', -1)");
+    CHECK(ui.is("GetRaidTargetIndex('player') == nil"));
+    ui.run("SetRaidTarget('player', 2.6)");
+    CHECK(ui.is("GetRaidTargetIndex('player') == 3"));
+    ui.run("ok = pcall(SetRaidTarget, 'player')");
+    CHECK(ui.is("ok == false"));
     CHECK(s.sent().of(Opcode::MSG_RAID_TARGET_UPDATE).empty());
 }
 

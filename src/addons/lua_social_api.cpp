@@ -2533,10 +2533,8 @@ void registerSocialLuaAPI(lua_State* L) {
                 return luaL_error(L, "Usage: ComplainChat(lineID) or ComplainChat(name) or ComplainChat(name, text)");
             }
             auto* gh = getGameHandler(L);
-            auto* chat = gh ? gh->getChatHandler() : nullptr;
-            if (!chat || (lineId == 0 && name.empty())) return 0;
-            const uint64_t guid = chat->findChatLineSender(name, text, lineId);
-            if (guid != 0) gh->reportPlayer(guid, "");
+            if (!gh || (lineId == 0 && name.empty())) return 0;
+            gh->complainChat(name, text, lineId);
             return 0;
         }},
                 // The petition *vendor* - the guild master or arena

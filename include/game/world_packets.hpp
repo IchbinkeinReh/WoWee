@@ -834,6 +834,9 @@ struct MessageChatData {
     ChatType type;
     ChatLanguage language;
     uint64_t senderGuid = 0;
+    /// The dword after the sender's guid, kept with the line for a spam
+    /// report (0x00509dd0's tenth argument, the line record's +0x08).
+    uint32_t senderFlags = 0;
     std::string senderName;
     uint64_t receiverGuid = 0;
     std::string receiverName;
@@ -1168,7 +1171,11 @@ public:
 /** CMSG_COMPLAIN packet builder (player report) */
 class ComplainPacket {
 public:
-    static network::Packet build(uint64_t targetGuid, const std::string& reason);
+    /// A chat line reported as spam (0x0050dfd0): type 1, the sender, the
+    /// line record's +0x08, its chat type, its channel's zone channel id,
+    /// its age in seconds and its description.
+    static network::Packet build(uint64_t targetGuid, uint32_t senderFlags, uint32_t chatType,
+                                 uint32_t zoneChannelId, uint32_t ageSeconds, const std::string& description);
 };
 
 // ============================================================
@@ -2692,9 +2699,12 @@ public:
     /// (0x40) points added, then the pitch and speed it leaves with
     /// (0x00809f80), then the mover's movement as MSG_MOVE_STOP carries it
     /// (0x0071f060). Points in wire coordinates, on no transport.
+    /// `withMovement` false: the byte 0 and no movement, where a server
+    /// spline carries the mover (0x0071ef20 refuses MSG_MOVE_STOP then).
     static network::Packet buildTrajectory(uint32_t spellId, uint8_t castCount, uint64_t targetGuid,
                                            const glm::vec3& launch, const glm::vec3& impact, float pitch,
-                                           float speed, uint64_t moverGuid, const MovementInfo& moverWire);
+                                           float speed, uint64_t moverGuid, const MovementInfo& moverWire,
+                                           bool withMovement = true);
     /// The same cast by the player's pet - a vehicle it drives among them:
     /// CMSG_PET_CAST_SPELL, the caster's guid ahead of the body
     /// (0x0080ac90).
@@ -2709,7 +2719,7 @@ class UpdateMissileTrajectoryPacket {
 public:
     static network::Packet build(uint64_t casterGuid, uint32_t spellId, float pitch, float speed,
                                  const glm::vec3& launch, const glm::vec3& impact, uint64_t moverGuid,
-                                 const MovementInfo& moverWire);
+                                 const MovementInfo& moverWire, bool withMovement = true);
 };
 
 /// CMSG_UPDATE_PROJECTILE_POSITION (0x4be, 0x00703640): where a missile of

@@ -441,7 +441,6 @@ public:
     void acceptDuel();
     void forfeitDuel();
     void proposeDuel(uint64_t targetGuid);
-    void reportPlayer(uint64_t targetGuid, const std::string& reason);
     [[nodiscard]] bool hasPendingDuelRequest() const { return pendingDuelRequest_; }
     [[nodiscard]] const std::string& getDuelChallengerName() const { return duelChallengerName_; }
     /// 0x00c22b60: the player challenged (0x005cf950) or challenging

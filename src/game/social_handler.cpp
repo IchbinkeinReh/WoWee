@@ -2473,16 +2473,6 @@ void SocialHandler::proposeDuel(uint64_t targetGuid) {
     duelOpponentGuid_ = targetGuid;
 }
 
-void SocialHandler::reportPlayer(uint64_t targetGuid, const std::string& reason) {
-    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    // Nothing said here: the answer is the server's SMSG_COMPLAIN_RESULT
-    // (COMPLAINT_ADDED). These printed English lines.
-    if (targetGuid == 0) return;
-    auto packet = ComplainPacket::build(targetGuid, reason);
-    owner_.getSocket()->send(packet);
-    LOG_INFO("Reported player: 0x", std::hex, targetGuid, std::dec, " reason=", reason);
-}
-
 void SocialHandler::handleDuelRequested(network::Packet& packet) {
     if (!packet.hasRemaining(16)) { packet.skipAll(); return; }
     // The flag first, then the challenger. Read the other way round, the
@@ -2690,6 +2680,8 @@ void SocialHandler::disbandArenaTeam(uint32_t teamId) {
 void SocialHandler::reportMailSpam(uint64_t senderGuid, uint32_t mailId) {
     if (senderGuid == 0) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    // 0x0056faf0: not while a mail request is unanswered (0x00beb1e4).
+    if (auto* inventory = owner_.getInventoryHandler(); inventory && inventory->mailBusy()) return;
     if (!owner_.complaintsEnabled()) return;
     if (!owner_.isMailboxOpen()) return;
     if (owner_.reportedBeforeOrNote(senderGuid)) {
@@ -2704,6 +2696,14 @@ void SocialHandler::reportMailSpam(uint64_t senderGuid, uint32_t mailId) {
     packet.writeUInt32(mailId);
     packet.writeUInt32(0);
     owner_.getSocket()->send(packet);
+    // The letter's window closed (CLOSE_INBOX_ITEM, event 0x1c5, with its
+    // place from 1), then the inbox asked for again (0x23a).
+    const auto& inbox = owner_.getMailInbox();
+    for (size_t i = 0; i < inbox.size(); ++i) {
+        if (inbox[i].messageId != mailId) continue;
+        owner_.fireAddonEvent("CLOSE_INBOX_ITEM", {std::to_string(i + 1)});
+        break;
+    }
     owner_.refreshMailList();
 }
 

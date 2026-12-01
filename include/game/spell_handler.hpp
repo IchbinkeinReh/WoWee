@@ -1217,6 +1217,9 @@ private:
     /// it is marked aimed and its missile launched on the new arc. True when
     /// that missile was launched.
     bool updateMissileTrajectory();
+    /// Whether an aimed cast's packet carries the unit's movement
+    /// (0x0071f060 -> 0x0071ef20): the active mover's, no spline carrying it.
+    bool movementGoesWith(uint64_t unit);
     /// The aimed cast the active mover has going (+0xf68..+0xf78).
     missile_trajectory::AimState aimState_;
     /// 0x00d3f4ec.

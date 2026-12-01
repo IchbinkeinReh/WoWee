@@ -2709,8 +2709,26 @@ void GameHandler::initiateTrade(uint64_t targetGuid) {
     if (inventoryHandler_) inventoryHandler_->initiateTrade(targetGuid);
 }
 
-void GameHandler::reportPlayer(uint64_t targetGuid, const std::string& reason) {
-    if (socialHandler_) socialHandler_->reportPlayer(targetGuid, reason);
+void GameHandler::complainChat(const std::string& name, const std::string& text, uint32_t lineId) {
+    if (getState() != WorldState::IN_WORLD || !getSocket() || !chatHandler_) return;
+    const ChatHandler::RememberedLine* line = chatHandler_->findChatLine(name, text, lineId);
+    if (!line || line->guid == 0) return;
+    // 0x004ffdc0: the player in view, complaints on (0x00bceffc), not the
+    // player's own line, not a friend's.
+    if (!getEntityManager().getEntity(playerGuid) || !complaintsEnabled() || line->guid == playerGuid) return;
+    for (const auto& contact : getContacts())
+        if (contact.isFriend() && contact.guid == line->guid) return;
+    // 0x0050dfd0: one reported before is said so and not sent again
+    // (0x006b3700), else noted (0x006b3750) and reported. Nothing else is
+    // said: the answer is the server's SMSG_COMPLAIN_RESULT.
+    if (reportedBeforeOrNote(line->guid)) {
+        addSystemChatMessage(interfaceString("COMPLAINT_ADDED", "Complaint Registered."));
+        return;
+    }
+    const int64_t age = static_cast<int64_t>(std::time(nullptr)) - line->receivedAt;
+    getSocket()->send(ComplainPacket::build(line->guid, line->senderFlags, line->chatType, line->zoneChannelId,
+                                            static_cast<uint32_t>(age), line->description));
+    LOG_INFO("Reported chat line ", line->id, " of 0x", std::hex, line->guid, std::dec);
 }
 
 void GameHandler::stopCasting() {
