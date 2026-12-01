@@ -142,6 +142,33 @@ std::string ownName(GameHandler& gh) {
     return name;
 }
 
+/// The four party slots (0xbd1948) a roster fills, in order.
+std::vector<uint64_t> partySlotsOf(const GroupListData& group, uint64_t self) {
+    std::vector<uint64_t> slots;
+    for (int slot = 1; slot <= 4; ++slot)
+        if (const uint64_t guid = partySlotGuid(group, self, slot)) slots.push_back(guid);
+    return slots;
+}
+
+/// 0x0052d6e0 emptying the slots: each slot's unit in sight, then the player,
+/// judged again with the units answering to them (0x0071f8f0(1)).
+void judgeEmptiedPartySlots(GameHandler& gh, const std::vector<uint64_t>& slots) {
+    for (const uint64_t guid : slots) {
+        const auto entity = gh.getEntityManager().getEntity(guid);
+        if (entity && entity->isUnit()) unitReactionChanged(gh, guid, true);
+    }
+    unitReactionChanged(gh, gh.getPlayerGuid(), true);
+}
+
+/// 0x0052d410 filling a slot: the member if it is a player in sight, and the
+/// player while the party count held (0xbd1998, written after the slots) is
+/// none (0x0071f8f0(1) each).
+void judgeFilledPartySlot(GameHandler& gh, uint64_t guid, bool partyCountWasNone) {
+    const auto entity = gh.getEntityManager().getEntity(guid);
+    if (entity && entity->getType() == ObjectType::PLAYER) unitReactionChanged(gh, guid, true);
+    if (partyCountWasNone) unitReactionChanged(gh, gh.getPlayerGuid(), true);
+}
+
 } // namespace
 
 static bool parseInspectEquipmentPayload(network::Packet& packet,
@@ -580,12 +607,15 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
         // ERR_GROUP_DISBANDED twice, on screen and in chat, in English.
         const bool wasInGroup = !partyData.members.empty();
         const bool wasRaid = groupIsRaid(partyData.groupType);
+        const std::vector<uint64_t> slots = partySlotsOf(partyData, owner_.getPlayerGuid());
         partyData.members.clear();
         partyData.memberCount = 0;
         partyData.groupType = 0;   // a raid of one is a group too (isEmpty)
         partyData.leaderGuid = 0;
         if (wasInGroup)
             gameError(owner_, ErrTo::Chat, "ERR_GROUP_DISBANDED", "Your group has been disbanded.");
+        // 0x0052d6e0(1): the slots and the player judged again, then its events.
+        judgeEmptiedPartySlots(owner_, slots);
         firePartyClearedEvents(wasRaid);
         // That handler then drops the pending summon (0x0055b120) and fires
         // CANCEL_SUMMON (455) whatever was pending: a summon offer dies with the
@@ -3117,6 +3147,8 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
     const bool wasInGroup = !partyData.isEmpty();
     const bool wasRaid = wasInGroup && groupIsRaid(partyData.groupType);
     const std::vector<GroupMember> prevMembers = partyData.members;
+    const std::vector<uint64_t> prevSlots = partySlotsOf(partyData, owner_.getPlayerGuid());
+    const bool partyCountWasNone = realGroup_.partyCount == 0;
     GroupListData incoming;
     const bool parsed = GroupListParser::parse(packet, incoming, hasRoles, hasBattleGroupFlag);
     // 0x006d8870 :6814-6845: a roster with a group guid and a send counter is
@@ -3138,6 +3170,13 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
     }
     partyData = std::move(incoming);
     if (!parsed) return;
+    // 0x006d8870 empties the party slots (0x0052d6e0(0)) and fills them again
+    // from the player's subgroup (0x0052d410), each judging reactions again
+    // (0x0071f8f0(1): UNIT_FACTION; for the player the quest givers asked
+    // again) - before the leader and the counts are set.
+    judgeEmptiedPartySlots(owner_, prevSlots);
+    for (const uint64_t guid : partySlotsOf(partyData, owner_.getPlayerGuid()))
+        judgeFilledPartySlot(owner_, guid, partyCountWasNone);
     // 0x006d8870 empties the party (0x0052d6e0(0), the finder dungeon with
     // it) and then sets the roster's dungeon (0x0052c0a0), which says
     // LFG_UPDATE when that changes it - for every roster of a finder group.
@@ -3363,11 +3402,14 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
 void SocialHandler::handleGroupUninvite(network::Packet& packet) {
     (void)packet;
     const bool wasRaid = groupIsRaid(partyData.groupType);
+    const std::vector<uint64_t> slots = partySlotsOf(partyData, owner_.getPlayerGuid());
     partyData = GroupListData{};
     // 0x006cbe10 empties the party first (0x0052d6e0(1), which is where the
-    // events come from), then shows ERR_UNINVITE_YOU, then drops the pending
-    // summon (0x0055b120) and fires CANCEL_SUMMON (455). The order is the
-    // handler's own; the events go out before the line, and 455 after it.
+    // events come from, after the slots and the player are judged again),
+    // then shows ERR_UNINVITE_YOU, then drops the pending summon (0x0055b120)
+    // and fires CANCEL_SUMMON (455). The order is the handler's own; the
+    // events go out before the line, and 455 after it.
+    judgeEmptiedPartySlots(owner_, slots);
     firePartyClearedEvents(wasRaid);
     // ERR_UNINVITE_YOU, a system line (0x006cbe10). This said it in English,
     // on screen and in chat.

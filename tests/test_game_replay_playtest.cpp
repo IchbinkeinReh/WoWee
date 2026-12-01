@@ -3017,6 +3017,69 @@ TEST_CASE("a unit's reaction watchers judge it again (0x0071f8f0)", "[replay][fi
     s.handler().setAddonEventCallback({});
 }
 
+// 0x006d8870 empties the party slots (0x0052d6e0(0)) and fills them again
+// (0x0052d410), each judging reactions again (0x0071f8f0(1)); the player's
+// cascade asks the quest givers again. SMSG_GROUP_DESTROYED empties them
+// (0x006cbe40 -> 0x0052d6e0(1)); the ghost flag asks twice (0x006df710).
+TEST_CASE("party rosters and the ghost flag judge reactions again", "[replay][fieldevents]") {
+    constexpr uint64_t kMate = 0x1001;
+    constexpr uint64_t kBot = 0xF130000ABC000009ull;
+    Session s;
+    spawnPlayer(s);
+    s.setConnected(true);
+    s.receive(UpdateObject().create(kMate, wowee::game::ObjectType::PLAYER, {{UF::UNIT_FIELD_HEALTH, 50}}));
+    s.receive(UpdateObject().create(kBot, wowee::game::ObjectType::UNIT, {{UF::UNIT_FIELD_HEALTH, 50}}));
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name == "UNIT_FACTION") events.push_back(args.empty() ? "" : args[0]);
+    });
+    const auto heard = [&](const char* token) { return std::count(events.begin(), events.end(), token); };
+    const auto asked = [&] { return s.sent().of(Opcode::CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY).size(); };
+    uint32_t counter = 0;
+    const auto roster = [&] {
+        events.clear();
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+        p.writeUInt8(0);
+        for (int i = 0; i < 3; ++i) p.writeUInt8(0);
+        p.writeUInt64(0x1234);
+        p.writeUInt32(++counter);
+        p.writeUInt32(2);
+        for (int i = 0; i < 2; ++i) {
+            p.writeString(i == 0 ? "Mate" : "Bot");
+            p.writeUInt64(i == 0 ? kMate : kBot);
+            for (int b = 0; b < 4; ++b) p.writeUInt8(b == 0 ? 1 : 0);
+        }
+        p.writeUInt64(Session::kPlayerGuid);
+        for (int i = 0; i < 12; ++i) p.writeUInt8(0);
+        s.receive(p);
+    };
+    size_t before = asked();
+    // From no party: the emptying (the player), then each slot with the party
+    // count still none (the player each time; the bot is no player object).
+    roster();
+    CHECK(asked() == before + 3);
+    CHECK(heard("player") == 3);
+    // Again: the emptying judges both slots and the player; the filling the
+    // mate alone.
+    before = asked();
+    roster();
+    CHECK(asked() == before + 1);
+    CHECK(heard("player") == 1);
+    CHECK(heard("party1") == 3);
+    CHECK(heard("party2") == 2);
+    before = asked();
+    events.clear();
+    s.receive(wowee::network::Packet(wowee::game::wireOpcode(Opcode::SMSG_GROUP_DESTROYED)));
+    CHECK(asked() == before + 1);
+    CHECK(heard("player") == 1);
+    before = asked();
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_FLAGS, 0x10}}));
+    CHECK(asked() == before + 2);
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_FLAGS, 0x10}}));
+    CHECK(asked() == before + 2);
+    s.handler().setAddonEventCallback({});
+}
+
 // 0x005c4ef0
 TEST_CASE("the socketing window hears of the gems that went in", "[replay][fieldevents]") {
     constexpr uint64_t kHelm = 0x4000000000000777ull;

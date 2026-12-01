@@ -4323,6 +4323,10 @@ void EntityController::handleValuesUpdate(const UpdateBlock& block) {
     const uint16_t duelTeamAt = entity->getType() == ObjectType::PLAYER ? fieldIndex(UF::PLAYER_DUEL_TEAM) : 0xFFFF;
     const auto fieldOr0 = [&](uint16_t index) { return index == 0xFFFF ? 0u : entity->getField(index); };
     const auto guidOr0 = [&](uint16_t low) -> uint64_t { return low == 0xFFFF ? 0 : guidAt(low); };
+    // And the player's ghost flag (0x006e0fd0 -> 0x006df710).
+    const uint16_t playerFlagsAt =
+        block.guid == owner_.getPlayerGuid() ? fieldIndex(UF::PLAYER_FLAGS) : static_cast<uint16_t>(0xFFFF);
+    const uint32_t oldPlayerFlags = fieldOr0(playerFlagsAt);
     const uint32_t oldFaction = fieldOr0(factionAt), oldDuelTeam = fieldOr0(duelTeamAt);
     const uint64_t oldCharmedBy = guidOr0(charmedByLo), oldSummonedBy = guidOr0(summonedByLo);
     const UnitSigns reactionSignsWas = isUnit ? signsNow() : UnitSigns{};
@@ -4451,6 +4455,12 @@ void EntityController::handleValuesUpdate(const UpdateBlock& block) {
         if (charmerMoved && block.guid == owner_.getPlayerGuid()) {
             unitReactionChanged(owner_, block.guid, false);
             owner_.fireAddonEvent("PET_BAR_UPDATE", {});
+        }
+        // 0x006df710, the ghost flag moved: the quest givers asked again
+        // (0x006dc5a0) and then the player judged again (0x0071f8f0(0)).
+        if (((fieldOr0(playerFlagsAt) ^ oldPlayerFlags) & 0x10u) != 0) {
+            if (auto* quests = owner_.getQuestHandler()) quests->queryAllQuestGiverStatuses();
+            unitReactionChanged(owner_, block.guid, false);
         }
     }
     LOG_DEBUG("Updated entity fields: 0x", std::hex, block.guid, std::dec);

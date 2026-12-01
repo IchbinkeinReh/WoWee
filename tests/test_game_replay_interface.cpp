@@ -6369,18 +6369,20 @@ TEST_CASE("a raid list with no one else is a raid of one (T518)", "[replay][inte
         p.writeUInt64(0x5555);   // a leader elsewhere
         s.receive(p);
     };
-    // 0x006d8870 :7114: a raid made or left asks the quest givers again.
+    // 0x006d8870 :7114: a raid made or left asks the quest givers again - and
+    // every list empties the party slots first (0x0052d6e0(0)), which judges
+    // the player again (0x0071f8f0(1)) and asks too.
     const auto asked = [&] { return s.sent().of(Opcode::CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY).size(); };
     const size_t before = asked();
     list(0x03);   // a battleground raid, as Wintergrasp's
-    CHECK(asked() == before + 1);
+    CHECK(asked() == before + 2);
     CHECK(s.handler().isInGroup());
     CHECK(ui.is("GetNumRaidMembers() == 1"));
     CHECK(ui.is("UnitInRaid('player') ~= nil"));
     CHECK(ui.is("UnitIsUnit('raid1', 'player')"));
     CHECK(ui.is("GetNumPartyMembers() == 0"));
     list(0x00);   // a party naming nobody: no group
-    CHECK(asked() == before + 2);
+    CHECK(asked() == before + 4);
     CHECK_FALSE(s.handler().isInGroup());
     CHECK(ui.is("GetNumRaidMembers() == 0"));
     // V771 (b): SMSG_GROUP_DESTROYED before the empty list does not hide the
@@ -6396,10 +6398,11 @@ TEST_CASE("a raid list with no one else is a raid of one (T518)", "[replay][inte
         s.receive(p);
     };
     listAgain(0x03);
-    CHECK(asked() == before + 3);
+    CHECK(asked() == before + 6);
     s.receive(wowee::network::Packet(wowee::game::wireOpcode(Opcode::SMSG_GROUP_DESTROYED)));
+    CHECK(asked() == before + 7);   // its emptying (0x0052d6e0(1))
     listAgain(0x00);
-    CHECK(asked() == before + 4);
+    CHECK(asked() == before + 9);
 }
 
 // SMSG review (FIXER BX), second batch: SMSG_SET_FORCED_REACTIONS 0x005d15d0
