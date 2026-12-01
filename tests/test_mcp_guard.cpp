@@ -210,6 +210,12 @@ TEST_CASE("what cannot be had back is not done, whatever is allowed", "[mcp][gua
         INFO(opcode);
         CHECK(judgeSend(opcode, {}, context(kSocialAll)).kind == Verdict::Kind::Never);
     }
+    // A profession given up only with its own token, which `all` is not.
+    const auto unlearn = static_cast<uint32_t>(Social::Unlearn);
+    CHECK((kSocialAll & unlearn) == 0);
+    CHECK(judgeSend("CMSG_UNLEARN_SKILL", {}, context(0)).kind == Verdict::Kind::Never);
+    CHECK(judgeSend("CMSG_UNLEARN_SKILL", {}, context(unlearn)).allowed());
+    CHECK(judgeSend("CMSG_CHAR_DELETE", {}, context(kSocialAll | unlearn)).kind == Verdict::Kind::Never);
     Bytes abandon;
     abandon.u64(0xF140000000000001ULL).u32(0x07000003u).u64(0);
     CHECK(judgeSend("CMSG_PET_ACTION", abandon.b, context(kSocialAll)).kind == Verdict::Kind::Never);
@@ -646,6 +652,10 @@ TEST_CASE("what is allowed is read exactly, or nothing is", "[mcp][options]") {
     CHECK((kSocialAll & settings) == 0);
     CHECK(parsed({"--mcp", "--mcp-allow=settings"}).allow == settings);
     CHECK(parsed({"--mcp", "--mcp-allow=all,settings"}).allow == (kSocialAll | settings));
+    // So is unlearning a profession.
+    const uint32_t unlearn = static_cast<uint32_t>(Social::Unlearn);
+    CHECK(parsed({"--mcp", "--mcp-allow=unlearn"}).allow == unlearn);
+    CHECK(parsed({"--mcp", "--mcp-allow=all,duel,unlearn"}).allow == (kSocialAll | unlearn));
     for (auto bad : {std::vector<const char*>{"--mcp", "--mcp-allow=everything"}, {"--mcp", "--mcp-allow=chat,"},
                      {"--mcp", "--mcp-allow"}, {"--mcp", "--mcp-allow", "--mcp-lua"}, {"--mcp", "--mcp-allow=Chat"}}) {
         const Options o = parsed(bad);

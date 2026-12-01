@@ -11,7 +11,7 @@ struct Named {
     const char* name;
 };
 
-constexpr std::array<Named, 12> kNames = {{
+constexpr std::array<Named, 13> kNames = {{
     {Social::Chat, "chat"},
     {Social::Emote, "emote"},
     {Social::Mail, "mail"},
@@ -24,6 +24,7 @@ constexpr std::array<Named, 12> kNames = {{
     {Social::Friends, "friends"},
     {Social::Tickets, "tickets"},
     {Social::Settings, "settings"},
+    {Social::Unlearn, "unlearn"},
 }};
 
 }  // namespace

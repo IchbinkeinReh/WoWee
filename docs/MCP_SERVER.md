@@ -22,7 +22,7 @@ wowee --help
 | Option | |
 |---|---|
 | `--mcp [PORT]`, `--mcp=PORT` | start the server |
-| `--mcp-allow=LIST` | let it do things towards other players: `chat`, `emote`, `mail`, `trade`, `auction`, `group`, `guild`, `duel`, `players`, `friends`, `tickets`, or `all` of these. `settings`, which is none of `all`: keep the settings it changed on the realm (below). None by default |
+| `--mcp-allow=LIST` | let it do things towards other players: `chat`, `emote`, `mail`, `trade`, `auction`, `group`, `guild`, `duel`, `players`, `friends`, `tickets`, or `all` of these. `settings`, which is none of `all`: keep the settings it changed on the realm (below). `unlearn`, none of `all` either: let `CMSG_UNLEARN_SKILL` (giving up a profession, `AbandonSkill`) through. None by default |
 | `--mcp-lua` | let it run Lua in the interface. Off by default |
 
 An option that cannot be understood keeps the server off; the log says so. Arguments that are none of these are
@@ -179,7 +179,8 @@ that.
 
 Never sent, whatever is allowed: deleting, creating or renaming characters, destroying items, abandoning a pet (a
 charmed creature - an enslaved demon - is let go of: it is the realm's again),
-unlearning a profession, the game masters' and developers' own packets. Quitting from inside the game is refused; the
+unlearning a profession (`CMSG_UNLEARN_SKILL`, `AbandonSkill`) unless the server was started with
+`--mcp-allow=unlearn` - none of `all`, off by default -, the game masters' and developers' own packets. Quitting from inside the game is refused; the
 `quit` tool does it.
 
 ### Settings

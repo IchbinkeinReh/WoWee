@@ -84,8 +84,8 @@ std::string helpText() {
            "  --mcp-allow=LIST     let the MCP server do things towards other players: any of chat,\n"
            "                       emote, mail, trade, auction, group, guild, duel, players,\n"
            "                       friends, tickets, or all of these; and settings: keep CVars,\n"
-           "                       key bindings and action bars it changed on the realm. None by\n"
-           "                       default\n"
+           "                       key bindings and action bars it changed on the realm; and\n"
+           "                       unlearn: let it give up a profession. None by default\n"
            "  --mcp-lua            let the MCP server run Lua in the interface. Off by default\n"
            "\n"
            "Everything else is set in the game or by WOWEE_* environment variables.\n";

@@ -26,12 +26,17 @@ enum class Social : uint32_t {
     /// CVars, key bindings, chat windows and the action bars shown, as the
     /// realm keeps them (settings_ledger.hpp). Not one of `all`.
     Settings = 1u << 11,
+    /// CMSG_UNLEARN_SKILL (AbandonSkill): a profession given up, its skill
+    /// and recipes gone (user, 2026-12-01: the tester may unlearn one to
+    /// free a slot). Not one of `all`.
+    Unlearn = 1u << 12,
 };
 
 /// `all`: everything towards other players.
 inline constexpr uint32_t kSocialAll = (1u << 11) - 1;
 /// Every name --mcp-allow knows.
-inline constexpr uint32_t kAllowable = kSocialAll | static_cast<uint32_t>(Social::Settings);
+inline constexpr uint32_t kAllowable =
+    kSocialAll | static_cast<uint32_t>(Social::Settings) | static_cast<uint32_t>(Social::Unlearn);
 
 /// "chat", "emote", ...
 const char* socialName(Social s);

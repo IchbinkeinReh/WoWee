@@ -340,6 +340,10 @@ Verdict judgeSend(std::string_view opcode, std::span<const uint8_t> payload, con
         return own ? Verdict{} : social(Social::Players, "a shared vehicle", context);
     }
 
+    // A profession given up: never, unless the server was started with
+    // --mcp-allow=unlearn (not one of `all`).
+    if (opcode == "CMSG_UNLEARN_SKILL" && (context.allow & static_cast<uint32_t>(Social::Unlearn)) != 0)
+        return {};
     for (const std::string_view name : kNever) {
         if (opcode == name) return never(std::string(opcode) + " is never sent through the MCP server");
     }
