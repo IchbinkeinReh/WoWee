@@ -1420,6 +1420,14 @@ TEST_CASE("portrait and model events are queued by unit, a waiting portrait is t
     s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_FLAGS, 0x400}}));
     CHECK(std::count(events.begin(), events.end(), std::string("UNIT_PORTRAIT_UPDATE player")) == 1);
     CHECK(std::count(events.begin(), events.end(), std::string("UNIT_MODEL_CHANGED player")) == 1);
+    // Targeting oneself: every token naming the player hears it (0x0060bf10).
+    gh.setTarget(Session::kPlayerGuid);
+    events.clear();
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_FLAGS, 0x0}}));
+    gh.raiseQueuedAddonEvents();
+    CHECK(std::count(events.begin(), events.end(), std::string("UNIT_MODEL_CHANGED player")) == 1);
+    CHECK(std::count(events.begin(), events.end(), std::string("UNIT_MODEL_CHANGED target")) == 1);
+    CHECK(std::count(events.begin(), events.end(), std::string("UNIT_PORTRAIT_UPDATE target")) == 1);
     // Asked for, then the world left: nothing is raised.
     events.clear();
     gh.fireAddonEvent("UNIT_AURA", {"player"});

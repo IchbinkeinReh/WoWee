@@ -1887,8 +1887,13 @@ bool EntityController::applyPlayerStatFields(const FlatFieldMap& fields,
             // false while the field really did move.
             constexpr uint32_t PLAYER_FLAGS_HELM_CLOAK_BITS = 0x00000c00;  // 0x400 | 0x800
             if ((prev ^ val) & PLAYER_FLAGS_HELM_CLOAK_BITS) {
-                pendingEvents_.emit("UNIT_PORTRAIT_UPDATE", {"player"});
-                pendingEvents_.emit("UNIT_MODEL_CHANGED", {"player"});
+                // Queued by guid (0x00618110 -> 0x006143f0) and raised for
+                // every token naming it (0x00614760 -> 0x0060bf10): "target"
+                // too while the player targets themselves.
+                for (const auto& token : owner_.unitTokensForGuid(owner_.getPlayerGuid())) {
+                    pendingEvents_.emit("UNIT_PORTRAIT_UPDATE", {token});
+                    pendingEvents_.emit("UNIT_MODEL_CHANGED", {token});
+                }
             }
             last.value = val;
             last.known = true;
