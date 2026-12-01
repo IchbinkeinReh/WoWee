@@ -1294,6 +1294,10 @@ private:
     int lootRollFramesUp_ = 0;
     /// Items of the open loot the item cache is still to answer (0x00bfa688).
     int lootItemsAwaited_ = 0;
+    /// Rows a SMSG_LOOT_SLOT_CHANGED filled with an item the cache did not
+    /// hold (0x00589a30 marks them 0xfb): the item's answer raises their
+    /// LOOT_SLOT_CHANGED (0x00589460). By row of currentLoot_.items.
+    std::array<bool, 18> lootRowsChangedUnknown_{};
     /// Raise START_LOOT_ROLL for a roll, or queue it behind the four up.
     void openLootRollFrame(int rollId);
     /// Never reused within a session, so a window that outlives its roll finds

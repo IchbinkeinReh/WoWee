@@ -720,42 +720,54 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
         changed.randomSuffix = packet.readUInt32();
         changed.randomPropertyId = packet.readUInt32();
         changed.count = packet.readUInt32();
-        {
-            auto& items = currentLoot_.items;
-            auto row = std::find_if(items.begin(), items.end(), [&](const LootItem& it) {
-                return !it.looted && it.slotIndex == slotIdx;
-            });
-            if (row == items.end())
-                row = std::find_if(items.begin(), items.end(), [](const LootItem& it) { return it.looted; });
-            if (row == items.end()) {
-                if (items.size() >= 18) return;
-                items.push_back(LootItem{});
-                row = items.end() - 1;
-            }
-            changed.lootSlotType = row->lootSlotType;
-            *row = changed;
-            if (changed.itemId != 0) owner_.queryItemInfo(changed.itemId, 0);
+        auto& items = currentLoot_.items;
+        auto row = std::find_if(items.begin(), items.end(), [&](const LootItem& it) {
+            return !it.looted && it.slotIndex == slotIdx;
+        });
+        if (row == items.end())
+            row = std::find_if(items.begin(), items.end(), [](const LootItem& it) { return it.looted; });
+        if (row == items.end()) {
+            if (items.size() >= 18) return;
+            items.push_back(LootItem{});
+            row = items.end() - 1;
         }
-        {
-            LOG_DEBUG("SMSG_LOOT_SLOT_CHANGED: slot=", (int)slotIdx);
-            // The loot frame redraws the one row from this. It carries the
-            // slot, and the slot is what the event carries - the interface
-            // reads arg1 to know which button to refresh, so a bare fire would
-            // make it redraw the wrong one.
-            //
-            // The interface's slot is the item's place in the list, after the
-            // coin when there is one (0x00589a30), not the server's number.
-            if (owner_.addonEventCallbackRef()) {
-                const auto& items = currentLoot_.items;
-                for (size_t i = 0; i < items.size(); ++i) {
-                    if (items[i].looted || items[i].slotIndex != slotIdx) continue;
-                    const int display = static_cast<int>(i) + 1 +
-                                        (currentLoot_.hasCoinSlot() ? 1 : 0);
-                    owner_.addonEventCallbackRef()("LOOT_SLOT_CHANGED",
-                                                   {std::to_string(display)});
-                    break;
+        changed.lootSlotType = row->lootSlotType;
+        *row = changed;
+        const size_t rowIndex = static_cast<size_t>(row - items.begin());
+        LOG_DEBUG("SMSG_LOOT_SLOT_CHANGED: slot=", (int)slotIdx);
+        // 0x00589a30: the row's item is asked of the item cache (0x0067ca30)
+        // with 0x00589460 to call. One it does not hold is counted with the
+        // loot's other awaited items and marked (0xfb); its answer raises
+        // the row's LOOT_SLOT_CHANGED, and the last answer the loot's
+        // LOOT_OPENED 0 again (or the auto loot). LOOT_SLOT_CHANGED is raised
+        // here only while nothing is awaited - a known item changed while
+        // others are still asked for is drawn by that LOOT_OPENED. The
+        // interface's slot is the row's place in the list, after the coin
+        // when there is one, not the server's number.
+        const int coin = currentLoot_.hasCoinSlot() ? 1 : 0;
+        const auto* info = changed.itemId != 0 ? owner_.getItemInfo(changed.itemId) : nullptr;
+        if (changed.itemId != 0 && (!info || !info->valid) && rowIndex < lootRowsChangedUnknown_.size()) {
+            lootRowsChangedUnknown_[rowIndex] = true;
+            ++lootItemsAwaited_;
+            const uint64_t lootGuid = currentLoot_.lootGuid;
+            const uint32_t itemId = changed.itemId;
+            owner_.askItemThen(itemId, "loot slot " + std::to_string(lootGuid) + " " + std::to_string(rowIndex),
+                               [this, lootGuid, itemId](bool found) {
+                if (!found || !lootWindowOpen_ || currentLoot_.lootGuid != lootGuid) return;
+                const int coinSlots = currentLoot_.hasCoinSlot() ? 1 : 0;
+                for (size_t i = 0; i < currentLoot_.items.size() && i < lootRowsChangedUnknown_.size(); ++i) {
+                    if (!lootRowsChangedUnknown_[i] || currentLoot_.items[i].itemId != itemId) continue;
+                    lootRowsChangedUnknown_[i] = false;
+                    if (owner_.addonEventCallbackRef())
+                        owner_.addonEventCallbackRef()("LOOT_SLOT_CHANGED",
+                                                       {std::to_string(coinSlots + static_cast<int>(i) + 1)});
                 }
-            }
+                if (--lootItemsAwaited_ != 0) return;
+                lootReady();
+            });
+        } else if (lootItemsAwaited_ == 0 && owner_.addonEventCallbackRef()) {
+            owner_.addonEventCallbackRef()("LOOT_SLOT_CHANGED",
+                                           {std::to_string(coin + static_cast<int>(rowIndex) + 1)});
         }
     };
 
@@ -1589,8 +1601,8 @@ void InventoryHandler::handleLootResponse(network::Packet& packet) {
     localLoot.data = currentLoot_;
     // Only once every item in it is known (0x005896b0): each the item cache
     // does not hold is asked for and counted (0x00bfa688), and the answer that
-    // found it - LOOT_SLOT_CHANGED for its slot, raised with the item answer -
-    // takes one off the count, the last making the loot ready (0x00589460).
+    // found it takes one off the count, the last making the loot ready
+    // (0x00589460).
     // An answer that found nothing leaves it counted, as there.
     std::vector<uint32_t> unknown;
     for (const auto& item : currentLoot_.items) {
@@ -1601,6 +1613,9 @@ void InventoryHandler::handleLootResponse(network::Packet& packet) {
         }
     }
     lootItemsAwaited_ = static_cast<int>(unknown.size());
+    // The rows the opening asks for are marked 1, not 0xfb: their answers
+    // raise no LOOT_SLOT_CHANGED, only the LOOT_OPENED of the last one.
+    lootRowsChangedUnknown_ = {};
     if (unknown.empty()) {
         lootReady();
     } else {
@@ -7812,23 +7827,11 @@ bool InventoryHandler::handleItemQueryRecord(network::Packet& packet) {
                 owner_.addonEventCallbackRef()("CURRENCY_DISPLAY_UPDATE", {});
         }
 
-        // The loot window's row for this item, which was drawn before the
-        // item was known.
-        //
-        // SMSG_LOOT_RESPONSE carries an item id and a count and nothing a
-        // player can read, so the queries go out as the window opens and land
-        // after it has drawn - "Item #4606" against an empty square, kept for
-        // as long as the corpse is open. LOOT_SLOT_CHANGED is the event the
-        // loot frame redraws one button on.
-        if (lootWindowOpen_ && owner_.addonEventCallbackRef()) {
-            const int coinSlots = currentLoot_.hasCoinSlot() ? 1 : 0;
-            for (size_t i = 0; i < currentLoot_.items.size(); ++i) {
-                if (currentLoot_.items[i].itemId != data.entry) continue;
-                owner_.addonEventCallbackRef()(
-                    "LOOT_SLOT_CHANGED",
-                    {std::to_string(coinSlots + static_cast<int>(i) + 1)});
-            }
-        }
+        // The loot window's rows need nothing from here: an item the loot
+        // waits for is drawn by the LOOT_OPENED 0 its last answer raises, and
+        // a row a SMSG_LOOT_SLOT_CHANGED filled by its own LOOT_SLOT_CHANGED
+        // (0x00589460, askItemThen). This raised LOOT_SLOT_CHANGED for every
+        // row with the item on every answer, asked by the loot or not.
 
         // An objective that had no name for what it asks for now has one.
         //

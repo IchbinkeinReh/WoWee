@@ -4370,6 +4370,72 @@ TEST_CASE("a loot slot answers five values and the coin goes at once (0x00588570
     CHECK(s.sent().of(Opcode::CMSG_LOOT_MONEY).size() == 1);
 }
 
+// Event review 2: SMSG_LOOT_SLOT_CHANGED (0x00589a30) raises LOOT_SLOT_CHANGED
+// at once only for an item the cache holds and with nothing else awaited; an
+// unknown one waits for its answer (0x00589460: the row's event, then
+// LOOT_OPENED 0 again). An item answer raises nothing for rows nobody waits on.
+TEST_CASE("a changed loot slot is told once its item is known (0x00589a30)", "[replay][interface]") {
+    constexpr uint64_t kCorpse = 0xF130000BEC001514ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    auto& info = s.handler().itemInfoCacheRef()[10940];
+    info.valid = true;
+    info.name = "Strange Dust";
+    info.quality = 1;
+    s.receive(UpdateObject().create(kCorpse, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 0}, {UF::UNIT_FIELD_MAXHEALTH, 100}}, false));
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name.rfind("LOOT_", 0) == 0) events.push_back(name + (args.empty() ? "" : " " + args[0]));
+    });
+    s.handler().lootTarget(kCorpse);
+    wowee::network::Packet loot(wowee::game::wireOpcode(Opcode::SMSG_LOOT_RESPONSE));
+    loot.writeUInt64(kCorpse);
+    loot.writeUInt8(1);
+    loot.writeUInt32(0);   // no coin
+    loot.writeUInt8(1);
+    loot.writeUInt8(0);
+    for (uint32_t v : {10940u, 1u, 1234u, 0u, 0u}) loot.writeUInt32(v);
+    loot.writeUInt8(0);
+    s.receive(loot);
+    CHECK(events == std::vector<std::string>{"LOOT_OPENED 0"});
+    const auto slotChanged = [&](uint8_t slot, uint32_t item) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_LOOT_SLOT_CHANGED));
+        p.writeUInt64(kCorpse);
+        p.writeUInt8(slot);
+        for (uint32_t v : {item, 1234u, 0u, 0u, 2u}) p.writeUInt32(v);
+        s.receive(p);
+    };
+    const auto itemAnswer = [&](uint32_t entry) {
+        wowee::network::Packet item(wowee::game::wireOpcode(Opcode::SMSG_ITEM_QUERY_SINGLE_RESPONSE));
+        item.writeUInt32(entry);
+        for (int i = 0; i < 3; ++i) item.writeUInt32(0);
+        item.writeString("Thing");
+        for (int i = 0; i < 3; ++i) item.writeString("");
+        for (int i = 0; i < 160; ++i) item.writeUInt32(0);
+        s.receive(item);
+    };
+    // A known item: at once.
+    events.clear();
+    slotChanged(0, 10940);
+    CHECK(events == std::vector<std::string>{"LOOT_SLOT_CHANGED 1"});
+    // An unknown one: nothing until its answer, then its row and the loot.
+    events.clear();
+    slotChanged(1, 55555);
+    CHECK(events.empty());
+    // Meanwhile a known item's change says nothing (the LOOT_OPENED draws it).
+    slotChanged(0, 10940);
+    CHECK(events.empty());
+    itemAnswer(55555);
+    CHECK(events == std::vector<std::string>{"LOOT_SLOT_CHANGED 2", "LOOT_OPENED 0"});
+    // An answer nobody in the loot waits for: nothing.
+    events.clear();
+    itemAnswer(10940);
+    CHECK(events.empty());
+    s.handler().setAddonEventCallback({});
+}
+
 // Event review 1: CloseLoot of a disenchanted, prospected or milled loot (type
 // 4, 7, 8) with anything left takes it first (0x00523640 -> 0x00588f90(1)) -
 // no LOOT_OPENED from that - and lets it go; any other loot is only let go.
