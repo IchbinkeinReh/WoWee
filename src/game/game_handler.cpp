@@ -5016,6 +5016,58 @@ void GameHandler::calendarRemoveOpenInvite(size_t index) {
     setCalendarActionPending(true);
 }
 
+namespace {
+/// A calendar row's flags (+0x98) and invitation, by its event: the event's
+/// own where the list has it, else what the invitation says.
+struct CalendarRowOf {
+    uint32_t flags = 0;
+    const CalendarInvite* invite = nullptr;
+};
+CalendarRowOf calendarRowOf(const CalendarData& cal, uint64_t eventId) {
+    CalendarRowOf row;
+    for (const auto& inv : cal.invites)
+        if (inv.eventId == eventId) { row.invite = &inv; break; }
+    bool found = false;
+    for (const auto& ev : cal.events)
+        if (ev.eventId == eventId) { row.flags = ev.flags; found = true; break; }
+    if (!found && row.invite) row.flags = row.invite->isGuildEvent ? calendar_flag::kGuildEvent : 0x1u;
+    return row;
+}
+}  // namespace
+
+void GameHandler::calendarContextRemoveInvite(uint64_t eventId) {
+    // 0x005bd040: only a row with flags 0x401; 0x005bc4d0: nothing pending,
+    // the player in view.
+    if (eventId == 0 || calendarActionPending_ || !socket ||
+        !entityController_->getEntityManager().getEntity(playerGuid)) return;
+    const CalendarRowOf row = calendarRowOf(getCalendarData(), eventId);
+    if ((row.flags & 0x401u) == 0) return;
+    // The player (packed), the row's invite id (+0xb0), 0, the event.
+    network::Packet packet(wireOpcode(Opcode::CMSG_CALENDAR_EVENT_REMOVE_INVITE));
+    packet.writePackedGuid(playerGuid);
+    packet.writeUInt64(row.invite ? row.invite->inviteId : 0);
+    packet.writeUInt64(0);
+    packet.writeUInt64(eventId);
+    socket->send(packet);
+    setCalendarActionPending(true);
+}
+
+void GameHandler::calendarContextSignUp(uint64_t eventId) {
+    // 0x005bd130: only a guild event; 0x005bc5e0: nothing pending, and the
+    // row's status (+0xa8) 7, not signed up; the player in view.
+    if (eventId == 0 || calendarActionPending_ || !socket ||
+        !entityController_->getEntityManager().getEntity(playerGuid)) return;
+    const CalendarRowOf row = calendarRowOf(getCalendarData(), eventId);
+    if ((row.flags & calendar_flag::kGuildEvent) == 0) return;
+    constexpr uint8_t kNotSignedUp = 7;
+    if (row.invite && row.invite->status != kNotSignedUp) return;
+    network::Packet packet(wireOpcode(Opcode::CMSG_CALENDAR_EVENT_SIGNUP));
+    packet.writeUInt64(eventId);
+    packet.writeUInt8(0);
+    socket->send(packet);
+    setCalendarActionPending(true);
+}
+
 bool GameHandler::reportedBeforeOrNote(uint64_t guid) {
     if (std::find(complainedGuids_.begin(), complainedGuids_.end(), guid) !=
         complainedGuids_.end())

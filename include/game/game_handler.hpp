@@ -1170,6 +1170,13 @@ public:
     /// row `index` (from 0) off the open event's list - asked of the server
     /// for one already made, taken off at once for a new one.
     void calendarRemoveOpenInvite(size_t index);
+    /// CalendarContextInviteRemove (0x005bd040 -> 0x005bc4d0): the player's
+    /// own invitation to a calendar row's event taken back, for a player or
+    /// guild event (flags 0x401) - CMSG_CALENDAR_EVENT_REMOVE_INVITE.
+    void calendarContextRemoveInvite(uint64_t eventId);
+    /// CalendarContextEventSignUp (0x005bd130 -> 0x005bc5e0(row, 0)): a
+    /// guild event (0x400) signed up for, where the row says not signed up.
+    void calendarContextSignUp(uint64_t eventId);
     /// CalendarEventHasPendingInvite (0x005bdd90): the open event among the
     /// invitations still waiting on an answer (0x005bd850).
     bool calendarOpenEventHasPendingInvite() const;

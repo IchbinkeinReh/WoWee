@@ -13188,7 +13188,10 @@ void registerSystemLuaAPI(lua_State* L) {
             uint64_t named = 0;
             if (!calendarNamedOrContextEvent(L, named))
                 return luaL_error(L, "Usage: CalendarContextInviteRemove([-1.0.1], monthDay, index)");
-            return calendarRespondToContextInvite(L, named, 9);   // removed
+            // 0x005bc4d0: CMSG_CALENDAR_EVENT_REMOVE_INVITE for the player's
+            // own invitation (this sent an RSVP with status 9).
+            if (auto* gh = getGameHandler(L)) gh->calendarContextRemoveInvite(named);
+            return 0;
         }},
                 // Whether the player may edit or delete the row the menu is
                 // about, which is whether they created it. The server decides
@@ -13323,15 +13326,16 @@ void registerSystemLuaAPI(lua_State* L) {
                                    static_cast<int>(std::lround(lua_tonumber(L, 2))), info.numDays);
             return 0;
         }},
-                // Signing up to a guild event, which is an RSVP with the
-                // signed-up status rather than a separate request.
+                // Signing up to a guild event: CMSG_CALENDAR_EVENT_SIGNUP
+                // (0x005bc5e0(row, 0)), not an RSVP - this sent RSVP status 6.
                 {"CalendarContextEventSignUp", [](lua_State* L) -> int {
             // 0x005bd130: three numbers naming a row, or the row the menu
             // is about; with neither, the usage error.
             uint64_t named = 0;
             if (!calendarNamedOrContextEvent(L, named))
                 return luaL_error(L, "Usage: CalendarContextEventSignUp([-1.0.1], monthDay, index)");
-            return calendarRespondToContextInvite(L, named, 6);   // SIGNED_UP
+            if (auto* gh = getGameHandler(L)) gh->calendarContextSignUp(named);
+            return 0;
         }},
                 // Which of the six kinds the menu's row is, so the menu can
                 // offer the right verbs. Read from the same day list the row
