@@ -987,18 +987,14 @@ bool EntityController::applyUnitFieldsOnCreate(const UpdateBlock& block,
         // and maxPower indices (29-33) are adjacent to level (34) and faction (35).
         // A range check like "key >= powerBase && key < powerBase+7" would
         // incorrectly capture maxHealth/level/faction in Classic's tight layout.
-        // The events FrameXML's unit frames update on. Each carries the unit id
-        // as its first argument, which is how a frame knows whether the change
-        // was to the unit it is showing.
-        auto emitForUnit = [&](const char* event) {
-            if (!owner_.addonEventCallbackRef()) return;
-            const auto uid = owner_.guidToUnitId(block.guid);
-            if (!uid.empty()) pendingEvents_.emit(event, {uid});
-        };
+        // No unit events here: 12340 puts the field watchers on a unit only
+        // after its create (0x00720960 -> 0x00614190 from the create path
+        // 0x00730000 / 0x00740000), and a watcher raises only for a value
+        // that moves later - the create's own values raise nothing. The
+        // portrait and model events come when the model is built (0x00730100).
 
         if (key == ufi.health) {
             unit->setHealth(val);
-            emitForUnit("UNIT_HEALTH");
             if ((block.objectType == ObjectType::UNIT ||
                  block.objectType == ObjectType::PLAYER) && val == 0) {
                 unitInitiallyDead = true;
@@ -1009,51 +1005,26 @@ bool EntityController::applyUnitFieldsOnCreate(const UpdateBlock& block,
             }
         } else if (key == ufi.maxHealth) {
             unit->setMaxHealth(val);
-            emitForUnit("UNIT_MAXHEALTH");
         }
         else if (key == ufi.level) {
             unit->setLevel(val);
-            emitForUnit("UNIT_LEVEL");
         } else if (key == ufi.faction) {
             unit->setFactionTemplate(val);
-            if (owner_.addonEventCallbackRef()) {
-                auto uid = owner_.guidToUnitId(block.guid);
-                if (!uid.empty())
-                    pendingEvents_.emit("UNIT_FACTION", {uid});
-            }
         }
         else if (key == ufi.flags) {
             unit->setUnitFlags(val);
-            if (owner_.addonEventCallbackRef()) {
-                auto uid = owner_.guidToUnitId(block.guid);
-                if (!uid.empty())
-                    pendingEvents_.emit("UNIT_FLAGS", {uid});
-            }
         }
         else if (ufi.auraState != 0xFFFF && key == ufi.auraState) {
             unit->setAuraState(val);
         }
         else if (key == ufi.bytes0) {
             unit->setPowerType(static_cast<uint8_t>((val >> 24) & 0xFF));
-            // Which bar to show at all - a druid shifting form changes it.
-            emitForUnit("UNIT_DISPLAYPOWER");
         } else if (key == ufi.boundingRadius) {
             unit->setBoundingRadius(bitsToFloat(val));
         } else if (key == ufi.combatReach) {
             unit->setCombatReach(bitsToFloat(val));
         } else if (key == ufi.displayId) {
             unit->setDisplayId(val);
-            if (owner_.addonEventCallbackRef()) {
-                auto uid = owner_.guidToUnitId(block.guid);
-                if (!uid.empty()) {
-                    pendingEvents_.emit("UNIT_MODEL_CHANGED", {uid});
-                    // The portrait is drawn from the display id, so a unit that
-                    // changes model - a shapeshift, a polymorph, a mount -
-                    // needs its portrait redrawn too. Six frames listen for
-                    // this and none of them had ever heard it.
-                    pendingEvents_.emit("UNIT_PORTRAIT_UPDATE", {uid});
-                }
-            }
         }
         else if (key == ufi.npcFlags) { unit->setNpcFlags(val); }
         else if (key == ufi.npcEmoteState) { unit->setNpcEmoteState(val); }
@@ -1074,19 +1045,9 @@ bool EntityController::applyUnitFieldsOnCreate(const UpdateBlock& block,
         else if (key >= ufi.powerBase && key < ufi.powerBase + 7) {
             const auto powerType = static_cast<uint8_t>(key - ufi.powerBase);
             unit->setPowerByType(powerType, val);
-            // Named per power rather than one event: FrameXML registers only
-            // the one its bar shows, so a rogue's frame is not woken by every
-            // mana tick in the party. Runes (5) name nothing - the client has no
-            // event id for them, and their update is RUNE_POWER_UPDATE.
-            if (powerType < 7 && power_prediction::kPowerEvents[powerType] != nullptr)
-                emitForUnit(power_prediction::kPowerEvents[powerType]);
         } else if (key >= ufi.maxPowerBase && key < ufi.maxPowerBase + 7) {
             const auto powerType = static_cast<uint8_t>(key - ufi.maxPowerBase);
             unit->setMaxPowerByType(powerType, val);
-            // The maximum a bar is scaled against, which FrameXML redraws on -
-            // the client's 0x1b + type, with the same hole at runes.
-            if (power_prediction::kMaxPowerEvents[powerType] != nullptr)
-                emitForUnit(power_prediction::kMaxPowerEvents[powerType]);
         }
         else if (key == ufi.mountDisplayId) {
             if (block.guid == owner_.getPlayerGuid()) {

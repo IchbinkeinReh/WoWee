@@ -1486,6 +1486,29 @@ TEST_CASE("a target's stat fields raise their events with its token (0x00614190)
     s.handler().setAddonEventCallback({});
 }
 
+// 12340 puts a unit's field watchers on after its create (0x00720960 ->
+// 0x00614190); the create's own values move nothing, so they raise nothing.
+TEST_CASE("a unit's create raises no field events (0x00720960)", "[replay][playtest]") {
+    Session s;
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name.rfind("UNIT_", 0) == 0 && !args.empty()) events.push_back(name + " " + args[0]);
+    });
+    const auto seen = [&](const char* line) { return std::count(events.begin(), events.end(), std::string(line)); };
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::UNIT_FIELD_LEVEL, 80},
+                   {UF::UNIT_FIELD_FACTIONTEMPLATE, 35}, {UF::UNIT_FIELD_POWER1, 50}, {UF::UNIT_FIELD_MAXPOWER1, 60}});
+    CHECK(seen("UNIT_HEALTH player") == 0);
+    CHECK(seen("UNIT_MAXHEALTH player") == 0);
+    CHECK(seen("UNIT_LEVEL player") == 0);
+    CHECK(seen("UNIT_FACTION player") == 0);
+    CHECK(seen("UNIT_MANA player") == 0);
+    CHECK(seen("UNIT_MAXMANA player") == 0);
+    // A later move is heard.
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_HEALTH, 90}}));
+    CHECK(seen("UNIT_HEALTH player") == 1);
+    s.handler().setAddonEventCallback({});
+}
+
 // 0x006da6b0 watches the inebriation byte (PLAYER_BYTES_3 byte 1): a target
 // the player may attack shows its level by it, so UNIT_LEVEL "target".
 TEST_CASE("getting drunk redraws an enemy target's level (0x006da6b0)", "[replay][playtest]") {
