@@ -2901,27 +2901,26 @@ void SocialHandler::setMainTank(uint64_t targetGuid) {
     // 0x0052e1b0, speaks only to refuse). These printed "Main tank set." and
     // the like, and an English refusal for want of a target.
     if (targetGuid == 0) return;
-    auto packet = RaidTargetUpdatePacket::build(0, targetGuid);
-    owner_.getSocket()->send(packet);
+    // CMSG_PARTY_ASSIGNMENT (0x006d7200), as SetPartyAssignment sends it.
+    // These sent MSG_RAID_TARGET_UPDATE with icon 0/1 - a star or a circle
+    // on the target instead of the role.
+    setPartyAssignment(0, targetGuid, true);
 }
 
 void SocialHandler::setMainAssist(uint64_t targetGuid) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     if (targetGuid == 0) return;
-    auto packet = RaidTargetUpdatePacket::build(1, targetGuid);
-    owner_.getSocket()->send(packet);
+    setPartyAssignment(1, targetGuid, true);
 }
 
 void SocialHandler::clearMainTank() {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    auto packet = RaidTargetUpdatePacket::build(0, 0);
-    owner_.getSocket()->send(packet);
+    setPartyAssignment(0, 0, false);
 }
 
 void SocialHandler::clearMainAssist() {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    auto packet = RaidTargetUpdatePacket::build(1, 0);
-    owner_.getSocket()->send(packet);
+    setPartyAssignment(1, 0, false);
 }
 
 void SocialHandler::setRaidMarkLocally(uint64_t guid, uint8_t icon) {
@@ -3219,6 +3218,17 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
     }
 
     const bool nowInGroup = !partyData.isEmpty();
+    // The raid marks already set are asked for (MSG_RAID_TARGET_UPDATE 0xff)
+    // when the player has just come into a group: a party's list with members
+    // and no group before (0x006d8870 :7077-7093), a raid's roster with no
+    // raid before (0x00574f10, the raid count 0 on the way in). The marks set
+    // before the player joined stayed unseen until one changed.
+    if (nowInGroup && owner_.getSocket() &&
+        (groupIsRaid(partyData.groupType) ? !wasRaid : !wasInGroup)) {
+        network::Packet ask(wireOpcode(Opcode::MSG_RAID_TARGET_UPDATE));
+        ask.writeUInt8(0xff);
+        owner_.getSocket()->send(ask);
+    }
     // A raid's list builds its roster (0x006d8870 -> 0x00574f10), which
     // triggers tutorial 0x2d.
     if (nowInGroup && groupIsRaid(partyData.groupType)) owner_.triggerTutorial(0x2d);

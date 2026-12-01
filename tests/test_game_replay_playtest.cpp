@@ -5013,6 +5013,48 @@ TEST_CASE("a suspend with no redirect waiting is not acked (0x00633020)", "[repl
     CHECK(s.sent().of(Opcode::CMSG_SUSPEND_COMMS_ACK).empty());
 }
 
+// /maintank and /mainassist assign the role (0x006d7200, MSG_PARTY_ASSIGNMENT
+// role, 1, guid) - they put a raid mark (star / circle) on the target before.
+TEST_CASE("main tank and main assist are party assignments, not raid marks", "[replay][playtest]") {
+    Session s;
+    s.setConnected(true);
+    spawnPlayer(s);
+    constexpr uint64_t kTank = 0x0000000000000777ull;
+    s.handler().setMainTank(kTank);
+    s.handler().setMainAssist(kTank);
+    CHECK(s.sent().of(Opcode::MSG_RAID_TARGET_UPDATE).empty());
+    const auto sent = s.sent().of(Opcode::MSG_PARTY_ASSIGNMENT);
+    REQUIRE(sent.size() == 2);
+}
+
+// 0x006d8870 :7077-7093: the first party list with members asks the raid
+// marks already set (MSG_RAID_TARGET_UPDATE 0xff); a later list does not.
+TEST_CASE("joining a party asks for the raid marks already set", "[replay][playtest]") {
+    Session s;
+    s.setConnected(true);
+    spawnPlayer(s);
+    const auto roster = [&]() {
+        wowee::network::Packet group(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+        group.writeUInt8(0);
+        for (int i = 0; i < 3; ++i) group.writeUInt8(0);
+        group.writeUInt64(0x1234);
+        group.writeUInt32(1);
+        group.writeUInt32(1);
+        group.writeString("Nahbert");
+        group.writeUInt64(0x0000000000000778ull);
+        for (int i = 0; i < 4; ++i) group.writeUInt8(i == 0 ? 1 : 0);
+        group.writeUInt64(Session::kPlayerGuid);
+        for (int i = 0; i < 12; ++i) group.writeUInt8(0);
+        s.receive(group);
+    };
+    roster();
+    auto asked = s.sent().of(Opcode::MSG_RAID_TARGET_UPDATE);
+    REQUIRE(asked.size() == 1);
+    CHECK(asked[0].readUInt8() == 0xff);
+    roster();
+    CHECK(s.sent().of(Opcode::MSG_RAID_TARGET_UPDATE).size() == 1);
+}
+
 // T566: an item answered in one run is known in the next at once, nothing
 // asked (12340's itemcache.wdb, 0x0067cdd0 / 0x0066a980); a not-found answer
 // drops it from the file (0x0067cbd0), and a new cache version from the realm
