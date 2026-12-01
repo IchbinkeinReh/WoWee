@@ -42,7 +42,7 @@ namespace wowee {
 namespace game {
 
 /// The answer caches kept between runs, in the order the client holds them.
-enum class WdbKind : uint8_t { Item, Creature, GameObject, Quest, NpcText, PageText, Count };
+enum class WdbKind : uint8_t { Item, Creature, GameObject, Quest, NpcText, PageText, ItemName, Count };
 
 class WdbCache {
 public:
@@ -65,11 +65,14 @@ public:
     ///   npccache.wdb        'WNPC' (bytes CPNW) 0x140  1  0x0067d470
     ///   questcache.wdb      'WQST' (bytes TSQW) 0x28e4 3  0x0067e0e0
     ///   pagetextcache.wdb   'WPTX' (bytes XTPW) 0xc    1  0x0067e740
+    ///   itemnamecache.wdb   'WNDB' (bytes BDNW) 0x8    1  0x0067c740
+    ///     (SMSG_ITEM_NAME_QUERY_RESPONSE: the name, then the inventory type)
     static WdbCache creatureCache() { return WdbCache(0x574d4f42u, 0x6cu, 1u); }
     static WdbCache gameObjectCache() { return WdbCache(0x57474f42u, 0xa0u, 1u); }
     static WdbCache npcCache() { return WdbCache(0x574e5043u, 0x140u, 1u); }
     static WdbCache questCache() { return WdbCache(0x57515354u, 0x28e4u, 3u); }
     static WdbCache pageTextCache() { return WdbCache(0x57505458u, 0xcu, 1u); }
+    static WdbCache itemNameCache() { return WdbCache(0x574e4442u, 0x8u, 1u); }
 
     /// 'deDE' -> 0x64654445, as the client holds its locale (DAT_00b38cd0).
     /// Anything but four characters is 0.

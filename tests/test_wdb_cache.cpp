@@ -223,6 +223,7 @@ TEST_CASE("each answer cache writes the header its 12340 loader reads", "[wdb]")
         {WdbKind::Quest, "questcache.wdb", "TSQW", 0x28e4u, 3u},
         {WdbKind::NpcText, "npccache.wdb", "CPNW", 0x140u, 1u},
         {WdbKind::PageText, "pagetextcache.wdb", "XTPW", 0xcu, 1u},
+        {WdbKind::ItemName, "itemnamecache.wdb", "BDNW", 0x8u, 1u},
     };
     for (const auto& e : expected) {
         INFO(e.file);
@@ -328,4 +329,17 @@ TEST_CASE("the original client's answer caches read record for record", "[wdb]")
 
     // The page text cache loads (the deDE copy holds no page).
     load(WdbKind::PageText);
+
+    // Item names (0x0067c740): the name, its terminator and the inventory
+    // type, as SMSG_ITEM_NAME_QUERY_RESPONSE carries them after the id.
+    const WdbCache names = load(WdbKind::ItemName);
+    CHECK_FALSE(names.records().empty());
+    for (const auto& [id, payload] : names.records()) {
+        wowee::network::Packet answer(0, payload);
+        INFO("item name " << id);
+        CHECK_FALSE(answer.readString().empty());
+        REQUIRE(answer.hasRemaining(4));
+        answer.readUInt32();
+        CHECK(answer.getReadPos() == payload.size());
+    }
 }

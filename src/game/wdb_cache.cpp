@@ -32,6 +32,7 @@ WdbCache WdbCache::forKind(WdbKind kind) {
         case WdbKind::Quest: return questCache();
         case WdbKind::NpcText: return npcCache();
         case WdbKind::PageText: return pageTextCache();
+        case WdbKind::ItemName: return itemNameCache();
         default: return itemCache();
     }
 }
@@ -43,6 +44,7 @@ const char* WdbCache::fileName(WdbKind kind) {
         case WdbKind::Quest: return "questcache.wdb";
         case WdbKind::NpcText: return "npccache.wdb";
         case WdbKind::PageText: return "pagetextcache.wdb";
+        case WdbKind::ItemName: return "itemnamecache.wdb";
         default: return "itemcache.wdb";
     }
 }

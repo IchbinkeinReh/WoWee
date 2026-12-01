@@ -5276,6 +5276,89 @@ TEST_CASE("creature, object, quest, npc and page answers are kept between runs",
     fs::remove_all(dir, ec);
 }
 
+// The item-name cache the tooltip's set block reads (0x0067c3e0, answers
+// 0x0067c570, itemnamecache.wdb 0x0067c740): asked once with the id and a
+// guid of none, the answer kept apart from the item cache and for the next
+// run, a not-found answer drops it.
+TEST_CASE("item names for set pieces are asked once and kept between runs", "[replay][playtest]") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "wowee_test_wdb_item_names";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    constexpr uint32_t kHalo = 16921, kRobe = 16923;
+    const auto nameAnswer = [](uint32_t id, const char* name, uint32_t invType) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_ITEM_NAME_QUERY_RESPONSE));
+        p.writeUInt32(id);
+        p.writeString(name);
+        p.writeUInt32(invType);
+        return p;
+    };
+    {
+        Session s;
+        s.setConnected(true);
+        spawnPlayer(s);
+        s.handler().setWdbFolder(dir.string());
+        std::vector<std::string> events;
+        s.handler().setAddonEventCallback(
+            [&](const std::string& name, const std::vector<std::string>& args) {
+                if (name == "WOWEE_ITEM_NAME_RECEIVED") events.push_back(args.empty() ? "" : args[0]);
+            });
+        CHECK(s.handler().getItemNameRecord(kHalo) == nullptr);
+        s.handler().queryItemName(kHalo);
+        s.handler().queryItemName(kHalo);
+        const auto asked = s.sent().of(Opcode::CMSG_ITEM_NAME_QUERY);
+        REQUIRE(asked.size() == 1);
+        wowee::network::Packet query = asked.front();
+        CHECK(query.getSize() == 12u);
+        CHECK(query.readUInt32() == kHalo);
+        CHECK(query.readUInt64() == 0u);
+        CHECK(s.sent().of(Opcode::CMSG_ITEM_QUERY_SINGLE).empty());
+
+        s.receive(nameAnswer(kHalo, "Heiligenschein der Erhabenheit", 1));
+        s.receive(nameAnswer(kRobe, "Robe der Erhabenheit", 20));
+        CHECK(events == std::vector<std::string>{"16921", "16923"});
+        const auto* halo = s.handler().getItemNameRecord(kHalo);
+        REQUIRE(halo != nullptr);
+        CHECK(halo->name == "Heiligenschein der Erhabenheit");
+        CHECK(halo->inventoryType == 1u);
+        // Not an item cache answer.
+        CHECK(s.handler().getItemInfo(kHalo) == nullptr);
+        // Known now: not asked again.
+        s.handler().queryItemName(kHalo);
+        CHECK(s.sent().of(Opcode::CMSG_ITEM_NAME_QUERY).size() == 1);
+        s.handler().saveWdbCaches();
+        s.handler().setAddonEventCallback({});
+    }
+    CHECK(fs::exists(dir / "enUS" / "itemnamecache.wdb"));
+    {
+        Session s;
+        s.setConnected(true);
+        spawnPlayer(s);
+        s.handler().setWdbFolder(dir.string());
+        const auto* robe = s.handler().getItemNameRecord(kRobe);
+        REQUIRE(robe != nullptr);
+        CHECK(robe->name == "Robe der Erhabenheit");
+        CHECK(robe->inventoryType == 20u);
+        s.handler().queryItemName(kRobe);
+        CHECK(s.sent().of(Opcode::CMSG_ITEM_NAME_QUERY).empty());
+        // The realm has it no more: the record goes, here and in the file.
+        wowee::network::Packet gone(wowee::game::wireOpcode(Opcode::SMSG_ITEM_NAME_QUERY_RESPONSE));
+        gone.writeUInt32(kRobe | 0x80000000u);
+        s.receive(gone);
+        CHECK(s.handler().getItemNameRecord(kRobe) == nullptr);
+        s.handler().saveWdbCaches();
+    }
+    {
+        Session s;
+        s.setConnected(true);
+        spawnPlayer(s);
+        s.handler().setWdbFolder(dir.string());
+        CHECK(s.handler().getItemNameRecord(kRobe) == nullptr);
+        CHECK(s.handler().getItemNameRecord(kHalo) != nullptr);
+    }
+    fs::remove_all(dir, ec);
+}
+
 // The original client's own files, answered through the handler record for
 // record: every creature, object and quest the deDE copy holds comes out as
 // the answer it was. Only where the folder is named

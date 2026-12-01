@@ -4110,9 +4110,9 @@ std::vector<uint32_t> missingSetPieces(game::GameHandler* gh, uint32_t itemId) {
     const auto* info = gh ? gh->getItemInfo(itemId) : nullptr;
     const ItemSetRow* set = info && info->valid && info->itemSetId != 0 ? itemSetRow(gh, info->itemSetId) : nullptr;
     if (!set) return missing;
+    // The pieces the item-name cache has no record of (0x0067c3e0).
     for (const uint32_t item : set->items)
-        if (const auto* piece = item != 0 ? gh->getItemInfo(item) : nullptr; item != 0 && (!piece || !piece->valid))
-            missing.push_back(item);
+        if (item != 0 && !gh->getItemNameRecord(item)) missing.push_back(item);
     return missing;
 }
 
@@ -4155,12 +4155,15 @@ static void pushItemSet(lua_State* L, game::GameHandler* gh, uint32_t setId) {
         worn.push_back(slot.item.itemId);
         if (const auto* w = gh->getItemInfo(slot.item.itemId); w && w->valid && w->itemSetId == setId) ++count;
     }
-    // Out of how many: each slot once (0x0062ba00, item_tooltip_rules.hpp).
+    // Out of how many: each slot once (0x0062ba00, item_tooltip_rules.hpp),
+    // of the pieces the item-name cache holds - the others are asked for
+    // with the tooltip's callback and count once they come (0x0067c3e0 with
+    // 0x00626650), never through the item cache.
     std::vector<uint32_t> slots;
     for (const uint32_t item : set->items) {
-        const auto* p = item != 0 ? gh->getItemInfo(item) : nullptr;
-        if (item != 0 && (!p || !p->valid)) gh->ensureItemInfo(item);
-        slots.push_back(p && p->valid ? p->inventoryType : 0u);
+        const auto* p = item != 0 ? gh->getItemNameRecord(item) : nullptr;
+        if (item != 0 && !p) gh->queryItemName(item);
+        slots.push_back(p ? p->inventoryType : 0u);
     }
     const uint32_t total = game::item_tooltip::setPieceTotal(slots);
     // Its bonuses are all grey while the skill it asks for is short
@@ -4193,15 +4196,19 @@ static void pushItemSet(lua_State* L, game::GameHandler* gh, uint32_t setId) {
     int pieces = 0;
     for (const uint32_t item : set->items) {
         if (item == 0) continue;
-        const auto* info = gh->getItemInfo(item);
-        if (!info || !info->valid) {
-            gh->ensureItemInfo(item);
-            continue;
-        }
-        lua_newtable(L);
-        lua_pushstring(L, info->name.c_str());
-        lua_setfield(L, -2, "name");
+        // A worn piece by the item cache's name, any other by the item-name
+        // cache's, asking neither (0x0067ca30 / 0x0067c3e0 with no callback).
         const bool on = std::find(worn.begin(), worn.end(), item) != worn.end();
+        const std::string* name = nullptr;
+        if (on) {
+            if (const auto* info = gh->getItemInfo(item); info && info->valid) name = &info->name;
+        } else if (const auto* record = gh->getItemNameRecord(item)) {
+            name = &record->name;
+        }
+        if (!name) continue;
+        lua_newtable(L);
+        lua_pushstring(L, name->c_str());
+        lua_setfield(L, -2, "name");
         lua_pushboolean(L, on ? 1 : 0);
         lua_setfield(L, -2, "equipped");
         lua_rawseti(L, -2, ++pieces);

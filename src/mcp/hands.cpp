@@ -30,8 +30,8 @@ namespace {
 constexpr float kDegrees = 57.29578f;
 
 /// Told several times a second, or about nothing an act brings about.
-constexpr std::array<std::string_view, 36> kNoise = {
-    "WOWEE_ITEM_INFO_RECEIVED", "WORLD_STATE_UI_TIMER_UPDATE", "COMBAT_TEXT_UPDATE",
+constexpr std::array<std::string_view, 37> kNoise = {
+    "WOWEE_ITEM_INFO_RECEIVED", "WOWEE_ITEM_NAME_RECEIVED", "WORLD_STATE_UI_TIMER_UPDATE", "COMBAT_TEXT_UPDATE",
     "COMBAT_LOG_EVENT", "UPDATE_MOUSEOVER_UNIT", "CURSOR_UPDATE", "ACTIONBAR_UPDATE", "SPELL_UPDATE", "UNIT_AURA",
     "UNIT_HEALTH", "UNIT_MANA", "UNIT_RAGE", "UNIT_ENERGY", "UNIT_MAX", "UNIT_POWER", "UNIT_FOCUS", "UNIT_RUNIC",
     "CHAT_MSG_", "CRITERIA_UPDATE", "UNIT_COMBAT", "UNIT_THREAT", "PLAYER_AURAS", "BAG_UPDATE_COOLDOWN",

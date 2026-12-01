@@ -5932,6 +5932,22 @@ public:
         if (entry == 0 || itemInfoCache_.count(entry) || pendingItemQueries_.count(entry)) return;
         queryItemInfo(entry, 0);
     }
+    /// 12340's item-name cache (0x0067c3e0 / 0x0067c570, itemnamecache.wdb),
+    /// apart from the item cache: the name and inventory type of an item, as
+    /// SMSG_ITEM_NAME_QUERY_RESPONSE carries them. The tooltip's set block
+    /// counts and names the set's pieces from it (0x006277f0).
+    struct ItemNameRecord {
+        std::string name;
+        uint32_t inventoryType = 0;
+    };
+    /// The record held for an item - from this run's answers or kept from an
+    /// earlier run - or null.
+    const ItemNameRecord* getItemNameRecord(uint32_t itemId);
+    /// CMSG_ITEM_NAME_QUERY for an item with no record, once while it is out
+    /// (0x0067c3e0 with a callback -> 0x00668ad0: id, then the callback's
+    /// guid, none here). WOWEE_ITEM_NAME_RECEIVED says when it came.
+    void queryItemName(uint32_t itemId);
+    void handleItemNameQueryResponse(network::Packet& packet);
     uint64_t getBackpackItemGuid(int index) const {
         if (index < 0 || index >= static_cast<int>(backpackSlotGuids_.size())) return 0;
         return backpackSlotGuids_[index];
@@ -7439,7 +7455,8 @@ private:
     /// answers (one file each, WdbKind order).
     std::vector<WdbCache> wdbCaches_ = {WdbCache::itemCache(), WdbCache::creatureCache(),
                                         WdbCache::gameObjectCache(), WdbCache::questCache(),
-                                        WdbCache::npcCache(), WdbCache::pageTextCache()};
+                                        WdbCache::npcCache(), WdbCache::pageTextCache(),
+                                        WdbCache::itemNameCache()};
     std::vector<std::string> wdbPaths_ = std::vector<std::string>(wdbCaches_.size());
     std::string wdbFolder_;
     bool wdbRead_ = false;
@@ -7448,6 +7465,9 @@ private:
     /// it, handled on the next update as if it had just come.
     std::vector<network::Packet> wdbAnswers_;
     std::unordered_set<uint32_t> pendingItemQueries_;
+    /// The item-name cache (see getItemNameRecord) and its queries out.
+    std::unordered_map<uint32_t, ItemNameRecord> itemNames_;
+    std::unordered_set<uint32_t> pendingItemNameQueries_;
     std::unordered_set<uint32_t> trainerDescriptionItems_;
     std::vector<std::pair<uint32_t, uint32_t>> pendingQuestRewardItems_;
 

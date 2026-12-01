@@ -1897,6 +1897,7 @@ inline constexpr const char* kTooltipItemDataRefreshLua = R"LUA(
 local watcher = CreateFrame("Frame")
 watcher:RegisterEvent("WOWEE_ITEM_INFO_RECEIVED")
 watcher:RegisterEvent("WOWEE_QUEST_QUERY_RECEIVED")
+watcher:RegisterEvent("WOWEE_ITEM_NAME_RECEIVED")
 watcher:SetScript("OnEvent", function(self, event, a1)
     -- A quest link's tooltip drawn again once the quest is known
     -- (0x0061de20), shown or not.
@@ -1904,12 +1905,15 @@ watcher:SetScript("OnEvent", function(self, event, a1)
         if __WoweeQuestQueryAnswered then __WoweeQuestQueryAnswered(tonumber(a1)) end
         return
     end
+    -- An item name (the item-name cache, which the set block reads) only
+    -- draws again the tooltips whose set waits on it.
+    local nameOnly = event == "WOWEE_ITEM_NAME_RECEIVED"
     -- A tooltip set from a link before its item was known: set it again now
     -- (see lua_Tooltip_SetHyperlink). The chat link's ItemRefTooltip is the
     -- one this is for - nothing else fills it in.
     local arrivedId = tonumber(a1)
     local waiting = __WoweeLinkTooltipsWaiting
-    if arrivedId and waiting then
+    if arrivedId and waiting and not nameOnly then
         -- Gathered first: setting the link again can put the tooltip back in
         -- the table, and a key added during pairs() is undefined.
         local due = {}
@@ -1936,6 +1940,7 @@ watcher:SetScript("OnEvent", function(self, event, a1)
             if link and tip.IsShown and tip:IsShown() then tip:__WoweeRefillHyperlink(link) end
         end
     end
+    if nameOnly then return end
     if not GameTooltip or not GameTooltip.IsShown or not GameTooltip:IsShown() then
         return
     end

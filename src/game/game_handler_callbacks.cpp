@@ -565,6 +565,9 @@ void GameHandler::selectCharacter(uint64_t characterGuid) {
     pendingEnchantExpiry_.clear();
     itemInfoCache_.clear();
     pendingItemQueries_.clear();
+    // Item names are read again from their kept records as they are asked for.
+    itemNames_.clear();
+    pendingItemNameQueries_.clear();
     // The answers kept from earlier runs and this one are known at once, as
     // 12340's item cache holds them from start-up (0x0067cdd0).
     loadItemWdb();
@@ -1018,6 +1021,7 @@ void GameHandler::handleClientCacheVersion(network::Packet& packet) {
         LOG_INFO("WDB cache ", WdbCache::fileName(static_cast<WdbKind>(i)), ": the realm's cache version ",
                  version, " is new - kept answers dropped");
         if (static_cast<WdbKind>(i) == WdbKind::Item) itemInfoCache_.clear();
+        if (static_cast<WdbKind>(i) == WdbKind::ItemName) itemNames_.clear();
     }
     // An answer queued from a record just dropped is not given.
     wdbAnswers_.clear();
@@ -2937,6 +2941,67 @@ std::string GameHandler::getCachedCreatureName(uint32_t entry) const {
 
 void GameHandler::queryItemInfo(uint32_t entry, uint64_t guid) {
     if (inventoryHandler_) inventoryHandler_->queryItemInfo(entry, guid);
+}
+
+const GameHandler::ItemNameRecord* GameHandler::getItemNameRecord(uint32_t itemId) {
+    if (itemId == 0) return nullptr;
+    if (const auto it = itemNames_.find(itemId); it != itemNames_.end()) return &it->second;
+    // A record kept from an earlier run (itemnamecache.wdb, 0x0067c740): the
+    // answer after its id - the name, its terminator, the inventory type.
+    readWdbOnce();
+    if (wdbFolder_.empty()) return nullptr;
+    const auto& records = wdbCaches_[static_cast<size_t>(WdbKind::ItemName)].records();
+    const auto kept = records.find(itemId);
+    if (kept == records.end()) return nullptr;
+    const auto& bytes = kept->second;
+    const auto end = std::find(bytes.begin(), bytes.end(), uint8_t{0});
+    if (end == bytes.end()) return nullptr;
+    ItemNameRecord record;
+    record.name.assign(bytes.begin(), end);
+    const size_t at = static_cast<size_t>(end - bytes.begin()) + 1;
+    if (at + 4 <= bytes.size())
+        record.inventoryType = static_cast<uint32_t>(bytes[at]) | (static_cast<uint32_t>(bytes[at + 1]) << 8) |
+                               (static_cast<uint32_t>(bytes[at + 2]) << 16) |
+                               (static_cast<uint32_t>(bytes[at + 3]) << 24);
+    return &(itemNames_[itemId] = std::move(record));
+}
+
+void GameHandler::queryItemName(uint32_t itemId) {
+    if (itemId == 0 || !socket || state != WorldState::IN_WORLD) return;
+    if (pendingItemNameQueries_.count(itemId) || getItemNameRecord(itemId)) return;
+    const uint16_t wire = wireOpcode(Opcode::CMSG_ITEM_NAME_QUERY);
+    if (wire == 0xFFFF) return;
+    // 0x00668ad0: the id, then the guid of the callback that asked - the
+    // tooltip's set block passes none (0x006277f0).
+    network::Packet packet(wire);
+    packet.writeUInt32(itemId);
+    packet.writeUInt64(0);
+    socket->send(packet);
+    pendingItemNameQueries_.insert(itemId);
+}
+
+void GameHandler::handleItemNameQueryResponse(network::Packet& packet) {
+    // 0x006351d0 -> 0x0067c570(..., 1): one record for the item-name cache,
+    // the id's high bit for "not found", which drops the record held.
+    if (!packet.hasRemaining(4)) return;
+    const size_t start = packet.getReadPos();
+    const uint32_t raw = packet.readUInt32();
+    const uint32_t itemId = raw & 0x7fffffffu;
+    pendingItemNameQueries_.erase(itemId);
+    if ((raw & 0x80000000u) != 0) {
+        itemNames_.erase(itemId);
+        dropWdbRecord(WdbKind::ItemName, itemId);
+        packet.skipAll();
+        return;
+    }
+    ItemNameRecord record;
+    record.name = packet.readString();
+    if (packet.hasRemaining(4)) record.inventoryType = packet.readUInt32();
+    keepWdbAnswer(WdbKind::ItemName, packet, start, packet.getReadPos(), itemId, true);
+    itemNames_[itemId] = std::move(record);
+    packet.skipAll();
+    // The tooltip that asked is drawn again (its callback, 0x00626650).
+    if (addonEventCallback_) addonEventCallback_("WOWEE_ITEM_NAME_RECEIVED", {std::to_string(itemId)});
 }
 
 uint64_t GameHandler::resolveOnlineItemGuid(uint32_t itemId) const {
