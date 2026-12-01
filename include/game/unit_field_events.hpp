@@ -11,10 +11,24 @@
 
 namespace wowee::game {
 
+/// A run of fields under one event of 0x00614190's table: `count` fields from
+/// `first`, each its own watcher (4 bytes), or with `whole` one watcher over
+/// all of them that raises once however many moved (0x7d and 0x84, the power
+/// cost runs: 0x1c bytes).
+struct UnitEventRun {
+    uint16_t first = 0xFFFF;
+    uint16_t count = 1;
+    const char* event = nullptr;
+    bool whole = false;
+};
+
 /// Where the fields are, 0xFFFF for one the expansion has not.
 struct UnitEventFields {
     uint16_t bytes0 = 0xFFFF, health = 0xFFFF, power1 = 0xFFFF, maxHealth = 0xFFFF, maxPower1 = 0xFFFF;
     uint16_t level = 0xFFFF, faction = 0xFFFF, flags = 0xFFFF, flags2 = 0xFFFF, dynamic = 0xFFFF;
+    /// The rest of the table: swing times, damage, pet experience, stats,
+    /// resistances, attack powers, the power cost runs.
+    std::vector<UnitEventRun> runs;
 };
 
 /// A field's event, null for one that has none or is raised elsewhere.
@@ -30,7 +44,17 @@ struct UnitEventFields {
     if (f.power1 != 0xFFFF && key >= f.power1 && key < f.power1 + 7) return power_prediction::kPowerEvents[key - f.power1];
     if (f.maxPower1 != 0xFFFF && key >= f.maxPower1 && key < f.maxPower1 + 7)
         return power_prediction::kMaxPowerEvents[key - f.maxPower1];
+    for (const auto& run : f.runs)
+        if (run.first != 0xFFFF && key >= run.first && key < run.first + run.count) return run.event;
     return nullptr;
+}
+
+/// The watcher a field is under: the field itself, or the first field of a
+/// whole run, whose event is raised once for the run.
+[[nodiscard]] inline uint16_t unitFieldWatcher(const UnitEventFields& f, uint16_t key) {
+    for (const auto& run : f.runs)
+        if (run.whole && run.first != 0xFFFF && key >= run.first && key < run.first + run.count) return run.first;
+    return key;
 }
 
 /// What a unit's reaction and state hang on.

@@ -1442,7 +1442,8 @@ TEST_CASE("the player's damage and swing fields redraw the character sheet (0x00
     const auto seen = [&](const char* line) { return std::count(events.begin(), events.end(), std::string(line)); };
     s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_MINDAMAGE, 0x41200000},
                                                            {UF::UNIT_FIELD_MAXDAMAGE, 0x41a00000}}));
-    CHECK(seen("UNIT_DAMAGE player") == 1);
+    // One per moved field, each its own watcher.
+    CHECK(seen("UNIT_DAMAGE player") == 2);
     CHECK(seen("UNIT_ATTACK_SPEED player") == 0);
     events.clear();
     s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_BASEATTACKTIME, 1800}}));
@@ -1454,6 +1455,34 @@ TEST_CASE("the player's damage and swing fields redraw the character sheet (0x00
     events.clear();
     s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_MINOFFHANDDAMAGE, 0x40a00000}}));
     CHECK(seen("UNIT_DAMAGE player") == 1);
+    // The same value again: nothing moved, nothing raised.
+    events.clear();
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_MINOFFHANDDAMAGE, 0x40a00000}}));
+    CHECK(seen("UNIT_DAMAGE player") == 0);
+    s.handler().setAddonEventCallback({});
+}
+
+// The table is every unit's: a target's stats, resistances and attack power
+// say so with "target", once per moved field.
+TEST_CASE("a target's stat fields raise their events with its token (0x00614190)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    constexpr uint64_t kWolf = 0xF130000299000020ull;
+    s.receive(UpdateObject().create(kWolf, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 50}, {UF::UNIT_FIELD_MAXHEALTH, 50}}));
+    s.handler().setTarget(kWolf);
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name.rfind("UNIT_", 0) == 0 && !args.empty()) events.push_back(name + " " + args[0]);
+    });
+    const auto seen = [&](const char* line) { return std::count(events.begin(), events.end(), std::string(line)); };
+    s.receive(UpdateObject().values(kWolf, {{UF::UNIT_FIELD_STAT0, 20},
+                                            {UF::UNIT_FIELD_STAT2, 30},
+                                            {UF::UNIT_FIELD_RESISTANCES, 400},
+                                            {UF::UNIT_FIELD_ATTACK_POWER, 90}}));
+    CHECK(seen("UNIT_STATS target") == 2);
+    CHECK(seen("UNIT_RESISTANCES target") == 1);
+    CHECK(seen("UNIT_ATTACK_POWER target") == 1);
     s.handler().setAddonEventCallback({});
 }
 

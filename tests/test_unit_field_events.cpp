@@ -31,6 +31,25 @@ TEST_CASE("a unit's field has the event of its number", "[unit_field_events]") {
     CHECK(unitFieldEvent(UnitEventFields{}, 3) == nullptr);
 }
 
+TEST_CASE("the table's runs: one watcher per field, a whole run one for all", "[unit_field_events]") {
+    UnitEventFields at;
+    at.runs = {{.first = 99, .count = 7, .event = "UNIT_RESISTANCES"},
+               {.first = 131, .count = 7, .event = "UNIT_MANA", .whole = true},
+               {.first = 0xFFFF, .count = 1, .event = "UNIT_DAMAGE"}};
+    const auto event = [&](uint16_t key) {
+        const char* name = unitFieldEvent(at, key);
+        return std::string(name ? name : "");
+    };
+    CHECK(event(99) == "UNIT_RESISTANCES");
+    CHECK(event(105) == "UNIT_RESISTANCES");
+    CHECK(event(106).empty());
+    CHECK(event(137) == "UNIT_MANA");
+    CHECK(unitFieldWatcher(at, 101) == 101);
+    CHECK(unitFieldWatcher(at, 134) == 131);
+    CHECK(unitFieldWatcher(at, 140) == 140);
+    CHECK(unitFieldEvent(at, 0xFFFF) == nullptr);
+}
+
 TEST_CASE("what a unit's state says of it", "[unit_field_events]") {
     using Events = std::vector<std::string>;
     const auto events = [](const UnitSigns& was, const UnitSigns& is) {

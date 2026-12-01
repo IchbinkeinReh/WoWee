@@ -1138,6 +1138,48 @@ void EntityController::notePlayerPvpByte(const UpdateBlock& block, bool isCreate
     if (!isCreate && was >= 0 && was != now && (now & 0x1) != 0) owner_.triggerTutorial(0x1f);
 }
 
+// The rest of 0x00614190's table (event id = unit field index below 0x8e):
+// UNIT_ATTACK_SPEED 0x38/0x39, UNIT_RANGEDDAMAGE 0x3a and 0x7b/0x7c,
+// UNIT_DAMAGE 0x40-0x43, UNIT_PET_EXPERIENCE 0x47/0x48, UNIT_STATS 0x4e-0x52
+// and 0x8b, UNIT_RESISTANCES 0x5d-0x71 (the resistances and both buff mod
+// runs), UNIT_ATTACK_POWER 0x75-0x77, UNIT_RANGED_ATTACK_POWER 0x78-0x7a, and
+// UNIT_MANA on the two power cost runs 0x7d / 0x84, each one watcher of 0x1c
+// bytes. Every unit, every token (0x0060c240 -> 0x0060bf10).
+static std::vector<UnitEventRun> unitEventRuns() {
+    const auto one = [](UF field, const char* event) { return UnitEventRun{fieldIndex(field), 1, event, false}; };
+    const auto run = [](UF field, uint16_t count, const char* event, bool whole) {
+        return UnitEventRun{fieldIndex(field), count, event, whole};
+    };
+    return {one(UF::UNIT_FIELD_BASEATTACKTIME, "UNIT_ATTACK_SPEED"),
+            one(UF::UNIT_FIELD_OFFHANDATTACKTIME, "UNIT_ATTACK_SPEED"),
+            one(UF::UNIT_FIELD_RANGEDATTACKTIME, "UNIT_RANGEDDAMAGE"),
+            one(UF::UNIT_FIELD_MINDAMAGE, "UNIT_DAMAGE"),
+            one(UF::UNIT_FIELD_MAXDAMAGE, "UNIT_DAMAGE"),
+            one(UF::UNIT_FIELD_MINOFFHANDDAMAGE, "UNIT_DAMAGE"),
+            one(UF::UNIT_FIELD_MAXOFFHANDDAMAGE, "UNIT_DAMAGE"),
+            one(UF::UNIT_FIELD_PETEXPERIENCE, "UNIT_PET_EXPERIENCE"),
+            one(UF::UNIT_FIELD_PETNEXTLEVELEXP, "UNIT_PET_EXPERIENCE"),
+            one(UF::UNIT_FIELD_STAT0, "UNIT_STATS"),
+            one(UF::UNIT_FIELD_STAT1, "UNIT_STATS"),
+            one(UF::UNIT_FIELD_STAT2, "UNIT_STATS"),
+            one(UF::UNIT_FIELD_STAT3, "UNIT_STATS"),
+            one(UF::UNIT_FIELD_STAT4, "UNIT_STATS"),
+            run(UF::UNIT_FIELD_RESISTANCES, 7, "UNIT_RESISTANCES", false),
+            run(UF::UNIT_FIELD_RESISTANCEBUFFMODSPOSITIVE, 7, "UNIT_RESISTANCES", false),
+            run(UF::UNIT_FIELD_RESISTANCEBUFFMODSNEGATIVE, 7, "UNIT_RESISTANCES", false),
+            one(UF::UNIT_FIELD_ATTACK_POWER, "UNIT_ATTACK_POWER"),
+            one(UF::UNIT_FIELD_ATTACK_POWER_MODS, "UNIT_ATTACK_POWER"),
+            one(UF::UNIT_FIELD_ATTACK_POWER_MULTIPLIER, "UNIT_ATTACK_POWER"),
+            one(UF::UNIT_FIELD_RANGED_ATTACK_POWER, "UNIT_RANGED_ATTACK_POWER"),
+            one(UF::UNIT_FIELD_RANGED_ATTACK_POWER_MODS, "UNIT_RANGED_ATTACK_POWER"),
+            one(UF::UNIT_FIELD_RANGED_ATTACK_POWER_MULTIPLIER, "UNIT_RANGED_ATTACK_POWER"),
+            one(UF::UNIT_FIELD_MINRANGEDDAMAGE, "UNIT_RANGEDDAMAGE"),
+            one(UF::UNIT_FIELD_MAXRANGEDDAMAGE, "UNIT_RANGEDDAMAGE"),
+            run(UF::UNIT_FIELD_POWER_COST_MODIFIER, 7, "UNIT_MANA", true),
+            run(UF::UNIT_FIELD_POWER_COST_MULTIPLIER, 7, "UNIT_MANA", true),
+            one(UF::UNIT_FIELD_MAXHEALTHMODIFIER, "UNIT_STATS")};
+}
+
 // Feign Death sets UNIT_DYNFLAG_DEAD and takes it away again with health
 // untouched; TBC and later also set UNIT_FLAG2_FEIGN_DEATH beside it. Read as a
 // death, it raised the release spirit popup, and its end a resurrection.
@@ -1172,17 +1214,9 @@ EntityController::UnitFieldUpdateResult EntityController::applyUnitFieldsOnUpdat
     UnitFieldUpdateResult result;
     result.oldDisplayId = unit->getDisplayId();
     uint32_t oldHealth = unit->getHealth();
-    bool petExperienceChanged = false;
-    bool petStatsChanged = false;
-    // The rest of the damage family, one flag per name the pet tab registers,
-    // because that is how the client raises them - a field moving says so under
-    // its own name rather than under whichever group of lines the tab happens
-    // to draw.
-    bool petDamageChanged = false;
-    bool petAttackPowerChanged = false;
-    bool petRangedDamageChanged = false;
-    bool petRangedPowerChanged = false;
-    bool petAttackSpeedChanged = false;
+    // The pet's (and every unit's) stat, damage, swing, attack power and
+    // experience fields raise their events from the field table
+    // (unitEventRuns, onValuesUpdate); only the pet caches are kept here.
     bool powerTypeMoved = false;
     uint8_t powersMoved = 0, maxPowersMoved = 0;
     for (const auto& [key, val] : block.fields) {
@@ -1501,68 +1535,34 @@ EntityController::UnitFieldUpdateResult EntityController::applyUnitFieldsOnUpdat
             unit->setMountDisplayId(val);
         } else if (ufi.attackPower != 0xFFFF && key >= ufi.attackPower &&
                    key < ufi.attackPower + 3 && block.guid == owner_.petGuidRef()) {
-            // One run of three - the base, the mods dword (a positive and a
-            // negative signed half) and the float multiplier the client scales
-            // every attack-power answer by (0x00610b60). The cache keeps the
-            // base, because that is the figure the rest of WoWee quotes; the
-            // other two still have to fire, because an aura that writes the
-            // multiplier moves the number the sheet prints.
+            // The base of the run of three (base, mods, multiplier,
+            // 0x00610b60) is what the rest of WoWee quotes.
             if (key == ufi.attackPower) owner_.petAttackPowerRef() = static_cast<int32_t>(val);
-            petAttackPowerChanged = true;
-        } else if (ufi.rangedAttackPower != 0xFFFF &&
-                   key >= ufi.rangedAttackPower && key < ufi.rangedAttackPower + 3 &&
-                   block.guid == owner_.petGuidRef()) {
-            // The ranged twin, 126 through 128. Nothing caches it:
-            // UnitRangedAttackPower reads the pet's own fields.
-            petRangedPowerChanged = true;
         } else if (ufi.minDamage != 0xFFFF && key == ufi.minDamage &&
                    block.guid == owner_.petGuidRef()) {
             // A float, sent as its bits like every other float field.
             owner_.petMinDamageRef() = bitsToFloat(val);
-            petDamageChanged = true;
         } else if (ufi.maxDamage != 0xFFFF && key == ufi.maxDamage &&
                    block.guid == owner_.petGuidRef()) {
             owner_.petMaxDamageRef() = bitsToFloat(val);
-            petDamageChanged = true;
-        } else if (ufi.rangedDamage != 0xFFFF &&
-                   (key == ufi.rangedDamage || key == ufi.rangedDamage + 1) &&
-                   block.guid == owner_.petGuidRef()) {
-            // Nothing to keep: UnitRangedDamage reads the pet's own pair off
-            // the entity. What the change is worth is the name the tab waits
-            // for, and the pair is consecutive, like every run of fields.
-            petRangedDamageChanged = true;
-        } else if (ufi.attackTime != 0xFFFF &&
-                   (key == ufi.attackTime || key == ufi.attackTime + 1) &&
-                   block.guid == owner_.petGuidRef()) {
-            // The same for the swing times UnitAttackSpeed answers from.
-            petAttackSpeedChanged = true;
         } else if (ufi.stat0 != 0xFFFF && key >= ufi.stat0 && key < ufi.stat0 + 5 &&
                    block.guid == owner_.petGuidRef()) {
             // The pet's own five, not the player's. The paperdoll's pet tab
             // reads them through UnitStat("pet"), which used to answer from the
             // player - so a hunter's pet listed its owner's Strength.
             owner_.petStatsRef()[key - ufi.stat0] = static_cast<int32_t>(val);
-            petStatsChanged = true;
         } else if (ufi.resistances != 0xFFFF && key >= ufi.resistances &&
                    key < ufi.resistances + 7 && block.guid == owner_.petGuidRef()) {
             // Armor is index zero and the six schools follow it, the same shape
             // as the player's.
             owner_.petResistancesRef()[key - ufi.resistances] = static_cast<int32_t>(val);
-            petStatsChanged = true;
         } else if (ufi.petXp != 0xFFFF && key == ufi.petXp &&
                    block.guid == owner_.petGuidRef()) {
-            // Only the player's own pet. Every unit carries these fields and
-            // only one of them has an experience bar to draw.
-            if (owner_.petExperienceRef() != val) {
-                owner_.petExperienceRef() = val;
-                petExperienceChanged = true;
-            }
+            // Only the player's own pet has an experience bar to draw.
+            owner_.petExperienceRef() = val;
         } else if (ufi.petNextLevelXp != 0xFFFF && key == ufi.petNextLevelXp &&
                    block.guid == owner_.petGuidRef()) {
-            if (owner_.petNextLevelExpRef() != val) {
-                owner_.petNextLevelExpRef() = val;
-                petExperienceChanged = true;
-            }
+            owner_.petNextLevelExpRef() = val;
         } else if (key == ufi.npcFlags) {
             const uint32_t oldNpcFlags = unit->getNpcFlags();
             // A questgiver is asked for its status when it is created; one
@@ -1609,12 +1609,6 @@ EntityController::UnitFieldUpdateResult EntityController::applyUnitFieldsOnUpdat
     if (powerTypeMoved || powersMoved != 0 || maxPowersMoved != 0)
         owner_.powerFieldsChanged(*unit, block.guid, powerTypeMoved, powersMoved, maxPowersMoved);
 
-    // The pet frame's experience bar reads GetPetExperience and redraws on
-    // this; without it the bar was filled once when the pet was summoned and
-    // never moved again.
-    if (petExperienceChanged && owner_.addonEventCallbackRef()) {
-        owner_.addonEventCallbackRef()("UNIT_PET_EXPERIENCE", {"pet"});
-    }
     applyPlayerShapeshiftForm(block);
     // The rescan 0x0053cf10 where the player's flags, its health or its
     // PLAYER_FLAGS decide what may be cast (0x0073c330, 0x0073f330,
@@ -1625,56 +1619,11 @@ EntityController::UnitFieldUpdateResult EntityController::applyUnitFieldsOnUpdat
         owner_.shapeshiftCastabilityChanged())
         pendingEvents_.emit("UPDATE_SHAPESHIFT_USABLE", {});
     notePlayerPvpByte(block, false);
-    // The pet tab redraws its stat block on these, named for the pet.
-    if (petStatsChanged && owner_.addonEventCallbackRef()) {
-        owner_.addonEventCallbackRef()("UNIT_STATS", {"pet"});
-        owner_.addonEventCallbackRef()("UNIT_RESISTANCES", {"pet"});
-    }
-    // ...and the same for the rest of the damage family that tab registers: the
-    // pet sheet listens for UNIT_DAMAGE, UNIT_RANGEDDAMAGE, UNIT_ATTACK_SPEED,
-    // UNIT_ATTACK_POWER and UNIT_RANGED_ATTACK_POWER, and unlike the player's
-    // sheet it has no combined
-    // branch to fall back on - PaperDollFrame recomputes its damage row on any
-    // of the power or stat names, which is the only reason the player's numbers
-    // ever moved here. PetPaperDollFrame_OnEvent ends in
-    // `elseif ( arg1 == "pet" ) then PetPaperDollFrame_Update()`, so the name
-    // has to be "pet" for the frame to take any of them at all; that is also
-    // why this fires for the owner's pet and for no other unit - the shipped
-    // frames answer nothing else, and firing a name at a unit no frame resolves
-    // would be volume without effect. The values came to be right when the
-    // bindings started reading the pet's own fields; what was missing was the
-    // redraw, which is the whole of these five.
-    if (auto& fire = owner_.addonEventCallbackRef()) {
-        if (petDamageChanged) fire("UNIT_DAMAGE", {"pet"});
-        if (petRangedDamageChanged) fire("UNIT_RANGEDDAMAGE", {"pet"});
-        if (petAttackSpeedChanged) fire("UNIT_ATTACK_SPEED", {"pet"});
-        if (petAttackPowerChanged) fire("UNIT_ATTACK_POWER", {"pet"});
-        if (petRangedPowerChanged) fire("UNIT_RANGED_ATTACK_POWER", {"pet"});
-    }
-    // The player's own: 0x00614190 watches every unit field whose index is an
-    // event id (0x0060c240 raises it for each token of the unit), the player
-    // as any other - UNIT_DAMAGE on the main/off hand damage (0x28-0x2b),
-    // UNIT_ATTACK_SPEED on the swing times (0x38/0x39), UNIT_RANGEDDAMAGE on
-    // the ranged swing time and damage (0x3a, 0x7b/0x7c). PaperDollFrame
-    // redraws its damage and speed lines on them; without them a haste buff
-    // alone left the old numbers. (The pet's are raised above.)
-    if (block.guid == owner_.getPlayerGuid() && owner_.addonEventCallbackRef()) {
-        const auto moved = [&](std::initializer_list<UF> fields) {
-            for (const UF f : fields) {
-                const uint16_t idx = fieldIndex(f);
-                if (idx != 0xFFFF && block.fields.find(idx) != block.fields.end()) return true;
-            }
-            return false;
-        };
-        const bool swingMoved = moved({UF::UNIT_FIELD_BASEATTACKTIME, UF::UNIT_FIELD_OFFHANDATTACKTIME});
-        auto& fire = owner_.addonEventCallbackRef();
-        if (moved({UF::UNIT_FIELD_MINDAMAGE, UF::UNIT_FIELD_MAXDAMAGE, UF::UNIT_FIELD_MINOFFHANDDAMAGE,
-                   UF::UNIT_FIELD_MAXOFFHANDDAMAGE}))
-            fire("UNIT_DAMAGE", {"player"});
-        if (swingMoved) fire("UNIT_ATTACK_SPEED", {"player"});
-        if (moved({UF::UNIT_FIELD_RANGEDATTACKTIME, UF::UNIT_FIELD_MINRANGEDDAMAGE, UF::UNIT_FIELD_MAXRANGEDDAMAGE}))
-            fire("UNIT_RANGEDDAMAGE", {"player"});
-    }
+    // UNIT_STATS, UNIT_RESISTANCES, UNIT_DAMAGE, UNIT_RANGEDDAMAGE,
+    // UNIT_ATTACK_SPEED, UNIT_ATTACK_POWER, UNIT_RANGED_ATTACK_POWER and
+    // UNIT_PET_EXPERIENCE are the field table's, for every unit and token and
+    // once per moved field (unitEventRuns, 0x00614190): the pet's tab and the
+    // player's sheet hear them from there.
 
     return result;
 }
@@ -1700,11 +1649,9 @@ bool EntityController::applyPlayerStatFields(const FlatFieldMap& fields,
     // refreshes on events, not on a timer, so a stat that changes without one
     // being fired leaves the panel showing the old number until something else
     // happens to redraw it.
-    bool statsChanged = false;
+    // (The unit fields among these - stats, resistances, attack powers - raise
+    // their events from the field table, unitEventRuns.)
     bool ratingsChanged = false;
-    bool powerChanged = false;
-    bool rangedPowerChanged = false;
-    bool resistancesChanged = false;
     bool spellBonusChanged = false;
     for (const auto& [key, val] : fields) {
         // The extra action bars, which the realm keeps for the character in
@@ -1775,16 +1722,13 @@ bool EntityController::applyPlayerStatFields(const FlatFieldMap& fields,
         }
         else if (pfi.armor != 0xFFFF && key == pfi.armor) {
             const int32_t armorVal = static_cast<int32_t>(val);
-            if (owner_.playerArmorRatingRef() != armorVal) resistancesChanged = true;
             owner_.playerArmorRatingRef() = armorVal;
             if (isCreate) LOG_DEBUG("Armor rating from update fields: ", owner_.playerArmorRatingRef());
         }
         else if (pfi.armor != 0xFFFF && key > pfi.armor && key <= pfi.armor + 6) {
             const int32_t resVal = static_cast<int32_t>(val);
             // Armor is the first of the seven - pfi.armor is
-            // UNIT_FIELD_RESISTANCES and the six schools follow it - which is
-            // why one event covers the block.
-            if (owner_.playerResistancesArr()[key - pfi.armor - 1] != resVal) resistancesChanged = true;
+            // UNIT_FIELD_RESISTANCES and the six schools follow it.
             owner_.playerResistancesArr()[key - pfi.armor - 1] = resVal;
         }
         else if (pfi.pBytes2 != 0xFFFF && key == pfi.pBytes2) {
@@ -2060,28 +2004,12 @@ bool EntityController::applyPlayerStatFields(const FlatFieldMap& fields,
             // Three fields, not one: the base, the mods dword (a positive and a
             // negative signed half) and the float multiplier that every
             // attack-power answer is scaled by (0x00610b60). The cache holds the
-            // base because that is the figure the rest of WoWee quotes, but the
-            // two mod fields move the number on the sheet as surely as the base
-            // does - an aura like the fractional attack-power kind writes one of
-            // them and nothing else - so they raise the same event.
-            if (key == pfi.meleeAP) {
-                const int32_t ap = static_cast<int32_t>(val);
-                if (owner_.playerMeleeAPRef() != ap) powerChanged = true;
-                owner_.playerMeleeAPRef() = ap;
-            } else {
-                powerChanged = true;
-            }
+            // base because that is the figure the rest of WoWee quotes.
+            if (key == pfi.meleeAP) owner_.playerMeleeAPRef() = static_cast<int32_t>(val);
         }
         else if (pfi.rangedAP != 0xFFFF && key >= pfi.rangedAP && key < pfi.rangedAP + 3) {
-            // Its own flag, because its own event is the one that lands; and the
-            // same three-field run as the melee one, 127 and 128.
-            if (key == pfi.rangedAP) {
-                const int32_t ap = static_cast<int32_t>(val);
-                if (owner_.playerRangedAPRef() != ap) rangedPowerChanged = true;
-                owner_.playerRangedAPRef() = ap;
-            } else {
-                rangedPowerChanged = true;
-            }
+            // The same three-field run for ranged, 127 and 128.
+            if (key == pfi.rangedAP) owner_.playerRangedAPRef() = static_cast<int32_t>(val);
         }
         else if (pfi.spDmg1   != 0xFFFF && key >= pfi.spDmg1 && key < pfi.spDmg1 + 7) {
             const int32_t dmgVal = static_cast<int32_t>(val);
@@ -2102,16 +2030,13 @@ bool EntityController::applyPlayerStatFields(const FlatFieldMap& fields,
         // Mana regen per second, sent already computed by the server (spirit,
         // intellect, mp5 from gear and any while-casting talent are all folded
         // in) as float bits, one figure while not casting and one during the
-        // five-second rule. A change refreshes the stat panel like any stat.
+        // five-second rule. 12340 has no event for these fields (0x22-0x2f
+        // are not in 0x00614190's table).
         else if (pfi.manaRegen != 0xFFFF && key == pfi.manaRegen) {
-            const float mr = bitsToFloat(val);
-            if (owner_.playerManaRegenRef() != mr) statsChanged = true;
-            owner_.playerManaRegenRef() = mr;
+            owner_.playerManaRegenRef() = bitsToFloat(val);
         }
         else if (pfi.manaRegenCasting != 0xFFFF && key == pfi.manaRegenCasting) {
-            const float mr = bitsToFloat(val);
-            if (owner_.playerManaRegenCastingRef() != mr) statsChanged = true;
-            owner_.playerManaRegenCastingRef() = mr;
+            owner_.playerManaRegenCastingRef() = bitsToFloat(val);
         }
         else if (pfi.expertise != 0xFFFF && key == pfi.expertise) { owner_.playerExpertiseRef() = static_cast<int32_t>(val); }
         else if (pfi.offhandExpertise != 0xFFFF && key == pfi.offhandExpertise) { owner_.playerOffhandExpertiseRef() = static_cast<int32_t>(val); }
@@ -2131,9 +2056,7 @@ bool EntityController::applyPlayerStatFields(const FlatFieldMap& fields,
         else {
             for (int si = 0; si < 5; ++si) {
                 if (pfi.stats[si] != 0xFFFF && key == pfi.stats[si]) {
-                    const int32_t sv = static_cast<int32_t>(val);
-                    if (owner_.playerStatsArr()[si] != sv) statsChanged = true;
-                    owner_.playerStatsArr()[si] = sv;
+                    owner_.playerStatsArr()[si] = static_cast<int32_t>(val);
                     break;
                 }
             }
@@ -2146,38 +2069,10 @@ bool EntityController::applyPlayerStatFields(const FlatFieldMap& fields,
 
     // Announced only on an update, never on the create block: at create the
     // sheet has not been built yet, and every field looks like a change.
-    //
-    // PaperDollFrame listens for these and calls PaperDollFrame_UpdateStats
-    // from each. Without them the panels were filled once at login and then
-    // never again - a new weapon or a stat buff left the old numbers on screen
-    // with nothing to say they were stale.
+    // (UNIT_STATS, UNIT_ATTACK_POWER, UNIT_RANGED_ATTACK_POWER and
+    // UNIT_RESISTANCES for "player" are the field table's, onValuesUpdate.)
     if (!isCreate) {
-        if (statsChanged)   pendingEvents_.emit("UNIT_STATS", {"player"});
         if (ratingsChanged) pendingEvents_.emit("COMBAT_RATING_UPDATE", {});
-        if (powerChanged)   pendingEvents_.emit("UNIT_ATTACK_POWER", {"player"});
-        // The ranged half separately, because the two are not
-        // interchangeable to the sheet. PaperDollFrame registers
-        // UNIT_ATTACK_POWER and then handles it nowhere - it is absent from
-        // the branch that calls PaperDollFrame_UpdateStats and from every
-        // other branch in the file, in this FrameXML and in the pet one. So
-        // sending it for a ranged change refreshed nothing at all: a hunter
-        // could gain or lose ranged attack power and the character sheet went
-        // on showing the old number.
-        //
-        // UNIT_RANGED_ATTACK_POWER is in that branch, and is what the value
-        // actually changed, so it is both the effective event and the true
-        // one.
-        if (rangedPowerChanged) {
-            pendingEvents_.emit("UNIT_RANGED_ATTACK_POWER", {"player"});
-        }
-        // Armor with the six resistances behind it, and the spell power and
-        // healing bonus. The paperdoll refreshes its resistance panel from
-        // UNIT_RESISTANCES alone - UNIT_DEFENSE comes with a skill's bonus
-        // moving (spell_handler.cpp, 0x006d1bc0) - and its spell-power panel shares a branch with UNIT_STATS,
-        // which only fires when one of the five base stats moves. So a spell
-        // power buff that touched no stat, or a resistance aura, left the old
-        // number on the sheet until the next login.
-        if (resistancesChanged) pendingEvents_.emit("UNIT_RESISTANCES", {"player"});
         if (spellBonusChanged)  pendingEvents_.emit("PLAYER_DAMAGE_DONE_MODS", {"player"});
     }
     return slotsChanged;
@@ -4459,10 +4354,20 @@ void EntityController::handleValuesUpdate(const UpdateBlock& block) {
                                  .faction = fieldIndex(UF::UNIT_FIELD_FACTIONTEMPLATE),
                                  .flags = flagsAt,
                                  .flags2 = fieldIndex(UF::UNIT_FIELD_FLAGS_2),
-                                 .dynamic = dynamicAt};
-        for (const auto& [key, value] : block.fields)
-            if (const char* event = unitFieldEvent(at, key); event && entity->getField(key) != value)
-                fieldEvents.push_back(event);
+                                 .dynamic = dynamicAt,
+                                 .runs = unitEventRuns()};
+        // One event per moved field (each its own watcher, 0x00614190), a
+        // power cost run's once.
+        std::vector<uint16_t> wholeRunsSeen;
+        for (const auto& [key, value] : block.fields) {
+            const char* event = unitFieldEvent(at, key);
+            if (!event || entity->getField(key) == value) continue;
+            if (const uint16_t watcher = unitFieldWatcher(at, key); watcher != key) {
+                if (std::find(wholeRunsSeen.begin(), wholeRunsSeen.end(), watcher) != wholeRunsSeen.end()) continue;
+                wholeRunsSeen.push_back(watcher);
+            }
+            fieldEvents.push_back(event);
+        }
     }
 
     // Set fields (common)
