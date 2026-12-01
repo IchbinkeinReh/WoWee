@@ -4710,7 +4710,7 @@ void GameHandler::closeLootByMoving() {
     if (!inventoryHandler_ || !inventoryHandler_->isLootWindowOpen()) return;
     constexpr uint64_t kHighItem = 0x4000;
     if ((inventoryHandler_->getCurrentLoot().lootGuid >> 48) == kHighItem) return;
-    inventoryHandler_->closeLoot();
+    inventoryHandler_->closeLoot(false);   // 0x00523640(1, 1, 0): nothing taken
 }
 
 void GameHandler::closeLoot() {

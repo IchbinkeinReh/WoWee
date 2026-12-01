@@ -203,7 +203,11 @@ public:
     /// shaman's weapon imbue. Slot zero is the main hand and one the off hand,
     /// which is how the request numbers them; the interface counts from one.
     void cancelTempEnchantment(uint8_t handIndex);
-    void closeLoot();
+    /// 0x00523640(1, takeRest ? 0 : 1, 0). A disenchanted, prospected or
+    /// milled loot (types 4, 7, 8) still holding anything is taken at once
+    /// before it is let go (0x00588f90(1)) - unless the close comes from
+    /// moving (the (1, 1, 0) callers), which leaves it.
+    void closeLoot(bool takeRest = true);
     bool isLootWindowOpen() const { return lootWindowOpen_; }
     const LootResponseData& getCurrentLoot() const { return currentLoot_; }
     /// The player's +0x18e8: whether the loot the player is opening now is
@@ -211,8 +215,9 @@ public:
     /// 0x006cde50: the switch, and a loot already open is taken at once
     /// when it goes on (its guid +0x18e0 -> 0x00588f90).
     void setAutoLoot(bool enabled);
-    /// 0x00588f90: the open loot taken, as far as it may be.
-    void autoTakeLoot();
+    /// 0x00588f90: the open loot taken, as far as it may be. `closing` is its
+    /// argument 1 from 0x00523640: no LOOT_OPENED and no close of its own.
+    void autoTakeLoot(bool closing = false);
     bool isAutoLoot() const { return autoLoot_; }
     void setAutoSellGrey(bool enabled) { autoSellGrey_ = enabled; }
     bool isAutoSellGrey() const { return autoSellGrey_; }

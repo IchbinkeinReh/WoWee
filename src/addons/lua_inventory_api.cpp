@@ -6840,10 +6840,12 @@ void registerInventoryLuaAPI(lua_State* L) {
         }},
                 {"DropCursorMoney", [](lua_State* L) -> int {
             // 0x00522950: money on the cursor (0xbd079c, kind 2) and the
-            // player in control (0xbcfb8c) - the cursor put down.
+            // player in control (0xbcfb8c) - the cursor put down with the
+            // coins given back (0x00519280(1, 1): PLAYER_MONEY). The guild
+            // bank's coins (kind 0xc) are not touched.
             auto* gh = getGameHandler(L);
-            if (cursorMoney() == 0 || !gh || !gh->playerInControl()) return 0;
-            setCursorMoney(L, 0);
+            if (cursorMoney() == 0 || cursorMoneyFromGuildBank() || !gh || !gh->playerInControl()) return 0;
+            clearCursor(L);
             return 0;
         }},
                 {"GetPlayerTradeMoney", lua_GetPlayerTradeMoney},

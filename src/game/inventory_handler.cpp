@@ -906,10 +906,9 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
                     LOG_WARNING("Successful sale had no pending buyback entry: itemGuid=0x",
                                 std::hex, itemGuid, std::dec);
                 }
-                if (owner_.addonEventCallbackRef()) {
-                    fireBagUpdates();
-                    owner_.addonEventCallbackRef()("PLAYER_MONEY", {});
-                }
+                // No PLAYER_MONEY: 0x006d1540 raises nothing for a sale; the
+                // price comes with the coinage field (0x006da070).
+                if (owner_.addonEventCallbackRef()) fireBagUpdates();
             } else {
                 auto it = pendingSellToBuyback_.find(itemGuid);
                 if (it != pendingSellToBuyback_.end()) {
@@ -1487,8 +1486,16 @@ void InventoryHandler::clearLootMoney() {
     if (lootWindowOpen_ && currentLoot_.nothingLeft()) closeLoot();
 }
 
-void InventoryHandler::closeLoot() {
+void InventoryHandler::closeLoot(bool takeRest) {
     if (!lootWindowOpen_) return;
+    // 0x00523640: a disenchanted, prospected or milled item's loot (the loot
+    // type 0xbfa68c is 4, 7 or 8) with anything left in it (0x00588eb0) is
+    // taken at once (0x00588f90(1)) before the release - the realm destroys
+    // the item on release and with it whatever was not taken. Not when the
+    // close comes from moving (0x00523640(1, 1, 0)).
+    if (const uint8_t type = currentLoot_.lootType;
+        takeRest && (type == 4 || type == 7 || type == 8) && !currentLoot_.nothingLeft())
+        autoTakeLoot(true);
     const uint64_t lootGuid = currentLoot_.lootGuid;
     if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket()) {
         auto packet = LootReleasePacket::build(lootGuid);
@@ -1627,7 +1634,7 @@ void InventoryHandler::setAutoLoot(bool enabled) {
     if (enabled && lootWindowOpen_ && currentLoot_.lootGuid != 0) autoTakeLoot();
 }
 
-void InventoryHandler::autoTakeLoot() {
+void InventoryHandler::autoTakeLoot(bool closing) {
     // 0x00588f90, once every item is known: the coin (0x006d4b90), then each
     // slot the player may take - free (type 0) or the player's own (4). A
     // bind-on-pickup item better than common that is not party loot (template
@@ -1677,6 +1684,8 @@ void InventoryHandler::autoTakeLoot() {
         owner_.getSocket()->send(AutostoreLootItemPacket::build(item.slotIndex));
     }
     autoLoot_ = false;
+    // Called by the close itself (argument 1): it lets the loot go next.
+    if (closing) return;
     if (!currentLoot_.hasCoinSlot() && currentLoot_.items.empty()) {
         closeLoot();
         return;
@@ -7019,9 +7028,12 @@ void InventoryHandler::handleTradeStatus(network::Packet& packet) {
             // 0x005870a0): one this client closed itself has said so already.
             // TRADE_REQUEST_CANCEL first, which takes down a request popup
             // still asking, then ERR_TRADE_CANCELLED on the yellow line.
+            // Before all that the packet handler empties both halves of the
+            // table and says PLAYER_MONEY (0x007044a0 cases 3 and 0xd).
             const bool wasOpen = isTradeOpen();
             resetTradeState();
             if (owner_.addonEventCallbackRef()) {
+                owner_.addonEventCallbackRef()("PLAYER_MONEY", {});
                 owner_.addonEventCallbackRef()("TRADE_REQUEST_CANCEL", {});
                 if (wasOpen) owner_.addonEventCallbackRef()("TRADE_CLOSED", {});
             }
@@ -7056,7 +7068,9 @@ void InventoryHandler::handleTradeStatus(network::Packet& packet) {
             // and gold from.
             // 0x005870a0(0, 0, 1): the window closed on a completed trade
             // (0xbfa678 = 1), so the CloseTrade of its OnHide gives no
-            // PLAYER_TRADE_MONEY.
+            // PLAYER_TRADE_MONEY. No PLAYER_MONEY here: the coins that changed
+            // hands are told by the coinage watcher (0x006da070) when the
+            // field comes.
             if (isTradeOpen()) tradeClosedComplete_ = true;
             tradeStatus_ = TradeStatus::None;
             tradeSelfAccepted_ = false;
@@ -7064,7 +7078,6 @@ void InventoryHandler::handleTradeStatus(network::Packet& packet) {
             if (owner_.addonEventCallbackRef()) {
                 owner_.addonEventCallbackRef()("TRADE_CLOSED", {});
                 fireBagUpdates();
-                owner_.addonEventCallbackRef()("PLAYER_MONEY", {});
             }
             sendCancelTrade();   // 0x005870a0(0, 0, 1) -> 0x00704040
             owner_.addUIInfoMessage(uiText("ERR_TRADE_COMPLETE", "Trade complete."));
@@ -7138,6 +7151,16 @@ void InventoryHandler::handleTradeStatus(network::Packet& packet) {
             sendCancelTrade();   // 0x005870a0(0, 0, 0) -> 0x00704040
             break;
         }
+        case 13:
+            // 0x007044a0 handles it as 3 - both halves of the table and their
+            // gold emptied, PLAYER_MONEY - but the window's status handler
+            // (0x005873e0) has no case for it: no event and no close beyond.
+            myTradeSlots_ = {};
+            peerTradeSlots_ = {};
+            myTradeGold_ = 0;
+            peerTradeGold_ = 0;
+            if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("PLAYER_MONEY", {});
+            break;
         case 14:  // IGNORE_YOU
             // ERR_IGNORING_YOU_S in system chat, naming whom - when known.
             if (const std::string& who = tradePeerName_.empty() ? tradeRequestName() : tradePeerName_;

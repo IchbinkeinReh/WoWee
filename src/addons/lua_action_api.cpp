@@ -232,13 +232,28 @@ bool dropCursorOnPlayer(lua_State* L, uint64_t guid) {
     return true;
 }
 
-void setCursorMoney(lua_State* L, uint64_t copper) {
+/// The event whose purse the held coins came out of hears of them going onto
+/// the cursor and of their being put back: PLAYER_MONEY for the player's own
+/// (0x00520880; 0x00519280 case 2), GUILDBANK_UPDATE_MONEY for the guild
+/// bank's (0x005a4330 -> 0x005208f0(.., 0xc, 0x21d); 0x00519280 case 0xc). The
+/// money frames draw GetMoney() less what is held, so without it the purse
+/// shows the coins twice while they are on the cursor.
+static void fireCursorMoneyEvent(lua_State* L, bool guildBank) {
+    lua_getfield(L, LUA_REGISTRYINDEX, "wowee_lua_engine");
+    auto* engine = static_cast<LuaEngine*>(lua_touserdata(L, -1));
+    lua_pop(L, 1);
+    if (engine) engine->fireEvent(guildBank ? "GUILDBANK_UPDATE_MONEY" : "PLAYER_MONEY", {});
+}
+
+static void putMoneyOnCursor(lua_State* L, uint64_t copper, bool guildBank) {
     // Through setCursorType rather than by assignment: it is what fires
     // CURSOR_UPDATE and what shows the action bars' empty slots. Setting the
     // type by hand would put money on the cursor with nothing told about it.
     s_cursorMoney = copper;
-    s_cursorMoneyGuildBank = false;
+    s_cursorMoneyGuildBank = guildBank && copper != 0;
     if (copper == 0) {
+        // Spent where it was dropped (a trade: 0x00519280(1, 0)) - no purse
+        // event, the coins are not back.
         if (s_cursorType == CursorType::MONEY) {
             setCursorType(L, CursorType::NONE);
             wowee::ui::frameXmlSetCursorItem(std::string());
@@ -251,12 +266,12 @@ void setCursorMoney(lua_State* L, uint64_t copper) {
     setCursorType(L, CursorType::MONEY);
     // Its picture, as an item has its own (0x005208f0 -> 0x007e7cc0).
     wowee::ui::frameXmlSetCursorItem(coinIconPath(static_cast<int64_t>(copper)));
+    fireCursorMoneyEvent(L, guildBank);
 }
 
-void setCursorGuildBankMoney(lua_State* L, uint64_t copper) {
-    setCursorMoney(L, copper);
-    s_cursorMoneyGuildBank = copper != 0;
-}
+void setCursorMoney(lua_State* L, uint64_t copper) { putMoneyOnCursor(L, copper, false); }
+
+void setCursorGuildBankMoney(lua_State* L, uint64_t copper) { putMoneyOnCursor(L, copper, true); }
 
 bool cursorMoneyFromGuildBank() {
     return s_cursorType == CursorType::MONEY && s_cursorMoneyGuildBank;
@@ -2364,8 +2379,13 @@ static void clearCursorItem(lua_State* L) {
     // 0x00519280 ends gift wrapping too (0x006cef80).
     if (auto* gh = getGameHandler(L)) gh->cancelWrapping();
     releaseHeldItemLock(L);
+    // Coins put back are told to their purse inside the switch, before the
+    // CURSOR_UPDATE at its tail (0x00519280 cases 2 and 0xc with (.., 1)).
+    const bool heldMoney = s_cursorType == CursorType::MONEY && s_cursorMoney != 0;
+    const bool heldGuildBankMoney = heldMoney && s_cursorMoneyGuildBank;
     s_cursorMoney = 0;
     s_cursorSplit = 0;
+    if (heldMoney) fireCursorMoneyEvent(L, heldGuildBankMoney);
     setCursorType(L, CursorType::NONE);
     s_cursorId = 0;
     s_cursorSlot = 0;

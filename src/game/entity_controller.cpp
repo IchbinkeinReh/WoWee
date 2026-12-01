@@ -1695,20 +1695,30 @@ bool EntityController::applyPlayerStatFields(const FlatFieldMap& fields,
                 if (owner_.actionBarTogglesCallbackRef()) owner_.actionBarTogglesCallbackRef()(bars);
             }
         }
+        // PLAYER_XP (blob 0x798) and PLAYER_NEXT_LEVEL_XP (0x79c) are both
+        // watched by 0x006cddd0 with event 0x97, PLAYER_REST_STATE_EXPERIENCE
+        // (0xff4) with 0x18e: each raised with "player" (0x006e5180), and only
+        // when the value moved.
         if (key == pfi.xp) {
+            const bool moved = owner_.playerXpRef() != val;
             owner_.playerXpRef() = val;
-            if (!isCreate) {
+            if (!isCreate && moved) {
                 LOG_DEBUG("XP updated: ", val);
-                pendingEvents_.emit("PLAYER_XP_UPDATE", {std::to_string(val)});
+                pendingEvents_.emit("PLAYER_XP_UPDATE", {"player"});
             }
         }
         else if (key == pfi.nextXp) {
+            const bool moved = owner_.playerNextLevelXpRef() != val;
             owner_.playerNextLevelXpRef() = val;
-            if (!isCreate) LOG_DEBUG("Next level XP updated: ", val);
+            if (!isCreate && moved) {
+                LOG_DEBUG("Next level XP updated: ", val);
+                pendingEvents_.emit("PLAYER_XP_UPDATE", {"player"});
+            }
         }
         else if (pfi.restedXp != 0xFFFF && key == pfi.restedXp) {
+            const bool moved = owner_.playerRestedXpRef() != val;
             owner_.playerRestedXpRef() = val;
-            if (!isCreate) pendingEvents_.emit("UPDATE_EXHAUSTION", {});
+            if (!isCreate && moved) pendingEvents_.emit("UPDATE_EXHAUSTION", {"player"});
         }
         else if (key == pfi.level) {
             owner_.serverPlayerLevelRef() = val;
@@ -3386,7 +3396,7 @@ void EntityController::onValuesUpdatePlayer(const UpdateBlock& block, std::share
             if (now != block.fields.end()) {
                 const auto was = lastFields.find(watchedIdx);
                 if ((was == lastFields.end() ? 0u : was->second) != now->second)
-                    pendingEvents_.emit("UPDATE_FACTION", {});
+                    pendingEvents_.emit("UPDATE_FACTION", {"player"});   // 0x006cddd0: "player"
             }
         }
         // The honour counters, which raise PLAYER_PVP_KILLS_CHANGED (461).  Of
@@ -3413,7 +3423,7 @@ void EntityController::onValuesUpdatePlayer(const UpdateBlock& block, std::share
             const uint32_t oldVal = (was == lastFields.end()) ? 0u : was->second;
             if ((oldVal & probe.second) != (now->second & probe.second)) pvpKillsChanged = true;
         }
-        if (pvpKillsChanged) pendingEvents_.emit("PLAYER_PVP_KILLS_CHANGED", {});
+        if (pvpKillsChanged) pendingEvents_.emit("PLAYER_PVP_KILLS_CHANGED", {"player"});   // 0x006cddd0
         // The rank dword, watched fourth by the very same block: `4, 0x1c, 4`
         // straight after the three honour counters above, and 0x006e5960 puts the
         // identical watch on the identical offset again.  Blob dword 7 of a
@@ -3711,7 +3721,7 @@ void EntityController::onValuesUpdatePlayer(const UpdateBlock& block, std::share
                     const auto was = lastFields.find(key);
                     if ((was == lastFields.end() ? 0u : was->second) != now->second) moved = true;
                 }
-                if (moved) pendingEvents_.emit("KNOWN_TITLES_UPDATE", {});
+                if (moved) pendingEvents_.emit("KNOWN_TITLES_UPDATE", {"player"});   // 0x006cddd0
             }
         }
         // The player's own fields the client watches to ask every quest

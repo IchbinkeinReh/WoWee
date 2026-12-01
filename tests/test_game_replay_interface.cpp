@@ -4368,6 +4368,48 @@ TEST_CASE("a loot slot answers five values and the coin goes at once (0x00588570
     CHECK(s.sent().of(Opcode::CMSG_LOOT_MONEY).size() == 1);
 }
 
+// Event review 1: CloseLoot of a disenchanted, prospected or milled loot (type
+// 4, 7, 8) with anything left takes it first (0x00523640 -> 0x00588f90(1)) -
+// no LOOT_OPENED from that - and lets it go; any other loot is only let go.
+TEST_CASE("closing a disenchant loot takes what is left first (0x00523640)", "[replay][interface]") {
+    constexpr uint64_t kCorpse = 0xF130000BEC001512ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    auto& info = s.handler().itemInfoCacheRef()[10940];
+    info.valid = true;
+    info.name = "Strange Dust";
+    info.quality = 1;
+    s.receive(UpdateObject().create(kCorpse, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 0}, {UF::UNIT_FIELD_MAXHEALTH, 100}}, false));
+    ui.run("opened = 0 local f = CreateFrame('Frame') f:RegisterEvent('LOOT_OPENED') "
+           "f:SetScript('OnEvent', function() opened = opened + 1 end)");
+    const auto open = [&](uint8_t type) {
+        s.handler().lootTarget(kCorpse);
+        wowee::network::Packet loot(wowee::game::wireOpcode(Opcode::SMSG_LOOT_RESPONSE));
+        loot.writeUInt64(kCorpse);
+        loot.writeUInt8(type);
+        loot.writeUInt32(0);
+        loot.writeUInt8(1);
+        loot.writeUInt8(0);
+        for (uint32_t v : {10940u, 3u, 0u, 0u, 0u}) loot.writeUInt32(v);
+        loot.writeUInt8(0);
+        s.receive(loot);
+        REQUIRE(s.handler().isLootWindowOpen());
+    };
+    open(1);
+    ui.run("CloseLoot()");
+    CHECK(s.sent().of(Opcode::CMSG_AUTOSTORE_LOOT_ITEM).empty());
+    CHECK(s.sent().of(Opcode::CMSG_LOOT_RELEASE).size() == 1);
+    open(4);
+    ui.run("opened = 0 CloseLoot()");
+    CHECK(s.sent().of(Opcode::CMSG_AUTOSTORE_LOOT_ITEM).size() == 1);
+    CHECK(s.sent().of(Opcode::CMSG_LOOT_RELEASE).size() == 2);
+    CHECK(ui.is("opened == 0"));
+    CHECK_FALSE(s.handler().isLootWindowOpen());
+}
+
 // FIXER CL: a decided roll frees the open loot's slot (0x006fb600 /
 // 0x006fbb10 -> 0x006dc770: slot type 0), so LootSlot takes it instead of
 // ERR_LOOT_ROLL_PENDING.
@@ -11120,6 +11162,50 @@ TEST_CASE("a skill-up redraws an open trade skill window (T446)", "[replay][inte
     CHECK(ui.is("updates == 2"));
 }
 
+// Event review 1: 0x006da4a0, a skill's value moving, raises UNIT_ATTACK,
+// UNIT_DEFENSE and UNIT_RANGED_ATTACK_POWER for the player (0x006cef40) - its
+// most alone does not, the watcher is on the value's two bytes.
+TEST_CASE("a skill's value moving redraws the player's combat numbers (0x006da4a0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    const auto skill = static_cast<uint16_t>(wowee::game::fieldIndex(UF::PLAYER_SKILL_INFO_START));
+    constexpr uint32_t kDefense = 95;
+    const auto rank = [&](uint32_t value, uint32_t max) {
+        s.receive(UpdateObject().valuesAt(Session::kPlayerGuid,
+                                          {{skill, kDefense}, {static_cast<uint16_t>(skill + 1), value | (max << 16)}}));
+    };
+    rank(5, 75);
+    ui.run("seen = {} local f = CreateFrame('Frame') "
+           "for _, e in ipairs({'UNIT_ATTACK', 'UNIT_DEFENSE', 'UNIT_RANGED_ATTACK_POWER'}) do f:RegisterEvent(e) end "
+           "f:SetScript('OnEvent', function(self, event, unit) seen[#seen + 1] = event .. unit end)");
+    rank(6, 75);
+    CHECK(ui.is("#seen == 3 and seen[1] == 'UNIT_ATTACKplayer' and seen[2] == 'UNIT_DEFENSEplayer' "
+                "and seen[3] == 'UNIT_RANGED_ATTACK_POWERplayer'"));
+    rank(6, 150);
+    CHECK(ui.is("#seen == 3"));
+}
+
+// Event review 1: PLAYER_XP and PLAYER_NEXT_LEVEL_XP are both watched by
+// 0x006cddd0 with PLAYER_XP_UPDATE and the unit "player" (0x006e5180) - not
+// the value - and only a value that moved raises it.
+TEST_CASE("PLAYER_XP_UPDATE carries 'player' for either XP field (0x006cddd0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100},
+                   {UF::PLAYER_XP, 10}, {UF::PLAYER_NEXT_LEVEL_XP, 400}});
+    Interface ui(s);
+    ui.run("seen = {} local f = CreateFrame('Frame') f:RegisterEvent('PLAYER_XP_UPDATE') "
+           "f:SetScript('OnEvent', function(self, event, unit) seen[#seen + 1] = tostring(unit) end)");
+    const auto xp = static_cast<uint16_t>(wowee::game::fieldIndex(UF::PLAYER_XP));
+    const auto next = static_cast<uint16_t>(wowee::game::fieldIndex(UF::PLAYER_NEXT_LEVEL_XP));
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{xp, 20}}));
+    CHECK(ui.is("#seen == 1 and seen[1] == 'player'"));
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{next, 900}}));
+    CHECK(ui.is("#seen == 2 and seen[2] == 'player'"));
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{xp, 20}}));
+    CHECK(ui.is("#seen == 2"));
+}
+
 // 0x0053c180: a stance bar place answers its own spell's cooldown, by id - two
 // forms of one name are two cooldowns.
 TEST_CASE("GetShapeshiftFormCooldown answers the place's spell by id", "[replay][interface][stancebar]") {
@@ -11773,6 +11859,51 @@ TEST_CASE("money dropped on a player asks for a trade and goes onto the offer (0
     ui.engine.worldClickDropsCursorOnPlayer(kFriend);
     CHECK(s.sent().of(Opcode::CMSG_SET_TRADE_GOLD).size() == 1);
     CHECK(ui.is("GetCursorMoney() == 200 and GetPlayerTradeMoney() == 300"));
+}
+
+// Event review 1: coins taken onto the cursor and put back are told to the
+// purse (PLAYER_MONEY: 0x00520880 after the clear's CURSOR_UPDATE; 0x00519280
+// case 2 before it, the cursor already empty), a trade cancelled says
+// PLAYER_MONEY ahead of its other events (0x007044a0 case 3), a completed one
+// and a sale none (0x007044a0 case 8, 0x006d1540) - the coinage field does.
+TEST_CASE("coins on the cursor and a cancelled trade raise PLAYER_MONEY as 12340 does (event review)",
+          "[replay][interface]") {
+    Session s;
+    s.setConnected(true);
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100},
+                   {UF::PLAYER_FIELD_COINAGE, 5000}});
+    Interface ui(s);
+    ui.run("seen = {} local f = CreateFrame('Frame') "
+           "for _, e in ipairs({'PLAYER_MONEY', 'CURSOR_UPDATE', 'TRADE_REQUEST_CANCEL', 'TRADE_CLOSED'}) do "
+           "f:RegisterEvent(e) end "
+           "f:SetScript('OnEvent', function(self, event) seen[#seen + 1] = event .. GetCursorMoney() end)");
+    // The cursor is the interface's own static state: an earlier case may
+    // have left coins on it.
+    ui.run("ClearCursor() seen = {} PickupPlayerMoney(300)");
+    CHECK(ui.is("#seen == 2 and seen[1] == 'CURSOR_UPDATE300' and seen[2] == 'PLAYER_MONEY300'"));
+    ui.run("seen = {} ClearCursor()");
+    CHECK(ui.is("#seen == 2 and seen[1] == 'PLAYER_MONEY0' and seen[2] == 'CURSOR_UPDATE0'"));
+    ui.run("PickupPlayerMoney(100) seen = {} DropCursorMoney()");
+    CHECK(ui.is("#seen == 2 and seen[1] == 'PLAYER_MONEY0' and seen[2] == 'CURSOR_UPDATE0'"));
+    // No coins held, no purse to tell.
+    ui.run("seen = {} ClearCursor()");
+    CHECK(ui.is("seen[1] ~= 'PLAYER_MONEY0' and seen[2] == nil"));
+
+    const auto status = [&](uint32_t code) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_TRADE_STATUS));
+        p.writeUInt32(code);
+        if (code == 2) p.writeUInt32(0);
+        s.receive(p);
+    };
+    status(2);
+    REQUIRE(s.handler().isTradeOpen());
+    ui.run("seen = {}");
+    status(3);
+    CHECK(ui.is("seen[1] == 'PLAYER_MONEY0' and seen[2] == 'TRADE_REQUEST_CANCEL0' and seen[3] == 'TRADE_CLOSED0'"));
+    status(2);
+    ui.run("seen = {}");
+    status(8);
+    CHECK(ui.is("#seen == 1 and seen[1] == 'TRADE_CLOSED0'"));
 }
 
 // An item held by the interface's cursor and clicked onto a player in the

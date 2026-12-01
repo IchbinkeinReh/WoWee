@@ -8827,6 +8827,27 @@ void SpellHandler::extractSkillFields(const FlatFieldMap& fields) {
             owner_.fireAddonEvent("UNIT_DEFENSE", {"player"});
         }
     }
+    // 0x006da4a0 is the watcher of each skill's value (two bytes at
+    // 0x7a4 + 12 * slot): for a value that moved it first raises UNIT_ATTACK,
+    // UNIT_DEFENSE and UNIT_RANGED_ATTACK_POWER for the player (0x006cef40) -
+    // a weapon skill or Defense rising redraws the character sheet's numbers -
+    // and it ends in MERCHANT_UPDATE while a merchant is open (0x005840c0),
+    // whose red rows hang on the skills. Once for each skill whose value moved,
+    // one gained or lost included.
+    int valuesMoved = 0;
+    if (!firstRead) {
+        for (const auto& [skillId, skill] : newSkills) {
+            const auto oldIt = owner_.playerSkillsRef().find(skillId);
+            if (skill.value != (oldIt != owner_.playerSkillsRef().end() ? oldIt->second.value : 0)) ++valuesMoved;
+        }
+        for (const auto& [skillId, skill] : owner_.playerSkillsRef())
+            if (skill.value != 0 && newSkills.find(skillId) == newSkills.end()) ++valuesMoved;
+        for (int i = 0; i < valuesMoved; ++i) {
+            owner_.fireAddonEvent("UNIT_ATTACK", {"player"});
+            owner_.fireAddonEvent("UNIT_DEFENSE", {"player"});
+            owner_.fireAddonEvent("UNIT_RANGED_ATTACK_POWER", {"player"});
+        }
+    }
 
     bool skillsChanged = (newSkills.size() != owner_.playerSkillsRef().size());
     if (!skillsChanged) {
@@ -8853,6 +8874,8 @@ void SpellHandler::extractSkillFields(const FlatFieldMap& fields) {
     if (skillsChanged)
         owner_.fireAddonEvent("SKILL_LINES_CHANGED", {});
     if (fieldsMoved && !firstRead) tradeSkillsChanged();
+    if (valuesMoved > 0 && owner_.isVendorWindowOpen())
+        for (int i = 0; i < valuesMoved; ++i) owner_.fireAddonEvent("MERCHANT_UPDATE", {});
 }
 
 void SpellHandler::extractExploredZoneFields(const FlatFieldMap& fields) {
