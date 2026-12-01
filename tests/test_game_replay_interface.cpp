@@ -111,6 +111,15 @@ TEST_CASE("a holiday opens without asking the server", "[replay][interface]") {
     CHECK(ui.is("(function() local o, d, i = CalendarGetEventIndex() return o == 0 and d == 0 and i == 0 end)()"));
 }
 
+// T574: GetTime (0x006081f0) is the live millisecond clock (0x0086ae20) times
+// 0.001 - whole milliseconds, not a value held for the frame.
+TEST_CASE("GetTime answers whole milliseconds (0x006081f0)", "[replay][interface]") {
+    Session s;
+    Interface ui(s);
+    CHECK(ui.is("(function() for i = 1, 50 do local t = GetTime() * 1000 "
+                "if math.abs(t - math.floor(t + 0.5)) > 1e-6 then return false end end return true end)()"));
+}
+
 // P51: the wheel goes down the frames that take the wheel (0x00494890), to
 // one with the script (0x0048fdb0): a button over the list covers nothing.
 // P52: and a scroll bar that is not shown is the handler's to leave alone.

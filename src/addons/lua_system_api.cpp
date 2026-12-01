@@ -4315,9 +4315,11 @@ static int lua_wipe(lua_State* L) {
 // time([table]) (0x00817650): now, or the time a date table gives, as os.time.
 static int lua_wow_time(lua_State* L) { return luaTimeOf(L); }
 
-// GetTime() - returns elapsed seconds since engine start (shared epoch)
+// GetTime() (0x006081f0): the live clock's whole milliseconds (0x0086ae20,
+// GetTickCount or the performance counter) times 0.001 - not a value held
+// for the frame, so a long script sees it move; here on the shared epoch.
 static int lua_wow_gettime(lua_State* L) {
-    lua_pushnumber(L, luaGetTimeNow());
+    lua_pushnumber(L, std::floor(luaGetTimeNow() * 1000.0) * 0.001);
     return 1;
 }
 
