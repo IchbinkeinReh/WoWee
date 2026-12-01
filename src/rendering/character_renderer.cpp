@@ -3106,6 +3106,18 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos, cons
             if (inst.opacity >= 1.0f) {
                 inst.fadeInDuration = 0.0f;
             }
+            // What it holds fades in with it. A weapon takes its wielder's
+            // opacity when it is attached; one attached during the spawn
+            // fade kept the 0 it started at and never showed (T564: no
+            // creature's weapon was seen - they are dressed at once on spawn).
+            for (const auto& attachment : inst.weaponAttachments) {
+                if (auto weaponIt = instances.find(attachment.weaponInstanceId); weaponIt != instances.end())
+                    weaponIt->second.opacity = inst.opacity;
+                for (const auto& fx : attachment.effects) {
+                    if (auto fxIt = instances.find(fx.effectInstanceId); fxIt != instances.end())
+                        fxIt->second.opacity = inst.opacity;
+                }
+            }
         }
 
         // A spell kit's alpha on its way (0x00744030).
