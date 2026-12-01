@@ -2717,6 +2717,22 @@ TEST_CASE("a companion is filed, shown out and sent away as 12340 does", "[repla
     REQUIRE(away.size() == 1);
     wowee::network::Packet p = away[0];
     CHECK(p.readUInt64() == kSquireGuid);
+
+    // CallCompanion on the one out casts it (0x0053e5e0 -> 0x0080da40), the
+    // button's toggle sends it away (0x0080da80 -> 0x00802f80).
+    const size_t castsBefore = s.sent().of(Opcode::CMSG_CAST_SPELL).size();
+    ui.run("CallCompanion('CRITTER', 1)");
+    CHECK(s.sent().of(Opcode::CMSG_DISMISS_CRITTER).size() == 1);
+    CHECK(s.sent().of(Opcode::CMSG_CAST_SPELL).size() == castsBefore + 1);
+    s.handler().useSpell(kSquire, 0);
+    CHECK(s.sent().of(Opcode::CMSG_DISMISS_CRITTER).size() == 2);
+    CHECK(s.sent().of(Opcode::CMSG_CAST_SPELL).size() == castsBefore + 1);
+    // Charmed: neither way takes it off.
+    const auto charmedBy = static_cast<uint16_t>(wowee::game::fieldIndex(UF::UNIT_FIELD_CHARMEDBY));
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{charmedBy, 0x77u}}));
+    s.handler().useSpell(kSquire, 0);
+    ui.run("DismissCompanion('CRITTER')");
+    CHECK(s.sent().of(Opcode::CMSG_DISMISS_CRITTER).size() == 2);
 }
 
 // T298: GetRepairAllCost as 0x00585990: 0 alone without a merchant that

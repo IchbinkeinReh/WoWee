@@ -4061,6 +4061,13 @@ void GameHandler::rebuildCompanions() const {
              critterSpells_.size(), " critters from ", known.size(), " known spells");
 }
 
+bool GameHandler::playerCharmed() const {
+    const uint16_t charmedBy = fieldIndex(UF::UNIT_FIELD_CHARMEDBY);
+    const auto self = getEntityManager().getEntity(playerGuid);
+    return self && charmedBy != 0xFFFF &&
+           (self->getField(charmedBy) | self->getField(static_cast<uint16_t>(charmedBy + 1))) != 0;
+}
+
 bool GameHandler::companionInEffect(uint32_t spellId) const {
     // 0x00802cb0 for the player, as GetCompanionInfo (0x0053e2c0) and
     // DismissCompanion (0x0053e6b0) ask it: a critter by the entry the
@@ -4141,23 +4148,26 @@ void GameHandler::useSpell(uint32_t spellId, uint64_t targetGuid) {
         castSpell(spellId, targetGuid);
         return;
     }
-    // 0x00802f80 sends a companion away (CMSG_DISMISS_CRITTER) and gets the
-    // player off a mount (0x00740450): castSpell does both.
+    // 0x00802f80 gets the player off a mount (0x00740450): castSpell does it.
     const auto& spell = it->second;
-    if (spell.effectIds[0] == 0x1c || spell.effectAuraIds[0] == 78) {
+    if (spell.effectAuraIds[0] == 78) {
         castSpell(spellId, targetGuid);
         return;
     }
     // 0x0080da80: taken off, not within 1.5 s of its cooldown beginning with
     // secureAbilityToggle on (0x00807d40) - and not cast again either way.
     if (spellHandler_ && spellHandler_->toggleHeld(spellId)) return;
-    // 0x00802f80: not while the player is charmed, and only a spell that puts
-    // an aura on (0x007fdf20, the effects 0x0076be10 names).
-    const uint16_t charmedBy = fieldIndex(UF::UNIT_FIELD_CHARMEDBY);
-    if (auto self = getEntityManager().getEntity(playerGuid);
-        self && charmedBy != 0xFFFF &&
-        (self->getField(charmedBy) | self->getField(static_cast<uint16_t>(charmedBy + 1))) != 0)
+    // 0x00802f80: not while the player is charmed.
+    if (playerCharmed()) return;
+    // A companion out is sent away (CMSG_DISMISS_CRITTER with the player's
+    // critter): a SUMMON effect of SummonProperties slot 5. Only here - a
+    // plain cast (CallCompanion, 0x0080da40) summons it again.
+    if (spell.effectIds[0] == 0x1c && spell.summonSlot0 == 5) {
+        dismissCritter();
         return;
+    }
+    // Else only a spell that puts an aura on (0x007fdf20, the effects
+    // 0x0076be10 names).
     const auto appliesAura = [](uint32_t effect) {
         return effect == 0x06 || effect == 0x23 || effect == 0x41 || effect == 0x77 || effect == 0x80 ||
                effect == 0x81 || effect == 0x8f;

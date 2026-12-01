@@ -2653,15 +2653,10 @@ void SpellHandler::castSpell(uint32_t spellId, uint64_t targetGuid) {
         return;
     }
 
-    // Pressing the companion you already have out puts it away. A companion has
-    // no aura, so there is nothing in the buff bar to right-click and this is
-    // the only way to send one back - without it the button could only ever
-    // summon, which is why pressing it again just produced the same critter.
-    if (spellId != 0 && spellId == owner_.getActiveCritterSpellId() &&
-        owner_.getActiveCritterGuid() != 0) {
-        owner_.dismissCritter();
-        return;
-    }
+    // A companion out is not sent away here: that is the toggle of a button,
+    // a CastSpell* call or a macro (0x0080da80 -> 0x00802f80, useSpell) and of
+    // DismissCompanion. A plain cast - CallCompanion, SummonRandomCritter
+    // (0x0080da40 -> 0x0080cce0) - casts.
 
     // A spell cast while mounted: refused as NOT_MOUNTED where the player
     // would not get down (0x00739650, castChecksPass), the mount left as

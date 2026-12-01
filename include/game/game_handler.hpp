@@ -3960,6 +3960,8 @@ public:
     /// 0x00802cb0 for the player on a companion's spell: the critter out (by
     /// UNIT_FIELD_CRITTER's entry) or the mount ridden.
     [[nodiscard]] bool companionInEffect(uint32_t spellId) const;
+    /// The player's UNIT_FIELD_CHARMEDBY is set (0x00802f80 takes nothing off then).
+    [[nodiscard]] bool playerCharmed() const;
     /// The stance bar's spells, in bar order (0x00be8e2c): what
     /// GetNumShapeshiftForms counts and every index of the bar means.
     std::vector<uint32_t> stanceBarSpells() const;

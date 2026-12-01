@@ -5133,7 +5133,8 @@ void registerUnitLuaAPI(lua_State* L) {
                 if (gh->companionInEffect(c.spellId)) out.push_back(c.spellId);
             for (uint32_t spell : out) {
                 if (type == 1) gh->cancelAura(spell);
-                else gh->dismissCritter();
+                // 0x00802f80: not while the player is charmed.
+                else if (!gh->playerCharmed()) gh->dismissCritter();
             }
             return 0;
         }},
