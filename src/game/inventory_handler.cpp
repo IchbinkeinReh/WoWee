@@ -2559,11 +2559,25 @@ void InventoryHandler::repairAll(uint64_t vendorGuid, bool useGuildBank) {
     }
 }
 
+namespace {
+
+/// T572: the bind prompt is asked only for an item CanUseItem (0x006dc3f0)
+/// passes - 0x006dfc40 (auto equip), 0x006dff90 (equip to a slot) and
+/// 0x006df890 (a swap onto the character) all test it after the bond type.
+/// One the player may not use goes to the realm unasked, and the realm
+/// refuses it with its own error (ERR_PROFICIENCY_NEEDED and the like).
+bool usableForBindPrompt(const GameHandler& owner, uint32_t itemId) {
+    const auto* info = owner.getItemInfo(itemId);
+    return !info || !info->valid || owner.judgeItemRequirements(*info).usable();
+}
+
+}  // namespace
+
 bool InventoryHandler::equipWouldBindFromBackpack(int backpackIndex) const {
     const auto& inv = owner_.getInventory();
     if (backpackIndex < 0 || backpackIndex >= inv.getBackpackSize()) return false;
     const auto& slot = inv.getBackpackSlot(backpackIndex);
-    return !slot.empty() && slot.item.wouldBindOnEquip();
+    return !slot.empty() && slot.item.wouldBindOnEquip() && usableForBindPrompt(owner_, slot.item.itemId);
 }
 
 bool InventoryHandler::equipWouldBindFromBag(int bagIndex, int slotIndex) const {
@@ -2571,7 +2585,7 @@ bool InventoryHandler::equipWouldBindFromBag(int bagIndex, int slotIndex) const 
     if (bagIndex < 0 || bagIndex >= Inventory::NUM_BAG_SLOTS) return false;
     if (slotIndex < 0 || slotIndex >= inv.getBagSize(bagIndex)) return false;
     const auto& slot = inv.getBagSlot(bagIndex, slotIndex);
-    return !slot.empty() && slot.item.wouldBindOnEquip();
+    return !slot.empty() && slot.item.wouldBindOnEquip() && usableForBindPrompt(owner_, slot.item.itemId);
 }
 
 // Equip a specific item into a specific equipment slot, rather than letting the
@@ -2618,7 +2632,8 @@ void InventoryHandler::equipItemToSlot(uint64_t itemGuid, uint8_t equipSlot, boo
     if (!confirmed) {
         const uint32_t entry = owner_.getItemEntryByGuid(itemGuid);
         const auto* info = entry ? owner_.getItemInfo(entry) : nullptr;
-        if (info && info->bindType == 2 && !owner_.isItemSoulbound(itemGuid)) {
+        if (info && info->bindType == 2 && !owner_.isItemSoulbound(itemGuid) &&
+            usableForBindPrompt(owner_, entry)) {
             parkPendingMove({.equip = PendingEquip{.active = true, .fromBag = false, .toSlot = true,
                                                    .wireSlot = equipSlot, .itemGuid = itemGuid}},
                             "EQUIP_BIND_CONFIRM");
@@ -2668,7 +2683,7 @@ void InventoryHandler::autoEquipItemBySlot(int backpackIndex, bool confirmed) {
         owner_.addUIError(interfaceString("ERR_EQUIP_TRADE_ITEM", "You can't equip an item you are trading."));
         return;
     }
-    if (!confirmed && slot.item.wouldBindOnEquip()) {
+    if (!confirmed && equipWouldBindFromBackpack(backpackIndex)) {
         // The auto-equip form of the prompt: right-clicking an item rather
         // than dropping it on a slot. FrameXML hides whichever of the two is
         // already up before showing the other, so firing the wrong one leaves
@@ -3833,7 +3848,7 @@ void InventoryHandler::swapContainerItems(uint8_t srcBag, uint8_t srcSlot,
     if (!confirmed && srcWorn != dstWorn) {
         ItemDef carried;
         const bool read = dstWorn ? readWireSlot(srcBag, srcSlot, carried) : readWireSlot(dstBag, dstSlot, carried);
-        if (read && carried.wouldBindOnEquip()) {
+        if (read && carried.wouldBindOnEquip() && usableForBindPrompt(owner_, carried.itemId)) {
             // The client parks either verb's move in the one queue.
             parkPendingMove({.swap = PendingSwap{.active = true, .fromBag = srcBag, .fromSlot = srcSlot,
                                                  .toBag = dstBag, .toSlot = dstSlot,

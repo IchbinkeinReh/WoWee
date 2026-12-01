@@ -3832,6 +3832,28 @@ TEST_CASE("AutoEquipCursorItem wears the held item", "[replay][interface]") {
     CHECK(ui.is("not CursorHasItem()"));
 }
 
+// T572: 0x006dfc40 asks AUTOEQUIP_BIND_CONFIRM only for an item CanUseItem
+// (0x006dc3f0) passes; a bind-on-equip piece the player may not wear goes to
+// the realm unasked (CMSG_AUTOEQUIP_ITEM), which refuses it.
+TEST_CASE("a bind-on-equip item the player may not use is sent unasked (0x006dfc40)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::UNIT_FIELD_LEVEL, 10}});
+    Interface ui(s);
+    s.setConnected(true);
+    ui.run("asked = nil local f = CreateFrame('Frame') f:RegisterEvent('AUTOEQUIP_BIND_CONFIRM') "
+           "f:SetScript('OnEvent', function(self, event, index) asked = index end)");
+    carry(s, 13041, 17, 2);  // a two-hand sword, bind on equip
+    s.handler().itemInfoCacheRef()[13041].requiredLevel = 21;
+    ui.run("UseContainerItem(0, 1)");
+    CHECK(ui.is("asked == nil"));
+    CHECK(s.sent().of(Opcode::CMSG_AUTOEQUIP_ITEM).size() == 1);
+    // One the player may use is asked about first.
+    s.handler().itemInfoCacheRef()[13041].requiredLevel = 5;
+    ui.run("UseContainerItem(0, 1)");
+    CHECK(ui.is("asked ~= nil"));
+    CHECK(s.sent().of(Opcode::CMSG_AUTOEQUIP_ITEM).size() == 1);
+}
+
 // T359: the bank's slots and its bags' contents were filled from the item's
 // template alone, so a bound item there showed the template's bind line
 // (0x006277f0 reads the instance's ITEM_FIELD_FLAGS wherever it is held).
