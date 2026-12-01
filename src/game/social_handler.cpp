@@ -3546,6 +3546,7 @@ void SocialHandler::handlePartyMemberStats(network::Packet& packet, bool isFull)
     // The member's pet guid (0x006cf9b0, flag 0x400). The full packet starts
     // from an empty stats block, so one that does not carry it clears it;
     // partypetN and raidpetN read it while the member is out of range.
+    const uint64_t prevPetGuid = member->petGuid;
     const uint32_t prevPetHealth = member->petCurHealth;
     const uint32_t prevPetMaxHealth = member->petMaxHealth;
     const uint8_t prevPetPowerType = member->petPowerType;
@@ -3574,9 +3575,11 @@ void SocialHandler::handlePartyMemberStats(network::Packet& packet, bool isFull)
     if (updateFlags & 0x8000) { if (remaining() >= 1) member->petPowerType = packet.readUInt8(); }
     if (updateFlags & 0x10000) { if (remaining() >= 2) member->petCurPower = packet.readUInt16(); }
     if (updateFlags & 0x20000) { if (remaining() >= 2) member->petMaxPower = packet.readUInt16(); }
+    bool petAurasNamed = false;
     if (updateFlags & 0x40000) {
         if (remaining() >= 8) {
             uint64_t petAuraMask = packet.readUInt64();
+            petAurasNamed = petAuraMask != 0;
             for (int i = 0; i < 64; ++i) {
                 if (petAuraMask & (uint64_t(1) << i)) {
                     if (isWotLK) { if (remaining() < 5) break; packet.readUInt32(); packet.readUInt8(); }
@@ -3590,20 +3593,14 @@ void SocialHandler::handlePartyMemberStats(network::Packet& packet, bool isFull)
     member->hasPartyStats = true;
 
     if (owner_.addonEventCallbackRef()) {
-        std::string unitId;
-        if (groupIsRaid(partyData.groupType)) {
-            for (size_t i = 0; i < partyData.members.size(); ++i) {
-                if (partyData.members[i].guid == memberGuid) { unitId = "raid" + std::to_string(i + 1); break; }
-            }
-        } else {
-            int found = 0;
-            for (const auto& m : partyData.members) {
-                if (m.guid == owner_.getPlayerGuid()) continue;
-                ++found;
-                if (m.guid == memberGuid) { unitId = "party" + std::to_string(found); break; }
-            }
-        }
-        if (!unitId.empty()) {
+        // 0x006cf740 raises through 0x0060bf10: once for every token naming
+        // the member (its party or raid slot, and target or focus if it is
+        // that), and the pet's events for every token naming the pet.
+        const std::vector<std::string> tokens = owner_.unitTokensForGuid(memberGuid);
+        const auto fireAll = [&](const std::vector<std::string>& to, const char* name) {
+            for (const auto& token : to) owner_.addonEventCallbackRef()(name, {token});
+        };
+        {
             // Which fields moved, in the client's bit layout (0x006cba60), and
             // the announcements 0x006cf740 raises for each - in its order, which
             // is not the flag order: the level goes out before the health. The
@@ -3629,43 +3626,41 @@ void SocialHandler::handlePartyMemberStats(network::Packet& packet, bool isFull)
             const auto firePower = [&](uint32_t bit, const char* const* events) {
                 if ((moved & bit) == 0) return;
                 if (member->powerType >= 7) return;
-                if (const char* const name = events[member->powerType])
-                    owner_.addonEventCallbackRef()(name, {unitId});
+                if (const char* const name = events[member->powerType]) fireAll(tokens, name);
             };
             if (moved & 0x0001) {
-                owner_.addonEventCallbackRef()("UNIT_HEALTH", {unitId});
+                fireAll(tokens, "UNIT_HEALTH");
                 firePower(0x0001, power_prediction::kPowerEvents);
                 moved &= ~0x0012u;  // 0x006cf740: & 0xffffffed, the health and power flags
             }
-            if (moved & 0x0040) owner_.addonEventCallbackRef()("UNIT_LEVEL", {unitId});
-            if (moved & 0x0002) owner_.addonEventCallbackRef()("UNIT_HEALTH", {unitId});
-            if (moved & 0x0004) owner_.addonEventCallbackRef()("UNIT_MAXHEALTH", {unitId});
+            if (moved & 0x0040) fireAll(tokens, "UNIT_LEVEL");
+            if (moved & 0x0002) fireAll(tokens, "UNIT_HEALTH");
+            if (moved & 0x0004) fireAll(tokens, "UNIT_MAXHEALTH");
             // Which bar to show at all. A member whose power type the packet
             // changes - a shapeshift, a hunter's pet-less form - is shown a
             // different bar, and UNIT_DISPLAYPOWER is the only name that says so.
-            if (moved & 0x0008) owner_.addonEventCallbackRef()("UNIT_DISPLAYPOWER", {unitId});
+            if (moved & 0x0008) fireAll(tokens, "UNIT_DISPLAYPOWER");
             firePower(0x0010, power_prediction::kPowerEvents);
             firePower(0x0020, power_prediction::kMaxPowerEvents);
             // A change in bits 1 or 4 of the flags byte - the only two the
             // client tests there (0x006cf740: `^old ^new & 0x12`), and the only
             // way this packet says a member's reaction moved.
-            if (((prevStatus ^ member->onlineStatus) & 0x12) != 0)
-                owner_.addonEventCallbackRef()("UNIT_FACTION", {unitId});
+            if (((prevStatus ^ member->onlineStatus) & 0x12) != 0) fireAll(tokens, "UNIT_FACTION");
             // Not gated on a change the way the client gates it: it compares all
             // sixty-four aura slots of its own snapshot, while this cache is
             // WoWee's and is dropped for the guids that are not cached. The
-            // server's mask already names only the slots that changed.
-            if (updateFlags & 0x0200) {
-                owner_.addonEventCallbackRef()("UNIT_AURA", {unitId});
-                // The 1.12 name, which carries no unit.
-                if (unitId == "player") owner_.addonEventCallbackRef()("PLAYER_AURAS_CHANGED", {});
-            }
+            // server's mask already names only the slots that changed. Queued
+            // by unit (0x006143f0).
+            if (updateFlags & 0x0200) fireAll(tokens, "UNIT_AURA");
+            // A pet guid that moved: UNIT_PET for the member (0x0060bf10 with
+            // event 0).
+            if (member->petGuid != prevPetGuid) fireAll(tokens, "UNIT_PET");
             // The pet's (0x006cf740, while the block names one): its health,
-            // maximum, shown power and the power of its own type.
+            // maximum, shown power and the power of its own type, and its
+            // auras (0x40000, queued) - for every token naming the pet.
             if (member->petGuid != 0) {
-                const std::string petId = unitId.rfind("raid", 0) == 0 ? "raidpet" + unitId.substr(4)
-                                                                        : "partypet" + unitId.substr(5);
-                const auto fire = [&](const char* name) { owner_.addonEventCallbackRef()(name, {petId}); };
+                const std::vector<std::string> petTokens = owner_.unitTokensForGuid(member->petGuid);
+                const auto fire = [&](const char* name) { fireAll(petTokens, name); };
                 if (member->petCurHealth != prevPetHealth) fire("UNIT_HEALTH");
                 if (member->petMaxHealth != prevPetMaxHealth) fire("UNIT_MAXHEALTH");
                 if (member->petPowerType != prevPetPowerType) fire("UNIT_DISPLAYPOWER");
@@ -3675,6 +3670,7 @@ void SocialHandler::handlePartyMemberStats(network::Packet& packet, bool isFull)
                     if (member->petMaxPower != prevPetMaxPower)
                         if (const char* n = power_prediction::kMaxPowerEvents[member->petPowerType]) fire(n);
                 }
+                if (petAurasNamed) fire("UNIT_AURA");
             }
         }
         // Fired without arguments, as the retail client does - the interface

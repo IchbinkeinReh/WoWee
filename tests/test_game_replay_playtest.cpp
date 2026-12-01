@@ -3110,6 +3110,56 @@ TEST_CASE("GrantLevel refuses or grants as 0x006de9e0 answers (T514)", "[replay]
     gh.setAddonEventCallback({});
 }
 
+// 0x006cf740 raises a member's stats events through 0x0060bf10 - every token
+// naming it, target too - UNIT_PET for a pet guid that moved, and the pet's
+// for every token naming the pet.
+TEST_CASE("party stats events go to every token of the member and its pet (0x006cf740)", "[replay][playtest]") {
+    constexpr uint64_t kMember = 0x1001, kPet = 0xF140000123000001ull;
+    Session s;
+    s.setConnected(true);
+    spawnPlayer(s);
+    auto& gh = s.handler();
+    wowee::network::Packet group(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+    group.writeUInt8(0);
+    for (int i = 0; i < 3; ++i) group.writeUInt8(0);
+    group.writeUInt64(0x1234);
+    group.writeUInt32(1);
+    group.writeUInt32(1);
+    group.writeString("Nahbert");
+    group.writeUInt64(kMember);
+    for (int i = 0; i < 4; ++i) group.writeUInt8(i == 0 ? 1 : 0);
+    group.writeUInt64(Session::kPlayerGuid);
+    for (int i = 0; i < 12; ++i) group.writeUInt8(0);
+    s.receive(group);
+    gh.setTarget(kMember);
+    std::vector<std::string> events;
+    gh.setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name.rfind("UNIT_", 0) == 0 && !args.empty()) events.push_back(name + " " + args[0]);
+    });
+    const auto seen = [&](const char* line) { return std::count(events.begin(), events.end(), std::string(line)); };
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_PARTY_MEMBER_STATS));
+    p.writePackedGuid(kMember);
+    p.writeUInt32(0x0002 | 0x0400 | 0x2000);
+    p.writeUInt32(900);    // health
+    p.writeUInt64(kPet);   // pet guid
+    p.writeUInt32(300);    // pet health
+    s.receive(p);
+    gh.raiseQueuedAddonEvents();
+    CHECK(seen("UNIT_HEALTH party1") == 1);
+    CHECK(seen("UNIT_HEALTH target") == 1);
+    CHECK(seen("UNIT_PET party1") == 1);
+    CHECK(seen("UNIT_HEALTH partypet1") == 1);
+    // The same pet again: no UNIT_PET.
+    events.clear();
+    wowee::network::Packet q(wowee::game::wireOpcode(Opcode::SMSG_PARTY_MEMBER_STATS));
+    q.writePackedGuid(kMember);
+    q.writeUInt32(0x0400);
+    q.writeUInt64(kPet);
+    s.receive(q);
+    CHECK(seen("UNIT_PET party1") == 0);
+    gh.setAddonEventCallback({});
+}
+
 // T514 rest: 0x006d7590 without an object reads the party slot's stats record
 // (status 0x100) and then the friend row (status 0x08); 0x006d7630 answers 13
 // for an offline record and 10 for its level; SummonFriend (0x00523260)
