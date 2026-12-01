@@ -1319,6 +1319,35 @@ TEST_CASE("a teleport is answered with its acknowledgement alone", "[replay][pla
     CHECK_FALSE(has(s, MovementFlags::FORWARD));
 }
 
+// T571: 0x0072d2d0 places the mover wherever the teleport says - a '.go zonexy'
+// spot a few yards from (0, 0) on map 0 as well; WoWee refused it, and the
+// realm and the client stood in two places.
+TEST_CASE("a teleport near the origin of map 0 is obeyed (T571)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    s.handler().currentMapIdRef() = 0;
+    const size_t acks = s.sent().of(Opcode::MSG_MOVE_TELEPORT_ACK).size();
+    const size_t beats = s.sent().of(Opcode::MSG_MOVE_HEARTBEAT).size();
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::MSG_MOVE_TELEPORT_ACK));
+    p.writePackedGuid(Session::kPlayerGuid);
+    p.writeUInt32(3);   // counter
+    p.writeUInt32(0);   // flags
+    p.writeUInt16(0);
+    p.writeUInt32(1000);
+    p.writeFloat(0.67f);
+    p.writeFloat(6.0f);
+    p.writeFloat(74.58f);
+    p.writeFloat(1.0f);
+    p.writeUInt32(0);   // fall time
+    s.receive(p);
+    const glm::vec3 at = wowee::core::coords::serverToCanonical(glm::vec3(0.67f, 6.0f, 74.58f));
+    CHECK(s.handler().movementInfoRef().x == Catch::Approx(at.x).margin(0.01f));
+    CHECK(s.handler().movementInfoRef().y == Catch::Approx(at.y).margin(0.01f));
+    CHECK(s.handler().movementInfoRef().z == Catch::Approx(at.z).margin(0.01f));
+    CHECK(s.sent().of(Opcode::MSG_MOVE_TELEPORT_ACK).size() == acks + 1);
+    CHECK(s.sent().of(Opcode::MSG_MOVE_HEARTBEAT).size() == beats);
+}
+
 // The corpse's marker stood on the map of a character that had died and was
 // alive again.
 TEST_CASE("only a ghost has a corpse on the map", "[replay][playtest]") {

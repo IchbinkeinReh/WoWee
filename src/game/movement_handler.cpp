@@ -2898,45 +2898,14 @@ void MovementHandler::handleTeleportAck(network::Packet& packet) {
     owner_.stopClickToMove();
     owner_.closeLootByMoving();
 
-    // A destination that is the map origin itself, which is a server-side
-    // area-trigger misfire rather than anywhere anyone goes.
-    //
-    // This used to be a two-thousand-yard box - |x| and |y| under a thousand
-    // on map 0 - and returned from here without acknowledging. Both halves
-    // were wrong, and together they are what desynced the player from the
-    // server for the rest of the session.
-    //
-    // The box: canonical swaps x and y off the wire, so that test was a square
-    // two thousand yards on a side centred on the origin of Eastern Kingdoms,
-    // and Hillsbrad Foothills sits on it. AzerothCore's own game_tele puts
-    // Southshore at -853, -533 - inside it. So the hearthstone to the
-    // Southshore inn, the Southshore graveyard and the inn's own tavern
-    // trigger were all "near-origin misfires".
-    //
-    // The silence: the server sets a teleport semaphore when it sends this and
-    // clears it when the acknowledgement comes back. Until then
-    // WorldSession::HandleMovementOpcodes returns at its first line and throws
-    // away every movement packet we send. So the note this replaces - that
-    // heartbeats from the real position would eventually convince the server -
-    // had it exactly backwards: no heartbeat could be heard at all. The client
-    // walked on from where it thought it was, the server kept the player where
-    // it had put them, no creatures arrived anywhere near the player, and a
-    // relog put them back at the server's copy.
-    //
-    // The acknowledgement is now unconditional. Only the position is refused,
-    // and only for a destination within a few yards of the origin, which no
-    // legitimate teleport is.
-    constexpr float kOriginMisfireRadius = 50.0f;
-    const bool originMisfire = owner_.getCurrentMapId() == 0 &&
-        std::abs(canonical.x) < kOriginMisfireRadius &&
-        std::abs(canonical.y) < kOriginMisfireRadius;
-
-    if (originMisfire) {
-        LOG_WARNING("MSG_MOVE_TELEPORT to the map origin canonical=(",
-                    canonical.x, ", ", canonical.y, ", ", canonical.z,
-                    ") - acknowledging so the server stops discarding our "
-                    "movement, then telling it where we really are");
-    } else {
+    // Every destination is taken, the map origin's surroundings as well: the
+    // teleport handler 0x0072d2d0 places the mover wherever the realm says
+    // (T571). The refusal of a place within fifty yards of (0, 0) on map 0
+    // that stood here guarded against area-trigger misfires of a time when
+    // the near-origin test was a two-thousand-yard box on swapped axes; the
+    // realm meant (6, 0.7) as well (a '.go zonexy' spot), and refusing it
+    // left the client and the realm in two places.
+    {
         // Where the move took the player from, on the wire: a passenger moved
         // along a one-map route (below) crossed from the leg ending there.
         const glm::vec3 leftFrom =
@@ -2998,13 +2967,10 @@ void MovementHandler::handleTeleportAck(network::Packet& packet) {
         sendTeleportAck(*earlier);
     }
 
-    // Only where the destination was taken. A misfire leaves the player where
-    // they are, so there is no world entry to announce.
-    if (!originMisfire && owner_.worldEntryCallbackRef()) {
+    if (owner_.worldEntryCallbackRef()) {
         owner_.worldEntryCallbackRef()(owner_.currentMapIdRef(), serverX, serverY, serverZ, false);
     }
     if (const auto ack = teleportAck_.settle()) sendTeleportAck(*ack);
-    if (originMisfire) sendMovement(Opcode::MSG_MOVE_HEARTBEAT);
 }
 
 void MovementHandler::sendWorldportAck() {
