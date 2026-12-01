@@ -5012,3 +5012,65 @@ TEST_CASE("a suspend with no redirect waiting is not acked (0x00633020)", "[repl
     s.receive(suspend);
     CHECK(s.sent().of(Opcode::CMSG_SUSPEND_COMMS_ACK).empty());
 }
+
+// T566: an item answered in one run is known in the next at once, nothing
+// asked (12340's itemcache.wdb, 0x0067cdd0 / 0x0066a980); a not-found answer
+// drops it from the file (0x0067cbd0), and a new cache version from the realm
+// empties it (0x0066fa90).
+TEST_CASE("an item answered in an earlier run is known at once (T566)", "[replay][playtest]") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "wowee_test_wdb_replay";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    constexpr uint32_t kStone = 6948;
+    {
+        Session s;
+        s.setConnected(true);
+        spawnPlayer(s);
+        s.handler().setWdbFolder(dir.string());
+        wowee::network::Packet info(wowee::game::wireOpcode(Opcode::SMSG_ITEM_QUERY_SINGLE_RESPONSE));
+        info.writeUInt32(kStone);
+        for (int i = 0; i < 3; ++i) info.writeUInt32(0);
+        info.writeString("Ruhestein");
+        for (int i = 0; i < 3; ++i) info.writeString("");
+        for (int i = 0; i < 160; ++i) info.writeUInt32(0);
+        s.receive(info);
+        // Leaving writes it (the destructor's disconnect would as well).
+        s.handler().saveItemWdb();
+    }
+    REQUIRE(fs::exists(dir / "enUS" / "itemcache.wdb"));
+    {
+        Session s;
+        s.setConnected(true);
+        spawnPlayer(s);
+        s.handler().setWdbFolder(dir.string());
+        CHECK(s.handler().getItemInfo(kStone) == nullptr);
+        s.handler().loadItemWdb();
+        const auto* info = s.handler().getItemInfo(kStone);
+        REQUIRE(info != nullptr);
+        CHECK(info->name == "Ruhestein");
+        const size_t asked = s.sent().of(Opcode::CMSG_ITEM_QUERY_SINGLE).size();
+        s.handler().ensureItemInfo(kStone);
+        CHECK(s.sent().of(Opcode::CMSG_ITEM_QUERY_SINGLE).size() == asked);
+        // The realm's version: the same one keeps it, a new one empties it.
+        wowee::network::Packet version(wowee::game::wireOpcode(Opcode::SMSG_CLIENTCACHE_VERSION));
+        version.writeUInt32(0);
+        s.receive(version);
+        CHECK(s.handler().getItemInfo(kStone) != nullptr);
+        // Not found any more: gone from the file.
+        wowee::network::Packet gone(wowee::game::wireOpcode(Opcode::SMSG_ITEM_QUERY_SINGLE_RESPONSE));
+        gone.writeUInt32(kStone | 0x80000000u);
+        s.receive(gone);
+        CHECK(s.handler().getItemInfo(kStone) == nullptr);
+        s.handler().saveItemWdb();
+    }
+    {
+        Session s;
+        s.setConnected(true);
+        spawnPlayer(s);
+        s.handler().setWdbFolder(dir.string());
+        s.handler().loadItemWdb();
+        CHECK(s.handler().getItemInfo(kStone) == nullptr);
+    }
+    fs::remove_all(dir, ec);
+}

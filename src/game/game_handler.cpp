@@ -242,6 +242,11 @@ void GameHandler::leaveWorldState(bool wasInWorld, const char* why) {
     // The combat and chat log files closed and their logging off (0x005072b0).
     if (combatLogFeed_) combatLogFeed_->closeLogFile();
     if (chatHandler_) chatHandler_->closeChatLog();
+    // The item answers kept for the next run. 12340 writes its caches at
+    // shutdown (0x00402910 -> 0x00635540 -> 0x0066fa60); every way out of
+    // the world - shutdown among them, through the destructor's disconnect -
+    // writes here, so a run that is killed later still keeps them.
+    saveItemWdb();
     // A flight is of the world it was in, and so are the splines of its units.
     // The next character in glided on along the last one's way.
     if (movementHandler_) {

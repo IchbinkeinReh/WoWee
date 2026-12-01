@@ -565,6 +565,9 @@ void GameHandler::selectCharacter(uint64_t characterGuid) {
     pendingEnchantExpiry_.clear();
     itemInfoCache_.clear();
     pendingItemQueries_.clear();
+    // The answers kept from earlier runs and this one are known at once, as
+    // 12340's item cache holds them from start-up (0x0067cdd0).
+    loadItemWdb();
     equipSlotGuids_ = {};
     backpackSlotGuids_ = {};
     keyringSlotGuids_ = {};
@@ -1006,6 +1009,85 @@ void GameHandler::handleClientCacheVersion(network::Packet& packet) {
 
     uint32_t version = packet.readUInt32();
     LOG_INFO("SMSG_CLIENTCACHE_VERSION: ", version);
+    // 0x00464730 -> 0x00635710: each cache takes the realm's version; one
+    // unlike its own empties it (0x0066fa90), what came from the file with it.
+    readItemWdbOnce();
+    if (!wdbFolder_.empty() && itemWdb_.setCacheVersion(version)) {
+        LOG_INFO("Item cache: the realm's cache version ", version, " is new - kept answers dropped");
+        itemInfoCache_.clear();
+    }
+}
+
+void GameHandler::readItemWdbOnce() {
+    if (wdbFolder_.empty() || itemWdbRead_) return;
+    itemWdbRead_ = true;
+    const auto* profile = services_.expansionRegistry ? services_.expansionRegistry->getActive() : nullptr;
+    const std::string locale = profile ? profile->locale : std::string("enUS");
+    itemWdbLocale_ = WdbCache::localeConstant(locale);
+    // Fixed now, so a later change of the working directory writes it back
+    // where it was read.
+    std::error_code ec;
+    std::filesystem::path file = std::filesystem::path(wdbFolder_) / locale / "itemcache.wdb";
+    if (const auto absolute = std::filesystem::absolute(file, ec); !ec) file = absolute;
+    itemWdbPath_ = file.string();
+    switch (itemWdb_.load(itemWdbPath_, build, itemWdbLocale_)) {
+        case WdbCache::LoadResult::Loaded:
+            LOG_INFO("Item cache: ", itemWdb_.records().size(), " answers read from ", itemWdbPath_);
+            break;
+        case WdbCache::LoadResult::Missing:
+            LOG_INFO("Item cache: no ", itemWdbPath_, " yet");
+            break;
+        case WdbCache::LoadResult::Rejected:
+            LOG_INFO("Item cache: ", itemWdbPath_, " is of another build, locale or layout - not read");
+            break;
+        case WdbCache::LoadResult::Truncated:
+            LOG_WARNING("Item cache: ", itemWdbPath_, " is cut short - not read");
+            break;
+    }
+}
+
+void GameHandler::loadItemWdb() {
+    readItemWdbOnce();
+    if (wdbFolder_.empty()) return;
+    std::vector<uint32_t> unreadable;
+    for (const auto& [entry, payload] : itemWdb_.records()) {
+        if (itemInfoCache_.count(entry)) continue;
+        // The record as the answer carried it: its id, then the rest.
+        std::vector<uint8_t> bytes(4 + payload.size());
+        for (int i = 0; i < 4; ++i) bytes[i] = static_cast<uint8_t>((entry >> (8 * i)) & 0xff);
+        std::copy(payload.begin(), payload.end(), bytes.begin() + 4);
+        network::Packet record(0, std::move(bytes));
+        ItemQueryResponseData data;
+        const bool parsed = packetParsers_ ? packetParsers_->parseItemQueryResponse(record, data)
+                                           : ItemQueryResponseParser::parse(record, data);
+        if (!parsed || !data.valid || data.entry != entry) {
+            unreadable.push_back(entry);
+            continue;
+        }
+        itemInfoCache_[entry] = std::move(data);
+    }
+    for (uint32_t entry : unreadable) itemWdb_.erase(entry);
+}
+
+void GameHandler::keepItemRecord(uint32_t entry, std::vector<uint8_t> payload) {
+    readItemWdbOnce();
+    if (wdbFolder_.empty()) return;
+    itemWdb_.put(entry, std::move(payload));
+}
+
+void GameHandler::dropItemRecord(uint32_t entry) {
+    readItemWdbOnce();
+    if (wdbFolder_.empty()) return;
+    itemWdb_.erase(entry);
+}
+
+void GameHandler::saveItemWdb() {
+    if (wdbFolder_.empty() || !itemWdbRead_ || !itemWdb_.dirty()) return;
+    if (itemWdb_.save(itemWdbPath_, build, itemWdbLocale_)) {
+        LOG_INFO("Item cache: ", itemWdb_.records().size(), " answers written to ", itemWdbPath_);
+    } else {
+        LOG_WARNING("Item cache: could not write ", itemWdbPath_);
+    }
 }
 
 void GameHandler::handleTutorialFlags(network::Packet& packet) {

@@ -7694,6 +7694,7 @@ bool InventoryHandler::handleItemQueryRecord(network::Packet& packet) {
             owner_.pendingItemQueriesRef().erase(rawEntry);
             // 0x0067cbd0: a not-found answer drops a record already held.
             owner_.itemInfoCacheRef().erase(rawEntry);
+            owner_.dropItemRecord(rawEntry);
             owner_.combatLogFeed().itemAnswered(rawEntry, {}, false);
             owner_.onItemAnsweredForWaits(rawEntry, false);
             merchantItemAnswered(rawEntry);
@@ -7723,10 +7724,21 @@ bool InventoryHandler::handleItemQueryRecord(network::Packet& packet) {
 
     // 0x0067cbd0: an id with the high bit (not found) unlinks and frees the
     // record the cache holds for it (0x00565030), cached or pending alike.
-    if (!data.valid) owner_.itemInfoCacheRef().erase(data.entry);
+    if (!data.valid) {
+        owner_.itemInfoCacheRef().erase(data.entry);
+        owner_.dropItemRecord(data.entry);
+    }
 
     if (data.valid) {
         owner_.itemInfoCacheRef()[data.entry] = data;
+        // The record after its id, kept for the next run as the file holds
+        // it (0x0066a980 writes the answer back after id and length).
+        {
+            const auto& bytes = packet.getData();
+            const size_t from = recordStart + 4, to = packet.getReadPos();
+            if (to > from && to <= bytes.size())
+                owner_.keepItemRecord(data.entry, std::vector<uint8_t>(bytes.begin() + from, bytes.begin() + to));
+        }
         // 0x0070aa40 for the items that were waiting on this template.
         owner_.itemTemplateArrivedForRefund(data.entry);
         // 0x00808de0: a cast from this item whose cooldown waited on it.

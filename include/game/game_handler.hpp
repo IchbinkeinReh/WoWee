@@ -15,6 +15,7 @@
 #include "game/item_text.hpp"   // ItemLinkInstance - the numbers an item link carries
 #include "game/visible_item_fields.hpp"   // the visible-item pair as the client's record reads it
 #include "game/mirror_image.hpp"
+#include "game/wdb_cache.hpp"
 #include "game/rune_state.hpp"
 #include "game/spell_history.hpp"
 #include "game/quest_giver_status.hpp"
@@ -5864,6 +5865,20 @@ public:
         return (it != itemInfoCache_.end()) ? &it->second : nullptr;
     }
     const std::unordered_map<uint32_t, ItemQueryResponseData>& getItemInfoCache() const { return itemInfoCache_; }
+    /// Where the WDB caches go (<folder>/<locale>/itemcache.wdb, as 12340's
+    /// Cache\WDB). Empty: nothing is kept between runs.
+    void setWdbFolder(std::string folder) { wdbFolder_ = std::move(folder); }
+    /// An item answer's record after its id, kept for the next run; a
+    /// not-found answer (empty) drops the kept one (0x0067cbd0).
+    void keepItemRecord(uint32_t entry, std::vector<uint8_t> payload);
+    void dropItemRecord(uint32_t entry);
+    /// The item cache file read, the first time only (0x0067cdd0 reads it
+    /// once, at start-up).
+    void readItemWdbOnce();
+    /// The kept answers put into the item cache as if they had just come.
+    void loadItemWdb();
+    /// The item cache file written, if anything changed (0x0066a980).
+    void saveItemWdb();
     /// A trainer service's description waiting on the item it makes
     /// (0x005959d0 asks with 0x00593ca0 as the answer's callback), which
     /// says TRAINER_DESCRIPTION_UPDATE when the item arrives.
@@ -7385,6 +7400,15 @@ private:
     /// Item objects made before their template: property id and wrapped.
     std::unordered_map<uint32_t, std::vector<std::pair<int32_t, bool>>> itemNamesAwaitingTemplate_;
     std::unordered_map<uint32_t, ItemQueryResponseData> itemInfoCache_;
+    /// The item answers kept between runs (itemcache.wdb, see wdb_cache.hpp):
+    /// every answer's record as it came, read once from the file and written
+    /// back on leaving the world. Nothing is read or written while
+    /// wdbFolder_ is empty (tests, tools).
+    WdbCache itemWdb_ = WdbCache::itemCache();
+    std::string wdbFolder_;
+    bool itemWdbRead_ = false;
+    std::string itemWdbPath_;
+    uint32_t itemWdbLocale_ = 0;
     std::unordered_set<uint32_t> pendingItemQueries_;
     std::unordered_set<uint32_t> trainerDescriptionItems_;
     std::vector<std::pair<uint32_t, uint32_t>> pendingQuestRewardItems_;

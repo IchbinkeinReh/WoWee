@@ -1054,6 +1054,9 @@ bool Application::initialize() {
 
     // Create game handler with explicit service dependencies
     gameHandler = std::make_unique<game::GameHandler>(gameServices_);
+    // The query caches kept between runs go with this client's other caches
+    // (Library/Caches on iOS), as 12340's Cache\WDB\<locale>.
+    gameHandler->setWdbFolder((std::filesystem::path(core::getCacheRoot()) / "WDB").string());
 
     // Try to get WoW data path from environment variable
     const char* dataPathEnv = std::getenv("WOW_DATA_PATH");

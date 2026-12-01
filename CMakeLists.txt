@@ -858,6 +858,7 @@ set(WOWEE_SOURCES
     src/game/game_handler_packets.cpp
     src/game/game_handler_movie.cpp
     src/game/game_handler_callbacks.cpp
+    src/game/wdb_cache.cpp
     src/game/game_handler_tabard.cpp
     src/game/bug_report.cpp
     src/game/game_handler_account_data.cpp

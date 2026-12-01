@@ -1602,6 +1602,11 @@ wowee_add_packet_test(test_prewotlk_build_packets)
 # readers were merged. Same link set as test_char_enum_layout.
 wowee_add_packet_test(test_item_query_layout)
 
+# ── test_wdb_cache ─────────────────────────────────────────────────────
+# itemcache.wdb kept between runs (T566): 12340's header and records
+# (0x0066a980 / 0x0067cdd0), stale and cut-short files, the realm's version.
+wowee_add_packet_test(test_wdb_cache SOURCES ${CMAKE_SOURCE_DIR}/src/game/wdb_cache.cpp)
+
 # ── test_guild_bank_list ───────────────────────────────────────────────
 # SMSG_GUILD_BANK_LIST, whose tab-name block comes only with a full update of
 # tab zero (0x005a7250).
