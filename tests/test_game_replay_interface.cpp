@@ -3909,9 +3909,11 @@ TEST_CASE("a haircut leaves the barber's window open", "[replay][interface]") {
     CHECK(events[0] == "BARBER_SHOP_SUCCESS");
     events.clear();
     // One watcher per byte (0x006e4780: skin, hair style, hair colour, facial
-    // hair; the face byte has none), each called only when its byte moved.
+    // hair; the face byte has none), each called only when its byte moved -
+    // and each only queues the event (0x0052e4d0 -> 0x00615020(0x23d)), so
+    // the frame raises it once.
     s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_BYTES, 0x01020304}}));
-    CHECK(std::count(events.begin(), events.end(), "BARBER_SHOP_APPEARANCE_APPLIED") == 3);
+    CHECK(std::count(events.begin(), events.end(), "BARBER_SHOP_APPEARANCE_APPLIED") == 1);
     events.clear();
     s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_BYTES, 0x01020F04}}));
     CHECK(events.empty());
@@ -5855,6 +5857,7 @@ TEST_CASE("an interface built after the roster hears the group (T388)", "[replay
            "for _, e in ipairs({'PARTY_MEMBERS_CHANGED', 'RAID_ROSTER_UPDATE', 'PARTY_LEADER_CHANGED'}) do f:RegisterEvent(e) end "
            "f:SetScript('OnEvent', function(self, e) groupEvents[e] = (groupEvents[e] or 0) + 1 end)");
     s.handler().setInterfaceLoaded(true);
+    s.handler().raiseQueuedAddonEvents();   // the frame's end (0x00614760)
     CHECK(ui.is("groupEvents.PARTY_MEMBERS_CHANGED == 1 and groupEvents.RAID_ROSTER_UPDATE == 1"));
     CHECK(ui.is("groupEvents.PARTY_LEADER_CHANGED == 1"));
     // T386: a member in sight answers its own level (0x00573690), whatever

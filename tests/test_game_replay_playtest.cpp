@@ -1348,6 +1348,110 @@ TEST_CASE("a teleport near the origin of map 0 is obeyed (T571)", "[replay][play
     CHECK(s.sent().of(Opcode::MSG_MOVE_HEARTBEAT).size() == beats);
 }
 
+// Event review: 12340 raises QUEST_LOG_UPDATE, the PARTY_* group, UNIT_AURA,
+// MINIMAP_UPDATE_TRACKING, QUEST_POI_UPDATE and the like only through its
+// queue (0x006143f0 / 0x00615020): each entry once however often it is asked
+// for, raised at the frame's end (0x00614760) - a unit's with each of its
+// tokens, the rest with no argument.
+TEST_CASE("queued events are raised once a frame with their arguments (0x00614760)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        std::string line = name;
+        for (const auto& a : args) line += " " + a;
+        events.push_back(line);
+    });
+    auto& gh = s.handler();
+    gh.fireAddonEvent("QUEST_LOG_UPDATE");
+    gh.fireAddonEvent("UNIT_AURA", {"player"});
+    gh.fireAddonEvent("PLAYER_MONEY");
+    gh.fireAddonEvent("QUEST_LOG_UPDATE");
+    gh.fireAddonEvent("UNIT_AURA", {"target"});
+    gh.fireAddonEvent("UNIT_AURA", {"player"});
+    gh.fireAddonEvent("PARTY_MEMBER_ENABLE", {"party1"});
+    gh.fireAddonEvent("PARTY_MEMBERS_CHANGED");
+    gh.fireAddonEvent("PARTY_MEMBERS_CHANGED");
+    gh.fireAddonEvent("MINIMAP_UPDATE_TRACKING");
+    gh.fireAddonEvent("QUEST_POI_UPDATE");
+    // Only what is not queued has been raised.
+    CHECK(events == std::vector<std::string>{"PLAYER_MONEY"});
+    gh.raiseQueuedAddonEvents();
+    CHECK(events == std::vector<std::string>{"PLAYER_MONEY", "QUEST_LOG_UPDATE", "UNIT_AURA player",
+                                             "UNIT_AURA target", "PARTY_MEMBER_ENABLE", "PARTY_MEMBERS_CHANGED",
+                                             "MINIMAP_UPDATE_TRACKING", "QUEST_POI_UPDATE"});
+    events.clear();
+    gh.raiseQueuedAddonEvents();
+    CHECK(events.empty());
+    // A quest log slot moved by the realm: one QUEST_LOG_UPDATE for the frame,
+    // however many places in the handling ask for it.
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_QUEST_LOG_START, 9387}}));
+    CHECK(std::count(events.begin(), events.end(), std::string("QUEST_LOG_UPDATE")) == 1);
+    gh.setAddonEventCallback({});
+}
+
+// 0x00614190: every unit field whose index is an event id is watched, the
+// player's as any other unit's (0x0060c240 -> 0x0060bf10 with "player").
+TEST_CASE("the player's damage and swing fields redraw the character sheet (0x00614190)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name.rfind("UNIT_", 0) == 0 && !args.empty()) events.push_back(name + " " + args[0]);
+    });
+    const auto seen = [&](const char* line) { return std::count(events.begin(), events.end(), std::string(line)); };
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_MINDAMAGE, 0x41200000},
+                                                           {UF::UNIT_FIELD_MAXDAMAGE, 0x41a00000}}));
+    CHECK(seen("UNIT_DAMAGE player") == 1);
+    CHECK(seen("UNIT_ATTACK_SPEED player") == 0);
+    events.clear();
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_BASEATTACKTIME, 1800}}));
+    CHECK(seen("UNIT_ATTACK_SPEED player") == 1);
+    CHECK(seen("UNIT_DAMAGE player") == 0);
+    events.clear();
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_RANGEDATTACKTIME, 2900}}));
+    CHECK(seen("UNIT_RANGEDDAMAGE player") == 1);
+    events.clear();
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_MINOFFHANDDAMAGE, 0x40a00000}}));
+    CHECK(seen("UNIT_DAMAGE player") == 1);
+    s.handler().setAddonEventCallback({});
+}
+
+// 0x006da6b0 watches the inebriation byte (PLAYER_BYTES_3 byte 1): a target
+// the player may attack shows its level by it, so UNIT_LEVEL "target".
+TEST_CASE("getting drunk redraws an enemy target's level (0x006da6b0)", "[replay][playtest]") {
+    Session s;
+    s.handler().setFactionTemplates({{35u, {.id = 35, .faction = 31, .factionGroup = 1, .friendGroup = 1}},
+                                     {16u, {.id = 16, .faction = 14, .factionGroup = 8, .enemyGroup = 1}}});
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100},
+                   {UF::UNIT_FIELD_FACTIONTEMPLATE, 35}});
+    constexpr uint64_t kWolf = 0xF130000299000010ull, kFriend = 0xF130000299000011ull;
+    s.receive(UpdateObject().create(kWolf, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 50}, {UF::UNIT_FIELD_MAXHEALTH, 50},
+                                     {UF::UNIT_FIELD_FACTIONTEMPLATE, 16}}));
+    s.receive(UpdateObject().create(kFriend, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 50}, {UF::UNIT_FIELD_MAXHEALTH, 50},
+                                     {UF::UNIT_FIELD_FACTIONTEMPLATE, 35}}));
+    REQUIRE(s.handler().unitMayAttack(Session::kPlayerGuid, kWolf));
+    int levels = 0;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name == "UNIT_LEVEL" && args == std::vector<std::string>{"target"}) ++levels;
+    });
+    s.handler().setTarget(kWolf);
+    levels = 0;
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_BYTES_3, 0x00004000u}}));
+    CHECK(levels == 1);
+    // Another byte of the field: nothing.
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_BYTES_3, 0x01004000u}}));
+    CHECK(levels == 1);
+    // A friendly target: nothing.
+    s.handler().setTarget(kFriend);
+    levels = 0;
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_BYTES_3, 0x01000000u}}));
+    CHECK(levels == 0);
+    s.handler().setAddonEventCallback({});
+}
+
 // The corpse's marker stood on the map of a character that had died and was
 // alive again.
 TEST_CASE("only a ghost has a corpse on the map", "[replay][playtest]") {

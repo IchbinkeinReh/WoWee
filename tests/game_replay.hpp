@@ -53,10 +53,15 @@ struct GameHandlerTestAccess {
         };
         for (int frame = 0; frame < 1000 && pending(); ++frame) gh.processQueuedIncomingPackets();
         REQUIRE_FALSE(pending());
+        // The frame's end: the queued events (0x00614760).
+        gh.raiseQueuedAddonEvents();
     }
     // What one frame makes of what is there.
     static void queue(GameHandler& gh, const network::Packet& packet) { gh.enqueueIncomingPacket(packet); }
-    static void frame(GameHandler& gh) { gh.processQueuedIncomingPackets(); }
+    static void frame(GameHandler& gh) {
+        gh.processQueuedIncomingPackets();
+        gh.raiseQueuedAddonEvents();
+    }
     static size_t queued(const GameHandler& gh) {
         return gh.pendingIncomingPackets_.size() + (gh.entityController_->hasPendingUpdateObjectWork() ? 1 : 0);
     }

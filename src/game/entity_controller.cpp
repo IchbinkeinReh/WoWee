@@ -1651,6 +1651,30 @@ EntityController::UnitFieldUpdateResult EntityController::applyUnitFieldsOnUpdat
         if (petAttackPowerChanged) fire("UNIT_ATTACK_POWER", {"pet"});
         if (petRangedPowerChanged) fire("UNIT_RANGED_ATTACK_POWER", {"pet"});
     }
+    // The player's own: 0x00614190 watches every unit field whose index is an
+    // event id (0x0060c240 raises it for each token of the unit), the player
+    // as any other - UNIT_DAMAGE on the main/off hand damage (0x28-0x2b),
+    // UNIT_ATTACK_SPEED on the swing times (0x38/0x39), UNIT_RANGEDDAMAGE on
+    // the ranged swing time and damage (0x3a, 0x7b/0x7c). PaperDollFrame
+    // redraws its damage and speed lines on them; without them a haste buff
+    // alone left the old numbers. (The pet's are raised above.)
+    if (block.guid == owner_.getPlayerGuid() && owner_.addonEventCallbackRef()) {
+        const auto moved = [&](std::initializer_list<UF> fields) {
+            for (const UF f : fields) {
+                const uint16_t idx = fieldIndex(f);
+                if (idx != 0xFFFF && block.fields.find(idx) != block.fields.end()) return true;
+            }
+            return false;
+        };
+        const bool swingMoved = moved({UF::UNIT_FIELD_BASEATTACKTIME, UF::UNIT_FIELD_OFFHANDATTACKTIME});
+        auto& fire = owner_.addonEventCallbackRef();
+        if (moved({UF::UNIT_FIELD_MINDAMAGE, UF::UNIT_FIELD_MAXDAMAGE, UF::UNIT_FIELD_MINOFFHANDDAMAGE,
+                   UF::UNIT_FIELD_MAXOFFHANDDAMAGE}))
+            fire("UNIT_DAMAGE", {"player"});
+        if (swingMoved) fire("UNIT_ATTACK_SPEED", {"player"});
+        if (moved({UF::UNIT_FIELD_RANGEDATTACKTIME, UF::UNIT_FIELD_MINRANGEDDAMAGE, UF::UNIT_FIELD_MAXRANGEDDAMAGE}))
+            fire("UNIT_RANGEDDAMAGE", {"player"});
+    }
 
     return result;
 }
@@ -3472,8 +3496,16 @@ void EntityController::onValuesUpdatePlayer(const UpdateBlock& block, std::share
             const auto now = block.fields.find(bytes3Idx);
             if (now != block.fields.end()) {
                 const auto was = lastFields.find(bytes3Idx);
-                if ((was == lastFields.end() ? 0u : was->second) != now->second)
+                const uint32_t before = was == lastFields.end() ? 0u : was->second;
+                if (before != now->second)
                     pendingEvents_.emit("PLAYER_PVP_RANK_CHANGED", {"player"});
+                // 0x006da6b0 watches the inebriation byte (4, 0x1d): a target
+                // the player may attack (0x00729740) shows its level by how
+                // drunk the player is, so UNIT_LEVEL "target" is raised.
+                const uint64_t target = owner_.getTargetGuid();
+                if (((before >> 8) & 0xFFu) != ((now->second >> 8) & 0xFFu) && target != 0 &&
+                    owner_.unitMayAttack(owner_.getPlayerGuid(), target))
+                    pendingEvents_.emit("UNIT_LEVEL", {"target"});
             }
         }
         // The two currency counters.  The client watches both dwords whole -

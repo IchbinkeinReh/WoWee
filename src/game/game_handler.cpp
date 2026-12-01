@@ -58,6 +58,7 @@
 #include <glm/gtx/quaternion.hpp>
 #include <algorithm>
 #include <utility>
+#include <string_view>
 #include <cmath>
 #include <cctype>
 #include <ctime>
@@ -871,6 +872,67 @@ void GameHandler::updateTimers(float deltaTime) {
     // inspect answer for anyone but the inspect target is dropped (0x006ce0c0).
 }
 
+namespace {
+
+/// The events 12340 raises through its queue and nowhere else: by id
+/// (0x00615020, no unit: raised with no argument) - QUEST_LOG_UPDATE 0x125
+/// (11 sites), PARTY_MEMBERS_CHANGED 0xb5, PARTY_LEADER_CHANGED 0xb6,
+/// PARTY_MEMBER_ENABLE/DISABLE 0xb7/0xb8, PARTY_LOOT_METHOD_CHANGED 0xb9,
+/// MINIMAP_UPDATE_TRACKING 0xaa, UPDATE_SHAPESHIFT_FORMS 0x178,
+/// VOICE_STATUS_UPDATE 0x20f, VOICE_SELF_MUTE 0x22d,
+/// BARBER_SHOP_APPEARANCE_APPLIED 0x23d, PARTY_CONVERTED_TO_RAID 0x26d,
+/// UPDATE_MULTI_CAST_ACTIONBAR 0x281, QUEST_POI_UPDATE 0x297 - and by unit
+/// (0x006143f0): UNIT_AURA 0x8e. Events it also raises directly (mail,
+/// calendar, roles, portraits, threat) are not here.
+constexpr std::array<std::string_view, 14> kQueuedWithoutUnit = {
+    "QUEST_LOG_UPDATE", "PARTY_MEMBERS_CHANGED", "PARTY_LEADER_CHANGED", "PARTY_MEMBER_ENABLE",
+    "PARTY_MEMBER_DISABLE", "PARTY_LOOT_METHOD_CHANGED", "MINIMAP_UPDATE_TRACKING", "UPDATE_SHAPESHIFT_FORMS",
+    "VOICE_STATUS_UPDATE", "VOICE_SELF_MUTE", "BARBER_SHOP_APPEARANCE_APPLIED", "PARTY_CONVERTED_TO_RAID",
+    "UPDATE_MULTI_CAST_ACTIONBAR", "QUEST_POI_UPDATE",
+};
+
+bool queuedWithoutUnit(const std::string& event) {
+    return std::find(kQueuedWithoutUnit.begin(), kQueuedWithoutUnit.end(), event) != kQueuedWithoutUnit.end();
+}
+
+}  // namespace
+
+bool GameHandler::isQueuedAddonEvent(const std::string& event) {
+    return event == "UNIT_AURA" || queuedWithoutUnit(event);
+}
+
+void GameHandler::setAddonEventCallback(AddonEventCallback cb) {
+    addonEventSink_ = std::move(cb);
+    queuedAddonEvents_.clear();
+    if (!addonEventSink_) {
+        addonEventCallback_ = {};
+        return;
+    }
+    // 0x006143f0: an entry already waiting is not added again, however often
+    // it is asked for in the frame. The unit's events wait with their unit
+    // token (0x00614760 -> 0x0060bf10 names every token of the unit); the
+    // others with none (0x0081b530(id, 0)).
+    addonEventCallback_ = [this](const std::string& event, const std::vector<std::string>& args) {
+        if (!isQueuedAddonEvent(event)) {
+            addonEventSink_(event, args);
+            return;
+        }
+        std::pair<std::string, std::vector<std::string>> entry{
+            event, queuedWithoutUnit(event) ? std::vector<std::string>{} : args};
+        if (std::find(queuedAddonEvents_.begin(), queuedAddonEvents_.end(), entry) == queuedAddonEvents_.end())
+            queuedAddonEvents_.push_back(std::move(entry));
+    };
+}
+
+void GameHandler::raiseQueuedAddonEvents() {
+    if (queuedAddonEvents_.empty()) return;
+    // What a handler of these asks for is raised the frame after.
+    const auto events = std::exchange(queuedAddonEvents_, {});
+    const AddonEventCallback sink = addonEventSink_;
+    if (!sink) return;
+    for (const auto& [event, args] : events) sink(event, args);
+}
+
 void GameHandler::update(float deltaTime) {
     // The char-create callback used to be deferred to here, out of the packet
     // handler and so out of any render pass. It is not any more: the
@@ -1012,6 +1074,9 @@ void GameHandler::update(float deltaTime) {
 
         // Update combat text (Phase 2)
         updateCombatText(deltaTime);
+        // The game interface's frame (0x0052af40) raises the queued events
+        // after the frame's other work (0x00614760).
+        raiseQueuedAddonEvents();
         tickMinimapPings(deltaTime);
         tickCapturePointWarning();
 

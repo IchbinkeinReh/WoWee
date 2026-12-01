@@ -535,7 +535,14 @@ public:
 
     // Generic addon event callback: fires named events with string args
     using AddonEventCallback = std::function<void(const std::string&, const std::vector<std::string>&)>;
-    void setAddonEventCallback(AddonEventCallback cb) { addonEventCallback_ = std::move(cb); }
+    /// The events 12340 only ever queues (0x006143f0 / 0x00615020) are held
+    /// here, each name and argument list once, until the frame raises them
+    /// (raiseQueuedAddonEvents, 0x00614760); every other event goes through.
+    void setAddonEventCallback(AddonEventCallback cb);
+    /// 0x00614760, once a frame: the queued events in the order first asked.
+    void raiseQueuedAddonEvents();
+    /// Whether 12340 raises `event` only through its once-a-frame queue.
+    [[nodiscard]] static bool isQueuedAddonEvent(const std::string& event);
 
     /// Something of a unit a tooltip tells has changed (0x00512ab0).
     using UnitTooltipCallback = std::function<void(uint64_t guid)>;
@@ -7305,6 +7312,11 @@ private:
     // Chat (state lives in ChatHandler; callbacks remain here for cross-domain access)
     ChatBubbleCallback chatBubbleCallback_;
     AddonEventCallback addonEventCallback_;
+    /// What setAddonEventCallback was given; addonEventCallback_ queues in
+    /// front of it.
+    AddonEventCallback addonEventSink_;
+    /// 0x00c25a00: the queued events, each (name, arguments) once.
+    std::vector<std::pair<std::string, std::vector<std::string>>> queuedAddonEvents_;
     network::PacketReads packetReads_;
     UnitTooltipCallback unitTooltipCallback_;
     /// A server's movie is playing (DAT_00bd0800).

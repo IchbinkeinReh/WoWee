@@ -736,6 +736,7 @@ TEST_CASE("a quest timer that runs out fails the quest in the log", "[replay][qu
     quests->expireQuestTimers();
     CHECK(questOf(s, 9387)->timerFailed);
     CHECK_FALSE(questOf(s, 9387)->failed);
+    s.handler().raiseQueuedAddonEvents();   // the frame's end (0x00614760)
     CHECK(std::count(events.begin(), events.end(), std::string("QUEST_LOG_UPDATE")) == 1);
     CHECK(s.handler().getChatHistory().size() == chat + 1);
     events.clear();
