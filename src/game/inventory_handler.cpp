@@ -1084,12 +1084,17 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
                 pendingBuybackSlot_ = -1;
                 pendingBuybackWireSlot_ = 0;
             }
-            // Sold out (1) at the open merchant: every row of that item is
-            // left with none (0x006cdba0 -> 0x005840e0, MERCHANT_UPDATE).
+            // Sold out (1) at the open merchant: 0x006cdba0 looks the number
+            // up among the list's row numbers (+0 of each 0x20-byte row at
+            // 0x00c9d7d0, not the item id at +4), and each row that has it is
+            // left with none and raises MERCHANT_UPDATE (0x005840e0). A realm
+            // naming the item id here matches no row: no change, no event.
             if (errCode == 1 && vendorGuid != 0 && vendorGuid == currentVendorItems_.vendorGuid) {
-                for (auto& vi : currentVendorItems_.items)
-                    if (vi.itemId == itemIdOrSlot) vi.maxCount = 0;
-                if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MERCHANT_UPDATE", {});
+                for (auto& vi : currentVendorItems_.items) {
+                    if (vi.slot != itemIdOrSlot) continue;
+                    vi.maxCount = 0;
+                    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MERCHANT_UPDATE", {});
+                }
             }
             // The game error 0x006cdba0 picks for the code, on screen only.
             // This had English of its own for five codes - two of them on
@@ -1131,9 +1136,11 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
             // numbers the slot the same way here and in the list, so the two
             // match directly; 0xFFFFFFFF is its way of saying unlimited, which
             // is -1 here. Only the open merchant's (0x006cdd10 compares the
-            // guid with DAT_00c9ea90).
+            // guid with DAT_00c9ea90), and MERCHANT_UPDATE only for it, once
+            // (0x005840e0) - this raised it for any merchant's packet.
+            const bool atMerchant = vendorGuid != 0 && vendorGuid == currentVendorItems_.vendorGuid;
             for (auto& vi : currentVendorItems_.items) {
-                if (vendorGuid != currentVendorItems_.vendorGuid) break;
+                if (!atMerchant) break;
                 if (vi.slot != vendorSlot) continue;
                 vi.maxCount = (newCount == 0xFFFFFFFFu)
                                   ? -1 : static_cast<int32_t>(newCount);
@@ -1155,7 +1162,7 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
                 pendingBuybackSlot_ = -1;
                 pendingBuybackWireSlot_ = 0;
                 if (owner_.addonEventCallbackRef()) {
-                    owner_.addonEventCallbackRef()("MERCHANT_UPDATE", {});
+                    if (atMerchant) owner_.addonEventCallbackRef()("MERCHANT_UPDATE", {});
                     fireBagUpdates();
                 }
                 return;
@@ -1165,7 +1172,7 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
             pendingBuyItemId_   = 0;
             pendingBuyItemSlot_ = 0;
             if (owner_.addonEventCallbackRef()) {
-                owner_.addonEventCallbackRef()("MERCHANT_UPDATE", {});
+                if (atMerchant) owner_.addonEventCallbackRef()("MERCHANT_UPDATE", {});
                 fireBagUpdates();
             }
         }
@@ -2098,7 +2105,21 @@ void InventoryHandler::askMerchantItem(uint32_t itemId) {
     owner_.ensureItemInfo(itemId);
 }
 
+void InventoryHandler::askMerchantRecord(uint32_t itemId, bool join) {
+    if (itemId == 0 || owner_.getItemInfo(itemId)) return;
+    int& waiting = merchantRecordWaits_[itemId];
+    if (!join || waiting == 0) ++waiting;
+    owner_.ensureItemInfo(itemId);
+}
+
 void InventoryHandler::merchantItemAnswered(uint32_t itemId) {
+    // 0x005840b0, once per callback askMerchantRecord left for the item.
+    if (const auto rec = merchantRecordWaits_.find(itemId); rec != merchantRecordWaits_.end()) {
+        const int calls = rec->second;
+        merchantRecordWaits_.erase(rec);
+        if (owner_.addonEventCallbackRef())
+            for (int i = 0; i < calls; ++i) owner_.addonEventCallbackRef()("MERCHANT_UPDATE", {});
+    }
     if (merchantWaits_.erase(itemId) == 0 || !merchantWaits_.empty() || !vendorWindowOpen_) return;
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MERCHANT_UPDATE", {});
 }

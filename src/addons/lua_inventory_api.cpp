@@ -335,6 +335,10 @@ static int lua_GetBuybackItemInfo(lua_State* L) {
     // rolled property (ITEM_FIELD_RANDOM_PROPERTIES_ID) in the name, as in
     // GetBuybackItemLink below. The template name alone dropped the suffix
     // ("des Ebers", T545).
+    // An item whose record is not held yet is asked for with the callback
+    // 0x005840b0 - one more per call (0x0067ca30 last argument 0), each
+    // raising MERCHANT_UPDATE when the record comes.
+    if (auto* inv = gh->getInventoryHandler()) inv->askMerchantRecord(bi.item.itemId, false);
     {
         const game::ItemLinkInstance inst = gh->itemLinkInstance(bi.item.guid);
         const int32_t property = inst.randomPropertyId != 0 ? inst.randomPropertyId
@@ -595,8 +599,11 @@ static int lua_GetMerchantItemCostItem(lua_State* L) {
         if (++seen != which) continue;
 
         // Asked for by id, because a cost item is often one the player has
-        // never seen and so was never sent with the vendor list.
-        gh->ensureItemInfo(cost->itemId[j]);
+        // never seen and so was never sent with the vendor list - with the
+        // callback 0x005840b0 (MERCHANT_UPDATE when it comes), joined to one
+        // already waiting.
+        if (auto* inv = gh->getInventoryHandler()) inv->askMerchantRecord(cost->itemId[j], true);
+        else gh->ensureItemInfo(cost->itemId[j]);
         const auto* info = gh->getItemInfo(cost->itemId[j]);
         // Not cached yet: nil and the count.
         if (!info) return none(cost->itemCount[j]);

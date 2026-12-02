@@ -3679,6 +3679,50 @@ TEST_CASE("a merchant's slot is found by its item id", "[replay][interface]") {
     CHECK(ui.is("__WoweeMerchantIndexOfItem(15213) == nil"));
 }
 
+// SMSG_BUY_FAILED's sold out (0x006cdba0) and SMSG_BUY_ITEM (0x006cdd10) name
+// the open merchant's row by its number (+0 of the list row), and only that
+// merchant's packets raise MERCHANT_UPDATE (0x005840e0), once a row.
+TEST_CASE("a merchant's stock packets name its rows by number", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    constexpr uint64_t kVendor = 0xF130000000000103ull;
+    wowee::network::Packet list(wowee::game::wireOpcode(Opcode::SMSG_LIST_INVENTORY));
+    list.writeUInt64(kVendor);
+    list.writeUInt8(2);
+    for (uint32_t v : {1u, 2901u, 100u, 5u, 10u, 0u, 1u, 0u}) list.writeUInt32(v);
+    for (uint32_t v : {2u, 42943u, 100u, 3u, 10u, 0u, 1u, 0u}) list.writeUInt32(v);
+    s.receive(list);
+    REQUIRE(s.handler().getVendorItems().items.size() == 2);
+    ui.run("updates = 0 local f = CreateFrame('Frame') f:RegisterEvent('MERCHANT_UPDATE') "
+           "f:SetScript('OnEvent', function() updates = updates + 1 end)");
+    const auto failed = [&](uint64_t vendor, uint32_t number) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_BUY_FAILED));
+        p.writeUInt64(vendor);
+        p.writeUInt32(number);
+        p.writeUInt8(1);
+        s.receive(p);
+    };
+    const auto bought = [&](uint64_t vendor, uint32_t number, uint32_t left) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_BUY_ITEM));
+        p.writeUInt64(vendor);
+        p.writeUInt32(number);
+        p.writeUInt32(left);
+        p.writeUInt32(1);
+        s.receive(p);
+    };
+    // The item id matches no row number: nothing changes, nothing raised.
+    failed(kVendor, 2901);
+    CHECK(ui.is("updates == 0 and select(5, GetMerchantItemInfo(1)) == 5"));
+    failed(kVendor, 2);
+    CHECK(ui.is("updates == 1 and select(5, GetMerchantItemInfo(2)) == 0"));
+    // Another merchant's purchase: no event.
+    bought(0xF130000000000104ull, 1, 4);
+    CHECK(ui.is("updates == 1 and select(5, GetMerchantItemInfo(1)) == 5"));
+    bought(kVendor, 1, 4);
+    CHECK(ui.is("updates == 2 and select(5, GetMerchantItemInfo(1)) == 4"));
+}
+
 // T350: PetCanBeRenamed (0x005d38c0) reads the pet - the player's first
 // controlled unit, summoned by the player - and its UNIT_CAN_BE_RENAMED bit
 // (UNIT_FIELD_BYTES_2's third byte, 0x01), not a note SMSG_PET_RENAMEABLE

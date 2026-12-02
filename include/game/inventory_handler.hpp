@@ -70,6 +70,13 @@ public:
     /// the server, and counted until it is answered. MERCHANT_UPDATE goes out
     /// with the last of them (0x005844c0), not with each.
     void askMerchantItem(uint32_t itemId);
+    /// A cost item (GetMerchantItemCostItem 0x00584820) or a buyback row's
+    /// item (GetBuybackItemInfo 0x00585070) not known yet: asked of the server
+    /// with the callback 0x005840b0, which raises MERCHANT_UPDATE when the
+    /// record comes, window open or not. `join` (0x0067ca30's last argument,
+    /// 1 for the cost item) adds no callback while one is already waiting for
+    /// that item; a buyback row adds one per call.
+    void askMerchantRecord(uint32_t itemId, bool join);
     /// SMSG_ITEM_PUSH_RESULT's tutorials (0x00523900), once the item's
     /// template is known.
     void triggerItemPushTutorials(uint64_t receiver, const ItemQueryResponseData& info, uint8_t bagSlot,
@@ -1109,6 +1116,8 @@ private:
     Inventory announcedInventory_;
     void announceInventoryChange(const InventoryChange& change);
     std::set<uint32_t> merchantWaits_;
+    /// askMerchantRecord's callbacks still waiting, per item.
+    std::map<uint32_t, int> merchantRecordWaits_;
     void merchantItemAnswered(uint32_t itemId);
     /// A guild bank slot's item template has come (0x005a47a0): the wait for
     /// it is over, and GUILDBANKBAGSLOTS_CHANGED comes with the last one.
