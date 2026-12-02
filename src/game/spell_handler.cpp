@@ -5673,31 +5673,6 @@ void SpellHandler::handleSpellGo(network::Packet& packet) {
                 owner_.spellCastAnimCallbackRef()(owner_.getPlayerGuid(), false, false, SpellCastType::OMNI);
             }
         }
-
-        // The trade skill repeat (0x005da070, called from 0x0080e1b0 :12129
-        // for a go whose caster and casting unit are both the player and
-        // whose cast flags have neither 0x1 nor 0x40): the repeated spell
-        // counts down - cast again with UPDATE_TRADESKILL_RECAST while some
-        // are left, the repeat cleared WITHOUT the event at the last one;
-        // any other spell's go ends the repeat with the event.
-        const bool repeat = craftQueueSpellId_ != 0 || craftQueueRemaining_ != 0;
-        if (repeat && data.casterGuid == owner_.getPlayerGuid() && (data.castFlags & 0x41u) == 0) {
-            if (craftQueueRemaining_ > 0 && craftQueueSpellId_ == data.spellId) {
-                --craftQueueRemaining_;
-                if (craftQueueRemaining_ > 0) {
-                    LOG_INFO("Craft queue: re-casting spell=", craftQueueSpellId_,
-                             " remaining=", craftQueueRemaining_);
-                    castSpell(craftQueueSpellId_, 0);
-                    owner_.fireAddonEvent("UPDATE_TRADESKILL_RECAST", {});
-                } else {
-                    craftQueueSpellId_ = 0;
-                }
-            } else {
-                craftQueueSpellId_ = 0;
-                craftQueueRemaining_ = 0;
-                owner_.fireAddonEvent("UPDATE_TRADESKILL_RECAST", {});
-            }
-        }
     } else {
         // For non-player casters: if no tracked cast state exists, this was an
         // instant cast - play a brief one-shot spell animation before stopping
@@ -5777,6 +5752,34 @@ void SpellHandler::handleSpellGo(network::Packet& packet) {
     // 0x007fecc0 with the sentinel past the failures: UNIT_SPELLCAST_SUCCEEDED,
     // the stop after it for the cast shown.
     if (!pendingGo) raiseCastEnd(data.casterUnit, data.castCount, data.spellId, cast_failure::kWentOff);
+
+    // The trade skill repeat (0x005da070, called from 0x0080e1b0 at
+    // 0x0080f61f - after UNIT_SPELLCAST_SUCCEEDED, 0x007fecc0 at 0x0080e763 -
+    // for a go whose caster and casting unit are both the player and whose
+    // cast flags have neither 0x1 nor 0x40): the repeated spell counts down -
+    // cast again with UPDATE_TRADESKILL_RECAST while some are left, the
+    // repeat cleared WITHOUT the event at the last one; any other spell's go
+    // ends the repeat with the event. A spell cast from a SUCCEEDED handler
+    // thus goes out before the next craft.
+    const bool repeat = craftQueueSpellId_ != 0 || craftQueueRemaining_ != 0;
+    if (repeat && data.casterUnit == owner_.getPlayerGuid() && data.casterGuid == owner_.getPlayerGuid() &&
+        (data.castFlags & 0x41u) == 0) {
+        if (craftQueueRemaining_ > 0 && craftQueueSpellId_ == data.spellId) {
+            --craftQueueRemaining_;
+            if (craftQueueRemaining_ > 0) {
+                LOG_INFO("Craft queue: re-casting spell=", craftQueueSpellId_,
+                         " remaining=", craftQueueRemaining_);
+                castSpell(craftQueueSpellId_, 0);
+                owner_.fireAddonEvent("UPDATE_TRADESKILL_RECAST", {});
+            } else {
+                craftQueueSpellId_ = 0;
+            }
+        } else {
+            craftQueueSpellId_ = 0;
+            craftQueueRemaining_ = 0;
+            owner_.fireAddonEvent("UPDATE_TRADESKILL_RECAST", {});
+        }
+    }
 
     // No impact sound of its own here: the impact kit plays its SoundID
     // where and when it plays - on a missile's arrival for one that flies

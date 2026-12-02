@@ -590,6 +590,28 @@ TEST_CASE("an interrupted trade skill repeat says UPDATE_TRADESKILL_RECAST", "[r
     s.handler().setAddonEventCallback({});
 }
 
+// 0x0080e1b0 raises UNIT_SPELLCAST_SUCCEEDED (0x007fecc0 at 0x0080e763)
+// before the trade skill repeat casts the next one (0x005da070 at
+// 0x0080f61f): a SUCCEEDED handler's spell goes out first.
+TEST_CASE("a repeated craft is cast again after its UNIT_SPELLCAST_SUCCEEDED", "[replay][playtest]") {
+    constexpr uint32_t kRecipe = 2329;
+    Session s;
+    spawnPlayer(s);
+    auto& gh = s.handler();
+    gh.spellNameCacheRef()[kRecipe].name = "Recipe";
+    std::vector<std::string> heard;
+    gh.setAddonEventCallback([&](const std::string& event, const std::vector<std::string>&) {
+        if (event == "UNIT_SPELLCAST_SUCCEEDED" || event == "UPDATE_TRADESKILL_RECAST") heard.push_back(event);
+    });
+    gh.startCraftQueue(kRecipe, 2);
+    s.receive(playerSpell(Opcode::SMSG_SPELL_START, 1, kRecipe, 0, 3000));
+    heard.clear();
+    s.receive(playerSpell(Opcode::SMSG_SPELL_GO, 1, kRecipe, 0, 0));
+    CHECK(heard == std::vector<std::string>{"UNIT_SPELLCAST_SUCCEEDED", "UPDATE_TRADESKILL_RECAST"});
+    CHECK(gh.getCraftQueueRemaining() == 1);
+    gh.setAddonEventCallback({});
+}
+
 // The fourth argument was the spell's id, not the count the cast bar holds it
 // against, and an interrupted cast's bar filled up and flashed.
 TEST_CASE("a cast's events carry its count", "[replay][playtest]") {
