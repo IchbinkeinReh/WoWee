@@ -3643,8 +3643,12 @@ void EntityController::onValuesUpdatePlayer(const UpdateBlock& block, std::share
         // giver's status again (the watchers 0x006e5180 installs, each calling 0x006d50c0):
         // a quest log slot (0x006df370), a quest done today (0x006d9f20), the
         // money (0x006da070) and a skill's value - the low half of its second
-        // dword (0x006da4a0). Once per block however many moved.
-        bool questStatusMoved = false, dailyQuestsMoved = false;
+        // dword (0x006da4a0). Each watcher asks by itself (0x006d50c0 sends at
+        // once), and 0x004d5150 calls a watcher once when anything in its range
+        // moved: one ask per moved quest slot (0x14 bytes, 5 fields), per moved
+        // daily dword, for the money and per moved profession skill (T584).
+        int questStatusAsks = 0;
+        bool dailyQuestsMoved = false;
         {
             const auto moved = [&](uint16_t key, uint32_t mask) {
                 const auto now = block.fields.find(key);
@@ -3652,20 +3656,28 @@ void EntityController::onValuesUpdatePlayer(const UpdateBlock& block, std::share
                 const auto was = lastFields.find(key);
                 return ((was == lastFields.end() ? 0u : was->second) & mask) != (now->second & mask);
             };
-            const auto range = [&](UF first, uint16_t count, uint16_t stride, uint16_t offset, uint32_t mask) {
+            // Watchers of 'width' fields each, 'count' of them from 'first'.
+            const auto watchers = [&](UF first, uint16_t count, uint16_t width) {
                 const uint16_t base = fieldIndex(first);
-                if (base == 0xFFFF) return false;
+                if (base == 0xFFFF) return 0;
+                int n = 0;
                 for (uint16_t i = 0; i < count; ++i) {
-                    if (moved(static_cast<uint16_t>(base + i * stride + offset), mask)) return true;
+                    for (uint16_t f = 0; f < width; ++f) {
+                        if (moved(static_cast<uint16_t>(base + i * width + f), 0xFFFFFFFFu)) {
+                            ++n;
+                            break;
+                        }
+                    }
                 }
-                return false;
+                return n;
             };
             // 0x006da4a0 asks only for a skill whose SkillLine.dbc category
             // (+4) is 9, the secondary skills, or 11, the professions - a
             // weapon or class skill's rise asks nothing.
-            const auto professionSkillMoved = [&]() {
+            const auto professionSkillsMoved = [&]() {
                 const uint16_t base = fieldIndex(UF::PLAYER_SKILL_INFO_START);
-                if (base == 0xFFFF) return false;
+                if (base == 0xFFFF) return 0;
+                int n = 0;
                 for (uint16_t i = 0; i < 128; ++i) {
                     const uint16_t idKey = static_cast<uint16_t>(base + i * 3);
                     if (!moved(static_cast<uint16_t>(idKey + 1), 0x0000FFFFu)) continue;
@@ -3676,14 +3688,14 @@ void EntityController::onValuesUpdatePlayer(const UpdateBlock& block, std::share
                                                                         : 0u) & 0xFFFFu;
                     if (skillId == 0) continue;
                     const uint32_t category = owner_.getSkillCategory(skillId);
-                    if (category == 9 || category == 11) return true;
+                    if (category == 9 || category == 11) ++n;
                 }
-                return false;
+                return n;
             };
-            dailyQuestsMoved = range(UF::PLAYER_FIELD_DAILY_QUESTS_1, kDailyQuests, 1, 0, 0xFFFFFFFFu);
-            questStatusMoved =
-                range(UF::PLAYER_QUEST_LOG_START, 25 * 5, 1, 0, 0xFFFFFFFFu) || dailyQuestsMoved ||
-                range(UF::PLAYER_FIELD_COINAGE, 1, 1, 0, 0xFFFFFFFFu) || professionSkillMoved();
+            const int dailyAsks = watchers(UF::PLAYER_FIELD_DAILY_QUESTS_1, kDailyQuests, 1);
+            dailyQuestsMoved = dailyAsks > 0;
+            questStatusAsks = watchers(UF::PLAYER_QUEST_LOG_START, 25, 5) + dailyAsks +
+                              watchers(UF::PLAYER_FIELD_COINAGE, 1, 1) + professionSkillsMoved();
         }
 
         // The player's appearance bytes, each watched one byte wide (kind 4,
@@ -3733,9 +3745,9 @@ void EntityController::onValuesUpdatePlayer(const UpdateBlock& block, std::share
             if (owner_.getPlayerAppearanceFromFields(bytes, facial))
                 owner_.previewPlayerAppearance(bytes, facial);
         }
-        if (questStatusMoved) {
+        if (questStatusAsks > 0) {
             if (auto* qh = owner_.getQuestHandler()) {
-                qh->queryAllQuestGiverStatuses();
+                for (int i = 0; i < questStatusAsks; ++i) qh->queryAllQuestGiverStatuses();
                 if (dailyQuestsMoved) qh->dailyQuestsChanged();
             }
         }

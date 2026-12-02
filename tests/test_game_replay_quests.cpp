@@ -311,6 +311,40 @@ TEST_CASE("quest givers are asked again as 12340's other watchers ask (0x006d50c
     CHECK(asked() == before + 1);
 }
 
+// T584: each of 0x006e5180's watchers asks by itself (0x006d50c0 sends at
+// once), and the dispatcher calls a watcher once for its whole range: one ask
+// per moved quest slot (5 fields), per moved daily dword and for the money -
+// a turn-in's block clearing a slot and paying asks twice.
+TEST_CASE("each moved watcher of the player asks the quest givers (T584)", "[replay][quest]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181}});
+    s.setConnected(true);
+    const auto asked = [&] { return s.sent().of(Opcode::CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY).size(); };
+    size_t before = asked();
+    // Two slots, several fields each: two asks.
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{slotField(0, 0, 5), 9387},
+                                                             {slotField(0, 1, 5), 1},
+                                                             {slotField(1, 0, 5), 9388},
+                                                             {slotField(1, 2, 5), 3}}));
+    CHECK(asked() == before + 2);
+    // A turn-in: the slot cleared and the money paid in one block.
+    const uint16_t coins = wowee::game::fieldIndex(UF::PLAYER_FIELD_COINAGE);
+    before = asked();
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{slotField(0, 0, 5), 0},
+                                                             {slotField(0, 1, 5), 0},
+                                                             {coins, 500}}));
+    CHECK(asked() == before + 2);
+    // The same values again move nothing.
+    before = asked();
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{slotField(0, 0, 5), 0}, {coins, 500}}));
+    CHECK(asked() == before);
+    // Two daily dwords: two asks.
+    const uint16_t daily = wowee::game::fieldIndex(UF::PLAYER_FIELD_DAILY_QUESTS_1);
+    before = asked();
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{daily, 11523}, {static_cast<uint16_t>(daily + 1), 11524}}));
+    CHECK(asked() == before + 2);
+}
+
 // T559: a log quest's item made as a new object of the player's (0x0070aa40 ->
 // 0x005e1250) asks too. The create block leaves zero fields out, so the
 // owner guid (ITEM_FIELD_OWNER, index 6 - the index UNIT_FIELD_CHARM names in
