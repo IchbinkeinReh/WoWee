@@ -4928,6 +4928,15 @@ void SocialHandler::handleFriendStatus(network::Packet& packet) {
             if (cit->flags == 0) owner_.contactsRef().erase(cit);
         }
     }
+    // A row taken (0x006b7200) or one held let go (0x006b6490): the calendar
+    // is built again without the ignored players' invites (0x005bff30(1):
+    // CALENDAR_UPDATE_EVENT_LIST) and its pending count said
+    // (CALENDAR_UPDATE_PENDING_INVITES), before the list's own event.
+    if ((data.status == kIgnoreAdded || (data.status == kIgnoreRemoved && wasIgnored)) &&
+        owner_.addonEventCallbackRef()) {
+        owner_.addonEventCallbackRef()("CALENDAR_UPDATE_EVENT_LIST", {});
+        owner_.addonEventCallbackRef()("CALENDAR_UPDATE_PENDING_INVITES", {});
+    }
     if ((data.status == kIgnoreAdded && !playerName.empty()) || (data.status == kIgnoreRemoved && wasIgnored))
         raiseList();
     if (data.status == kRemoved) {

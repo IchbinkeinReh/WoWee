@@ -3126,14 +3126,27 @@ TEST_CASE("friend status results raise their own list's event (0x006b73a0)", "[r
         }
         s.receive(p);
     };
-    ui.run("ev = {} local f = CreateFrame('Frame') f:RegisterEvent('FRIENDLIST_UPDATE') "
+    ui.run("ev = {} cal = {} local f = CreateFrame('Frame') f:RegisterEvent('FRIENDLIST_UPDATE') "
            "f:RegisterEvent('IGNORELIST_UPDATE') f:SetScript('OnEvent', function(_, e) "
-           "ev[#ev + 1] = e .. ':' .. GetNumIgnores() end)");
+           "ev[#ev + 1] = e .. ':' .. GetNumIgnores() end) "
+           "local c = CreateFrame('Frame') c:RegisterEvent('CALENDAR_UPDATE_EVENT_LIST') "
+           "c:RegisterEvent('CALENDAR_UPDATE_PENDING_INVITES') c:SetScript('OnEvent', function(_, e) "
+           "cal[#cal + 1] = e end)");
     status(0x0F);
     CHECK(ui.is("#ev == 2 and ev[1] == 'IGNORELIST_UPDATE:1' and ev[2] == 'IGNORELIST_UPDATE:1'"));
-    ui.run("ev = {}");
+    // The calendar built again with the ignore list (0x005bff30(1), 0x244).
+    CHECK(ui.is("#cal == 2 and cal[1] == 'CALENDAR_UPDATE_EVENT_LIST' and "
+                "cal[2] == 'CALENDAR_UPDATE_PENDING_INVITES'"));
+    ui.run("ev = {} cal = {}");
     status(0x10);
     CHECK(ui.is("#ev == 2 and ev[1] == 'IGNORELIST_UPDATE:0' and ev[2] == 'IGNORELIST_UPDATE:0'"));
+    CHECK(ui.is("#cal == 2"));
+    ui.run("cal = {}");
+    status(0x10);   // not held: no calendar rebuild
+    CHECK(ui.is("#cal == 0"));
+    status(0x0F);
+    ui.run("cal = {}");
+    status(0x10);
     ui.run("ev = {}");
     status(0x10);   // not on the list: the line's event only
     CHECK(ui.is("#ev == 1 and ev[1] == 'IGNORELIST_UPDATE:0'"));
