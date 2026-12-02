@@ -6255,6 +6255,54 @@ TEST_CASE("a raid list that drops the last waiting member ends the ready check (
     CHECK(s.sent().of(Opcode::MSG_RAID_READY_CHECK_FINISHED).size() == 1);
 }
 
+// 0x00572e40 (from 0x00528010): a raid roster taken before the player's own
+// object came has the player's row empty; the world entry fills it and says
+// RAID_ROSTER_UPDATE. A roster taken with the player there says nothing more
+// at the next entry.
+TEST_CASE("a raid roster taken before the player says RAID_ROSTER_UPDATE at the world entry (0x00572e40)", "[replay][playtest]") {
+    Session s;
+    int roster = 0;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>&) {
+        if (name == "RAID_ROSTER_UPDATE") ++roster;
+    });
+    uint32_t counter = 0;
+    const auto list = [&]() {
+        wowee::network::Packet group(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+        group.writeUInt8(2);
+        for (int i = 0; i < 3; ++i) group.writeUInt8(0);
+        group.writeUInt64(0x1234);
+        group.writeUInt32(++counter);
+        group.writeUInt32(1);
+        group.writeString("Nahbert");
+        group.writeUInt64(0x778);
+        for (int i = 0; i < 4; ++i) group.writeUInt8(i == 0 ? 1 : 0);
+        group.writeUInt64(0x778);
+        for (int i = 0; i < 12; ++i) group.writeUInt8(0);
+        s.receive(group);
+    };
+    list();
+    CHECK(roster == 1);
+    // WoWee's own replay of the group events for an interface loaded after
+    // the list (replayGroupEventsForInterface) is not counted.
+    s.handler().setInterfaceLoaded(true);
+    roster = 0;
+    spawnPlayer(s);
+    CHECK(roster == 1);
+    // The next entry finds the row filled.
+    wowee::network::Packet world(wowee::game::wireOpcode(Opcode::SMSG_NEW_WORLD));
+    world.writeUInt32(571);
+    world.writeFloat(5804.0f);
+    world.writeFloat(624.0f);
+    world.writeFloat(647.8f);
+    world.writeFloat(1.6f);
+    s.handler().setWorldEntryCallback([](uint32_t, float, float, float, bool) {});
+    s.receive(world);
+    spawnPlayer(s);
+    CHECK(roster == 1);
+    s.handler().setWorldEntryCallback({});
+    s.handler().setAddonEventCallback({});
+}
+
 // T566: an item answered in one run is known in the next at once, nothing
 // asked (12340's itemcache.wdb, 0x0067cdd0 / 0x0066a980); a not-found answer
 // drops it from the file (0x0067cbd0), and a new cache version from the realm

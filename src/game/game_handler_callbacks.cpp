@@ -3685,6 +3685,9 @@ void GameHandler::runWorldEntryList() {
     // 0x0054ca50: CMSG_BATTLEFIELD_STATUS; 0x00557240: CMSG_LFG_GET_STATUS
     // (0x00555920) and the player's lock list (0x00555990).
     requestEntryQueueStatus();
+    // 0x00572e40: a raid roster taken before the player existed gets its
+    // row filled and says RAID_ROSTER_UPDATE.
+    if (socialHandler_) socialHandler_->fillRaidPlayerRow();
     // 0x005a56f0: the guild money the player may take today.
     requestGuildBankWithdrawMoney();
     // 0x005cb900: rank 0's tab rights forgotten, MSG_GUILD_PERMISSIONS in a

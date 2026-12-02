@@ -223,6 +223,10 @@ public:
     /// items a day set to -1, and MSG_GUILD_PERMISSIONS - alone, without the
     /// money - when PLAYER_GUILDID names a guild.
     void onPlayerEnteredWorld();
+    /// 0x00572e40, from 0x00528010 as the player enters the world: a raid
+    /// roster taken before the player existed gets the player's guid in its
+    /// empty row and says RAID_ROSTER_UPDATE.
+    void fillRaidPlayerRow();
     /// Ask for the guild's event log. The reply is the same opcode.
     void requestGuildEventLog();
     /// Ask for one bank tab's log. Tab six is the money log, which is what the
@@ -1318,6 +1322,10 @@ private:
     /// alone (0x006d8870), so SMSG_GROUP_DESTROYED emptying the party first
     /// does not hide a raid left from the list that follows.
     bool raidRosterHeld_ = false;
+    /// The raid roster was taken with no active player (0x004d3790 answers 0
+    /// until the player's own create block, 0x004d6ce7), so the player's row
+    /// holds guid 0 until the world entry fills it (0x00572e40).
+    bool raidPlayerRowEmpty_ = false;
     /// Which list those rows belong to, the id of the last packet actually read -
     /// the client's 0x00beaa98, which is also what it tests to decide whether the
     /// rows changed enough to report. Zero when none is held.

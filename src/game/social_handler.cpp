@@ -2143,6 +2143,18 @@ void SocialHandler::onPlayerEnteredWorld() {
     if (getEntityGuildId(owner_.getPlayerGuid()) != 0) requestGuildPermissions();
 }
 
+void SocialHandler::fillRaidPlayerRow() {
+    // 0x00572e40: with a raid roster held, its first row with guid 0 - the
+    // player's, when the roster came before the player did - takes the
+    // player's guid; its name known (the player's own always is) and no
+    // other name awaited (WoWee holds the list's names with the roster), the
+    // roster says RAID_ROSTER_UPDATE. A roster whose rows are all filled
+    // says nothing.
+    if (!raidRosterHeld_ || !raidPlayerRowEmpty_) return;
+    raidPlayerRowEmpty_ = false;
+    owner_.fireAddonEvent("RAID_ROSTER_UPDATE", {});
+}
+
 // MSG_GUILD_PERMISSIONS's answer (0x005cb9f0): read only with the player in
 // the world. It writes the rank's row of the rank table the roster fills
 // (0x00c21e60, 0x38 a rank: rights, gold per day, six tab flags, six item
@@ -3308,6 +3320,10 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
         if (auto* quests = owner_.getQuestHandler()) quests->queryAllQuestGiverStatuses();
     }
     raidRosterHeld_ = raidNow;
+    // The roster's own row is the active player's guid (0x006d8870 ->
+    // 0x00574f10), 0 while there is none - a list before the player's
+    // create block; 0x00572e40 fills it at the world entry.
+    raidPlayerRowEmpty_ = raidNow && !owner_.getEntityManager().getEntity(owner_.getPlayerGuid());
     // A member new to the roster whose player is not here is asked about
     // (0x0052d410 for the party's, 0x00574f10 for the raid's): a member
     // already listed keeps the stats it had.
@@ -7577,6 +7593,7 @@ void SocialHandler::resetForWorldEntry() {
     realGroup_ = RealGroup{};
     groupListSeen_ = {};
     raidRosterHeld_ = false;
+    raidPlayerRowEmpty_ = false;
     lfgSortKeys_ = defaultLfgSortKeys();
     lfgListingsFirst_ = true;
 }
