@@ -88,6 +88,12 @@ public:
     [[nodiscard]] int getZoomLevel() const {
         return isIndoors() ? insideZoomLevel_ : zoomLevel_;
     }
+    /// Both levels at once, as each world entry takes them from the CVars
+    /// (0x007f6730: 0x00af4e4c = minimapZoom, 0x00af4e50 = minimapInsideZoom).
+    void setLevels(int outside, int inside) {
+        zoomLevel_ = minimap_zoom::clampLevel(outside);
+        insideZoomLevel_ = minimap_zoom::clampLevel(inside);
+    }
 
     /// The building the player is inside, which makes this the indoor map -
     /// drawn from the WMO groups' own pictures, at the inside zoom - or none

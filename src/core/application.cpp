@@ -4825,6 +4825,22 @@ void Application::logMemory(const char* stage, const std::string& what, const st
     for (const std::string& line : lines) LOG_WARNING("Memory [", stage, "]: ", line);
 }
 
+void Application::takeMinimapZoomOnEntry() {
+    // 0x007f6730 sets the outdoor and indoor levels (0x00af4e4c, 0x00af4e50)
+    // from minimapZoom and minimapInsideZoom - which Minimap:SetZoom keeps
+    // (0x007f3ae0) - and says 0xa9. The frame loop then only follows the map
+    // (minimap_zoom::syncFrame), so no saved level reaches it a frame later
+    // with a second event.
+    if (auto* map = renderer ? renderer->getMinimap() : nullptr) {
+        const auto level = [](const char* cvar) {
+            return std::atoi(addons::storedCVarValue(cvar, "3").c_str());
+        };
+        map->setLevels(level(rendering::minimap_zoom::cvarName(false)),
+                       level(rendering::minimap_zoom::cvarName(true)));
+    }
+    if (addonManager_) addonManager_->fireEvent("MINIMAP_UPDATE_ZOOM");
+}
+
 void Application::fireInterfaceLeaving() {
     // The camera's distance and pitch, kept for the next time the world is
     // entered (0x005ff320 writes cameraSavedDistance and cameraSavedPitch).
@@ -7167,7 +7183,7 @@ void Application::update(float deltaTime) {
             addonManager_->fireEvent("PLAYER_LOGIN");
             addonManager_->fireEvent("PLAYER_ENTERING_WORLD");
             // 0x00528010 -> 0x005831c0 -> 0x007f6730: MINIMAP_UPDATE_ZOOM.
-            addonManager_->fireEvent("MINIMAP_UPDATE_ZOOM");
+            takeMinimapZoomOnEntry();
             // ...and further down the vehicle frame's events (0x00757180).
             if (gameHandler && gameHandler->getState() == game::WorldState::IN_WORLD)
                 gameHandler->sayVehicleOnEntry();
@@ -7593,14 +7609,14 @@ void Application::render() {
                         // (0x007f5ba0), so the frame takes the map's level then.
                         //
                         // A /reload makes the frame anew and the map keeps its
-                        // levels (T368): see minimap_zoom::syncFrame.
-                        {
-                            int level = map->getZoomLevel();
-                            const bool due = rendering::minimap_zoom::syncFrame(
-                                {mm->zoomLevel, mm->zoomIndoors, mm->savedInsideZoom, mm->savedOutsideZoom},
-                                minimapWasIndoors_, map->isIndoors(), level);
-                            if (level != map->getZoomLevel()) map->setZoomLevel(level);
-                            if (due && gameHandler) gameHandler->fireAddonEvent("MINIMAP_UPDATE_ZOOM", {});
+                        // levels (T368); the saved ones come at each world
+                        // entry (takeMinimapZoomOnEntry): see
+                        // minimap_zoom::syncFrame.
+                        if (rendering::minimap_zoom::syncFrame({mm->zoomLevel, mm->zoomIndoors},
+                                                               minimapWasIndoors_, map->isIndoors(),
+                                                               map->getZoomLevel())
+                            && gameHandler) {
+                            gameHandler->fireAddonEvent("MINIMAP_UPDATE_ZOOM", {});
                         }
 
                         // Minimap:PingLocation, which is all Minimap_OnClick

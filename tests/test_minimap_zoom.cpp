@@ -43,45 +43,40 @@ namespace {
 struct Frame {
     int level = mz::kDefaultLevel;
     bool indoors = false;
-    int savedInside = -1;
-    int savedOutside = -1;
-    mz::FrameZoom zoom() { return {level, indoors, savedInside, savedOutside}; }
+    mz::FrameZoom zoom() { return {level, indoors}; }
 };
 }  // namespace
 
-TEST_CASE("a /reload indoors keeps the indoor level (T368)", "[minimap_zoom]") {
-    // Gryshka's inn: zoomed out once indoors, inside 4, outside 3.
+TEST_CASE("a /reload indoors keeps the indoor level, with no event of the frame's own (T368)", "[minimap_zoom]") {
+    // Gryshka's inn: inside 4, outside 3; the map stays indoors across it.
     bool wasIndoors = true;
-    int mapLevel = 4;  // the indoor map's, in use
-    // The frame made anew by the /reload, its CVars read back.
+    // The frame made anew by the /reload knows neither level nor map; the
+    // entry's MINIMAP_UPDATE_ZOOM was said already (0x007f6730), so the frame
+    // only follows (0x007f5ba0 says 0xa9 only when the map goes in or out).
     Frame f;
-    f.savedOutside = 3;
-    f.savedInside = 4;
-    CHECK(mz::syncFrame(f.zoom(), wasIndoors, true, mapLevel));
+    CHECK_FALSE(mz::syncFrame(f.zoom(), wasIndoors, true, 4));
     CHECK(f.level == 4);  // GetZoom: the indoor level
     CHECK(f.indoors);
-    CHECK(mapLevel == 4);
-    CHECK(f.savedInside == -1);
-    CHECK(f.savedOutside == 3);  // waits for the outdoor map
-    // Nothing more to do while nothing changes.
-    CHECK_FALSE(mz::syncFrame(f.zoom(), wasIndoors, true, mapLevel));
-    // Out: the outdoor map's level, from the saved one.
-    int outdoorLevel = 3;
-    CHECK(mz::syncFrame(f.zoom(), wasIndoors, false, outdoorLevel));
+    CHECK_FALSE(mz::syncFrame(f.zoom(), wasIndoors, true, 4));
+    // Out: the outdoor map's level, and the event.
+    CHECK(mz::syncFrame(f.zoom(), wasIndoors, false, 3));
     CHECK(f.level == 3);
     CHECK_FALSE(f.indoors);
-    CHECK(f.savedOutside == -1);
 }
 
-TEST_CASE("a login indoors takes the saved indoor level, however late it comes (T368)", "[minimap_zoom]") {
-    bool wasIndoors = false;
-    int mapLevel = mz::kDefaultLevel;
+TEST_CASE("a login indoors says the swap once, as the indoor state starts outside (0x007f5ba0)", "[minimap_zoom]") {
+    bool wasIndoors = false;  // DAT_00d39434 starts at 0
     Frame f;
-    CHECK(mz::syncFrame(f.zoom(), wasIndoors, true, mapLevel));  // in: the map's level
-    f.savedInside = 2;  // the CVars read back after the first frames
-    CHECK(mz::syncFrame(f.zoom(), wasIndoors, true, mapLevel));
-    CHECK(mapLevel == 2);
+    CHECK(mz::syncFrame(f.zoom(), wasIndoors, true, 2));
     CHECK(f.level == 2);
+    CHECK_FALSE(mz::syncFrame(f.zoom(), wasIndoors, true, 2));
+}
+
+TEST_CASE("a login outdoors says nothing after the entry's event", "[minimap_zoom]") {
+    bool wasIndoors = false;
+    Frame f;
+    CHECK_FALSE(mz::syncFrame(f.zoom(), wasIndoors, false, 1));
+    CHECK(f.level == 1);
 }
 
 TEST_CASE("the frame takes the map's level, never the other way (V458)", "[minimap_zoom]") {
@@ -89,21 +84,15 @@ TEST_CASE("the frame takes the map's level, never the other way (V458)", "[minim
     // frame only follows it, so a level it still holds from the other map
     // never moves this one.
     bool wasIndoors = false;
-    int mapLevel = 5;  // the outdoor map, at 5
     Frame f;
     f.level = 4;  // left from the inn
-    CHECK_FALSE(mz::syncFrame(f.zoom(), wasIndoors, false, mapLevel));
-    CHECK(mapLevel == 5);
+    CHECK_FALSE(mz::syncFrame(f.zoom(), wasIndoors, false, 5));  // the outdoor map, at 5
     CHECK(f.level == 5);
     // Into the inn and out again: each map keeps its own.
-    int insideLevel = 4;
-    CHECK(mz::syncFrame(f.zoom(), wasIndoors, true, insideLevel));
+    CHECK(mz::syncFrame(f.zoom(), wasIndoors, true, 4));
     CHECK(f.level == 4);
-    CHECK(insideLevel == 4);
-    int outsideLevel = 5;
-    CHECK(mz::syncFrame(f.zoom(), wasIndoors, false, outsideLevel));
+    CHECK(mz::syncFrame(f.zoom(), wasIndoors, false, 5));
     CHECK(f.level == 5);
-    CHECK(outsideLevel == 5);
 }
 
 TEST_CASE("a config from before T348 gives its levels to the client's names (V469)", "[minimap_zoom]") {

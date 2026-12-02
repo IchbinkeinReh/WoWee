@@ -351,6 +351,10 @@ private:
     /// What the interface hears as the world is taken out from under it
     /// (0x00528f00), on logout, on quitting and on ReloadUI alike.
     void fireInterfaceLeaving();
+    /// Right after a world entry's PLAYER_ENTERING_WORLD (0x00528010 ->
+    /// 0x005831c0 -> 0x007f6730): both minimap levels from the CVars, then
+    /// MINIMAP_UPDATE_ZOOM once.
+    void takeMinimapZoomOnEntry();
     rendering::MemoryGrowth memoryGrowth_;
     /// Records how long one named stage of a frame took.
     ///

@@ -63,36 +63,24 @@ constexpr float radius(int level, bool indoors = false) {
 /// The Minimap frame's level against the map's (T368). The levels live in
 /// the engine, one outdoor and one indoor (0x00af4e4c, 0x00af4e50), and
 /// GetZoom answers the one in use (0x007f3b40); a /reload makes only the
-/// frame anew. So the frame takes the map's level when the map changes over
-/// - or when the frame does not know which map it is on, as one made anew
-/// does not - and the levels the CVars kept (read back at start, 0x007f4f60's
-/// area) go each to its own map once that map is in use. The frame then
-/// takes the map's level: Minimap:SetZoom sets the map's level in use itself
-/// (0x007f3ae0) and GetZoom reads it (0x007f3b40), so a level the frame kept
-/// never moves the map (V458: Orgrimmar's outdoor map was left at the indoor
-/// level the frame still held). `mapLevel` is the map's level in use,
-/// changed in place. True when MINIMAP_UPDATE_ZOOM is due (0x007f5ba0).
+/// frame anew. Each world entry (login, other map, /reload) sets both from
+/// the CVars and says MINIMAP_UPDATE_ZOOM once (0x007f6730; see
+/// Application::takeMinimapZoomOnEntry) - the saved levels are not handed on
+/// a frame later. Here the frame only follows the map: Minimap:SetZoom sets
+/// the map's level in use itself (0x007f3ae0) and GetZoom reads it, so a
+/// level the frame kept never moves the map (V458: Orgrimmar's outdoor map
+/// was left at the indoor level the frame still held). The event is due only
+/// when the map goes in or out (0x007f5ba0: DAT_00d39434 against this
+/// frame's indoor state; kept across entries and reloads, so a frame made
+/// anew says nothing of its own). True when MINIMAP_UPDATE_ZOOM is due.
 struct FrameZoom {
     int& level;          ///< the frame's level (GetZoom)
     bool& indoors;       ///< which map that level is of
-    int& savedInside;    ///< minimapInsideZoom as read back, -1 once taken
-    int& savedOutside;   ///< minimapZoom as read back, -1 once taken
 };
-inline bool syncFrame(FrameZoom frame, bool& wasIndoors, bool mapIndoors, int& mapLevel) {
-    bool due = false;
-    if (mapIndoors != wasIndoors || mapIndoors != frame.indoors) {
-        wasIndoors = mapIndoors;
-        frame.indoors = mapIndoors;
-        frame.level = mapLevel;
-        due = true;
-    }
-    int& saved = mapIndoors ? frame.savedInside : frame.savedOutside;
-    if (saved >= 0) {
-        mapLevel = clampLevel(saved);
-        saved = -1;
-        frame.level = mapLevel;
-        due = true;
-    }
+inline bool syncFrame(FrameZoom frame, bool& wasIndoors, bool mapIndoors, int mapLevel) {
+    const bool due = mapIndoors != wasIndoors;
+    wasIndoors = mapIndoors;
+    frame.indoors = mapIndoors;
     frame.level = mapLevel;
     return due;
 }

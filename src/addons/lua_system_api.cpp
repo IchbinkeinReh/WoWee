@@ -2492,45 +2492,10 @@ static void applyCVarSideEffects(lua_State* L, const std::string& key,
             }
         }
     }
-    // The minimap's zoom, put back where the player left it.
-    //
-    // Not a setting anyone sets in a panel: it is where the +/- buttons and the
-    // wheel over the ring were left, and the real client remembers that across
-    // a session. Minimap:SetZoom writes it here on the way past; this is the
-    // way back, and it runs after FrameXML is up, which is the first moment
-    // there is a Minimap to put it on.
-    //
-    // Straight onto the widget rather than through Minimap:SetZoom, so it does
-    // not write back what it just read. MINIMAP_UPDATE_ZOOM is what the real
-    // client fires when the zoom changes under the interface, and it is what
-    // greys the button that can no longer go any further - without it a map
-    // restored at full zoom offers a zoom-in that does nothing.
-    // The inside step waits on the widget for the map to first go indoors.
-    //
-    // Under the client's names (T348): read back at start only, as the client
-    // reads them (0x007f4f60 area) - a SetCVar while playing moves no map
-    // there, the CVar has no callback. The names WoWee kept them under before
-    // are still read, where the client's are not stored yet.
-    const bool legacyZoom = key == "wowee_minimapinsidezoom" || key == "wowee_minimapzoom";
-    const bool restoreZoom =
-        g_replayingStoredCVars && !(legacyZoom && cvarStore().count(key.substr(6)) != 0);
-    if (restoreZoom && (key == "minimapinsidezoom" || key == "wowee_minimapinsidezoom")) {
-        if (auto* tree = getWidgetTree(L)) {
-            if (auto* mm = tree->findByName("Minimap")) {
-                mm->savedInsideZoom = rendering::minimap_zoom::clampLevel(std::atoi(value.c_str()));
-            }
-        }
-    }
-    if (restoreZoom && (key == "minimapzoom" || key == "wowee_minimapzoom")) {
-        if (auto* tree = getWidgetTree(L)) {
-            if (auto* mm = tree->findByName("Minimap")) {
-                // For the outdoor map, which takes it when it is the one in
-                // use (minimap_zoom::syncFrame, which fires the event): set
-                // on the frame while indoors it moved the indoor map (T368).
-                mm->savedOutsideZoom = rendering::minimap_zoom::clampLevel(std::atoi(value.c_str()));
-            }
-        }
-    }
+    // The minimap's zoom (minimapZoom, minimapInsideZoom) is not put back
+    // here: each world entry takes both levels from the CVars and says
+    // MINIMAP_UPDATE_ZOOM once (0x007f6730, Application::takeMinimapZoomOnEntry).
+    // A SetCVar while playing moves no map, as the CVar has no callback.
     // Unticking it puts the interface back to the size the screen's own height
     // gives, which is what the tick means: use a scale of mine rather than the
     // default. It did nothing at all before - the box moved and the interface
