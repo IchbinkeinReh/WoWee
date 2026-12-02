@@ -1608,12 +1608,22 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
         // is said again now (V794 (b)).
         // Before it, from the unit's own creation (0x0073fcc0 -> 0x0072e3a0
         // -> 0x006d66e0), PVPQUEUE_ANYWHERE_UPDATE_AVAILABLE (0x26f) - lost
-        // to nobody here as well.
+        // to nobody here as well, after the spell book's SPELLS_CHANGED
+        // (0x0053ca70(0, 0, 0)). After the guild, the active player's setup
+        // 0x006e7f50 (ahead of PLAYER_LOGIN in 0x00528010) builds the book
+        // again (0x0053ca70(1, 0, 1): SPELLS_CHANGED), sorts the companions
+        // (0x0053cec0: COMPANION_UPDATE with no argument, only with some
+        // held) and sets every action slot (ACTIONBAR_SLOT_CHANGED 0).
         if (gameHandler_ && gameHandler_->getPlayerGuid() != 0) {
+            addonManager_->fireEvent("SPELLS_CHANGED");
             addonManager_->fireEvent("PVPQUEUE_ANYWHERE_UPDATE_AVAILABLE");
             addonManager_->fireEvent("TABARD_CANSAVE_CHANGED");
             for (const auto& token : gameHandler_->unitTokensForGuid(gameHandler_->getPlayerGuid()))
                 addonManager_->fireEvent("PLAYER_GUILD_UPDATE", {token});
+            addonManager_->fireEvent("SPELLS_CHANGED");
+            if (!gameHandler_->getCompanions(true).empty() || !gameHandler_->getCompanions(false).empty())
+                addonManager_->fireEvent("COMPANION_UPDATE");
+            addonManager_->fireEvent("ACTIONBAR_SLOT_CHANGED", {"0"});
         }
         addonManager_->fireEvent("PLAYER_LOGIN");
         addonManager_->fireEvent("PLAYER_ENTERING_WORLD");
