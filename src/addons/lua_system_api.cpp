@@ -2488,6 +2488,8 @@ static void applyCVarSideEffects(lua_State* L, const std::string& key,
         if (auto* gh = getGameHandler(L))
             if (auto* chat = gh->getChatHandler()) chat->guildRecruitmentOptionSet(std::atoi(value.c_str()) != 0);
     }
+    // 0x00512730 -> 0x005ca870: the guild roster lists those offline or not.
+    if (key == "guildshowoffline") guildShowOfflineCVarSet(L, std::atoi(value.c_str()) != 0);
     if (key == "uiscale") {
         if (auto* tree = getWidgetTree(L)) {
             // Only when the switch beside it is on. Otherwise the stored value

@@ -175,6 +175,10 @@ void restoreCVarDefault(lua_State* L, const std::string& name);
 /// announced either.
 void setCVarFromConsole(lua_State* L, const std::string& name, const std::string& value);
 
+/// The guildShowOffline CVar's setter (0x00512730 -> 0x005ca870): the roster
+/// shows or hides those offline, on a change only (lua_social_api).
+void guildShowOfflineCVarSet(lua_State* L, bool show);
+
 /// Whether this client performs a binding command itself, without the
 /// interface.
 ///

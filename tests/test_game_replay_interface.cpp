@@ -9543,6 +9543,14 @@ TEST_CASE("a guild rank event names the rank (0x006d92d0 case 10)", "[replay][in
     CHECK(ui.is("ups == 4 and GetNumGuildMembers() == 1"));
     ui.run("SetGuildRosterShowOffline(1)");
     CHECK(ui.is("ups == 5 and GetNumGuildMembers() == 2"));
+    // It writes the guildShowOffline CVar (0x005ca1b0 -> 0x00766940), whose
+    // setter (0x00512730) is the one that acts - SetCVar too.
+    ui.run("SetGuildRosterShowOffline(0)");
+    CHECK(ui.is("ups == 6 and GetCVar('guildShowOffline') == '0'"));
+    ui.run("SetCVar('guildShowOffline', '1')");
+    CHECK(ui.is("ups == 7 and GetNumGuildMembers() == 2 and GetGuildRosterShowOffline() == 1"));
+    ui.run("SetCVar('guildShowOffline', '1')");
+    CHECK(ui.is("ups == 7"));
     // The zone is the roster's for a member offline too (+0x44 read without
     // the online flag); no area names here, so the binding itself.
     const std::string api = wowee::test::slurp("src/addons/lua_social_api.cpp");

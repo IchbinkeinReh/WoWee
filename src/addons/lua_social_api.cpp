@@ -1016,6 +1016,15 @@ std::vector<const game::WhoEntry*> whoResultsView(game::GameHandler* gh) {
 
 }  // namespace
 
+void guildShowOfflineCVarSet(lua_State* L, bool show) {
+    // 0x00512730 -> 0x005ca870: a change only - the roster sorted again and
+    // GUILD_ROSTER_UPDATE, when it holds anyone; the panel redraws from that.
+    if (show == guildShowOffline()) return;
+    guildShowOffline() = show;
+    if (auto* gh = getGameHandler(L); gh && !gh->getGuildRoster().members.empty())
+        gh->fireAddonEvent("GUILD_ROSTER_UPDATE", {});
+}
+
 // Declared in lua_api_helpers.hpp: the system API asks the same question and
 // had its own copy under another name.
 //
@@ -2701,15 +2710,12 @@ void registerSocialLuaAPI(lua_State* L) {
             return 1;
         }},
                 {"SetGuildRosterShowOffline", [](lua_State* L) -> int {
-            // No argument shows them; 0 and "0" hide (0x005ca1b0). The
-            // CVar's setter (0x00512730 -> 0x005ca870) acts on a change only:
-            // the roster sorted again and GUILD_ROSTER_UPDATE, when it holds
-            // anyone - the panel redraws from that.
+            // No argument shows them; 0 and "0" hide (0x005ca1b0). It writes
+            // the guildShowOffline CVar ("%d", 0x00766940 - no CVAR_UPDATE);
+            // the CVar's setter (0x00512730 -> 0x005ca870, see
+            // guildShowOfflineCVarSet) does the rest.
             const bool show = luaClientSwitchArg(L, 1, true);
-            if (show == guildShowOffline()) return 0;
-            guildShowOffline() = show;
-            if (auto* gh = getGameHandler(L); gh && !gh->getGuildRoster().members.empty())
-                gh->fireAddonEvent("GUILD_ROSTER_UPDATE", {});
+            setCVarFromConsole(L, "guildShowOffline", show ? "1" : "0");
             return 0;
         }},
                 // SortWho(field) - name, zone, guild, race, level, class or
