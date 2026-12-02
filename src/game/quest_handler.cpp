@@ -2389,9 +2389,13 @@ void QuestHandler::applyPackedKillCountsFromFields(QuestLogEntry& quest) {
                                      ? static_cast<uint16_t>(countField1 + 1)
                                      : static_cast<uint16_t>(0xFFFF);
 
+    // A field the realm never sent is a zero one: an update block leaves out
+    // zero fields, so a quest with its first two counters at 0 has no first
+    // count field at all - stopping there lost a third counter of 3 (T578,
+    // quest 871 read 0/3 after login). 12340 reads the slot's words as they
+    // stand (zero where never set).
     auto f1It = owner_.lastPlayerFieldsRef().find(countField1);
-    if (f1It == owner_.lastPlayerFieldsRef().end()) return;
-    const uint32_t packed1 = f1It->second;
+    const uint32_t packed1 = f1It != owner_.lastPlayerFieldsRef().end() ? f1It->second : 0u;
 
     uint32_t packed2 = 0;
     if (countField2 != 0xFFFF) {

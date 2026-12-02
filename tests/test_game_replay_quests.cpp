@@ -30,7 +30,8 @@ constexpr const char* kDetails =
 // `wantedItem` are WotLK's words 19 and the first item record.
 wowee::network::Packet questAnswer(uint32_t questId, const std::string& expansion,
                                    uint32_t ownItem = 0, uint32_t wantedItem = 0,
-                                   uint32_t wantedCount = 0, uint32_t wantedKill = 0, const char* text = "") {
+                                   uint32_t wantedCount = 0, uint32_t wantedKill = 0, const char* text = "",
+                                   int killSlot = 0) {
     wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_QUEST_QUERY_RESPONSE));
     const bool wotlk = expansion == "wotlk";
     const int words = wotlk ? 65 : (expansion == "tbc" ? 43 : 39);
@@ -47,7 +48,8 @@ wowee::network::Packet questAnswer(uint32_t questId, const std::string& expansio
     p.writeString(kDetails);
     p.writeString("");
     if (wotlk) p.writeString("Kehrt zu Megzeg zur\xc3\xbc""ck.");
-    for (int i = 0; i < 16; ++i) p.writeUInt32(i == 0 ? wantedKill : i == 1 && wantedKill != 0 ? 5 : 0);
+    const int at = killSlot * 4;
+    for (int i = 0; i < 16; ++i) p.writeUInt32(i == at ? wantedKill : i == at + 1 && wantedKill != 0 ? 5 : 0);
     if (wotlk) {
         for (int i = 0; i < 6; ++i) {
             p.writeUInt32(i == 0 ? wantedItem : 0);
@@ -177,6 +179,22 @@ TEST_CASE("a credit is named by the quest's objective", "[replay][quest]") {
     CHECK(lines.size() == 1);
     CHECK(watched.empty());
     s.handler().setAddonEventCallback(nullptr);
+}
+
+// T578: a slot whose first two counters are 0 has no first count word in the
+// update (zero fields are left out); the third counter in the next word is
+// still the quest's - quest 871 read 0/3 after login with the realm's 3.
+TEST_CASE("a third kill counter is read with the first count word left out (T578)", "[replay][quest]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181}});
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_QUEST_LOG_START, 871}}));
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{slotField(0, 3, 5), 3}}));
+    s.receive(questAnswer(871, "wotlk", 0, 0, 0, 3416u, "", 2));
+    const auto* q = questOf(s, 871);
+    REQUIRE(q);
+    REQUIRE(q->killCounts.count(3416u) == 1);
+    CHECK(q->killCounts.at(3416u).first == 3);
+    CHECK(q->killCounts.at(3416u).second == 5);
 }
 
 // 0x006d9f20, 0x0058db30
