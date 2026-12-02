@@ -102,12 +102,15 @@ public:
     /// Indoors or out, as the zoom levels and MINIMAP_UPDATE_ZOOM go by: the
     /// scene's answer, or the one held over a world entry (holdIndoors).
     [[nodiscard]] bool isIndoors() const { return indoorsHeld_ ? *indoorsHeld_ : indoorScene_.has_value(); }
-    /// A world entry keeps the indoor state it found until the world around
-    /// the player is in (V812 (a)): 12340 judges it (0x007f5ba0) only with
-    /// that world loaded behind its loading screen, while here the player's
-    /// buildings come in after the entry and the scene answers 'outside' for
-    /// the frames before them - a flip out and back in, with an event each.
-    void holdIndoors() { indoorsHeld_ = isIndoors(); }
+    /// A world entry keeps the indoor state last judged (`judged`, the frame
+    /// loop's - 12340's DAT_00d39434, kept across entries and relogs) until
+    /// the world around the player is in (V812 (a)): 12340 judges it
+    /// (0x007f5ba0) only with that world loaded behind its loading screen,
+    /// while here the player's buildings come in after the entry and the
+    /// scene answers 'outside' for the frames before them - a flip out and
+    /// back in, with an event each. Not the scene's own answer at the entry:
+    /// after a relog that is already 'outside'.
+    void holdIndoors(bool judged) { indoorsHeld_ = judged; }
     void releaseIndoors() { indoorsHeld_.reset(); }
     [[nodiscard]] bool indoorsHeld() const { return indoorsHeld_.has_value(); }
     /// The reach the indoor map would have, for finding the groups that make

@@ -4842,7 +4842,7 @@ void Application::takeMinimapZoomOnEntry() {
         // it again only with that world loaded (0x007f5ba0). Without the hold
         // the frames before the player's building came said 'outside', and an
         // entry from inside to inside gave two more MINIMAP_UPDATE_ZOOM.
-        map->holdIndoors();
+        map->holdIndoors(minimapWasIndoors_);
     }
     if (addonManager_) addonManager_->fireEvent("MINIMAP_UPDATE_ZOOM");
 }
