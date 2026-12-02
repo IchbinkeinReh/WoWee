@@ -4342,18 +4342,21 @@ void InventoryHandler::categorizeTrainerSpells() {
 void InventoryHandler::openSocketing(uint64_t itemGuid) {
     if (itemGuid == 0) return;
     socketSession_ = SocketSession{};
-    socketSession_.open = true;
-    socketSession_.itemGuid = itemGuid;
 
-    // The template is what carries the socket colours and the bonus. Ask for it
-    // if it has not been seen - the panel redraws on the next SOCKET_INFO_UPDATE
-    // and an item nobody has queried yet would otherwise show no sockets at all.
+    // 0x005c4680(item): the window takes the item's record from the cache
+    // (0x0067ca30 with no callback - nothing is asked for). An item the
+    // client does not hold, or whose record it has not got, opens nothing:
+    // SOCKET_INFO_CLOSE (0x1e0) instead of SOCKET_INFO_UPDATE (0x1df).
     const auto& online = owner_.onlineItemsRef();
     auto it = online.find(itemGuid);
-    if (it != online.end()) {
-        socketSession_.itemId = it->second.entry;
-        owner_.ensureItemInfo(socketSession_.itemId);
+    const ItemQueryResponseData* record = it != online.end() ? owner_.getItemInfo(it->second.entry) : nullptr;
+    if (!record || !record->valid) {
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("SOCKET_INFO_CLOSE", {});
+        return;
     }
+    socketSession_.open = true;
+    socketSession_.itemGuid = itemGuid;
+    socketSession_.itemId = it->second.entry;
 
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("SOCKET_INFO_UPDATE", {});
 }

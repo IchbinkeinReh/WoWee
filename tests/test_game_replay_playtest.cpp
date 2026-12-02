@@ -3374,6 +3374,14 @@ TEST_CASE("a player's aura that comes or goes names its action slots", "[replay]
     gh.setMacroShownSpellResolver({});
 }
 
+// The item's record in the cache: the socketing window opens only on one
+// (0x005c4680 -> 0x0067ca30).
+static void knowSocketItem(Session& s, uint32_t entry) {
+    auto& info = s.handler().itemInfoCacheRef()[entry];
+    info.entry = entry;
+    info.valid = true;
+}
+
 // 0x005c4ef0
 TEST_CASE("the socketing window hears of the gems that went in", "[replay][fieldevents]") {
     constexpr uint64_t kHelm = 0x4000000000000777ull;
@@ -3382,6 +3390,7 @@ TEST_CASE("the socketing window hears of the gems that went in", "[replay][field
     s.receive(UpdateObject().create(kHelm, wowee::game::ObjectType::ITEM,
                                     {{UF::OBJECT_FIELD_ENTRY, 39496}, {UF::ITEM_FIELD_STACK_COUNT, 1}}));
     REQUIRE(s.handler().onlineItemsRef().count(kHelm) == 1);
+    knowSocketItem(s, 39496);
     int updates = 0;
     s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>&) {
         if (name == "SOCKET_INFO_UPDATE") ++updates;
@@ -3429,6 +3438,7 @@ TEST_CASE("a socketing answer puts its gems into the item at once (0x007081b0)",
                                     {{UF::OBJECT_FIELD_ENTRY, 39496}, {UF::ITEM_FIELD_STACK_COUNT, 1}}));
     s.receive(UpdateObject().valuesAt(kHelm, {{static_cast<uint16_t>(base + 9), 3621}}));
     REQUIRE(s.handler().onlineItemsRef().count(kHelm) == 1);
+    knowSocketItem(s, 39496);
     s.handler().openSocketing(kHelm);
     int updates = 0;
     s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>&) {
@@ -3478,12 +3488,23 @@ TEST_CASE("AcceptSockets only sends; the gems go with their objects (0x005c4f40)
     s.receive(UpdateObject().create(kGem, wowee::game::ObjectType::ITEM,
                                     {{UF::OBJECT_FIELD_ENTRY, 40111}, {UF::ITEM_FIELD_STACK_COUNT, 1}}));
     auto& gh = s.handler();
-    gh.openSocketing(kHelm);
-    REQUIRE(gh.setSocketGem(0, kGem, 40111));
     std::vector<std::string> events;
     gh.setAddonEventCallback([&](const std::string& name, const std::vector<std::string>&) {
         if (name.rfind("SOCKET_INFO", 0) == 0) events.push_back(name);
     });
+    // 0x005c4680(item) without the item's record cached: nothing opens,
+    // SOCKET_INFO_CLOSE, and the record is not asked for (no callback).
+    const size_t queriesBefore = s.sent().of(Opcode::CMSG_ITEM_QUERY_SINGLE).size();
+    gh.openSocketing(kHelm);
+    CHECK(events == std::vector<std::string>{"SOCKET_INFO_CLOSE"});
+    CHECK_FALSE(gh.isSocketingOpen());
+    CHECK(s.sent().of(Opcode::CMSG_ITEM_QUERY_SINGLE).size() == queriesBefore);
+    knowSocketItem(s, 39496);
+    gh.openSocketing(kHelm);
+    CHECK(events == std::vector<std::string>{"SOCKET_INFO_CLOSE", "SOCKET_INFO_UPDATE"});
+    REQUIRE(gh.isSocketingOpen());
+    REQUIRE(gh.setSocketGem(0, kGem, 40111));
+    events.clear();
     gh.acceptSockets();
     CHECK(s.sent().of(Opcode::CMSG_SOCKET_GEMS).size() == 1);
     CHECK(events.empty());
