@@ -328,10 +328,14 @@ void GameHandler::predictedPowerUsability() {
     for (auto& [spell, state] : reactiveSpells_)
         if (reactive_spell::powerChanged(state, !spellHandler_->enoughPower(spell, *player)))
             fireAddonEvent("COMBAT_TEXT_UPDATE", {"SPELL_ACTIVE", getSpellName(spell)});
-    // The forms the same way, UPDATE_SHAPESHIFT_USABLE (0x17a).
+    // The forms the same way, UPDATE_SHAPESHIFT_USABLE (0x17a) - but only
+    // those the last rescan found castable (0x0053d1b0 skips an entry whose
+    // +4 is clear), sharing the rescan's power flag (+5).
     bool forms = false;
-    for (const uint32_t form : stanceBarSpells())
+    for (const uint32_t form : stanceBarSpells()) {
+        if (!formCastable_[form]) continue;
         forms |= power_prediction::noteShort(formShortOfPower_[form], !spellHandler_->enoughPower(form, *player));
+    }
     if (forms) fireAddonEvent("UPDATE_SHAPESHIFT_USABLE", {});
 }
 
@@ -343,10 +347,22 @@ bool GameHandler::shapeshiftCastabilityChanged() {
     // whether it is dead or ghosted, what its target carries. One answer
     // changed is enough - the client names UPDATE_SHAPESHIFT_USABLE once for
     // the bar, not once per button (0x0053cf10 sets one flag over the whole loop
-    // and fires after it).
+    // and fires after it). What it compares is the button's usable look:
+    // castable (0x0080b5d0, +4) and the power there (0x008017e0, +5 clear),
+    // old against new - so a form that becomes castable while the power is
+    // short, or loses castability while short, says nothing; both flags are
+    // kept either way.
+    const Unit* player = getUnitByGuid(playerGuid);
     bool changed = false;
-    for (const uint32_t form : stanceBarSpells())
-        changed |= power_prediction::noteShort(formCastable_[form], spellHandler_->spellUsable(form, nullptr));
+    for (const uint32_t form : stanceBarSpells()) {
+        bool& castable = formCastable_[form];
+        bool& shortOfPower = formShortOfPower_[form];
+        const bool castableNow = spellHandler_->spellUsable(form, nullptr);
+        const bool shortNow = player ? !spellHandler_->enoughPower(form, *player) : shortOfPower;
+        if ((castableNow && !shortNow) != (castable && !shortOfPower)) changed = true;
+        castable = castableNow;
+        shortOfPower = shortNow;
+    }
     return changed;
 }
 

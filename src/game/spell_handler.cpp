@@ -2273,9 +2273,13 @@ void SpellHandler::itemCooldownArrived(uint32_t itemId) {
     if (cd.running || !cd.enabled) cooldownHistoryChanged(false);
 }
 
-void SpellHandler::cooldownHistoryChanged(bool forPet) {
+void SpellHandler::cooldownHistoryChanged(bool forPet, bool rescan) {
     if (!owner_.addonEventCallbackRef()) return;
     playerCooldownsChanged();
+    // 0x00802ba0 / 0x00802bf0: 0x0053bac0, then 0x0053cf10 (the forms'
+    // UPDATE_SHAPESHIFT_USABLE where one changed, SPELL_UPDATE_USABLE), then
+    // the bar's or the bags' cooldown event.
+    if (rescan) owner_.castCheckRescan();
     owner_.addonEventCallbackRef()(forPet ? "PET_BAR_UPDATE_COOLDOWN" : "BAG_UPDATE_COOLDOWN", {});
 }
 
@@ -5924,7 +5928,7 @@ void SpellHandler::handleCooldownEvent(network::Packet& packet) {
     // redraws the pet bar, and the bags stay out of it.
     const bool forPet = eventGuid != 0 && eventGuid == owner_.getPetGuid();
     (forPet ? petHistory_ : playerHistory_).event(spellId, historyNowMs(), false);
-    cooldownHistoryChanged(forPet);
+    cooldownHistoryChanged(forPet, true);
 }
 
 /// Keep the by-guid copy of a unit's auras in step with the target view.
@@ -9010,7 +9014,7 @@ void SpellHandler::handleClearCooldown(network::Packet& packet) {
         const uint64_t guid = packet.hasRemaining(8) ? packet.readUInt64() : 0;
         const bool forPet = guid != 0 && guid == owner_.getPetGuid();
         (forPet ? petHistory_ : playerHistory_).event(spellId, historyNowMs(), true);
-        cooldownHistoryChanged(forPet);
+        cooldownHistoryChanged(forPet, true);
     }
 }
 
@@ -9027,7 +9031,7 @@ void SpellHandler::handleModifyCooldown(network::Packet& packet) {
         // with the pet's bar or the bags'.
         const bool forPet = guid != 0 && guid == owner_.getPetGuid();
         (forPet ? petHistory_ : playerHistory_).modify(spellId, diffMs);
-        cooldownHistoryChanged(forPet);
+        cooldownHistoryChanged(forPet, true);
     }
 }
 

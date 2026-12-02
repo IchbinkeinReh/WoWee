@@ -1120,8 +1120,11 @@ private:
     /// That, plus the display leg every cooldown write ends with: whosever
     /// history moved decides which bar redraws its swirls - 0x005d6f10 fires
     /// BAG_UPDATE_COOLDOWN for the player's, 0x005d3090 PET_BAR_UPDATE_COOLDOWN
-    /// for the pet's. The client fires one or the other, never both.
-    void cooldownHistoryChanged(bool forPet);
+    /// for the pet's. The client fires one or the other, never both. With
+    /// `rescan`, the usability rescan 0x0053cf10 between the two, as
+    /// 0x00802ba0 / 0x00802bf0 run it for SMSG_COOLDOWN_EVENT,
+    /// SMSG_CLEAR_COOLDOWN and SMSG_MODIFY_COOLDOWN.
+    void cooldownHistoryChanged(bool forPet, bool rescan = false);
     /// SpellCategory.dbc's Flags (0x00ad478c), 0 for none.
     uint32_t spellCategoryFlags(uint32_t category) const;
     mutable std::unordered_map<uint32_t, uint32_t> spellCategoryFlags_;

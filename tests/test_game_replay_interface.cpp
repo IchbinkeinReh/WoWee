@@ -13193,3 +13193,34 @@ TEST_CASE("the first who list is in the key stack's start order (0x006b8990)", "
     ui.run(order);
     CHECK(ui.is("o == 'Ronatt Borolo Cinde Adamerick Ivango'"));
 }
+
+// Event review row 17b: SMSG_CLEAR_COOLDOWN / SMSG_COOLDOWN_EVENT /
+// SMSG_MODIFY_COOLDOWN end in 0x00802ba0 / 0x00802bf0 - 0x0053bac0
+// (SPELL_UPDATE_COOLDOWN), then the rescan 0x0053cf10 (SPELL_UPDATE_USABLE),
+// then the bags' cooldown (0x005d6f10); SMSG_COOLDOWN_CHEAT (0x00804110)
+// has no rescan.
+TEST_CASE("a cooldown packet rescans what may be cast (0x00802ba0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("seen = '' local f = CreateFrame('Frame') f:RegisterEvent('SPELL_UPDATE_COOLDOWN') "
+           "f:RegisterEvent('SPELL_UPDATE_USABLE') f:RegisterEvent('BAG_UPDATE_COOLDOWN') "
+           "f:SetScript('OnEvent', function(_, e) seen = seen .. e .. ';' end)");
+    wowee::network::Packet clear(wowee::game::wireOpcode(Opcode::SMSG_CLEAR_COOLDOWN));
+    clear.writeUInt32(133);
+    clear.writeUInt64(Session::kPlayerGuid);
+    s.receive(clear);
+    CHECK(ui.is("seen == 'SPELL_UPDATE_COOLDOWN;SPELL_UPDATE_USABLE;BAG_UPDATE_COOLDOWN;'"));
+    ui.run("seen = ''");
+    wowee::network::Packet modify(wowee::game::wireOpcode(Opcode::SMSG_MODIFY_COOLDOWN));
+    modify.writeUInt32(133);
+    modify.writeUInt64(Session::kPlayerGuid);
+    modify.writeUInt32(static_cast<uint32_t>(-1000));
+    s.receive(modify);
+    CHECK(ui.is("seen == 'SPELL_UPDATE_COOLDOWN;SPELL_UPDATE_USABLE;BAG_UPDATE_COOLDOWN;'"));
+    ui.run("seen = ''");
+    wowee::network::Packet cheat(wowee::game::wireOpcode(Opcode::SMSG_COOLDOWN_CHEAT));
+    cheat.writeUInt64(Session::kPlayerGuid);
+    s.receive(cheat);
+    CHECK(ui.is("seen == 'SPELL_UPDATE_COOLDOWN;BAG_UPDATE_COOLDOWN;'"));
+}
