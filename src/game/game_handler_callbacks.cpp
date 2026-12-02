@@ -3188,7 +3188,10 @@ bool GameHandler::isHostileAttacker(uint64_t guid) const {
 void GameHandler::askBinder(uint64_t guid) {
     // 0x006d2120: the innkeeper remembered, and CONFIRM_BINDER asks with the
     // name of the area the player stands in - the subzone's, else the
-    // zone's (0x00519ca0) - or HOME_INN where there is none.
+    // zone's (0x00519ca0) - or HOME_INN where there is none. Only with the
+    // innkeeper a unit in sight within its combat reach + 4 yards (the
+    // same 3D test as the spirit healer's); otherwise nothing at all.
+    if (guid == 0 || !spiritHealerBeside(getEntityManager(), guid, playerGuid)) return;
     binderGuid_ = guid;
     std::string where;
     if (const auto* r = services_.renderer) {

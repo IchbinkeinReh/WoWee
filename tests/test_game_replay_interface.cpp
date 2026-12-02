@@ -10646,6 +10646,38 @@ TEST_CASE("SPIRIT_HEALER_CONFIRM asks a ghost beside the healer (0x006db010)", "
     CHECK(s.sent().of(Opcode::CMSG_SPIRIT_HEALER_ACTIVATE).size() == 1);
 }
 
+// SMSG_BINDER_CONFIRM -> 0x006d2120: CONFIRM_BINDER only with the innkeeper a
+// unit in sight within its combat reach plus 4 yards (event review 1c3).
+TEST_CASE("CONFIRM_BINDER asks only beside the innkeeper (0x006d2120)", "[replay][interface]") {
+    constexpr uint64_t kInnkeeper = 0xF13000197A000601ull;
+    const auto confirm = [](uint64_t guid) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_BINDER_CONFIRM));
+        p.writeUInt64(guid);
+        return p;
+    };
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    ui.run("asked = 0 local f = CreateFrame('Frame') f:RegisterEvent('CONFIRM_BINDER') "
+           "f:SetScript('OnEvent', function() asked = asked + 1 end)");
+    s.receive(UpdateObject().create(kInnkeeper, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}}, false));
+    auto inn = s.handler().getEntityManager().getEntity(kInnkeeper);
+    auto me = s.handler().getEntityManager().getEntity(Session::kPlayerGuid);
+    REQUIRE(inn);
+    REQUIRE(me);
+    inn->setPosition(me->getX() + 20.0f, me->getY(), me->getZ(), 0.0f);
+    s.receive(confirm(kInnkeeper));
+    CHECK(ui.is("asked == 0"));
+    s.receive(confirm(0xF13000197A000999ull));   // nobody in sight
+    CHECK(ui.is("asked == 0"));
+    inn->setPosition(me->getX() + 3.0f, me->getY(), me->getZ(), 0.0f);
+    s.receive(confirm(kInnkeeper));
+    CHECK(ui.is("asked == 1"));
+    CHECK(s.handler().getBinderGuid() == kInnkeeper);
+}
+
 // T540: the spirit healer (0x00c9eb10) and a resurrect offer (0x00c9eab8)
 // are two things: AcceptResurrect answers the offer (0x006d1d30) whatever the
 // healer asked since, and AcceptXPLoss the healer.
