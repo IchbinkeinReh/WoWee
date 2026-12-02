@@ -2850,8 +2850,12 @@ void applyStoredCVarSideEffects(lua_State* L) {
 /// A listing that read the map would print values the panels are not using,
 /// which is the disagreement this file keeps having to chase down.
 static std::string cVarAnswer(lua_State* L, const std::string& lower) {
+    // In a frame of its own: GetCVar reads its argument at index 1, which
+    // inside a binding (SetGuildRosterShowOffline) is that binding's own
+    // first argument - a checkbox's nil or boolean raised GetCVar's usage.
+    lua_pushcfunction(L, lua_GetCVar);
     lua_pushstring(L, lower.c_str());
-    lua_GetCVar(L);
+    lua_call(L, 1, 1);
     const char* v = lua_tostring(L, -1);
     std::string out = v ? v : "";
     lua_pop(L, 1);

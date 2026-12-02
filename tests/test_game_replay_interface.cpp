@@ -9565,6 +9565,12 @@ TEST_CASE("a guild rank event names the rank (0x006d92d0 case 10)", "[replay][in
     CHECK(ui.is("ups == 7 and GetNumGuildMembers() == 2 and GetGuildRosterShowOffline() == 1"));
     ui.run("SetCVar('guildShowOffline', '1')");
     CHECK(ui.is("ups == 7"));
+    // The panel's tick passes its checked state - nil or a boolean (V824 (a)
+    // STOP: GetCVar's usage error raised from inside the binding).
+    CHECK(ui.is("pcall(SetGuildRosterShowOffline, nil) and ups == 8 and GetCVar('guildShowOffline') == '0'"));
+    CHECK(ui.is("pcall(SetGuildRosterShowOffline, false) and ups == 8"));
+    CHECK(ui.is("pcall(SetGuildRosterShowOffline, true) and ups == 9 and GetCVar('guildShowOffline') == '1'"));
+    CHECK(ui.is("pcall(SetGuildRosterShowOffline, 1) and ups == 9"));
     // The zone is the roster's for a member offline too (+0x44 read without
     // the online flag); no area names here, so the binding itself.
     const std::string api = wowee::test::slurp("src/addons/lua_social_api.cpp");
