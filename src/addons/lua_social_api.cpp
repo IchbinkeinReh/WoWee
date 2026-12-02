@@ -15,6 +15,8 @@
 #include "game/interface_text.hpp"
 #include "game/client_text_copy.hpp"
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -900,31 +902,77 @@ std::vector<const game::GuildRosterMember*> guildRosterView(game::GameHandler* g
 /// calls SortWho with its field and nothing else, and FrameXML keeps no order
 /// of its own - so the headers and the sort dropdown were both inert.
 ///
-/// "group" is one of the fields the headers send and there is nothing here to
-/// answer it with: SMSG_WHO carries no party for the players it lists. It
-/// falls through to the name, which is the same order the column had before.
-std::string& whoSortField() { static std::string field = "name"; return field; }
-bool& whoSortReverse() { static bool rev = false; return rev; }
+/// The client keeps all seven keys in a stack, each with its own direction
+/// (0x00c79f9c, set up by 0x006b8990: zone, level, class, group, name, race,
+/// guild, all ascending), and sorts by the first key that tells two rows
+/// apart (0x006b4c80). SortWho (0x006b4eb0) turns the first key round when it
+/// is asked again, or moves the asked key to the front with the direction it
+/// had. So the list starts in zone order, not the server's.
+enum class WhoKey { Zone, Level, Class, Group, Name, Race, Guild };
+struct WhoSortKey { WhoKey key; bool reverse; };
+std::array<WhoSortKey, 7>& whoSortKeys() {
+    static std::array<WhoSortKey, 7> keys = {{{WhoKey::Zone, false},  {WhoKey::Level, false},
+                                              {WhoKey::Class, false}, {WhoKey::Group, false},
+                                              {WhoKey::Name, false},  {WhoKey::Race, false},
+                                              {WhoKey::Guild, false}}};
+    return keys;
+}
+
+/// 0x0076ec80's order for the names of zones, classes, races and guilds:
+/// without case first, then by case.
+int whoTextOrder(const std::string& a, const std::string& b) {
+    const size_t n = std::min(a.size(), b.size());
+    for (size_t i = 0; i < n; ++i) {
+        const int ca = std::tolower(static_cast<unsigned char>(a[i]));
+        const int cb = std::tolower(static_cast<unsigned char>(b[i]));
+        if (ca != cb) return ca < cb ? -1 : 1;
+    }
+    if (a.size() != b.size()) return a.size() < b.size() ? -1 : 1;
+    return a.compare(b) < 0 ? -1 : a.compare(b) > 0 ? 1 : 0;
+}
 
 std::vector<const game::WhoEntry*> whoResultsView(game::GameHandler* gh) {
     std::vector<const game::WhoEntry*> view;
     if (!gh) return view;
     for (const auto& w : gh->getWhoResults()) view.push_back(&w);
-    const std::string& by = whoSortField();
-    auto less = [&](const game::WhoEntry* a, const game::WhoEntry* b) {
-        if (by == "level")      { if (a->level != b->level) return a->level < b->level; }
-        else if (by == "class") { if (a->classId != b->classId) return a->classId < b->classId; }
-        else if (by == "race")  { if (a->raceId != b->raceId) return a->raceId < b->raceId; }
-        else if (by == "guild") { if (a->guildName != b->guildName) return a->guildName < b->guildName; }
-        else if (by == "zone")  {
+    // One key's answer: below 0 for a first, 0 when it cannot tell them
+    // apart (a zone, class or race either row lacks is passed over; SMSG_WHO
+    // carries no group, so that key never tells).
+    const auto order = [&](WhoKey key, const game::WhoEntry* a, const game::WhoEntry* b) -> int {
+        switch (key) {
+        case WhoKey::Zone: {
             const std::string za = gh->getWhoAreaName(a->zoneId);
             const std::string zb = gh->getWhoAreaName(b->zoneId);
-            if (za != zb) return za < zb;
+            return za.empty() || zb.empty() ? 0 : whoTextOrder(za, zb);
         }
-        return a->name < b->name;
+        case WhoKey::Level:
+            return a->level == b->level ? 0 : a->level < b->level ? -1 : 1;
+        case WhoKey::Class: {
+            if (a->classId >= 12 || b->classId >= 12) return 0;
+            return whoTextOrder(localizedClassName(gh, a->classId, 2), localizedClassName(gh, b->classId, 2));
+        }
+        case WhoKey::Race: {
+            const std::string ra = localizedRaceName(gh, a->raceId, 2);
+            const std::string rb = localizedRaceName(gh, b->raceId, 2);
+            return ra.empty() || rb.empty() ? 0 : whoTextOrder(ra, rb);
+        }
+        case WhoKey::Name:   // 0x0076ea40: by code point, with case
+            return a->name.compare(b->name) < 0 ? -1 : a->name.compare(b->name) > 0 ? 1 : 0;
+        case WhoKey::Guild:
+            return whoTextOrder(a->guildName, b->guildName);
+        case WhoKey::Group:
+            return 0;
+        }
+        return 0;
     };
-    std::stable_sort(view.begin(), view.end(), less);
-    if (whoSortReverse()) std::reverse(view.begin(), view.end());
+    const auto keys = whoSortKeys();
+    std::stable_sort(view.begin(), view.end(), [&](const game::WhoEntry* a, const game::WhoEntry* b) {
+        for (const WhoSortKey& k : keys) {
+            const int o = order(k.key, a, b);
+            if (o != 0) return k.reverse ? o > 0 : o < 0;
+        }
+        return false;
+    });
     return view;
 }
 
@@ -2624,14 +2672,22 @@ void registerSocialLuaAPI(lua_State* L) {
                 // contract as SortGuildRoster: the same field twice reverses.
                 {"SortWho", [](lua_State* L) -> int {
             if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: SortWho(\"type\")");   // 0x006b4eb0
-            // The key without case, an unknown one as "name"; the list redraws
-            // at once (WHO_LIST_UPDATE).
+            // The key without case, an unknown one as "name". The first key
+            // asked again turns round; another moves to the front with the
+            // direction it had. The list redraws at once (WHO_LIST_UPDATE).
             std::string field = lua_tostring(L, 1);
             toLowerInPlace(field);
-            static const char* const kKeys[] = {"name", "zone", "guild", "race", "level", "class", "group"};
-            if (std::find(std::begin(kKeys), std::end(kKeys), field) == std::end(kKeys)) field = "name";
-            if (field == whoSortField()) whoSortReverse() = !whoSortReverse();
-            else { whoSortField() = field; whoSortReverse() = false; }
+            WhoKey key = WhoKey::Name;
+            if (field == "level") key = WhoKey::Level;
+            else if (field == "class") key = WhoKey::Class;
+            else if (field == "group") key = WhoKey::Group;
+            else if (field == "race") key = WhoKey::Race;
+            else if (field == "zone") key = WhoKey::Zone;
+            else if (field == "guild") key = WhoKey::Guild;
+            auto& keys = whoSortKeys();
+            const auto at = std::find_if(keys.begin(), keys.end(), [key](const WhoSortKey& k) { return k.key == key; });
+            if (at == keys.begin()) keys.front().reverse = !keys.front().reverse;
+            else if (at != keys.end()) std::rotate(keys.begin(), at, at + 1);
             if (auto* gh = getGameHandler(L)) gh->fireAddonEvent("WHO_LIST_UPDATE", {});
             return 0;
         }},
