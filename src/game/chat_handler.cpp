@@ -2832,12 +2832,13 @@ void ChatHandler::fireChannelRosterEvents(const std::string& chanName) {
     auto it = channelRosters_.find(chanName);
     const std::string idx = std::to_string(displayIndex);
     const std::string count = std::to_string(it == channelRosters_.end() ? 0 : it->second.size());
-    // Both carry the count. The roster one is 0x004ffe30's
-    // event(548, "%d%d", displayIndex, members) - ChannelRoster_Update reads only
-    // the first of the two, but the client passes both from the same registers it
-    // has just stored at (&DAT_00b74464)[index*8].
-    owner_.fireAddonEvent("CHANNEL_ROSTER_UPDATE", {idx, count});
+    // Both carry the count, the count's first: every site that raises the pair
+    // (0x004ffe30 :13233-13234, 0x00503990 :3234-3235, 0x00500380 :207-208,
+    // 0x00504130, 0x005042f0) says CHANNEL_COUNT_UPDATE (0x223) before
+    // CHANNEL_ROSTER_UPDATE (0x224), "%d%d" displayIndex, members - from the
+    // same registers it has just stored at (&DAT_00b74464)[index*8].
     owner_.fireAddonEvent("CHANNEL_COUNT_UPDATE", {idx, count});
+    owner_.fireAddonEvent("CHANNEL_ROSTER_UPDATE", {idx, count});
 }
 
 // The chat lines as 0x005029c0 builds them: each member "*" owner, "@"

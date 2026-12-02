@@ -8638,7 +8638,8 @@ TEST_CASE("the roster events name the channel's row in the pane (T403)", "[repla
     list.writeUInt8(0);
     list.writeUInt32(0);
     s.receive(list);
-    CHECK(ui.is("#seen == 2 and seen[1] == 'CHANNEL_ROSTER_UPDATE 5' and seen[2] == 'CHANNEL_COUNT_UPDATE 5'"));
+    // The count's first (0x00503990 :3234-3235).
+    CHECK(ui.is("#seen == 2 and seen[1] == 'CHANNEL_COUNT_UPDATE 5' and seen[2] == 'CHANNEL_ROSTER_UPDATE 5'"));
 }
 
 // 0x00505dc0 -> 0x00503c80 -> 0x005029c0: a /chatwho list (byte 0) is
