@@ -7937,6 +7937,39 @@ TEST_CASE("each registrar close shuts its own window (0x005a24f0, 0x00599f00)", 
     CHECK_FALSE(s.handler().hasPetitionShowlist());
 }
 
+// 0x005a22a0: the arena registrar's window empties the charter slot and says
+// PETITION_VENDOR_UPDATE before PETITION_VENDOR_SHOW, every time it is shown;
+// the guild registrar's (0x00599e00) says GUILD_REGISTRAR_SHOW alone.
+TEST_CASE("a petition vendor's show empties its charter slot first (0x005a22a0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    Interface ui(s);
+    ui.run("seen = '' local f = CreateFrame('Frame') f:RegisterEvent('PETITION_VENDOR_UPDATE') "
+           "f:RegisterEvent('PETITION_VENDOR_SHOW') f:RegisterEvent('GUILD_REGISTRAR_SHOW') "
+           "f:SetScript('OnEvent', function(_, e) seen = seen .. e .. ';' end)");
+    const auto offer = [&](uint32_t itemId, uint64_t npc) {
+        s.receive(UpdateObject().create(npc, wowee::game::ObjectType::UNIT,
+                                        {{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100},
+                                         {UF::UNIT_NPC_FLAGS, itemId == 5863 ? 0xC0000u : 0x40000u}}, false));
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_PETITION_SHOWLIST));
+        p.writeUInt64(npc);
+        p.writeUInt8(1);
+        for (uint32_t v : {1u, itemId, 16161u, 1000u, 0u, 9u}) p.writeUInt32(v);
+        s.receive(p);
+    };
+    const uint32_t before = s.handler().petitionVendorShows();
+    offer(23560, 0xF130000000000779ull);
+    CHECK(ui.is("seen == 'PETITION_VENDOR_UPDATE;PETITION_VENDOR_SHOW;'"));
+    offer(23560, 0xF130000000000779ull);       // the same vendor again: emptied again
+    CHECK(ui.is("seen == 'PETITION_VENDOR_UPDATE;PETITION_VENDOR_SHOW;PETITION_VENDOR_UPDATE;PETITION_VENDOR_SHOW;'"));
+    CHECK(s.handler().petitionVendorShows() == before + 2);
+    ui.run("seen = ''");
+    offer(5863, 0xF130000000000777ull);
+    CHECK(ui.is("seen == 'GUILD_REGISTRAR_SHOW;'"));
+    CHECK(s.handler().petitionVendorShows() == before + 2);
+}
+
 // 0x00727860, asked by RepopMe (0x006d2950) and UseSoulstone (0x0051add0):
 // an active aura of type 314 (PREVENT_RESURRECTION) refuses with
 // SPELL_FAILED_CUSTOM_ERROR_<misc> through ERR_SPELL_FAILED_S, unless the

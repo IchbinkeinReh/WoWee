@@ -2895,18 +2895,23 @@ static int lua_ClickSendMailItemButton(lua_State* L) {
 // The client keeps one charter in a slot at the petition vendor (0x00c0f7d8):
 // ClickPetitionButton drops the cursor's charter into it, or takes the one
 // there back onto the cursor, and TurnInPetition hands it in. The slot belongs
-// to the vendor it was filled at - the vendor's showlist empties it
-// (0x005a22a0) - so it is kept beside that vendor's guid.
+// to the vendor window it was filled at - every show of a vendor's window
+// empties it (0x005a22a0), the same vendor's again too - so it is kept beside
+// that vendor's guid and the show it was filled under.
 namespace {
 struct PetitionSlot {
     int bag = -1;
     int slot = 0;
     uint64_t guid = 0;
     uint64_t vendor = 0;
+    uint32_t shown = 0;
 };
 PetitionSlot& petitionSlot() {
     static PetitionSlot s;
     return s;
+}
+bool petitionSlotIsOf(const PetitionSlot& slot, const game::GameHandler& gh) {
+    return slot.vendor == gh.getPetitionNpcGuid() && slot.shown == gh.petitionVendorShows();
 }
 }  // namespace
 
@@ -2924,7 +2929,7 @@ static int lua_ClickPetitionButton(lua_State* L) {
         return 0;
     }
     auto& slot = petitionSlot();
-    if (slot.vendor != vendor) slot = {};
+    if (!petitionSlotIsOf(slot, *gh)) slot = {};
     const PetitionSlot old = slot;
 
     if (s_cursorType == CursorType::ITEM) {
@@ -2938,7 +2943,7 @@ static int lua_ClickPetitionButton(lua_State* L) {
             LOG_WARNING("ClickPetitionButton: the held item is not a charter (item flag 0x2000)");
             return 0;
         }
-        slot = {s_cursorBag, s_cursorSlot, guid, vendor};
+        slot = {s_cursorBag, s_cursorSlot, guid, vendor, gh->petitionVendorShows()};
         clearCursorItem(L);
     } else if (s_cursorType == CursorType::NONE) {
         slot = {};
@@ -2963,7 +2968,7 @@ static int lua_TurnInPetition(lua_State* L) {
     if (!gh) return 0;
     const auto& slot = petitionSlot();
     const uint64_t vendor = gh->getPetitionNpcGuid();
-    if (vendor == 0 || slot.guid == 0 || slot.vendor != vendor) return 0;
+    if (vendor == 0 || slot.guid == 0 || !petitionSlotIsOf(slot, *gh)) return 0;
     gh->turnInPetition(slot.guid, /*blankDesign=*/true);
     return 0;
 }

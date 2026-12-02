@@ -4354,6 +4354,14 @@ void SocialHandler::handlePetitionShowlist(network::Packet& packet) {
     // Two panels, one opcode: the guild registrar and the arena registrar are
     // told apart by which charter is on offer, not by what was sent. Firing
     // the arena event at a tabard designer put the wrong window on screen.
+    //
+    // The arena registrar's show (0x005a22a0) first empties the charter slot
+    // (0x00c0f7d8) and says PETITION_VENDOR_UPDATE (0x1e3), then
+    // PETITION_VENDOR_SHOW (0x1e1).
+    if (!petitionIsGuildCharter_) {
+        ++petitionVendorShows_;
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("PETITION_VENDOR_UPDATE", {});
+    }
     if (owner_.addonEventCallbackRef()) {
         owner_.addonEventCallbackRef()(
             petitionIsGuildCharter_ ? "GUILD_REGISTRAR_SHOW" : "PETITION_VENDOR_SHOW", {});

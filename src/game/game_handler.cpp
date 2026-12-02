@@ -6077,6 +6077,10 @@ uint64_t GameHandler::getPetitionNpcGuid() const {
     return socialHandler_ ? socialHandler_->getPetitionNpcGuid() : 0;
 }
 
+uint32_t GameHandler::petitionVendorShows() const {
+    return socialHandler_ ? socialHandler_->petitionVendorShows() : 0;
+}
+
 std::optional<GameHandler::CharterFacts> GameHandler::charterFacts(uint64_t itemGuid, uint32_t itemId) {
     constexpr uint32_t kPetition = 0x2000;   // what can be signed
     const auto* info = getItemInfo(itemId);

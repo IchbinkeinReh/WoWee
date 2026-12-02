@@ -385,6 +385,10 @@ public:
     }
     [[nodiscard]] uint32_t getPetitionCost() const { return petitionCost_; }
     [[nodiscard]] uint64_t getPetitionNpcGuid() const { return petitionNpcGuid_; }
+    /// How often a petition vendor's window was shown: each show empties the
+    /// charter slot (0x005a22a0 clears 0x00c0f7d8), so a slot filled under an
+    /// earlier one is gone.
+    [[nodiscard]] uint32_t petitionVendorShows() const { return petitionVendorShows_; }
     [[nodiscard]] const PetitionInfo& getPetitionInfo() const { return petitionInfo_; }
     /// A charter's petition; asked for, once, where it is not known yet.
     const Petition* petition(uint32_t id, uint64_t itemGuid);
@@ -1157,6 +1161,7 @@ private:
     std::vector<PetitionShowlistData::Charter> petitionCharters_;
     uint32_t petitionCost_ = 0;
     uint64_t petitionNpcGuid_ = 0;
+    uint32_t petitionVendorShows_ = 0;
     PetitionInfo petitionInfo_;
     std::unordered_map<uint32_t, Petition> petitions_;
     std::unordered_set<uint32_t> petitionsAsked_;

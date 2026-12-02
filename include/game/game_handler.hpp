@@ -1443,6 +1443,8 @@ public:
     void clearPetitionDialog();
     uint32_t getPetitionCost() const;
     uint64_t getPetitionNpcGuid() const;
+    /// SocialHandler::petitionVendorShows.
+    uint32_t petitionVendorShows() const;
     /// name, icon and cost of the nth charter a petition vendor is offering.
     /// False when the vendor offered no such charter.
     bool getPetitionCharter(int index, uint32_t& itemId, uint32_t& displayId,
