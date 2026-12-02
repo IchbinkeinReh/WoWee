@@ -178,6 +178,9 @@ void BlobShadowRenderer::shutdown() {
     }
     destroy(device, spellTargetPipeline_);
     spellTargetDraw_.reset();
+    destroy(device, spellTargetLiquidPipeline_);
+    liquidBuiltFor_ = VK_NULL_HANDLE;
+    spellTargetLiquidDraw_.reset();
     destroy(device, pipeline_);
     destroy(device, pipelineLayout_);
     destroy(device, descriptorPool_);
@@ -268,6 +271,21 @@ bool BlobShadowRenderer::createSelectionPipeline() {
 }
 
 bool BlobShadowRenderer::createSpellTargetPipeline() {
+    spellTargetPipeline_ = buildSpellTargetPipeline(vkCtx_->getImGuiRenderPass(), vkCtx_->getMsaaSamples());
+    return spellTargetPipeline_ != VK_NULL_HANDLE;
+}
+
+void BlobShadowRenderer::recreateLiquidPipeline() {
+    if (!vkCtx_) return;
+    destroy(vkCtx_->getDevice(), spellTargetLiquidPipeline_);
+    liquidBuiltFor_ = liquidTargetPass_;
+    if (liquidTargetPass_ == VK_NULL_HANDLE) return;
+    spellTargetLiquidPipeline_ = buildSpellTargetPipeline(liquidTargetPass_, liquidTargetSamples_);
+    if (spellTargetLiquidPipeline_ == VK_NULL_HANDLE)
+        LOG_WARNING("BlobShadowRenderer: spell target circle's liquid pipeline failed");
+}
+
+VkPipeline BlobShadowRenderer::buildSpellTargetPipeline(VkRenderPass pass, VkSampleCountFlagBits samples) {
     VkDevice device = vkCtx_->getDevice();
     VkShaderModule vert;
     VkShaderModule frag;
@@ -275,7 +293,7 @@ bool BlobShadowRenderer::createSpellTargetPipeline() {
         !frag.loadFromFile(device, "assets/shaders/spell_target.frag.spv")) {
         vert.destroy();
         frag.destroy();
-        return false;
+        return VK_NULL_HANDLE;
     }
     VkVertexInputBindingDescription binding{.binding = 0, .stride = sizeof(glm::vec3),
                                             .inputRate = VK_VERTEX_INPUT_RATE_VERTEX};
@@ -289,7 +307,7 @@ bool BlobShadowRenderer::createSpellTargetPipeline() {
     alpha.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     alpha.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
     alpha.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    spellTargetPipeline_ = PipelineBuilder()
+    VkPipeline built = PipelineBuilder()
         .setShaders(vert.stageInfo(VK_SHADER_STAGE_VERTEX_BIT), frag.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT))
         .setVertexInput({binding}, {pos})
         .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
@@ -297,14 +315,14 @@ bool BlobShadowRenderer::createSpellTargetPipeline() {
         .setDepthTest(true, false, depth::kNearerOrEqual)
         .setDepthBias(depth::biasFromStandard(-1.0f), depth::biasFromStandard(-1.0f))
         .setColorBlendAttachment(alpha)
-        .setMultisample(vkCtx_->getMsaaSamples())
+        .setMultisample(samples)
         .setLayout(pipelineLayout_)
-        .setRenderPass(vkCtx_->getImGuiRenderPass())
+        .setRenderPass(pass)
         .setDynamicStates(viewportAndScissorDynamic())
         .build(device, vkCtx_->getPipelineCache());
     vert.destroy();
     frag.destroy();
-    return spellTargetPipeline_ != VK_NULL_HANDLE;
+    return built;
 }
 
 void BlobShadowRenderer::recreatePipelines() {
@@ -313,6 +331,7 @@ void BlobShadowRenderer::recreatePipelines() {
     destroy(vkCtx_->getDevice(), selectionPipeline_);
     destroy(vkCtx_->getDevice(), spellTargetPipeline_);
     if (!createSpellTargetPipeline()) LOG_WARNING("BlobShadowRenderer: spell target pipeline recreation failed");
+    recreateLiquidPipeline();
     if (!createPipeline()) LOG_WARNING("BlobShadowRenderer: pipeline recreation failed");
     if (selectionSet_ != VK_NULL_HANDLE && !createSelectionPipeline()) {
         LOG_WARNING("BlobShadowRenderer: selection circle pipeline recreation failed");
@@ -322,7 +341,8 @@ void BlobShadowRenderer::recreatePipelines() {
 std::optional<BlobShadowRenderer::Draw> BlobShadowRenderer::gather(const blob_shadow::Projection& projection,
                                                                    const TerrainManager* terrain,
                                                                    const WMORenderer* wmo, const M2Renderer* m2,
-                                                                   glm::vec3* dst, const WaterRenderer* water) {
+                                                                   glm::vec3* dst, const WaterRenderer* water,
+                                                                   uint32_t* liquidFrom) {
     // The ground in the box: terrain, then buildings, then doodads
     // (0x007e35f0 through 0x0077f340, 0x007a6af0).
     scratch_.clear();
@@ -330,8 +350,9 @@ std::optional<BlobShadowRenderer::Draw> BlobShadowRenderer::gather(const blob_sh
     if (wmo) wmo->gatherBlobShadowGround(projection.boxMin, projection.boxMax, scratch_);
     if (m2) m2->gatherBlobShadowGround(projection.boxMin, projection.boxMax, scratch_);
     // And the liquids' surfaces in it, the spell circle's second pass
-    // (0x004f8a40 -> 0x007e4370 with 0x20000). Water writes no depth here, so
-    // the one draw after the water lays both.
+    // (0x004f8a40 -> 0x007e4370 with 0x20000), after the ground's: a draw
+    // after the water lays them over it (renderSpellTargetLiquid).
+    if (liquidFrom) *liquidFrom = static_cast<uint32_t>(scratch_.size());
     if (water) {
         spell_target_circle::gatherLiquid(
             projection.boxMin, projection.boxMax, core::coords::TILE_SIZE / 128.0f, core::coords::ZEROPOINT,
@@ -361,6 +382,7 @@ void BlobShadowRenderer::prepare(uint32_t frameIndex, const std::vector<blob_sha
     petPulseDraw_.reset();
     moveMarkerDraw_.reset();
     spellTargetDraw_.reset();
+    spellTargetLiquidDraw_.reset();
     written_ = 0;
     frame_ = frameIndex % MAX_FRAMES_IN_FLIGHT;
     if (!vkCtx_ || !pipeline_) return;
@@ -433,6 +455,7 @@ void BlobShadowRenderer::prepareSpellTarget(const std::optional<blob_shadow::Pro
                                             const TerrainManager* terrain, const WMORenderer* wmo,
                                             const M2Renderer* m2, const WaterRenderer* water) {
     spellTargetDraw_.reset();
+    spellTargetLiquidDraw_.reset();
     spellTargetTexture_ = unacceptable ? 1 : 0;
     if (!circle || !vkCtx_ || !spellTargetPipeline_ || spellTargetSets_[spellTargetTexture_] == VK_NULL_HANDLE)
         return;
@@ -441,20 +464,42 @@ void BlobShadowRenderer::prepareSpellTarget(const std::optional<blob_shadow::Pro
     Frustum frustum;
     frustum.extractFromMatrix(viewProj);
     if (!frustum.intersectsAABB(circle->boxMin, circle->boxMax)) return;
-    spellTargetDraw_ = gather(*circle, terrain, wmo, m2, dst, water);
-    if (spellTargetDraw_) spellTargetDraw_->push.params = glm::vec4(1.0f);
+    uint32_t liquidFrom = 0;
+    spellTargetDraw_ = gather(*circle, terrain, wmo, m2, dst, water, &liquidFrom);
+    if (!spellTargetDraw_) return;
+    spellTargetDraw_->push.params = glm::vec4(1.0f);
+    // The water draws in a pass of its own after this circle: the liquids'
+    // part goes there, after it, as 0x004f8a40 draws it after the liquids.
+    const bool liquidAfterWater = liquidTargetPass_ != VK_NULL_HANDLE && spellTargetLiquidPipeline_ != VK_NULL_HANDLE &&
+                                  liquidBuiltFor_ == liquidTargetPass_;
+    if (!liquidAfterWater || liquidFrom >= spellTargetDraw_->vertexCount) return;
+    Draw liquid = *spellTargetDraw_;
+    liquid.firstVertex = spellTargetDraw_->firstVertex + liquidFrom;
+    liquid.vertexCount = spellTargetDraw_->vertexCount - liquidFrom;
+    spellTargetLiquidDraw_ = liquid;
+    spellTargetDraw_->vertexCount = liquidFrom;
+    if (liquidFrom == 0) spellTargetDraw_.reset();
 }
 
-void BlobShadowRenderer::renderSpellTarget(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
-    if (!spellTargetDraw_ || !spellTargetPipeline_ || !vertexBuffer_[frame_]) return;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, spellTargetPipeline_);
+void BlobShadowRenderer::drawSpellTarget(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, VkPipeline pipeline,
+                                         const std::optional<Draw>& draw) {
+    if (!draw || !pipeline || !vertexBuffer_[frame_]) return;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     const VkDescriptorSet sets[2] = {perFrameSet, spellTargetSets_[spellTargetTexture_]};
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 0, 2, sets, 0, nullptr);
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer_[frame_], &offset);
     vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                       0, sizeof(Push), &spellTargetDraw_->push);
-    vkCmdDraw(cmd, spellTargetDraw_->vertexCount, 1, spellTargetDraw_->firstVertex, 0);
+                       0, sizeof(Push), &draw->push);
+    vkCmdDraw(cmd, draw->vertexCount, 1, draw->firstVertex, 0);
+}
+
+void BlobShadowRenderer::renderSpellTarget(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
+    drawSpellTarget(cmd, perFrameSet, spellTargetPipeline_, spellTargetDraw_);
+}
+
+void BlobShadowRenderer::renderSpellTargetLiquid(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
+    drawSpellTarget(cmd, perFrameSet, spellTargetLiquidPipeline_, spellTargetLiquidDraw_);
 }
 
 void BlobShadowRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {

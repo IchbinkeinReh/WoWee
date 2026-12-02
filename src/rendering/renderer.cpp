@@ -5665,6 +5665,12 @@ void Renderer::finishRenderWorld() {
         waterRenderer->render(currentCmd, perFrameSet, *camera, globalTime, msaaOn, frameIdx);
         if (vkCtx) vkCtx->gpuMark(currentCmd, "water");
 
+        // The spell circle's part on the liquids, after them (0x004f8a40's
+        // second 0x007e4370 follows 0x0077f980): drawn with the rest of the
+        // circle before this pass, the water sheet covered it.
+        if (blobShadowRenderer && swimEffectsDrawWithWater_)
+            blobShadowRenderer->renderSpellTargetLiquid(currentCmd, perFrameSet);
+
         // Spray belongs on top of the surface it is thrown off. Recorded in the
         // scene pass it went under the water instead, which the sheet then hid -
         // barely at the shore where alpha sits near its floor, completely in the
@@ -5719,6 +5725,9 @@ void Renderer::syncSwimEffectsTargetPass() {
     }
 
     if (swimEffects) swimEffects->setTargetPass(pass, samples);
+    // The spell circle's liquid part follows the water the same way.
+    if (blobShadowRenderer)
+        blobShadowRenderer->setLiquidTargetPass(swimEffectsDrawWithWater_ ? pass : VK_NULL_HANDLE, samples);
     if (skySystem && skySystem->getCelestial()) {
         skySystem->getCelestial()->setGlareTargetPass(glareDrawsWithWater_ ? pass : VK_NULL_HANDLE, samples);
     }
@@ -6654,11 +6663,13 @@ void Renderer::refreshSwimEffectsPass() {
     Celestial* celestial = skySystem ? skySystem->getCelestial() : nullptr;
     const bool glareMoved = celestial && (glareDrawsWithWater_ != glareWasWithWater ||
                                           celestial->glarePipelineStale());
-    if (!sprayMoved && !minimapMoved && !glareMoved) return;
+    const bool circleMoved = blobShadowRenderer && blobShadowRenderer->liquidPipelineStale();
+    if (!sprayMoved && !minimapMoved && !glareMoved && !circleMoved) return;
     ::wowee::rendering::deviceWaitIdle(vkCtx->getDevice());
     if (sprayMoved) swimEffects->recreatePipelines();
     if (minimapMoved) minimap->recreatePipelines();
     if (glareMoved) celestial->recreateGlarePipeline();
+    if (circleMoved) blobShadowRenderer->recreateLiquidPipeline();
 }
 
 // ========================= Multithreaded Secondary Command Buffers =========================

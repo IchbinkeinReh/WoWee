@@ -73,8 +73,25 @@ public:
                             const glm::mat4& viewProj, const TerrainManager* terrain,
                             const WMORenderer* wmo, const M2Renderer* m2,
                             const WaterRenderer* water = nullptr);
-    /// Draw it, once the world is down, as the target's circle is.
+    /// Draw it, once the world is down, as the target's circle is. With a
+    /// liquid pass set, only the ground's part: its liquids' part goes after
+    /// the water (renderSpellTargetLiquid).
     void renderSpellTarget(VkCommandBuffer cmd, VkDescriptorSet perFrameSet);
+    /// The circle's part on the liquids' surfaces, drawn after the water in
+    /// the pass set by setLiquidTargetPass (0x004f8a40's second 0x007e4370,
+    /// after the liquids): drawn before it, the water sheet covered it (V808).
+    void renderSpellTargetLiquid(VkCommandBuffer cmd, VkDescriptorSet perFrameSet);
+    /// The pass the water draws in when it leaves the scene pass, or null
+    /// when it draws in the scene pass before the circle (both parts then go
+    /// in one draw). Call recreateLiquidPipeline when liquidPipelineStale.
+    void setLiquidTargetPass(VkRenderPass pass, VkSampleCountFlagBits samples) {
+        liquidTargetPass_ = pass;
+        liquidTargetSamples_ = samples;
+    }
+    [[nodiscard]] bool liquidPipelineStale() const {
+        return vkCtx_ != nullptr && liquidBuiltFor_ != liquidTargetPass_;
+    }
+    void recreateLiquidPipeline();
 
 private:
     struct Push {
@@ -92,10 +109,17 @@ private:
     bool createPipeline();
     bool createSelectionPipeline();
     bool createSpellTargetPipeline();
-    /// Gather the ground in a projection's box into the frame's buffer.
+    /// The spell circle's pipeline for a pass and sample count.
+    VkPipeline buildSpellTargetPipeline(VkRenderPass pass, VkSampleCountFlagBits samples);
+    /// One part of the spell circle with a pipeline.
+    void drawSpellTarget(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, VkPipeline pipeline,
+                         const std::optional<Draw>& draw);
+    /// Gather the ground in a projection's box into the frame's buffer. With
+    /// `water`, its liquids' surfaces follow the ground's, from vertex
+    /// `*liquidFrom` of the draw on.
     std::optional<Draw> gather(const blob_shadow::Projection& projection, const TerrainManager* terrain,
                                const WMORenderer* wmo, const M2Renderer* m2, glm::vec3* dst,
-                               const WaterRenderer* water = nullptr);
+                               const WaterRenderer* water = nullptr, uint32_t* liquidFrom = nullptr);
 
     VkContext* vkCtx_ = nullptr;
     VkDescriptorSetLayout perFrameLayout_ = VK_NULL_HANDLE;
@@ -119,6 +143,12 @@ private:
     VkPipeline spellTargetPipeline_ = VK_NULL_HANDLE;
     std::optional<Draw> spellTargetDraw_;
     int spellTargetTexture_ = 0;
+    // Its liquids' part when the water draws in a pass of its own.
+    VkRenderPass liquidTargetPass_ = VK_NULL_HANDLE;
+    VkSampleCountFlagBits liquidTargetSamples_ = VK_SAMPLE_COUNT_1_BIT;
+    VkRenderPass liquidBuiltFor_ = VK_NULL_HANDLE;
+    VkPipeline spellTargetLiquidPipeline_ = VK_NULL_HANDLE;
+    std::optional<Draw> spellTargetLiquidDraw_;
 
     static constexpr uint32_t kMaxVertices = 0xC000 * 4;
     std::array<VkBuffer, MAX_FRAMES_IN_FLIGHT> vertexBuffer_{};
