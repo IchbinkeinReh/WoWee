@@ -95,8 +95,8 @@ struct Book {
     }
     // AuraApplication::BuildUpdatePacket for the player's own aura, or the
     // slot emptied.
-    void aura(uint8_t slot, uint32_t spell) {
-        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_AURA_UPDATE));
+    void aura(uint8_t slot, uint32_t spell, Opcode op = Opcode::SMSG_AURA_UPDATE) {
+        wowee::network::Packet p(wowee::game::wireOpcode(op));
         p.writePackedGuid(Session::kPlayerGuid);
         p.writeUInt8(slot);
         p.writeUInt32(spell);
@@ -204,11 +204,12 @@ TEST_CASE("an aura's button is active while its aura is, and pages nothing", "[r
     CHECK(gh.getShapeshiftFormId() == 0);
     CHECK(gh.getBonusActionBarOffset() == 0);
 
-    // Another aura takes its slot.
+    // Another aura takes its slot: once for the one gone (0x00722090), once
+    // for the new one (0x00727760).
     book.aura(0, kDevotion10);
     CHECK(gh.formSpellInEffect(kDevotion10));
     CHECK_FALSE(gh.formSpellInEffect(kRetribution));
-    CHECK(book.heard("UPDATE_SHAPESHIFT_FORM") == 1);
+    CHECK(book.heard("UPDATE_SHAPESHIFT_FORM") == 2);
     CHECK(book.heard("UPDATE_BONUS_ACTIONBAR") == 0);
 
     // Pressed while it is on, it is taken off (0x0080da80 -> 0x00802f80).
@@ -222,6 +223,21 @@ TEST_CASE("an aura's button is active while its aura is, and pages nothing", "[r
     // Past the bar's end nothing is cast.
     gh.castStanceBarSpell(3);
     CHECK(book.s.sent().of(Opcode::CMSG_CAST_SPELL).empty());
+}
+
+// 0x0072f5d0 with param_3 (SMSG_AURA_UPDATE_ALL): the slots of the auras it
+// holds, but no UPDATE_SHAPESHIFT_FORM - neither 0x00722090 nor 0x00727760 runs.
+TEST_CASE("a whole aura list lights an aura's button without UPDATE_SHAPESHIFT_FORM", "[replay][stancebar]") {
+    Book book(2);
+    book.initialSpells({kDevotion10, kRetribution, kConcentration});
+    auto& gh = book.s.handler();
+    book.aura(0, kRetribution, Opcode::SMSG_AURA_UPDATE_ALL);
+    CHECK(gh.formSpellInEffect(kRetribution));
+    CHECK(book.heard("UPDATE_SHAPESHIFT_FORM") == 0);
+    // The next single update says it again.
+    book.aura(0, 0);
+    CHECK_FALSE(gh.formSpellInEffect(kRetribution));
+    CHECK(book.heard("UPDATE_SHAPESHIFT_FORM") == 1);
 }
 
 // 0x0080da80, which the action bar, the spellbook and CastSpellByName press a

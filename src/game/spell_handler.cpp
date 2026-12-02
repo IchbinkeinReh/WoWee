@@ -6211,18 +6211,25 @@ void SpellHandler::handleAuraUpdate(network::Packet& packet, bool isAll) {
                 auraList->resize(maxSlot + 1);
             }
         }
-        // The spells whose aura came or went on the player, for the stance bar.
+        // The spells whose aura came or went on the player, for the stance bar,
+        // in 0x0072f5d0's order: first every slot's aura that went (slot
+        // order, 0x00722090), then every one that came (0x00727760).
         std::vector<uint32_t> playerAuraChanges;
         if (data.guid == owner_.getPlayerGuid()) {
             if (isAll) {
                 for (const auto& [slot, aura] : data.updates) playerAuraChanges.push_back(aura.spellId);
             } else {
+                std::vector<std::pair<uint8_t, uint32_t>> went, came;
                 for (const auto& [slot, aura] : data.updates) {
                     if ((*auraList)[slot].spellId != aura.spellId) {
-                        playerAuraChanges.push_back((*auraList)[slot].spellId);
-                        playerAuraChanges.push_back(aura.spellId);
+                        went.emplace_back(slot, (*auraList)[slot].spellId);
+                        came.emplace_back(slot, aura.spellId);
                     }
                 }
+                std::stable_sort(went.begin(), went.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+                std::stable_sort(came.begin(), came.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+                for (const auto& w : went) playerAuraChanges.push_back(w.second);
+                for (const auto& c : came) playerAuraChanges.push_back(c.second);
             }
         }
         // 0x0072f5d0: whether an aura came or went - a slot sent empty, an
@@ -6301,35 +6308,36 @@ void SpellHandler::handleAuraUpdate(network::Packet& packet, bool isAll) {
             }
         }
 
-        // 0x00722090 / 0x00727760: an aura of a stance bar spell that is no
-        // shapeshift (aura 36) - a paladin's aura, a presence - came or went. A
-        // real form says so through its form field instead (0x006da130).
+        // 0x00722090 / 0x00727760, once per aura that came or went: every
+        // action slot that casts its spell says so (0x005aab10:
+        // ACTIONBAR_SLOT_CHANGED with the slot), then, for a stance bar spell
+        // that is no shapeshift (aura 36) - a paladin's aura, a presence -
+        // UPDATE_SHAPESHIFT_FORM (0x0053bd40, 0x007fde50). A switch of auras
+        // says it twice, once for the one gone and once for the new one. A
+        // whole list (SMSG_AURA_UPDATE_ALL, 0x0072f5d0 param_3) says only the
+        // slots of the auras it holds. A real form says so through its form
+        // field instead (0x006da130).
         if (!playerAuraChanges.empty() && owner_.addonEventCallbackRef()) {
-            // First, for each aura spell that came or went, every action
-            // slot that casts it says so (0x005aab10: ACTIONBAR_SLOT_CHANGED
-            // with the slot). The slot's spell is 0x005a8c30's: the spell
-            // itself, or what a macro shows (0x005a89f0) unless that is an
-            // item or a pet's spell; an item slot answers no spell there
-            // (0x005a89b0 gives the item, not its spell).
+            // The slot's spell is 0x005a8c30's: the spell itself, or what a
+            // macro shows (0x005a89f0) unless that is an item or a pet's
+            // spell; an item slot answers no spell there (0x005a89b0 gives the
+            // item, not its spell).
             const auto& bar = owner_.getActionBar();
             const auto slotSpell = [&](const ActionBarSlot& slot) -> uint32_t {
                 if (slot.type == ActionBarSlot::SPELL) return slot.id;
                 if (slot.type == ActionBarSlot::MACRO) return owner_.macroShownSpell(slot.id);
                 return 0;
             };
+            const auto forms = owner_.stanceBarSpells();
             for (const uint32_t spell : playerAuraChanges) {
                 if (spell == 0) continue;
                 for (size_t i = 0; i < bar.size() && i < 0x90; ++i)
                     if (slotSpell(bar[i]) == spell)
                         owner_.addonEventCallbackRef()("ACTIONBAR_SLOT_CHANGED", {std::to_string(i + 1)});
+                if (!isAll && std::find(forms.begin(), forms.end(), spell) != forms.end() &&
+                    !owner_.spellAppliesAura(spell, kAuraModShapeshift))
+                    owner_.addonEventCallbackRef()("UPDATE_SHAPESHIFT_FORM", {});
             }
-            const auto forms = owner_.stanceBarSpells();
-            const bool barSpellChanged = std::any_of(forms.begin(), forms.end(), [&](uint32_t spell) {
-                return std::find(playerAuraChanges.begin(), playerAuraChanges.end(), spell) !=
-                           playerAuraChanges.end() &&
-                       !owner_.spellAppliesAura(spell, kAuraModShapeshift);
-            });
-            if (barSpellChanged) owner_.addonEventCallbackRef()("UPDATE_SHAPESHIFT_FORM", {});
         }
 
         noteTrackingAuras(playerAuraChanges, *auraList);
