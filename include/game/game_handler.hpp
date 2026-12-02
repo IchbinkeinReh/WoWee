@@ -1945,11 +1945,16 @@ public:
         bool     isActive   = false;  // true = the pet that is out, not stabled
     };
     bool isStableWindowOpen() const { return stableWindowOpen_; }
-    void closeStableWindow() {
-        const bool wasOpen = stableWindowOpen_;
+    /// 0x005a0f10(forced) / 0x005a1160: with a stable master held (0x00c0f6c0,
+    /// set by the list 0x005a11a0 - an Open Stable aura's list names none),
+    /// or forced - an Open Stable aura (292) taken off the player (0x0071e930)
+    /// - the master let go and PET_STABLE_CLOSED.
+    void closeStableWindow(bool forced = false) {
+        const bool held = stableWindowOpen_ && stableMasterGuid_ != 0;
         stableWindowOpen_ = false;
+        stableMasterGuid_ = 0;
         // The stable window hides on this and nothing else.
-        if (wasOpen && addonEventCallback_) addonEventCallback_("PET_STABLE_CLOSED", {});
+        if ((held || forced) && addonEventCallback_) addonEventCallback_("PET_STABLE_CLOSED", {});
     }
     uint64_t getStableMasterGuid() const { return stableMasterGuid_; }
     uint8_t  getStableSlots() const { return stableNumSlots_; }

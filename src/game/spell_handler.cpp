@@ -6277,6 +6277,10 @@ void SpellHandler::handleAuraUpdate(network::Packet& packet, bool isAll) {
                 // Aura 233 on the player (0x00724820, 0x0071e930 ->
                 // 0x006d73b0): the entry and flags it names, none once gone.
                 if (data.guid != owner_.getPlayerGuid()) continue;
+                // Aura 292 (Open Stable) taken off the player (0x0071e930 case
+                // 0x124): the stable closed whether held or not,
+                // 0x005a0f10(1) - PET_STABLE_CLOSED.
+                if (was != 0 && owner_.spellAppliesAura(was, 292)) owner_.closeStableWindow(true);
                 const auto morphOf = [&](uint32_t spell) -> const GameHandler::SpellNameEntry* {
                     if (spell == 0 || !owner_.spellAppliesAura(spell, 233)) return nullptr;
                     const auto f = owner_.spellNameCacheRef().find(spell);

@@ -7633,6 +7633,17 @@ TEST_CASE("the Open Stable aura reaches the stable without a master (0x005a19c0)
     result(0x08);
     result(0x09);
     CHECK(lists() == before + 3);
+    // The aura taken off (0x0071e930 case 0x124 -> 0x005a0f10(1)): the stable
+    // closed although none is held - PET_STABLE_CLOSED all the same.
+    REQUIRE_FALSE(s.handler().isStableWindowOpen());
+    ui.run("closed = 0 local f = CreateFrame('Frame') f:RegisterEvent('PET_STABLE_CLOSED') "
+           "f:SetScript('OnEvent', function() closed = closed + 1 end)");
+    wowee::network::Packet gone(wowee::game::wireOpcode(Opcode::SMSG_AURA_UPDATE));
+    gone.writePackedGuid(Session::kPlayerGuid);
+    gone.writeUInt8(0);
+    gone.writeUInt32(0);
+    s.receive(gone);
+    CHECK(ui.is("closed == 1"));
 }
 
 // Shapes of a few answers without their state, as 12340 gives them:
