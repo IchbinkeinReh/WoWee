@@ -1574,6 +1574,24 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
     // Only enter IN_GAME when this is the final map (no deferred entry pending).
     app_.setState(AppState::IN_GAME);
 
+    // After the entry list's PLAYER_ENTERING_WORLD, 0x006e7f50 asks the
+    // player's health (0x00520f70): below one PLAYER_DEAD (the interface's
+    // DEATH dialog; the cursor put down, 0x00519280(1, 1)), else PLAYER_ALIVE
+    // - a ghost too. It runs for every new active player, the login's and
+    // each other map's (SMSG_NEW_WORLD builds the player anew).
+    const auto sayPlayerLife = [this](bool decideTimer) {
+        if (!addonManager_ || !gameHandler_ || gameHandler_->getPlayerGuid() == 0) return;
+        const auto self = gameHandler_->getEntityManager().getEntity(gameHandler_->getPlayerGuid());
+        const uint16_t healthIndex = game::fieldIndex(game::UF::UNIT_FIELD_HEALTH);
+        if (!self || healthIndex == 0xFFFF) return;
+        if (static_cast<int32_t>(self->getField(healthIndex)) < 1) {
+            if (decideTimer) gameHandler_->decideReleaseTimer();
+            addonManager_->fireEvent("PLAYER_DEAD");
+        } else {
+            addonManager_->fireEvent("PLAYER_ALIVE");
+        }
+    };
+
     // Load addons once per session on first world entry
     if (addonManager_ && !app_.addonsLoaded_) {
         // Set character name for per-character SavedVariables
@@ -1646,25 +1664,15 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
         }
         addonManager_->fireEvent("PLAYER_LOGIN");
         addonManager_->fireEvent("PLAYER_ENTERING_WORLD");
+        // Right after it the entry list sets up the map's minimap
+        // (0x005831c0 -> 0x007f6730): MINIMAP_UPDATE_ZOOM.
+        addonManager_->fireEvent("MINIMAP_UPDATE_ZOOM");
         if (gameHandler_) gameHandler_->sayFightOnEntry();
-        // Then 0x006e7f50 asks the player's health (0x00520f70): below one
-        // PLAYER_DEAD (the interface's DEATH dialog; the cursor put down,
-        // 0x00519280(1, 1)), else PLAYER_ALIVE - a ghost too. The login's
-        // own PLAYER_DEAD went to nobody here, so a character logged out as a
-        // corpse came back with no release dialog. The release countdown is
-        // decided first, as handleLoginVerifyWorld does: the dialog reads it.
-        if (gameHandler_ && gameHandler_->getPlayerGuid() != 0) {
-            const auto self = gameHandler_->getEntityManager().getEntity(gameHandler_->getPlayerGuid());
-            const uint16_t healthIndex = game::fieldIndex(game::UF::UNIT_FIELD_HEALTH);
-            if (self && healthIndex != 0xFFFF) {
-                if (static_cast<int32_t>(self->getField(healthIndex)) < 1) {
-                    gameHandler_->decideReleaseTimer();
-                    addonManager_->fireEvent("PLAYER_DEAD");
-                } else {
-                    addonManager_->fireEvent("PLAYER_ALIVE");
-                }
-            }
-        }
+        // Then the player's life (0x00520f70). The login's own PLAYER_DEAD
+        // went to nobody here, so a character logged out as a corpse came
+        // back with no release dialog. The release countdown is decided
+        // first, as handleLoginVerifyWorld does: the dialog reads it.
+        sayPlayerLife(true);
         // What the login said about reputation, said again to an interface that
         // was not there to hear it. The client is already listening when
         // SMSG_INITIALIZE_FACTIONS (0x005d2e30) and the player's watched-faction
@@ -1679,7 +1687,12 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
     } else if (addonManager_ && app_.addonsLoaded_) {
         // Subsequent world entries (e.g. teleport, instance entry)
         addonManager_->fireEvent("PLAYER_ENTERING_WORLD");
+        addonManager_->fireEvent("MINIMAP_UPDATE_ZOOM");  // 0x005831c0 -> 0x007f6730
         if (gameHandler_) gameHandler_->sayFightOnEntry();
+        // Then the player's life (0x00520f70), as at the login: alive
+        // PLAYER_ALIVE, a corpse carried to another map PLAYER_DEAD with the
+        // countdown its death decided.
+        sayPlayerLife(false);
         // A transfer resends SMSG_INITIALIZE_FACTIONS ahead of the player
         // object, so its UPDATE_FACTION found UnitLevel("player") at 0 and put
         // the experience bar back over the max-level bar. The client's own
