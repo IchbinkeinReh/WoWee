@@ -1427,9 +1427,14 @@ void QuestHandler::dismissQuestDetails(bool announce) {
     // an echo: the panel is told to close by its own closing. It is absorbed
     // today only because OnHide is deferred a frame, and it is the reason
     // OnHide cannot simply be made synchronous.
-    if (announce && owner_.addonEventCallbackRef()) {
-        owner_.addonEventCallbackRef()("QUEST_FINISHED", {});
-    }
+    if (announce) releaseQuestGiver();
+}
+
+void QuestHandler::releaseQuestGiver() {
+    // 0x0058ca70(0, ...) and AcceptQuest (0x0058cd20): the giver let go, and
+    // QUEST_FINISHED only when one was held - never for a page with none.
+    if (std::exchange(questGiverHeld_, 0) == 0) return;
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("QUEST_FINISHED", {});
 }
 
 void QuestHandler::declineQuest(bool announce) {
@@ -1510,10 +1515,13 @@ void QuestHandler::closeGossip() {
 }
 
 void QuestHandler::closeQuestGreeting() {
-    if (!isQuestGreetingOpen()) return;
-    closeGossip();
-    gossipIsQuestGreeting_ = false;
-    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("QUEST_FINISHED", {});
+    if (isQuestGreetingOpen()) {
+        closeGossip();
+        gossipIsQuestGreeting_ = false;
+    }
+    // Also a giver held with no page up - after GetQuestReward, until the
+    // turn-in: CloseQuest (0x0058dd30) lets it go then too.
+    releaseQuestGiver();
 }
 
 // 0x0058a550: GOSSIP_CLOSED (0x11c) where a gossip is let go, and not where
@@ -1570,9 +1578,7 @@ void QuestHandler::closeQuestRequestItems(bool announce) {
     // QUEST_COMPLETE and hides on this, so without it the window would open and
     // stay open over whatever came next - unless the interface is the one
     // closing it, in which case see dismissQuestDetails.
-    if (announce && owner_.addonEventCallbackRef()) {
-        owner_.addonEventCallbackRef()("QUEST_FINISHED", {});
-    }
+    if (announce) releaseQuestGiver();
 }
 
 void QuestHandler::chooseQuestReward(uint32_t rewardIndex) {
@@ -1624,24 +1630,24 @@ void QuestHandler::tellQuestSharerDeclined() {
 }
 
 void QuestHandler::endQuestFrameByRealm() {
-    // 0x0058ca70 with nothing to follow: only where a quest page is held -
-    // shown, or asked of the realm by CompleteQuest / GetQuestReward.
-    const bool held = questDetailsOpen_ || questRequestItemsOpen_ || questOfferRewardOpen_ ||
-                      pendingTurnInQuestId_ != 0;
-    if (!held) return;
+    // 0x0058ca70 with nothing to follow: only where the giver is held (a
+    // page shown, the list, or a reward chosen and not yet turned in).
+    if (questGiverHeld_ == 0) return;
+    if (isQuestGreetingOpen()) {
+        closeGossip();
+        gossipIsQuestGreeting_ = false;
+    }
     questDetailsOpen_ = false;
     questRequestItemsOpen_ = false;
     questOfferRewardOpen_ = false;
     pendingTurnInQuestId_ = 0;
-    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("QUEST_FINISHED", {});
+    releaseQuestGiver();
 }
 
 void QuestHandler::closeQuestOfferReward(bool announce) {
     questOfferRewardOpen_ = false;
     currentQuestOfferReward_ = QuestOfferRewardData{};
-    if (announce && owner_.addonEventCallbackRef()) {
-        owner_.addonEventCallbackRef()("QUEST_FINISHED", {});
-    }
+    if (announce) releaseQuestGiver();
 }
 
 void QuestHandler::abandonQuest(uint32_t questId) {
@@ -2329,10 +2335,11 @@ void QuestHandler::announceTurnIn(uint32_t questId, const TurnIn& turnIn) {
     if (turnIn.chosenItemId != 0) owner_.announceQuestRewardItem(turnIn.chosenItemId, 0);
     // QUEST_FINISHED, only for a quest with no next one in its chain:
     // 0x0058ca70(next != 0, ...) keeps the frame up for the next quest's
-    // details.
+    // details - and, as every 0x0058ca70(0), only with the giver still held
+    // (a frame closed after GetQuestReward, or a turn-in with no giver, says
+    // nothing here).
     const auto next = questNextInChain().find(questId);
-    if ((next == questNextInChain().end() || next->second == 0) && owner_.addonEventCallbackRef())
-        owner_.addonEventCallbackRef()("QUEST_FINISHED", {});
+    if (next == questNextInChain().end() || next->second == 0) releaseQuestGiver();
 }
 
 void QuestHandler::noteQuestAdded(uint32_t questId) {
@@ -2527,6 +2534,7 @@ void QuestHandler::handleQuestgiverQuestList(network::Packet& packet) {
     // are the player's (T465).
     questFrameTexts_.greeting = questGreeting_.empty() ? " " : resolveTextTokens(questGreeting_, owner_);
     questFrameTexts_.giver = data.npcGuid;  // 0x00c0d648
+    questGiverHeld_ = data.npcGuid;
     // The giver's (delay, emote) pair (0x006d0240 -> 0x0071a260).
     std::vector<DialogEmote> listEmotes;
     if (packet.hasRemaining(8)) {
@@ -2955,8 +2963,9 @@ void QuestHandler::handleQuestDetails(network::Packet& packet) {
     currentQuestDetails_ = data;
     questFrameFlags_ = data.questFlags;
     questFrameTexts_.giver = data.npcGuid;  // 0x00c0d648 (0x0058c5a0)
+    questGiverHeld_ = data.npcGuid;
     questFrameTexts_.title = data.title.empty() ? " " : data.title;
-    questFrameTexts_.quest = data.details.empty() ? " " : data.details;
+    questFrameTexts_.quest =data.details.empty() ? " " : data.details;
     questFrameTexts_.objective = data.objectives;
     writeQuestFrameRewards(data.rewardItems, data.rewardChoiceItems, data.rewardMoney, data.rewardXp,
                            data.rewardHonor, data.rewardTalents, data.rewardArenaPoints, data.rewardSpellId,
@@ -3027,8 +3036,9 @@ void QuestHandler::handleQuestRequestItems(network::Packet& packet) {
     currentQuestRequestItems_ = data;
     questFrameFlags_ = data.questFlags;
     questFrameTexts_.giver = data.npcGuid;  // 0x00c0d648 (0x0058c5a0)
+    questGiverHeld_ = data.npcGuid;
     questFrameTexts_.title = data.title.empty() ? " " : data.title;
-    questFrameTexts_.progress = data.completionText.empty() ? " " : data.completionText;
+    questFrameTexts_.progress =data.completionText.empty() ? " " : data.completionText;
     // 0x0058ba80: the required items and the money to get; the reward slots
     // of the last details or reward packet stay.
     questFrameRewards_.required.clear();
@@ -3102,8 +3112,9 @@ void QuestHandler::handleQuestOfferReward(network::Packet& packet) {
     currentQuestOfferReward_ = data;
     questFrameFlags_ = data.questFlags;
     questFrameTexts_.giver = data.npcGuid;  // 0x00c0d648 (0x0058c5a0)
+    questGiverHeld_ = data.npcGuid;
     questFrameTexts_.title = data.title.empty() ? " " : data.title;
-    questFrameTexts_.reward = data.rewardText.empty() ? " " : data.rewardText;
+    questFrameTexts_.reward =data.rewardText.empty() ? " " : data.rewardText;
     writeQuestFrameRewards(data.fixedRewards, data.choiceRewards, data.rewardMoney, data.rewardXp,
                            data.rewardHonor, data.rewardTalents, data.rewardArenaPoints, data.rewardSpellId,
                            data.rewardSpellCastId, data.rewardTitleId);

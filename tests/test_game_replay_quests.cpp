@@ -698,6 +698,46 @@ TEST_CASE("the quest frame closes once, when the realm says so", "[replay][quest
     s.handler().setAddonEventCallback(nullptr);
 }
 
+// 0x0058ca70(0, ...) says QUEST_FINISHED only with the giver (0x00c0d648) held:
+// a turn-in with no giver says nothing, and the frame closed after
+// GetQuestReward (CloseQuest, 0x0058dd30) lets the giver go itself - the
+// turn-in after it says nothing more.
+TEST_CASE("QUEST_FINISHED only lets go a held quest giver", "[replay][quest]") {
+    Session s;
+    s.setConnected(true);
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181}});
+    int finished = 0;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>&) {
+        finished += name == "QUEST_FINISHED";
+    });
+    s.receive(questAnswer(9387, "wotlk"));
+    const auto complete = [&] {
+        wowee::network::Packet done(wowee::game::wireOpcode(Opcode::SMSG_QUESTGIVER_QUEST_COMPLETE));
+        for (uint32_t v : {9387u, 0u, 0u, 0u, 0u, 0u, 0u}) done.writeUInt32(v);
+        s.receive(done);
+    };
+    complete();
+    CHECK(finished == 0);   // no giver held
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_QUESTGIVER_OFFER_REWARD));
+    p.writeUInt64(0xF130000BEC00150Eull);
+    p.writeUInt32(9387);
+    p.writeString("Title");
+    p.writeString("Text");
+    p.writeUInt8(0);
+    for (int i = 0; i < 60; ++i) p.writeUInt32(0);
+    s.receive(p);
+    REQUIRE(s.handler().isQuestOfferRewardOpen());
+    s.handler().chooseQuestReward(0);
+    CHECK(finished == 0);
+    s.handler().closeQuestGreeting();   // CloseQuest with no page up
+    CHECK(finished == 1);
+    complete();
+    CHECK(finished == 1);
+    s.handler().closeQuestGreeting();
+    CHECK(finished == 1);
+    s.handler().setAddonEventCallback(nullptr);
+}
+
 // 0x006d0e10: the 'completed' line takes its title from the quest cache
 // (0x0067de90), so a quest that is not in the log is named as well.
 TEST_CASE("a quest completed outside the log is named from the quest cache", "[replay][quest]") {

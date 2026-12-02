@@ -57,8 +57,12 @@ public:
     void closeGossip();
     /// The quest frame's greeting list let go as any quest page is
     /// (0x0058ca70): the giver cleared and QUEST_FINISHED, which hides
-    /// QuestFrame. Nothing where no greeting is open.
+    /// QuestFrame - also for a giver held with no page up (after
+    /// GetQuestReward). Nothing where no giver is held.
     void closeQuestGreeting();
+    /// Lets the giver (0x00c0d648) go and says QUEST_FINISHED (0x121) if one
+    /// was held (0x0058ca70(0, ...)).
+    void releaseQuestGiver();
     void offerQuestFromItem(uint64_t itemGuid, uint32_t questId);
 
     [[nodiscard]] bool isGossipWindowOpen() const { return gossipWindowOpen_; }
@@ -460,6 +464,7 @@ public:
         pendingQuestQueryIds_.clear();
         npcQuestStatus_.clear();
         questFrameTexts_ = QuestFrameTexts{};
+        questGiverHeld_ = 0;  // 0x0058b940, nothing said
         gossipTables_.options.clear();  // 0x0058ab20 -> 0x0058a7b0
         gossipTables_.quests.clear();
         // 0x0058b940: the slots (0x0058b7d0) and the money to get; the reward
@@ -513,6 +518,11 @@ private:
     GossipMessageData gossipTables_;
     std::string questGreeting_;
     QuestFrameTexts questFrameTexts_;
+    /// The quest frame's giver (0x00c0d648), stored with every quest page and
+    /// the giver's list (0x0058c5a0) and let go by 0x0058ca70(0) / AcceptQuest
+    /// - which raise QUEST_FINISHED only when one is held. It stays held after
+    /// GetQuestReward until the turn-in (or a close) lets it go.
+    uint64_t questGiverHeld_ = 0;
     QuestFrameRewards questFrameRewards_;
     /// 0x0058dd50's part of it, for the details and the reward packet alike.
     void writeQuestFrameRewards(const std::vector<QuestRewardItem>& rewards,

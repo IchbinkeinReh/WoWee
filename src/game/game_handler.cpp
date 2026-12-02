@@ -4564,7 +4564,13 @@ void GameHandler::closeInteractionWindow(go_interaction::Window window) {
             // to it - MSG_QUEST_PUSH_RESULT with the sharer (or the player),
             // quest 0 and 3 - then QUEST_FINISHED (event 0x121).
             const bool questDetails = isQuestDetailsOpen();
-            if (!questDetails && !isQuestRequestItemsOpen() && !isQuestOfferRewardOpen()) break;
+            if (!questDetails && !isQuestRequestItemsOpen() && !isQuestOfferRewardOpen()) {
+                // No page up, but the giver may still be held (a reward
+                // chosen, the turn-in not yet come): the world left lets it
+                // go with QUEST_FINISHED (0x0058dd30).
+                if (questHandler_) questHandler_->releaseQuestGiver();
+                break;
+            }
             const uint64_t giver = questDetails ? getQuestDetails().npcGuid
                                  : isQuestRequestItemsOpen() ? getQuestRequestItems().npcGuid
                                  : getQuestOfferReward().npcGuid;
