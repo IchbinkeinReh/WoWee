@@ -234,6 +234,12 @@ public:
     /// CreatureModelData height times its scale. Nothing when it has no
     /// model drawn, or neither attachment nor a height.
     std::optional<glm::vec3> unitNamePosition(uint64_t guid) const;
+    /// The height a unit's name is sized by (0x007e5420 -> 0x00717ad0): its
+    /// display's CreatureModelData box, top less bottom, times the scale the
+    /// model is drawn at - not where its name attachment happens to be, so a
+    /// lying corpse is sized as it was standing. Nothing without a model or
+    /// a box.
+    std::optional<float> unitNameModelHeight(uint64_t guid) const;
     /// The frame a questgiver's mark hangs on: a unit's name attachment
     /// (0x00719310) or a game object's (0x0070cf30). Nothing without one.
     std::optional<glm::mat4> questMarkerFrame(uint64_t guid) const;

@@ -448,11 +448,11 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
         }();
         if (text.empty()) return;
 
-        // 0x007e5420: a fifth of a yard tall, more for a big model, measured
-        // on screen through the projection at the anchor's depth.
-        float modelHeight = 0.0f;
-        if (const glm::vec3* base = modelBase(place)) modelHeight = anchor.z - base->z;
-        const float yards = un::textHeight(modelHeight);
+        // 0x007e5420: a fifth of a yard tall, more for a big model (its
+        // CreatureModelData height times its scale, 0x00717ad0 - not the
+        // name attachment's height, which drops with a lying corpse),
+        // measured on screen through the projection at the anchor's depth.
+        const float yards = un::textHeight(app.getUnitNameModelHeight(guid).value_or(0.0f));
         // Sized for no nearer than nameSizingDepth, then laid into the world
         // at the anchor's true depth, so up close it holds that size on screen.
         const float sizingW = rendering::unit_name_anchor::nameSizingDepth(clipW);

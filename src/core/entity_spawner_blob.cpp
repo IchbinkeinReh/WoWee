@@ -254,4 +254,22 @@ std::optional<glm::vec3> EntitySpawner::unitNamePosition(uint64_t guid) const {
     return una::fallbackNamePosition(position, height, scale);
 }
 
+std::optional<float> EntitySpawner::unitNameModelHeight(uint64_t guid) const {
+    const auto* characters = renderer_ ? renderer_->queryCharacterRenderer() : nullptr;
+    if (!characters || !gameHandler_) return std::nullopt;
+    const uint32_t instanceId = characterInstanceIdForGuid(guid);
+    glm::mat4 frame;
+    if (instanceId == 0 || !characters->getInstanceFrame(instanceId, frame)) return std::nullopt;
+    auto entity = gameHandler_->getEntityManager().getEntity(guid);
+    if (!entity || !entity->isUnit()) return std::nullopt;
+    // 0x00717a20: the unit's display (a morph's too) to its model's row.
+    uint32_t displayId = static_cast<const game::Unit&>(*entity).getDisplayId();
+    if (auto d = creatureDisplayIds_.find(guid); d != creatureDisplayIds_.end()) displayId = d->second;
+    const ModelGeoBox* box = geoBoxForDisplay(displayId);
+    if (!box) return std::nullopt;
+    // Row +0x58 less +0x4c (GeoBoxMaxZ, GeoBoxMinZ) times vtable +0x7c
+    // (0x0071c0e0: the object, display and model scales the frame carries).
+    return (box->box.max.z - box->box.min.z) * glm::length(glm::vec3(frame[0]));
+}
+
 }  // namespace wowee::core

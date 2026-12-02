@@ -8862,6 +8862,10 @@ std::optional<glm::vec3> Application::getUnitNamePosition(uint64_t guid) const {
     return entitySpawner_ ? entitySpawner_->unitNamePosition(guid) : std::nullopt;
 }
 
+std::optional<float> Application::getUnitNameModelHeight(uint64_t guid) const {
+    return entitySpawner_ ? entitySpawner_->unitNameModelHeight(guid) : std::nullopt;
+}
+
 std::optional<std::pair<glm::vec3, float>> Application::getSelectionCircle(uint64_t guid) const {
     if (!entitySpawner_) return std::nullopt;
     const auto placement = entitySpawner_->selectionCircle(guid);
