@@ -1606,7 +1606,11 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
         // to an interface 12340 already has at that point, ahead of
         // PLAYER_LOGIN; here the creation came before the interface, so it
         // is said again now (V794 (b)).
+        // Before it, from the unit's own creation (0x0073fcc0 -> 0x0072e3a0
+        // -> 0x006d66e0), PVPQUEUE_ANYWHERE_UPDATE_AVAILABLE (0x26f) - lost
+        // to nobody here as well.
         if (gameHandler_ && gameHandler_->getPlayerGuid() != 0) {
+            addonManager_->fireEvent("PVPQUEUE_ANYWHERE_UPDATE_AVAILABLE");
             addonManager_->fireEvent("TABARD_CANSAVE_CHANGED");
             for (const auto& token : gameHandler_->unitTokensForGuid(gameHandler_->getPlayerGuid()))
                 addonManager_->fireEvent("PLAYER_GUILD_UPDATE", {token});
