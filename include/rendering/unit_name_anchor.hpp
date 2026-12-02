@@ -46,21 +46,18 @@ inline float pixelsPerYard(float proj11, float screenH, float clipW) {
     return (proj11 < 0.0f ? -proj11 : proj11) * 0.5f * screenH / clipW;
 }
 
-/// The nearest view depth a name is sized for. A name is world text, a fifth
-/// of a yard tall, so its size on screen grows as 1/depth; with the near clip
-/// at the client's 0.2 a unit right by the camera - an NPC behind or under it
-/// in a tight room - is still drawn, and its name filled half the screen. Up
-/// close it keeps the size it has at this depth, about 40 pixels on a
-/// 1080-line screen.
-inline constexpr float kNameNearestSizingDepth = 5.0f;
-inline float nameSizingDepth(float clipW) {
-    return clipW > kNameNearestSizingDepth ? clipW : kNameNearestSizingDepth;
-}
+/// The largest size a name's glyphs are baked at: the ladder's step over 100
+/// pixels. A name is world text and grows as 1/depth with no bound
+/// (0x007e5640 and the world string batch 0x006c53a0 have none), so a unit
+/// by the camera has a name a good part of the screen tall; that one is this
+/// bake scaled up rather than a font size of its own in the atlas.
+inline constexpr float kLargestNameBake = 108.0f;
 
 /// The pixel size a name's glyphs are rasterized at, for a name `px` pixels
 /// tall on screen: the step at or just over it on a ladder of quarter octaves from 4
-/// (4, 5, 6, 7, 8, 10, 11, 13, 16, 19, 23, 27, 32, 38, 45...), the text then
-/// laid out at that size and scaled by px / bake into the world.
+/// (4, 5, 6, 7, 8, 10, 11, 13, 16, 19, 23, 27, 32, 38, 45...), at most
+/// kLargestNameBake, the text then laid out at that size and scaled by
+/// px / bake into the world.
 ///
 /// A name's size on screen follows its distance continuously, and the
 /// interface's font atlas bakes every whole pixel size it is asked for as
@@ -75,7 +72,8 @@ inline float nameBakeSize(float px) {
     if (!(px > kSmallest)) return kSmallest;
     const float step = glm::ceil(4.0f * glm::log2(px / kSmallest) - 1e-4f);
     // Whole pixels, as the atlas bakes them.
-    return glm::round(kSmallest * glm::exp2(step * 0.25f));
+    const float bake = glm::round(kSmallest * glm::exp2(step * 0.25f));
+    return bake < kLargestNameBake ? bake : kLargestNameBake;
 }
 
 /// A point of text laid out on screen, as its offset in that plane through

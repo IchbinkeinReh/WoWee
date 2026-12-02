@@ -453,10 +453,9 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
         // name attachment's height, which drops with a lying corpse),
         // measured on screen through the projection at the anchor's depth.
         const float yards = un::textHeight(app.getUnitNameModelHeight(guid).value_or(0.0f));
-        // Sized for no nearer than nameSizingDepth, then laid into the world
-        // at the anchor's true depth, so up close it holds that size on screen.
-        const float sizingW = rendering::unit_name_anchor::nameSizingDepth(clipW);
-        const float px = yards * std::abs(proj[1][1]) * 0.5f * screenH / sizingW;
+        // World text: its size on screen is its height at the anchor's depth,
+        // however near (no clamp in 0x007e5640 or the batch 0x006c53a0).
+        const float px = yards * rendering::unit_name_anchor::pixelsPerYard(proj[1][1], screenH, clipW);
         if (px < 1.0f) return;
 
         const ImU32 color = toU32(targetCircleColor(gameHandler, unit), 255);
@@ -486,7 +485,7 @@ void GameScreen::renderNameplates(game::GameHandler& gameHandler) {
         const uint8_t mark = gameHandler.getEntityRaidMark(guid);
         if (mark < game::GameHandler::kRaidMarkCount && gameHandler.isUiVisible()) {
             if (VkDescriptorSet tex = getRaidTargetIcon(mark, assets)) {
-                const float iconPx = std::abs(proj[1][1]) * 0.5f * screenH / sizingW;
+                const float iconPx = rendering::unit_name_anchor::pixelsPerYard(proj[1][1], screenH, clipW);
                 const int alpha = un::raidIconAlpha(glm::distance(camPos, anchor));
                 const float top = at->y - size.y - iconPx;
                 drawList->AddImage((ImTextureID)(uintptr_t)tex, ImVec2(at->x - iconPx * 0.5f, top),

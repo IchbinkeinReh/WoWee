@@ -83,15 +83,15 @@ TEST_CASE("a yard of name is as many pixels as its height says", "[unit_name_anc
     CHECK(una::pixelsPerYard(1.5f, 1000.0f, 20.0f) == Catch::Approx(37.5f));
 }
 
-TEST_CASE("a name up against the camera keeps the size it has a few yards off", "[unit_name_anchor]") {
-    // Past the sizing depth a name is world text, smaller with distance.
-    CHECK(una::nameSizingDepth(12.0f) == 12.0f);
-    // Nearer, it is sized as at that depth: at the 0.2 near clip a fifth of a
-    // yard of text was a whole screen tall.
-    CHECK(una::nameSizingDepth(0.3f) == una::kNameNearestSizingDepth);
-    const float atNearClip = 0.2f * una::pixelsPerYard(1.96f, 1080.0f, una::nameSizingDepth(0.2f));
-    CHECK(atNearClip < 50.0f);
-    CHECK(atNearClip == Catch::Approx(0.2f * una::pixelsPerYard(1.96f, 1080.0f, una::kNameNearestSizingDepth)));
+TEST_CASE("a name up against the camera is world text all the way in (T600)", "[unit_name_anchor]") {
+    // 0x007e5640 has no near limit: a fifth of a yard at half the depth is
+    // twice the size on screen, down to the near clip.
+    const float at10 = 0.2f * una::pixelsPerYard(1.96f, 1080.0f, 10.0f);
+    const float at1 = 0.2f * una::pixelsPerYard(1.96f, 1080.0f, 1.0f);
+    CHECK(at1 == Catch::Approx(10.0f * at10));
+    // Its glyphs are not baked at that size: the largest bake scaled up.
+    CHECK(una::nameBakeSize(at1) == una::kLargestNameBake);
+    CHECK(una::nameBakeSize(1000.0f) == una::kLargestNameBake);
 }
 
 TEST_CASE("a name's glyphs are baked at few sizes, near the size drawn", "[unit_name_anchor]") {
