@@ -4661,7 +4661,7 @@ void GameHandler::capturePointGone(uint64_t guid) {
     // 0x00549440(state, 0), the frame's lines again (0x00546310), and
     // UPDATE_WORLD_STATES (0x1d0).
     it->second = 0;
-    fireAddonEvent("UPDATE_WORLD_STATES", {});
+    sayWorldStates();
 }
 
 void GameHandler::tickCapturePointWarning() {

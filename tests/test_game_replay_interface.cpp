@@ -10726,6 +10726,21 @@ TEST_CASE("INIT_WORLD_STATES keeps the values it does not name (0x00549440)", "[
     CHECK(ui.is("n == 2"));
     s.receive(init(1, 14, {{4001, 1}}));
     CHECK(ui.is("n == 3"));
+    // V829 (c): said while no interface was loaded (a login's INIT), it is
+    // said once more when the interface is there - once only.
+    s.handler().setInterfaceLoaded(false);
+    s.receive(init(530, 3483, {{4001, 1}}));
+    CHECK(ui.is("n == 4"));
+    s.handler().sayWorldStatesUnheard();
+    CHECK(ui.is("n == 5"));
+    s.handler().sayWorldStatesUnheard();
+    CHECK(ui.is("n == 5"));
+    // Heard at once: nothing owed.
+    s.handler().setInterfaceLoaded(true);
+    s.receive(init(571, 4395, {{4001, 1}}));
+    CHECK(ui.is("n == 6"));
+    s.handler().sayWorldStatesUnheard();
+    CHECK(ui.is("n == 6"));
 }
 
 // FIXER CJ: SMSG_SPIRIT_HEALER_CONFIRM (0x006db010) asks only a ghost, and

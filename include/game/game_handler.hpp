@@ -1797,6 +1797,9 @@ public:
     /// the first world entry comes before it, and the questions asked then are
     /// asked again from here, where their events can be heard.
     void setInterfaceLoaded(bool loaded);
+    /// UPDATE_WORLD_STATES said while no interface was loaded (the login's
+    /// SMSG_INIT_WORLD_STATES), said again once - V829 (c).
+    void sayWorldStatesUnheard();
     /// CMSG_SET_ACTIONBAR_TOGGLES: the multi-bars shown, bits 0 to 3, u8
     /// (0x005a8290).
     void sendActionBarToggles(uint8_t mask);
@@ -7474,6 +7477,9 @@ private:
     /// 0x00548970 / 0x00513960: the place or the phases moved, the lines
     /// chosen again. True when anything moved.
     bool setWorldStateUiPlace(const world_state_ui::Place& place);
+    /// UPDATE_WORLD_STATES (0x1d0), noted when no interface hears it.
+    void sayWorldStates();
+    bool worldStatesUnheard_ = false;
     // The active non-combat companion and the spell that called it. Re-casting
     // that spell dismisses rather than re-summons, which is how a companion is
     // put away: it has no aura to cancel from the buff bar, so this toggle is

@@ -19,8 +19,24 @@ void GameHandler::registerWorldStateUiOpcodes() {
         if (!packet.hasRemaining(4)) return;
         world_state_ui::Place place = worldStateUiPlace_;
         place.phaseMask = packet.readUInt32();
-        if (setWorldStateUiPlace(place)) fireAddonEvent("UPDATE_WORLD_STATES", {});
+        if (setWorldStateUiPlace(place)) sayWorldStates();
     };
+}
+
+void GameHandler::sayWorldStates() {
+    // 12340 has FrameXML loaded before the world entry, so the login's
+    // SMSG_INIT_WORLD_STATES (0x00526530 case 0x2c2) is heard; here the
+    // interface is loaded after it at every login (a relog unloads it), and
+    // the event went to no one (V829 (c)). Kept to be said once the
+    // interface is there (sayWorldStatesUnheard).
+    if (!interfaceLoaded_) worldStatesUnheard_ = true;
+    fireAddonEvent("UPDATE_WORLD_STATES", {});
+}
+
+void GameHandler::sayWorldStatesUnheard() {
+    if (!worldStatesUnheard_) return;
+    worldStatesUnheard_ = false;
+    fireAddonEvent("UPDATE_WORLD_STATES", {});
 }
 
 void GameHandler::loadWorldStateUi() {

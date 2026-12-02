@@ -644,7 +644,7 @@ void GameHandler::registerCoreOpcodes() {
         worldStates_[field] = value;
         LOG_DEBUG("SMSG_UPDATE_WORLD_STATE: field=", field, " value=", value);
         if (field == kArenaSeason && was != value) fireAddonEvent("ARENA_SEASON_WORLD_STATE", {});
-        fireAddonEvent("UPDATE_WORLD_STATES", {});
+        sayWorldStates();
     };
     dispatchTable_[Opcode::SMSG_WORLD_STATE_UI_TIMER_UPDATE] = [this](network::Packet& packet) {
         if (packet.hasRemaining(4)) {
@@ -2003,7 +2003,7 @@ void GameHandler::registerCoreOpcodes() {
             if (key == kArenaSeason) fireAddonEvent("ARENA_SEASON_WORLD_STATE", {});
         }
         if (valueMoved || worldStateMapId_ != mapBefore || worldStateZoneId_ != zoneBefore || placeMoved)
-            fireAddonEvent("UPDATE_WORLD_STATES", {});
+            sayWorldStates();
     };
 
     // ---- SMSG_ACTION_BUTTONS ----

@@ -1646,6 +1646,10 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
             addonManager_->fireEvent("TABARD_CANSAVE_CHANGED");
             for (const auto& token : gameHandler_->unitTokensForGuid(gameHandler_->getPlayerGuid()))
                 addonManager_->fireEvent("PLAYER_GUILD_UPDATE", {token});
+            // The login's SMSG_INIT_WORLD_STATES comes after the player's
+            // creation and before the world entry list: its
+            // UPDATE_WORLD_STATES, lost to no interface, said now (V829 (c)).
+            gameHandler_->sayWorldStatesUnheard();
             addonManager_->fireEvent("SPELLS_CHANGED");
             if (!gameHandler_->getCompanions(true).empty() || !gameHandler_->getCompanions(false).empty())
                 addonManager_->fireEvent("COMPANION_UPDATE");
