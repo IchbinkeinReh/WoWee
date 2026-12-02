@@ -2211,7 +2211,8 @@ void GameHandler::joinChannel(const std::string& channelName, const std::string&
 }
 
 void GameHandler::leaveChannel(const std::string& channelName) {
-    if (chatHandler_) chatHandler_->leaveChannel(channelName);
+    // Only LeaveChannelByName and /leave come here: a leave asked for.
+    if (chatHandler_) chatHandler_->leaveChannel(channelName, /*byPlayer=*/true);
 }
 
 std::string GameHandler::getChannelByIndex(int index) const {

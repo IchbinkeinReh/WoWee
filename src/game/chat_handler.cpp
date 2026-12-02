@@ -1906,6 +1906,10 @@ std::optional<chat_channels::Join> ChatHandler::joinChannel(const std::string& c
     // A zone channel goes without the password typed with it (0x00507a80
     // clears it on a row match).
     const std::string pass = join->zoneChannelId != 0 ? std::string() : password;
+    // Guild Recruitment joined by hand (0x00507a80 with its fourth argument,
+    // 0x00508260(0, 1)): the option (0x00ac7a3c) goes off, the channel kept,
+    // so a guild change no longer settles it. The CVar itself is not written.
+    if (!byClient && (join->rowFlags & chat_channels::kFlagGuildRecruitment)) guildRecruitmentOn_ = false;
     // A slot already held - by id for a zone channel - is a channel already
     // asked for or joined, and the client sends nothing again. Otherwise the
     // slot is taken now, which is what fixes the channel's number.
@@ -2068,7 +2072,7 @@ std::vector<std::string> ChatHandler::serverChannelNames() const {
     return names;
 }
 
-void ChatHandler::leaveChannel(const std::string& channelName) {
+void ChatHandler::leaveChannel(const std::string& channelName, bool byPlayer) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     // A number names the joined channel with that number (0x004fe160); one
     // that names none leaves nothing.
@@ -2083,6 +2087,9 @@ void ChatHandler::leaveChannel(const std::string& channelName) {
     // whichever zone the server last put the player in.
     const auto join = chat_channels::resolveJoin(channelRows(), name, currentChannelPlace());
     if (!join) return;
+    // Guild Recruitment left by hand (LeaveChannelByName, 0x005093f0 with its
+    // second argument): the option (0x00ac7a3c) goes off, joined or not.
+    if (byPlayer && (join->rowFlags & chat_channels::kFlagGuildRecruitment)) guildRecruitmentOn_ = false;
     chat_channels::Slot* slot = join->zoneChannelId != 0 ? channelSlots_.byZoneId(join->zoneChannelId)
                                                          : channelSlots_.byName(join->name);
     // Only a joined channel is left (0x005093f0): a slot still waiting for
@@ -2449,7 +2456,9 @@ void ChatHandler::updateLoginChannelJoin() {
     // hands 0x00507a80 the same 1 and 0 the login mask does, and this was the
     // one join of the three that reached the wire as two noughts.
     guildRecruitmentOn_ = addons::storedCVarValue("guildRecruitmentChannel", "1") != "0";
-    settleGuildRecruitment(owner_.isInGuild());
+    // 0x00507d30 says UPDATE_CHAT_WINDOWS itself when it joined or left.
+    if (settleGuildRecruitment(owner_.isInGuild()) && owner_.addonEventCallbackRef())
+        owner_.addonEventCallbackRef()("UPDATE_CHAT_WINDOWS", {});
 }
 
 bool ChatHandler::settleGuildRecruitment(bool inGuild) {

@@ -78,7 +78,9 @@ public:
     /// A line in each joined defense channel the area concerns (0x0050c850).
     void postToDefenseChannels(uint32_t areaId, const std::string& text);
     /// Leave a channel by its number, its name or its shortcut (0x005093f0).
-    void leaveChannel(const std::string& channelName);
+    /// byPlayer: a leave somebody asked for (LeaveChannelByName, /leave),
+    /// which turns the Guild Recruitment option off for that channel.
+    void leaveChannel(const std::string& channelName, bool byPlayer = false);
     /// Ask the server for a channel's members; the answer arrives as
     /// SMSG_CHANNEL_LIST and fires CHANNEL_ROSTER_UPDATE.
     void requestChannelList(const std::string& channelName);
