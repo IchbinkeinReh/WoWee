@@ -6702,9 +6702,11 @@ static std::string mailSenderName(game::GameHandler* gh, const game::MailMessage
             if (from == 0) return {};
             const std::string name = gh->lookupName(from);
             if (!name.empty()) return name;
+            // 0x0056d460: MAIL_INBOX_UPDATE queued (0x00615020, the frame's
+            // end), UPDATE_PENDING_MAIL at once.
             gh->askNameThen(from, "mail sender", [gh](bool found, const std::string&) {
                 if (!found) return;
-                gh->fireAddonEvent("MAIL_INBOX_UPDATE", {});
+                gh->queueAddonEvent("MAIL_INBOX_UPDATE");
                 gh->fireAddonEvent("UPDATE_PENDING_MAIL", {});
             });
             return {};
@@ -6721,9 +6723,10 @@ static std::string mailSenderName(game::GameHandler* gh, const game::MailMessage
             // is asked for, and the found answer redraws the inbox.
             const std::string name = gh->getMailSenderName(mail);
             if (name != "Unknown") return name;
+            // The same callback, 0x0056d460 (0x0067b6a0 / 0x0067bd40).
             gh->askEntryThen(mail.messageType == 4, mail.senderEntry, "mail sender", [gh](bool found) {
                 if (!found) return;
-                gh->fireAddonEvent("MAIL_INBOX_UPDATE", {});
+                gh->queueAddonEvent("MAIL_INBOX_UPDATE");
                 gh->fireAddonEvent("UPDATE_PENDING_MAIL", {});
             });
             return {};

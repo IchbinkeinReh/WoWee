@@ -9075,6 +9075,37 @@ TEST_CASE("the minimap mail senders are named as the inbox names them (T412)", "
     CHECK(ui.is("select(3, GetLatestThreeSenders()) ~= 'Unknown'"));
 }
 
+// 0x0056d460, the sender name's callback: UPDATE_PENDING_MAIL at once,
+// MAIL_INBOX_UPDATE queued to the frame's end.
+TEST_CASE("a mail sender's name says UPDATE_PENDING_MAIL before MAIL_INBOX_UPDATE (0x0056d460)",
+          "[replay][interface]") {
+    constexpr uint64_t kSender = 0x0000000000000C01ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    wowee::network::Packet next(wowee::game::wireOpcode(Opcode::MSG_QUERY_NEXT_MAIL_TIME));
+    next.writeFloat(0.0f);
+    next.writeUInt32(1);
+    next.writeUInt64(kSender);
+    next.writeUInt32(0);
+    next.writeUInt32(0);    // a player's letter
+    next.writeUInt32(41);
+    next.writeFloat(0.0f);
+    s.receive(next);
+    ui.run("seen = '' local f = CreateFrame('Frame') f:RegisterEvent('UPDATE_PENDING_MAIL') "
+           "f:RegisterEvent('MAIL_INBOX_UPDATE') "
+           "f:SetScript('OnEvent', function(_, e) seen = seen .. (e == 'UPDATE_PENDING_MAIL' and 'P' or 'I') end)");
+    REQUIRE(ui.is("select(1, GetLatestThreeSenders()) == nil"));
+    wowee::network::Packet answer(wowee::game::wireOpcode(Opcode::SMSG_NAME_QUERY_RESPONSE));
+    answer.writePackedGuid(kSender);
+    answer.writeUInt8(0);
+    answer.writeString("Palala");
+    answer.writeString("");
+    for (int i = 0; i < 4; ++i) answer.writeUInt8(i == 0 ? 2 : 0);
+    s.receive(answer);
+    CHECK(ui.is("seen == 'PI'"));
+}
+
 // 0x00571c50 :1388 -> 0x0056ff70: an empty inbox while mail is said to be
 // there now asks the next mail time again; otherwise nothing is asked.
 TEST_CASE("an empty mail list while mail is waiting asks the next mail time (0x00571c50)", "[replay][interface]") {
