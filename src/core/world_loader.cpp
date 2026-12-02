@@ -1647,6 +1647,24 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
         addonManager_->fireEvent("PLAYER_LOGIN");
         addonManager_->fireEvent("PLAYER_ENTERING_WORLD");
         if (gameHandler_) gameHandler_->sayFightOnEntry();
+        // Then 0x006e7f50 asks the player's health (0x00520f70): below one
+        // PLAYER_DEAD (the interface's DEATH dialog; the cursor put down,
+        // 0x00519280(1, 1)), else PLAYER_ALIVE - a ghost too. The login's
+        // own PLAYER_DEAD went to nobody here, so a character logged out as a
+        // corpse came back with no release dialog. The release countdown is
+        // decided first, as handleLoginVerifyWorld does: the dialog reads it.
+        if (gameHandler_ && gameHandler_->getPlayerGuid() != 0) {
+            const auto self = gameHandler_->getEntityManager().getEntity(gameHandler_->getPlayerGuid());
+            const uint16_t healthIndex = game::fieldIndex(game::UF::UNIT_FIELD_HEALTH);
+            if (self && healthIndex != 0xFFFF) {
+                if (static_cast<int32_t>(self->getField(healthIndex)) < 1) {
+                    gameHandler_->decideReleaseTimer();
+                    addonManager_->fireEvent("PLAYER_DEAD");
+                } else {
+                    addonManager_->fireEvent("PLAYER_ALIVE");
+                }
+            }
+        }
         // What the login said about reputation, said again to an interface that
         // was not there to hear it. The client is already listening when
         // SMSG_INITIALIZE_FACTIONS (0x005d2e30) and the player's watched-faction
