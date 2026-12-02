@@ -4562,24 +4562,27 @@ void SocialHandler::handlePetitionSignResults(network::Packet& packet) {
     uint64_t petGuid    = packet.readUInt64();
     uint64_t playerGuid = packet.readUInt64();
     uint32_t result     = packet.readUInt32();
-    if (result == 0 && petitionInfo_.petitionGuid == petGuid) {
+    (void)petGuid;
+    // As 0x006cefd0 says it. Someone else's signature goes to 0x005cf710
+    // whatever the result and whichever charter: a signer already listed is
+    // passed over without a word; a new one joins the list, and is named in
+    // ERR_PETITION_SIGNED_S (0x156) when the name is known, else asked for;
+    // then PETITION_SHOW once the charter is complete. The player's own is
+    // ERR_PETITION_SIGNED, a system line, or the refusal on screen, and
+    // nothing for a result it has no words for. These were English.
+    if (playerGuid != owner_.getPlayerGuid()) {
+        const auto& listed = petitionInfo_.signatures;
+        if (std::any_of(listed.begin(), listed.end(),
+                        [playerGuid](const PetitionSignature& s) { return s.playerGuid == playerGuid; }))
+            return;
         petitionInfo_.signatureCount++;
         PetitionSignature sig; sig.playerGuid = playerGuid;
         petitionInfo_.signatures.push_back(sig);
-        // The new signer is asked for like the rest, and the frame is told
-        // again once the charter is complete (0x005cf710's tail).
-        awaitPetitionSigner(playerGuid);
-        showPetitionWhenComplete();
-    }
-    // As 0x006cefd0 says it. Someone else's signature on this player's
-    // charter is ERR_PETITION_SIGNED_S naming them, whatever the result; the
-    // player's own is ERR_PETITION_SIGNED, a system line, or the refusal on
-    // screen, and nothing for a result it has no words for. These were
-    // English.
-    if (playerGuid != owner_.getPlayerGuid()) {
         const std::string signer = owner_.lookupName(playerGuid);
         if (!signer.empty())
             gameError(owner_, ErrTo::Chat, "ERR_PETITION_SIGNED_S", "%s has signed your charter.", {signer});
+        awaitPetitionSigner(playerGuid);
+        showPetitionWhenComplete();
         return;
     }
     switch (result) {

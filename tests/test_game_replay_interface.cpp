@@ -2391,6 +2391,39 @@ TEST_CASE("a guild's charter is signed by those without a guild", "[replay][inte
     }
 }
 
+// Event review row 17d: 0x006cefd0 hands another player's signature to
+// 0x005cf710, which passes over a signer already listed (no line, no
+// PETITION_SHOW) and adds a new one whatever the result.
+TEST_CASE("a signer already on the charter is passed over (0x005cf710)", "[replay][interface]") {
+    constexpr uint64_t kCharter = 0x4000000000000444ull, kSigner = 0x2001;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    wowee::network::Packet list(wowee::game::wireOpcode(Opcode::SMSG_PETITION_SHOW_SIGNATURES));
+    list.writeUInt64(kCharter);
+    list.writeUInt64(Session::kPlayerGuid);
+    list.writeUInt32(77);
+    list.writeUInt8(1);
+    list.writeUInt64(kSigner);
+    list.writeUInt32(0);
+    s.receive(list);
+    ui.run("shows = 0 local f = CreateFrame('Frame') f:RegisterEvent('PETITION_SHOW') "
+           "f:SetScript('OnEvent', function() shows = shows + 1 end)");
+    const auto signs = [&s](uint64_t signer, uint32_t result) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_PETITION_SIGN_RESULTS));
+        p.writeUInt64(kCharter);
+        p.writeUInt64(signer);
+        p.writeUInt32(result);
+        s.receive(p);
+    };
+    signs(kSigner, 0);
+    CHECK(ui.is("GetNumPetitionNames() == 1"));
+    signs(kSigner + 1, 1);   // a result other than 0 still lists the signer
+    CHECK(ui.is("GetNumPetitionNames() == 2"));
+    // Its record never came (no SMSG_PETITION_QUERY_RESPONSE): no PETITION_SHOW.
+    CHECK(ui.is("shows == 0"));
+}
+
 // 0x00635390 -> 0x0098d090: the whole record is kept. GetPetitionInfo
 // (0x005cece0) answers the type word (+0x13bc: guild / arena / other), the
 // body, maxSignatures (+0x1114) and minSignatures (+0x1110); CanSignPetition
