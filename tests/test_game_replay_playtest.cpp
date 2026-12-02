@@ -6159,6 +6159,55 @@ TEST_CASE("an empty group list clears the raid marks (0x00572f90)", "[replay][pl
     s.handler().setAddonEventCallback({});
 }
 
+// READY_CHECK_FINISHED: the server's MSG_RAID_READY_CHECK_FINISHED says it
+// with 0 (0x00572560); a group list says it with 1 when no raid roster is
+// held, the player has no party slot or the leader changed (0x00574880).
+TEST_CASE("READY_CHECK_FINISHED from the server says 0, from a group list 1 (0x00574880)", "[replay][playtest]") {
+    Session s;
+    s.setConnected(true);
+    spawnPlayer(s);
+    std::vector<std::string> finished;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name == "READY_CHECK_FINISHED") finished.push_back(args.empty() ? std::string("-") : args[0]);
+    });
+    uint32_t counter = 0;
+    const auto list = [&](uint8_t type, bool member) {
+        wowee::network::Packet group(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+        group.writeUInt8(type);
+        for (int i = 0; i < 3; ++i) group.writeUInt8(0);
+        group.writeUInt64(0x1234);
+        group.writeUInt32(++counter);
+        group.writeUInt32(member ? 1 : 0);
+        if (member) {
+            group.writeString("Nahbert");
+            group.writeUInt64(0x0000000000000778ull);
+            for (int i = 0; i < 4; ++i) group.writeUInt8(i == 0 ? 1 : 0);
+        }
+        group.writeUInt64(member ? Session::kPlayerGuid : 0);
+        for (int i = 0; i < 12; ++i) group.writeUInt8(0);
+        s.receive(group);
+    };
+    list(0, true);
+    REQUIRE(finished.size() == 1);
+    CHECK(finished[0] == "1");
+    finished.clear();
+    wowee::network::Packet start(wowee::game::wireOpcode(Opcode::MSG_RAID_READY_CHECK));
+    start.writeUInt64(0x0000000000000778ull);
+    s.receive(start);
+    wowee::network::Packet done(wowee::game::wireOpcode(Opcode::MSG_RAID_READY_CHECK_FINISHED));
+    s.receive(done);
+    REQUIRE(finished.size() == 1);
+    CHECK(finished[0] == "0");
+    finished.clear();
+    list(2, true);
+    list(2, true);
+    CHECK(finished.empty());
+    list(0x10, false);
+    REQUIRE(finished.size() == 1);
+    CHECK(finished[0] == "1");
+    s.handler().setAddonEventCallback({});
+}
+
 // T566: an item answered in one run is known in the next at once, nothing
 // asked (12340's itemcache.wdb, 0x0067cdd0 / 0x0066a980); a not-found answer
 // drops it from the file (0x0067cbd0), and a new cache version from the realm

@@ -770,19 +770,15 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
         readyCheckDeadline_.reset();
         readyCheckInitiatorGuid_ = 0;
         readyCheckAnswers_.clear();
-        // The one argument is the flag the original sends, and sending nothing
-        // was a line of chat nobody earned.  readycheck.lua unpacks it as
-        // `local preempted = ...`, and when it is *not* set and the viewer is
-        // not the one who started the check, that handler adds
-        // READY_CHECK_YOU_WERE_AFK to the chat frame.  The original raises this
-        // event from one site only (0x00574880, at 00570000.c:3384) and always
-        // with the format "%d" and the value 1 - it fires when an answer turns
-        // up from somebody who is not in the check it is tracking, which ends
-        // that check without blaming anyone for being away.  Whether a player
-        // was AFK is its own timer's business (0x00573390), and nothing here
-        // knows it either, so the flag goes out as the client sends it.
+        // The one argument is readycheck.lua's `local preempted = ...`: when
+        // it is not set and the viewer is not the one who started the check,
+        // that handler adds READY_CHECK_YOU_WERE_AFK to the chat frame. This
+        // handler (0x00572560, a label Ghidra never cut: push 0, push "%d",
+        // push 0x1db) says it with 0 - the check ran out, and a member still
+        // asked was away. The "1" comes only from 0x00574880, where a group
+        // list ends the check (handleGroupList).
         if (owner_.addonEventCallbackRef())
-            owner_.addonEventCallbackRef()("READY_CHECK_FINISHED", {"1"});
+            owner_.addonEventCallbackRef()("READY_CHECK_FINISHED", {"0"});
     };
     table[Opcode::SMSG_RAID_INSTANCE_INFO] = [this](network::Packet& packet) { handleRaidInstanceInfo(packet); };
 
@@ -3149,6 +3145,7 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
     const bool hasBattleGroupFlag = isActiveExpansion("tbc");
     const uint8_t prevLootMethod = partyData.lootMethod;
     const uint64_t prevLooterGuid = partyData.looterGuid;
+    const uint64_t prevLeaderGuid = partyData.leaderGuid;   // DAT_00bd1968 (:6870)
     const uint8_t prevLootThreshold = partyData.lootThreshold;
     const bool wasInGroup = !partyData.isEmpty();
     const bool wasRaid = wasInGroup && groupIsRaid(partyData.groupType);
@@ -3445,6 +3442,20 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
         if (!rolesSaid) owner_.addonEventCallbackRef()("PLAYER_ROLES_ASSIGNED", {});
         if (groupIsRaid(partyData.groupType))
             owner_.addonEventCallbackRef()("RAID_ROSTER_UPDATE", {});
+    }
+    // The handler's last call, 0x00574880 (also the raid roster's,
+    // 0x00574f10): with no raid roster held, no first party slot, or a leader
+    // other than the one before this list, any ready check ends - its
+    // deadline, its initiator and its timer cleared - with
+    // READY_CHECK_FINISHED "1" (preempted: nobody is called away). So every
+    // party's list says it, check or none.
+    if (!raidRosterHeld_ || partySlotsOf(partyData, owner_.getPlayerGuid()).empty() ||
+        partyData.leaderGuid != prevLeaderGuid) {
+        pendingReadyCheck_ = false;
+        readyCheckDeadline_.reset();
+        readyCheckInitiatorGuid_ = 0;
+        if (owner_.addonEventCallbackRef())
+            owner_.addonEventCallbackRef()("READY_CHECK_FINISHED", {"1"});
     }
 }
 
