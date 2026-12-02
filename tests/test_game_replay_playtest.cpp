@@ -462,6 +462,41 @@ TEST_CASE("a proc going off says nothing and ends no cast", "[replay][playtest]"
     s.handler().setAddonEventCallback({});
 }
 
+// Event review 1b7 (FIXER EQ): 0x005da070 at the player's go - the repeated
+// recipe counts down with UPDATE_TRADESKILL_RECAST, its last one clears the
+// repeat without the event, a pending go (flag 0x1) changes nothing, and
+// another spell's go ends the repeat with the event.
+TEST_CASE("the trade skill repeat at a spell go follows 0x005da070", "[replay][playtest]") {
+    constexpr uint32_t kRecipe = 2329;
+    Session s;
+    spawnPlayer(s);
+    int recast = 0;
+    s.handler().setAddonEventCallback([&](const std::string& event, const std::vector<std::string>&) {
+        if (event == "UPDATE_TRADESKILL_RECAST") ++recast;
+    });
+    auto& gh = s.handler();
+    gh.startCraftQueue(kRecipe, 2);
+    REQUIRE(gh.getCraftQueueRemaining() == 2);
+    s.receive(playerSpell(Opcode::SMSG_SPELL_GO, 1, kRecipe, 0, 0));
+    CHECK(gh.getCraftQueueRemaining() == 1);
+    CHECK(recast == 1);
+    s.receive(playerSpell(Opcode::SMSG_SPELL_GO, 2, kRecipe, 0, 0));
+    CHECK(gh.getCraftQueueRemaining() == 0);
+    CHECK(gh.getSpellHandler()->getCraftQueueSpellId() == 0);
+    CHECK(recast == 1);
+
+    gh.startCraftQueue(kRecipe, 5);
+    REQUIRE(gh.getCraftQueueRemaining() == 5);
+    s.receive(playerSpell(Opcode::SMSG_SPELL_GO, 0, kProc, 0x1, 0));
+    CHECK(gh.getCraftQueueRemaining() == 5);
+    CHECK(recast == 1);
+    s.receive(playerSpell(Opcode::SMSG_SPELL_GO, 3, kFireball, 0, 0));
+    CHECK(gh.getCraftQueueRemaining() == 0);
+    CHECK(gh.getSpellHandler()->getCraftQueueSpellId() == 0);
+    CHECK(recast == 2);
+    s.handler().setAddonEventCallback({});
+}
+
 namespace {
 
 // Every UNIT_SPELLCAST_* of the player's, as its event and fourth argument.

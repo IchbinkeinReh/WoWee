@@ -5659,21 +5659,29 @@ void SpellHandler::handleSpellGo(network::Packet& packet) {
             }
         }
 
-        // Craft queue: re-cast if more crafts remaining
-        if (craftQueueRemaining_ > 0 && craftQueueSpellId_ == data.spellId) {
-            --craftQueueRemaining_;
-            if (craftQueueRemaining_ > 0) {
-                LOG_INFO("Craft queue: re-casting spell=", craftQueueSpellId_,
-                         " remaining=", craftQueueRemaining_);
-                castSpell(craftQueueSpellId_, 0);
+        // The trade skill repeat (0x005da070, called from 0x0080e1b0 :12129
+        // for a go whose caster and casting unit are both the player and
+        // whose cast flags have neither 0x1 nor 0x40): the repeated spell
+        // counts down - cast again with UPDATE_TRADESKILL_RECAST while some
+        // are left, the repeat cleared WITHOUT the event at the last one;
+        // any other spell's go ends the repeat with the event.
+        const bool repeat = craftQueueSpellId_ != 0 || craftQueueRemaining_ != 0;
+        if (repeat && data.casterGuid == owner_.getPlayerGuid() && (data.castFlags & 0x41u) == 0) {
+            if (craftQueueRemaining_ > 0 && craftQueueSpellId_ == data.spellId) {
+                --craftQueueRemaining_;
+                if (craftQueueRemaining_ > 0) {
+                    LOG_INFO("Craft queue: re-casting spell=", craftQueueSpellId_,
+                             " remaining=", craftQueueRemaining_);
+                    castSpell(craftQueueSpellId_, 0);
+                    owner_.fireAddonEvent("UPDATE_TRADESKILL_RECAST", {});
+                } else {
+                    craftQueueSpellId_ = 0;
+                }
             } else {
                 craftQueueSpellId_ = 0;
+                craftQueueRemaining_ = 0;
+                owner_.fireAddonEvent("UPDATE_TRADESKILL_RECAST", {});
             }
-            // The count changed, and the trade skill frame only reads it when
-            // told to: UPDATE_TRADESKILL_RECAST is what makes its quantity box
-            // count down instead of sitting at the number first asked for.
-            if (owner_.addonEventCallbackRef())
-                owner_.addonEventCallbackRef()("UPDATE_TRADESKILL_RECAST", {});
         }
     } else {
         // For non-player casters: if no tracked cast state exists, this was an
