@@ -3536,6 +3536,22 @@ void SocialHandler::handlePartyMemberStats(network::Packet& packet, bool isFull)
     const uint16_t prevPower = member->curPower;
     const uint16_t prevMaxPower = member->maxPower;
     const uint16_t prevLevel = member->level;
+    // The full packet (0x2f2) reads into a zeroed stats block (0x006cf9b0:
+    // memset 0x310): whatever it does not carry is nought, not kept.
+    if (isFull) {
+        member->onlineStatus = 0;
+        member->isOnline = 0;
+        onlineChanged = wasOnline;
+        member->curHealth = member->maxHealth = 0;
+        member->powerType = 0;
+        member->curPower = member->maxPower = 0;
+        member->level = 0;
+        member->zoneId = 0;
+        member->posX = member->posY = 0;
+        if ((updateFlags & 0x0200) == 0 && memberGuid != owner_.getPlayerGuid() &&
+            memberGuid != owner_.getTargetGuid())
+            owner_.unitAurasCacheRef().erase(memberGuid);
+    }
     if (updateFlags & 0x0001) {
         if (remaining() >= 2) {
             member->onlineStatus = packet.readUInt16();

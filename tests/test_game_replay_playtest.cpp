@@ -3674,6 +3674,53 @@ TEST_CASE("party stats events go to every token of the member and its pet (0x006
     gh.setAddonEventCallback({});
 }
 
+// 0x006cf9b0: the full packet (0x2f2) reads into a zeroed block - what it
+// does not carry is nought; the other keeps it.
+TEST_CASE("a full party stats packet starts from nothing (0x006cf9b0)", "[replay][playtest]") {
+    constexpr uint64_t kMember = 0x1001;
+    Session s;
+    s.setConnected(true);
+    spawnPlayer(s);
+    auto& gh = s.handler();
+    wowee::network::Packet group(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+    group.writeUInt8(0);
+    for (int i = 0; i < 3; ++i) group.writeUInt8(0);
+    group.writeUInt64(0x1234);
+    group.writeUInt32(1);
+    group.writeUInt32(1);
+    group.writeString("Nahbert");
+    group.writeUInt64(kMember);
+    for (int i = 0; i < 4; ++i) group.writeUInt8(i == 0 ? 1 : 0);
+    group.writeUInt64(Session::kPlayerGuid);
+    for (int i = 0; i < 12; ++i) group.writeUInt8(0);
+    s.receive(group);
+    const auto member = [&]() -> const wowee::game::GroupMember& {
+        for (const auto& m : gh.getPartyData().members)
+            if (m.guid == kMember) return m;
+        FAIL("no member");
+        return gh.getPartyData().members.front();
+    };
+    const auto stats = [&](bool full, uint32_t flags, uint32_t health, uint16_t level) {
+        wowee::network::Packet p(wowee::game::wireOpcode(full ? Opcode::SMSG_PARTY_MEMBER_STATS_FULL
+                                                               : Opcode::SMSG_PARTY_MEMBER_STATS));
+        if (full) p.writeUInt8(0);
+        p.writePackedGuid(kMember);
+        p.writeUInt32(flags);
+        if (flags & 0x0002) p.writeUInt32(health);
+        if (flags & 0x0040) p.writeUInt16(level);
+        s.receive(p);
+    };
+    stats(false, 0x0002 | 0x0040, 900, 70);
+    REQUIRE(member().curHealth == 900);
+    REQUIRE(member().level == 70);
+    stats(false, 0x0002, 800, 0);          // the other keeps the level
+    CHECK(member().curHealth == 800);
+    CHECK(member().level == 70);
+    stats(true, 0x0002, 700, 0);           // the full one does not
+    CHECK(member().curHealth == 700);
+    CHECK(member().level == 0);
+}
+
 // T514 rest: 0x006d7590 without an object reads the party slot's stats record
 // (status 0x100) and then the friend row (status 0x08); 0x006d7630 answers 13
 // for an offline record and 10 for its level; SummonFriend (0x00523260)
