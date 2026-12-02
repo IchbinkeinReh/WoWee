@@ -7141,13 +7141,18 @@ void InventoryHandler::handleTradeStatus(network::Packet& packet) {
             // PLAYER_TRADE_MONEY. No PLAYER_MONEY here: the coins that changed
             // hands are told by the coinage watcher (0x006da070) when the
             // field comes.
-            if (isTradeOpen()) tradeClosedComplete_ = true;
-            tradeStatus_ = TradeStatus::None;
-            tradeSelfAccepted_ = false;
-            tradePartnerAccepted_ = false;
-            if (owner_.addonEventCallbackRef()) {
-                owner_.addonEventCallbackRef()("TRADE_CLOSED", {});
-                fireBagUpdates();
+            // TRADE_CLOSED only with a window open (0x005870a0 tests the
+            // partner 0xbfa658 first); this raised it for any complete.
+            {
+                const bool wasOpen = isTradeOpen();
+                if (wasOpen) tradeClosedComplete_ = true;
+                tradeStatus_ = TradeStatus::None;
+                tradeSelfAccepted_ = false;
+                tradePartnerAccepted_ = false;
+                if (owner_.addonEventCallbackRef()) {
+                    if (wasOpen) owner_.addonEventCallbackRef()("TRADE_CLOSED", {});
+                    fireBagUpdates();
+                }
             }
             sendCancelTrade();   // 0x005870a0(0, 0, 1) -> 0x00704040
             owner_.addUIInfoMessage(uiText("ERR_TRADE_COMPLETE", "Trade complete."));
