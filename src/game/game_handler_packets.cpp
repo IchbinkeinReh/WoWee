@@ -376,6 +376,18 @@ std::vector<std::string> GameHandler::reactiveSpellsRescan() {
     return active;
 }
 
+void GameHandler::castCheckRescan() {
+    // 0x0053cf10 whole: the action slots (0x005aa470 - polled here, see
+    // rescanActionUsability), the reactive spells (COMBAT_TEXT_UPDATE
+    // SPELL_ACTIVE, 0x0074d520(0x23)), the forms (UPDATE_SHAPESHIFT_USABLE
+    // 0x17a once for the bar), then SPELL_UPDATE_USABLE (0xf5) whatever was
+    // found.
+    for (const std::string& name : reactiveSpellsRescan())
+        fireAddonEvent("COMBAT_TEXT_UPDATE", {"SPELL_ACTIVE", name});
+    if (shapeshiftCastabilityChanged()) fireAddonEvent("UPDATE_SHAPESHIFT_USABLE", {});
+    fireAddonEvent("SPELL_UPDATE_USABLE", {});
+}
+
 void GameHandler::addPredictedHealth(uint64_t guid, int32_t delta) {
     Unit* unit = getUnitByGuid(guid);
     if (!unit) return;
@@ -2968,10 +2980,7 @@ void GameHandler::registerRemainingOpcodes() {
         if (idx < runes::kMax) {
             playerRunes_.type[idx] = type;
             fireAddonEvent("RUNE_TYPE_UPDATE", {std::to_string(idx + 1)});
-            for (const std::string& name : reactiveSpellsRescan())
-                fireAddonEvent("COMBAT_TEXT_UPDATE", {"SPELL_ACTIVE", name});
-            if (shapeshiftCastabilityChanged()) fireAddonEvent("UPDATE_SHAPESHIFT_USABLE", {});
-            fireAddonEvent("SPELL_UPDATE_USABLE", {});
+            castCheckRescan();
         }
     };
     // 0x005ee440: uint32 count, then per rune its type and how far along its

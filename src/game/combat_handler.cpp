@@ -1214,8 +1214,9 @@ void CombatHandler::handleUpdateComboPoints(network::Packet& packet) {
     // in the shipped interface registers it - the combo points only ever lit up
     // when the target changed, which is the other event ComboFrame listens for.
     //
-    // The rescan that comes with the store (0x0053cf10): what can be cast now.
-    announceReactiveSpells();
+    // The rescan that comes with the store (0x0053cf10): what can be cast
+    // now, ending in SPELL_UPDATE_USABLE.
+    owner_.castCheckRescan();
     // 0x0060bf10: once for every token of the player ('target'/'focus' too
     // when the player is that).
     for (const auto& token : owner_.unitTokensForGuid(owner_.getPlayerGuid()))
@@ -1245,7 +1246,7 @@ void CombatHandler::handlePetUpdateComboPoints(network::Packet& packet) {
     // re-read their state on that name alone (petactionbarframe.lua:26, :47),
     // and this site used to announce neither, so a pet working its combo points
     // up left its bar untouched.
-    announceReactiveSpells();
+    owner_.castCheckRescan();
     // Every token of the pet (0x0060bf10), as for the player.
     for (const auto& token : owner_.unitTokensForGuid(pet))
         owner_.fireAddonEvent("UNIT_COMBO_POINTS", {token});

@@ -3177,6 +3177,41 @@ TEST_CASE("combo points are said to every token of the player", "[replay][fielde
     s.handler().setAddonEventCallback({});
 }
 
+// 0x0053cf10, the cast check rescan, ends in SPELL_UPDATE_USABLE (0xf5)
+// whatever it found: after PLAYER_CONTROL_LOST / GAINED (0x00520fe0) and
+// before UNIT_COMBO_POINTS (0x00519780).
+TEST_CASE("control and combo points run the whole cast check rescan", "[replay][fieldevents]") {
+    Session s;
+    spawnPlayer(s);
+    s.setConnected(true);
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>&) {
+        if (name == "PLAYER_CONTROL_LOST" || name == "PLAYER_CONTROL_GAINED" || name == "SPELL_UPDATE_USABLE" ||
+            name == "UNIT_COMBO_POINTS")
+            events.push_back(name);
+    });
+    const auto control = [&](bool on) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_CLIENT_CONTROL_UPDATE));
+        p.writePackedGuid(Session::kPlayerGuid);
+        p.writeUInt8(on ? 1 : 0);
+        s.receive(p);
+    };
+    control(false);
+    CHECK(events == std::vector<std::string>{"PLAYER_CONTROL_LOST", "SPELL_UPDATE_USABLE"});
+    events.clear();
+    control(false);  // unchanged: nothing (0x00520fe0 returns)
+    CHECK(events.empty());
+    control(true);
+    CHECK(events == std::vector<std::string>{"PLAYER_CONTROL_GAINED", "SPELL_UPDATE_USABLE"});
+    events.clear();
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_UPDATE_COMBO_POINTS));
+    p.writePackedGuid(0xF130000ABC000009ull);
+    p.writeUInt8(2);
+    s.receive(p);
+    CHECK(events == std::vector<std::string>{"SPELL_UPDATE_USABLE", "UNIT_COMBO_POINTS"});
+    s.handler().setAddonEventCallback({});
+}
+
 // 0x005c4ef0
 TEST_CASE("the socketing window hears of the gems that went in", "[replay][fieldevents]") {
     constexpr uint64_t kHelm = 0x4000000000000777ull;

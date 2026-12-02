@@ -6319,6 +6319,9 @@ public:
     /// The same rescan's other half: the reactive spells that can be cast now and could
     /// not before, by their names (COMBAT_TEXT_UPDATE "SPELL_ACTIVE").
     std::vector<std::string> reactiveSpellsRescan();
+    /// The whole rescan 0x0053cf10 with its events, raised at once: the
+    /// reactive spells, the forms, SPELL_UPDATE_USABLE.
+    void castCheckRescan();
 
     // ── Skills ───────────────────────────────────────────────────────
     auto& playerSkillsRef() { return playerSkills_; }

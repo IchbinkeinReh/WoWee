@@ -5269,8 +5269,11 @@ void MovementHandler::applyControlUpdate(uint64_t guid, bool allow) {
             owner_.dropCursor();
             if (auto* spells = owner_.getSpellHandler()) spells->cancelOwnCasts();
             owner_.fireAddonEvent("PLAYER_CONTROL_LOST", {});
+            // ...and after either event the cast check rescan 0x0053cf10.
+            owner_.castCheckRescan();
         } else if (changed && allow) {
             owner_.fireAddonEvent("PLAYER_CONTROL_GAINED", {});
+            owner_.castCheckRescan();
         }
     } else {
         unitControl_[guid] = allow;
