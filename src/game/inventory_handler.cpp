@@ -4253,6 +4253,10 @@ void InventoryHandler::askTrainer(uint64_t guid) {
 }
 
 void InventoryHandler::closeTrainer() {
+    // 0x005940e0(0) does nothing while no trainer is held (its guid already
+    // 0): CloseTrainer from the frame's OnHide after TRAINER_CLOSED hid it
+    // raised a second TRAINER_CLOSED here.
+    if (!trainerWindowOpen_) return;
     trainerWindowOpen_ = false;
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("TRAINER_CLOSED", {});
     // 0x00594370 -> 0x005940e0(0): the guid and the list sizes go

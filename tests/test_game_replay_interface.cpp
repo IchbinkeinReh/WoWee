@@ -3739,6 +3739,11 @@ TEST_CASE("CloseTradeSkill says the window closed each time (0x005da8b0)", "[rep
            "f:SetScript('OnEvent', function() closes = closes + 1 end)");
     ui.run("CloseTradeSkill() CloseTradeSkill()");
     CHECK(ui.is("closes == 2"));
+    // CloseTrainer (0x00594370 -> 0x005940e0(0)) only with a trainer held.
+    ui.run("trainerCloses = 0 local g = CreateFrame('Frame') g:RegisterEvent('TRAINER_CLOSED') "
+           "g:SetScript('OnEvent', function() trainerCloses = trainerCloses + 1 end)");
+    ui.run("CloseTrainer() CloseTrainer()");
+    CHECK(ui.is("trainerCloses == 0"));
 }
 
 // T350: PetCanBeRenamed (0x005d38c0) reads the pet - the player's first
