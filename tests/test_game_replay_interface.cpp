@@ -10706,6 +10706,8 @@ TEST_CASE("INIT_WORLD_STATES keeps the values it does not name (0x00549440)", "[
     Session s;
     s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
     Interface ui(s);
+    // The interface is there from the start: nothing owed until it goes.
+    s.handler().setInterfaceLoaded(true);
     ui.run("n = 0 local f = CreateFrame('Frame') f:RegisterEvent('UPDATE_WORLD_STATES') "
            "f:SetScript('OnEvent', function() n = n + 1 end)");
     s.receive(init(489, 3277, {{1581, 2}, {1582, 3}}));
@@ -10727,20 +10729,26 @@ TEST_CASE("INIT_WORLD_STATES keeps the values it does not name (0x00549440)", "[
     s.receive(init(1, 14, {{4001, 1}}));
     CHECK(ui.is("n == 3"));
     // V829 (c): said while no interface was loaded (a login's INIT), it is
-    // said once more when the interface is there - once only.
+    // said again when the interface is there - once per packet that raised
+    // it (the INIT and a single update here), as 12340 hears each.
     s.handler().setInterfaceLoaded(false);
     s.receive(init(530, 3483, {{4001, 1}}));
     CHECK(ui.is("n == 4"));
-    s.handler().sayWorldStatesUnheard();
+    wowee::network::Packet single(wowee::game::wireOpcode(Opcode::SMSG_UPDATE_WORLD_STATE));
+    single.writeUInt32(4002);
+    single.writeUInt32(7);
+    s.receive(single);
     CHECK(ui.is("n == 5"));
     s.handler().sayWorldStatesUnheard();
-    CHECK(ui.is("n == 5"));
+    CHECK(ui.is("n == 7"));
+    s.handler().sayWorldStatesUnheard();
+    CHECK(ui.is("n == 7"));
     // Heard at once: nothing owed.
     s.handler().setInterfaceLoaded(true);
     s.receive(init(571, 4395, {{4001, 1}}));
-    CHECK(ui.is("n == 6"));
+    CHECK(ui.is("n == 8"));
     s.handler().sayWorldStatesUnheard();
-    CHECK(ui.is("n == 6"));
+    CHECK(ui.is("n == 8"));
 }
 
 // FIXER CJ: SMSG_SPIRIT_HEALER_CONFIRM (0x006db010) asks only a ghost, and

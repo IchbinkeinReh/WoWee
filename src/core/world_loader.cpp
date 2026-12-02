@@ -1648,7 +1648,8 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
                 addonManager_->fireEvent("PLAYER_GUILD_UPDATE", {token});
             // The login's SMSG_INIT_WORLD_STATES comes after the player's
             // creation and before the world entry list: its
-            // UPDATE_WORLD_STATES, lost to no interface, said now (V829 (c)).
+            // UPDATE_WORLD_STATES, lost to no interface, said now - once per
+            // world state packet that raised one, as 12340 hears them.
             gameHandler_->sayWorldStatesUnheard();
             addonManager_->fireEvent("SPELLS_CHANGED");
             if (!gameHandler_->getCompanions(true).empty() || !gameHandler_->getCompanions(false).empty())

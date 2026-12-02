@@ -9,6 +9,7 @@
 #include "pipeline/dbc_layout.hpp"
 
 #include <ctime>
+#include <utility>
 
 namespace wowee::game {
 
@@ -27,16 +28,16 @@ void GameHandler::sayWorldStates() {
     // 12340 has FrameXML loaded before the world entry, so the login's
     // SMSG_INIT_WORLD_STATES (0x00526530 case 0x2c2) is heard; here the
     // interface is loaded after it at every login (a relog unloads it), and
-    // the event went to no one (V829 (c)). Kept to be said once the
-    // interface is there (sayWorldStatesUnheard).
-    if (!interfaceLoaded_) worldStatesUnheard_ = true;
+    // the event went to no one (V829 (c)). Counted, to be said as often once
+    // the interface is there (sayWorldStatesUnheard): 12340 hears one per
+    // packet - the login's INIT and each single update after it.
+    if (!interfaceLoaded_) ++worldStatesUnheard_;
     fireAddonEvent("UPDATE_WORLD_STATES", {});
 }
 
 void GameHandler::sayWorldStatesUnheard() {
-    if (!worldStatesUnheard_) return;
-    worldStatesUnheard_ = false;
-    fireAddonEvent("UPDATE_WORLD_STATES", {});
+    const uint32_t owed = std::exchange(worldStatesUnheard_, 0u);
+    for (uint32_t i = 0; i < owed; ++i) fireAddonEvent("UPDATE_WORLD_STATES", {});
 }
 
 void GameHandler::loadWorldStateUi() {

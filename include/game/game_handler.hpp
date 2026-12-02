@@ -7477,9 +7477,9 @@ private:
     /// 0x00548970 / 0x00513960: the place or the phases moved, the lines
     /// chosen again. True when anything moved.
     bool setWorldStateUiPlace(const world_state_ui::Place& place);
-    /// UPDATE_WORLD_STATES (0x1d0), noted when no interface hears it.
+    /// UPDATE_WORLD_STATES (0x1d0), counted when no interface hears it.
     void sayWorldStates();
-    bool worldStatesUnheard_ = false;
+    uint32_t worldStatesUnheard_ = 0;
     // The active non-combat companion and the spell that called it. Re-casting
     // that spell dismisses rather than re-summons, which is how a companion is
     // put away: it has no aura to cancel from the buff bar, so this toggle is
