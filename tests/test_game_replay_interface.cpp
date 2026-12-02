@@ -13289,6 +13289,42 @@ TEST_CASE("a game object without its record shows no empty tooltip (0x0061cff0)"
     CHECK(ui.is("GameTooltip:NumLines() == 1"));
 }
 
+// T597: a unit's tooltip (0x00621070) begins by emptying the tooltip and its
+// Show hides one with no line - so a mouseover whose name has not come shows
+// no box, not an empty one or the lines held before; once the name is there
+// (and it is still the mouseover) the tooltip is built.
+TEST_CASE("a unit without its name shows no empty tooltip and is built when it comes (T597)", "[replay][interface]") {
+    constexpr uint64_t kMob = 0xF1300003D70037DAull;
+    Session s;
+    s.setConnected(true);
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("tip = CreateFrame('GameTooltip', 'GameTooltip', UIParent) "
+           "tip:SetScript('OnTooltipSetDefaultAnchor', function(self) self:SetOwner(UIParent, 'ANCHOR_NONE') end)");
+    s.receive(UpdateObject().create(kMob, wowee::game::ObjectType::UNIT,
+                                    {{UF::OBJECT_FIELD_ENTRY, 983}, {UF::UNIT_FIELD_HEALTH, 10},
+                                     {UF::UNIT_FIELD_MAXHEALTH, 10}}));
+    ui.run("GameTooltip:SetOwner(UIParent, 'ANCHOR_NONE') GameTooltip:AddLine('Vorher') GameTooltip:Show()");
+    REQUIRE(ui.is("GameTooltip:IsShown()"));
+    s.handler().setMouseoverGuid(kMob);
+    using Kind = wowee::addons::LuaEngine::MouseoverKind;
+    ui.engine.worldMouseoverChanged(0, kMob, Kind::Unit);
+    CHECK(ui.is("not GameTooltip:IsShown()"));
+    CHECK(ui.is("GameTooltip:NumLines() == 0"));
+    ui.engine.retryCorpseTooltip(kMob);
+    CHECK(ui.is("not GameTooltip:IsShown()"));
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_CREATURE_QUERY_RESPONSE));
+    p.writeUInt32(983);
+    p.writeString("Thultazor");
+    for (int i = 0; i < 5; ++i) p.writeString("");
+    for (uint32_t v : {0u, 0u, 0u, 0u, 0u, 0u, 2405u, 0u, 0u, 0u}) p.writeUInt32(v);
+    for (int i = 0; i < 20; ++i) p.writeUInt32(0);
+    s.receive(p);
+    ui.engine.retryCorpseTooltip(kMob);
+    CHECK(ui.is("GameTooltip:IsShown()"));
+    CHECK(ui.is("GameTooltip:NumLines() >= 1"));
+}
+
 // V814: the first who list of a session comes in the start order of
 // 0x006b8990's key stack (zone, level, class, group, name, ... ascending),
 // not the realm's; a key not yet first, asked by SortWho (0x006b4eb0), comes

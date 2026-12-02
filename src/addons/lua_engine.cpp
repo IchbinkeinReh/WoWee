@@ -5907,7 +5907,21 @@ int lua_Tooltip_SetUnit(lua_State* L) {
     const uint64_t guid = wowee::addons::resolveUnitGuid(gh, uidStr);
     if (guid == 0) { lua_pushnil(L); return 1; }
     const std::string name = gh->lookupName(guid);
-    if (name.empty()) { lua_pushnil(L); return 1; }
+    if (name.empty()) {
+        // 0x00621070 starts by emptying the tooltip (0x0061c620) and ends in
+        // its Show (0x0048f660 -> 0x0061cff0), which hides a tooltip with no
+        // line (T597): a unit whose name has not come shows no box - not an
+        // empty one left over, nor the lines it held before. The mouseover's
+        // is built again once the name is there (retryCorpseTooltip).
+        clearTooltipLines(L, w);
+        w->tooltipUnit.clear();
+        if (auto* tree = wowee::addons::getWidgetTree(L); tree && w->shown) {
+            w->shown = false;
+            tooltipGone(L, *tree, w);
+        }
+        lua_pushnil(L);
+        return 1;
+    }
 
     // Room for the global-string lookups the Beast Lore and faction loops
     // make: each pops what it pushed, but the lines are counted by data.
@@ -17574,6 +17588,7 @@ void LuaEngine::worldMouseoverChanged(uint64_t oldGuid, uint64_t newGuid, Mouseo
     const uint32_t wid = lua_istable(L_, -1) ? widgetIdOf(L_, lua_gettop(L_)) : 0;
     lua_pop(L_, 1);
     if (wid == 0) return;
+    unitTooltipWaiting_ = 0;
     // Only while the tooltip is still the world's - placed against UIParent,
     // as the default anchor places it - and not one a frame the pointer has
     // moved onto has taken over since.
@@ -17637,6 +17652,9 @@ void LuaEngine::worldMouseoverChanged(uint64_t oldGuid, uint64_t newGuid, Mouseo
         lua_pop(L_, 1);
     }
     lua_pop(L_, 1);
+    // A unit whose name has not come yet: its tooltip is built again once the
+    // name is there, while it is still the mouseover (T597).
+    if (gh->lookupName(newGuid).empty()) unitTooltipWaiting_ = newGuid;
 }
 
 void LuaEngine::showMinimapTooltip(const std::string& text) {
@@ -17683,6 +17701,16 @@ void LuaEngine::showMinimapTooltip(const std::string& text) {
 }
 
 void LuaEngine::retryCorpseTooltip(uint64_t mouseover) {
+    if (unitTooltipWaiting_ != 0) {
+        if (unitTooltipWaiting_ != mouseover) {
+            unitTooltipWaiting_ = 0;
+        } else if (auto* gh = L_ ? wowee::addons::getGameHandler(L_) : nullptr;
+                   gh && !gh->lookupName(mouseover).empty()) {
+            unitTooltipWaiting_ = 0;
+            worldMouseoverChanged(0, mouseover, MouseoverKind::Unit);
+            return;
+        }
+    }
     if (corpseTooltipWaiting_ == 0) return;
     if (corpseTooltipWaiting_ != mouseover) {
         corpseTooltipWaiting_ = 0;
