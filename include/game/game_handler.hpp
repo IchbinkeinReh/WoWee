@@ -552,6 +552,16 @@ public:
     void fireAddonEventNow(const std::string& event, const std::vector<std::string>& args = {}) {
         if (addonEventSink_) addonEventSink_(event, args);
     }
+    /// The other way round: an event, without arguments, put in the
+    /// once-a-frame queue (0x00615020 -> 0x006143f0) for a site 12340 queues
+    /// although the same event is raised at once elsewhere (0x0052d6e0's
+    /// PLAYER_ROLES_ASSIGNED). Waiting once, however often asked.
+    void queueAddonEvent(const std::string& event) {
+        if (!addonEventSink_) return;
+        std::pair<std::string, std::vector<std::string>> entry{event, {}};
+        if (std::find(queuedAddonEvents_.begin(), queuedAddonEvents_.end(), entry) == queuedAddonEvents_.end())
+            queuedAddonEvents_.push_back(std::move(entry));
+    }
 
     /// Something of a unit a tooltip tells has changed (0x00512ab0).
     using UnitTooltipCallback = std::function<void(uint64_t guid)>;

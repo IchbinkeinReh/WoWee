@@ -6159,6 +6159,63 @@ TEST_CASE("an empty group list clears the raid marks (0x00572f90)", "[replay][pl
     s.handler().setAddonEventCallback({});
 }
 
+// V827 (a): leaving a party - SMSG_GROUP_DESTROYED (0x006cbe40 ->
+// 0x0052d6e0(1), which QUEUES PARTY_MEMBERS_CHANGED and PLAYER_ROLES_ASSIGNED)
+// and the realm's empty list in the same frame (0x00572f90 raises
+// RAID_TARGET_UPDATE and PLAYER_ROLES_ASSIGNED at once): the queued two come
+// at the frame's end, after them.
+TEST_CASE("a party left says the raid mark events before the queued party events (0x0052d6e0)", "[replay][playtest]") {
+    Session s;
+    s.setConnected(true);
+    spawnPlayer(s);
+    std::vector<std::string> seq;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>&) {
+        if (name == "RAID_TARGET_UPDATE" || name == "PLAYER_ROLES_ASSIGNED" || name == "PARTY_MEMBERS_CHANGED")
+            seq.push_back(name);
+    });
+    uint32_t counter = 0;
+    const auto list = [&](uint8_t type, bool member) {
+        wowee::network::Packet group(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+        group.writeUInt8(type);
+        for (int i = 0; i < 3; ++i) group.writeUInt8(0);
+        group.writeUInt64(0x1234);
+        group.writeUInt32(++counter);
+        group.writeUInt32(member ? 1 : 0);
+        if (member) {
+            group.writeString("Nahbert");
+            group.writeUInt64(0x0000000000000778ull);
+            for (int i = 0; i < 4; ++i) group.writeUInt8(i == 0 ? 1 : 0);
+        }
+        group.writeUInt64(member ? Session::kPlayerGuid : 0);
+        for (int i = 0; i < 12; ++i) group.writeUInt8(0);
+        return group;
+    };
+    // Both packets in one frame, as the realm sends them.
+    const auto leave = [&]() {
+        wowee::network::Packet destroyed(wowee::game::wireOpcode(Opcode::SMSG_GROUP_DESTROYED));
+        wowee::game::GameHandlerTestAccess::queue(s.handler(), destroyed);
+        wowee::game::GameHandlerTestAccess::queue(s.handler(), list(0x10, false));
+        wowee::game::GameHandlerTestAccess::frame(s.handler());
+    };
+    s.receive(list(0, true));
+    s.handler().setRaidMark(0xF130000000000999ull, 7);
+    seq.clear();
+    leave();
+    const std::vector<std::string> want = {"RAID_TARGET_UPDATE", "PLAYER_ROLES_ASSIGNED", "PARTY_MEMBERS_CHANGED",
+                                           "PLAYER_ROLES_ASSIGNED"};
+    CHECK(seq == want);
+    // A raid left the same way: one RAID_ROSTER_UPDATE, 0x00572f90's (the
+    // emptier raises none; y7 saw two).
+    s.receive(list(2, true));
+    int roster = 0;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>&) {
+        if (name == "RAID_ROSTER_UPDATE") ++roster;
+    });
+    leave();
+    CHECK(roster == 1);
+    s.handler().setAddonEventCallback({});
+}
+
 // READY_CHECK_FINISHED: the server's MSG_RAID_READY_CHECK_FINISHED says it
 // with 0 (0x00572560); a group list says it with 1 when no raid roster is
 // held, the player has no party slot or the leader changed (0x00574880).

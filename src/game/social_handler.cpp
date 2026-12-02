@@ -3126,8 +3126,9 @@ void SocialHandler::handleGroupDecline(network::Packet& packet) {
 /// `0x00572f90`, and one party-command result at `006c0000.c:10218`) - and it is
 /// the only event that reloads the raid pullouts: `raidframe.lua:35` is
 /// `RaidFrame_LoadUI(); RaidFrame_Update(); RaidPullout_RenewFrames();`, while
-/// its PARTY_MEMBERS_CHANGED branch calls the plain update alone. So a raid that
-/// ends raises it here as well, or its pullouts stay on screen.
+/// its PARTY_MEMBERS_CHANGED branch calls the plain update alone. A raid that
+/// ends gets it from the realm's empty list that follows (0x00572f90 with the
+/// roster still held), not from here.
 ///
 /// None of these is GROUP_ROSTER_UPDATE, which is what this used to fire. That
 /// name belongs to a later expansion and not to this client at all: its script
@@ -3139,9 +3140,15 @@ void SocialHandler::handleGroupDecline(network::Packet& packet) {
 /// cause was taken by nobody.
 void SocialHandler::firePartyClearedEvents(bool wasRaid) {
     if (!owner_.addonEventCallbackRef()) return;
+    // Both queued (0x00615020 -> 0x006143f0), raised at the frame's end: a
+    // leave list in the same frame says its 0x00572f90 RAID_TARGET_UPDATE and
+    // PLAYER_ROLES_ASSIGNED at once, before these two (V827 (a)).
+    // No RAID_ROSTER_UPDATE here: the emptier raises none; a raid's roster
+    // stays held until the list after it clears it with RAID_ROSTER_UPDATE
+    // (0x00572f90) - saying one here as well made two at a raid's leave.
+    (void)wasRaid;
     owner_.addonEventCallbackRef()("PARTY_MEMBERS_CHANGED", {});
-    owner_.addonEventCallbackRef()("PLAYER_ROLES_ASSIGNED", {});
-    if (wasRaid) owner_.addonEventCallbackRef()("RAID_ROSTER_UPDATE", {});
+    owner_.queueAddonEvent("PLAYER_ROLES_ASSIGNED");
 }
 
 void SocialHandler::replayGroupEventsForInterface() {
