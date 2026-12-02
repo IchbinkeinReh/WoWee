@@ -1601,6 +1601,16 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
         // and docked state; without it they keep the defaults
         // they were built with however much was saved.
         addonManager_->fireEvent("UPDATE_CHAT_WINDOWS");
+        // The player's creation said its guild (0x006e8280 -> 0x006df7a0(0):
+        // TABARD_CANSAVE_CHANGED, then PLAYER_GUILD_UPDATE for its tokens)
+        // to an interface 12340 already has at that point, ahead of
+        // PLAYER_LOGIN; here the creation came before the interface, so it
+        // is said again now (V794 (b)).
+        if (gameHandler_ && gameHandler_->getPlayerGuid() != 0) {
+            addonManager_->fireEvent("TABARD_CANSAVE_CHANGED");
+            for (const auto& token : gameHandler_->unitTokensForGuid(gameHandler_->getPlayerGuid()))
+                addonManager_->fireEvent("PLAYER_GUILD_UPDATE", {token});
+        }
         addonManager_->fireEvent("PLAYER_LOGIN");
         addonManager_->fireEvent("PLAYER_ENTERING_WORLD");
         if (gameHandler_) gameHandler_->sayFightOnEntry();
