@@ -708,6 +708,51 @@ TEST_CASE("a role check's update comes before its abort, and an uninvite drops i
     gh.setAddonEventCallback({});
 }
 
+// 0x006d8870 :7139-7146: a list that makes a group asks the dungeon finder's
+// status (0x00559310: CMSG_LFG_GET_STATUS, LFG_UPDATE); PLAYER_ROLES_ASSIGNED
+// only when the player's own roles byte changed (0x00bd198a).
+TEST_CASE("a group list asks the finder status when a group forms, roles only when changed",
+          "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    s.setConnected(true);
+    auto& gh = s.handler();
+    int roles = 0, lfg = 0;
+    gh.setAddonEventCallback([&](const std::string& event, const std::vector<std::string>&) {
+        roles += event == "PLAYER_ROLES_ASSIGNED";
+        lfg += event == "LFG_UPDATE";
+    });
+    const auto list = [&](uint32_t counter, uint8_t ownRoles) {
+        wowee::network::Packet g(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+        g.writeUInt8(0);
+        g.writeUInt8(0);
+        g.writeUInt8(0);
+        g.writeUInt8(ownRoles);
+        g.writeUInt64(0x1234);
+        g.writeUInt32(counter);
+        g.writeUInt32(1);
+        g.writeString("Nah");
+        g.writeUInt64(0x1001);
+        for (int i = 0; i < 4; ++i) g.writeUInt8(i == 0 ? 1 : 0);
+        g.writeUInt64(Session::kPlayerGuid);
+        for (int i = 0; i < 12; ++i) g.writeUInt8(0);
+        s.receive(g);
+    };
+    list(1, 0);
+    CHECK(s.sent().of(Opcode::CMSG_LFG_GET_STATUS).size() == 1);
+    CHECK(lfg == 1);
+    CHECK(roles == 0);
+    list(2, 0);
+    CHECK(s.sent().of(Opcode::CMSG_LFG_GET_STATUS).size() == 1);
+    CHECK(lfg == 1);
+    CHECK(roles == 0);
+    list(3, 2);
+    CHECK(roles == 1);
+    list(4, 2);
+    CHECK(roles == 1);
+    gh.setAddonEventCallback({});
+}
+
 // The fourth argument was the spell's id, not the count the cast bar holds it
 // against, and an interrupted cast's bar filled up and flashed.
 TEST_CASE("a cast's events carry its count", "[replay][playtest]") {
@@ -6345,7 +6390,7 @@ TEST_CASE("an empty group list clears the raid marks (0x00572f90)", "[replay][pl
     list(0, true);
     CHECK(s.handler().getRaidMarkGuid(7) == kMob);
     CHECK(events["RAID_TARGET_UPDATE"] == 0);
-    CHECK(events["PLAYER_ROLES_ASSIGNED"] == 1);
+    CHECK(events["PLAYER_ROLES_ASSIGNED"] == 0);   // own roles unchanged (0x00bd198a)
     events.clear();
     list(0x10, false);
     CHECK(s.handler().getRaidMarkGuid(7) == 0);

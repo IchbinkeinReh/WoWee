@@ -1322,6 +1322,10 @@ private:
     /// alone (0x006d8870), so SMSG_GROUP_DESTROYED emptying the party first
     /// does not hide a raid left from the list that follows.
     bool raidRosterHeld_ = false;
+    /// The player's own dungeon finder roles as the last group list with
+    /// members gave them (0x00bd198a); 0x0052d6e0 zeroes it. The list says
+    /// PLAYER_ROLES_ASSIGNED when it changed (0x006d8870 :7145).
+    uint8_t ownRolesHeld_ = 0;
     /// The raid roster was taken with no active player (0x004d3790 answers 0
     /// until the player's own create block, 0x004d6ce7), so the player's row
     /// holds guid 0 until the world entry fills it (0x00572e40).

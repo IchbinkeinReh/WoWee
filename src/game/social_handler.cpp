@@ -613,6 +613,7 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
         partyData.memberCount = 0;
         partyData.groupType = 0;   // a raid of one is a group too (isEmpty)
         partyData.leaderGuid = 0;
+        ownRolesHeld_ = 0;   // 0x0052d6e0
         if (wasInGroup)
             gameError(owner_, ErrTo::Chat, "ERR_GROUP_DISBANDED", "Your group has been disbanded.");
         // 0x0052d6e0(1): the slots and the player judged again, then its events.
@@ -3200,6 +3201,10 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
     }
     partyData = std::move(incoming);
     if (!parsed) return;
+    // 0x00bd198a: taken before the emptier (0x0052d6e0(0) zeroes it) and set
+    // again only from a list with members (0x006d8f8e).
+    const uint8_t rolesBefore = ownRolesHeld_;
+    ownRolesHeld_ = partyData.memberCount > 0 ? partyData.roles : 0;
     // The members named again keep their stats (T590): an out-of-sight
     // member read 0/0 health after every list until a stats packet came.
     // A new member's block starts empty with health and power 1 of 1
@@ -3461,12 +3466,29 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
         }
         rolesSaid = true;
     }
+    (void)rolesSaid;
+    // 0x006d8870 :7139-7143 (objdump 0x006d918a-0x006d91bc): a list that
+    // makes a group of no group (no party slot and no raid roster before, a
+    // party member placed now) or a raid of what was none (no raid roster
+    // before, the raid flag now) calls 0x00559310 - the player's and the
+    // party's queue bodies cleared (0x00558e60 on 0x00acd9a0 / 0x00acdac0),
+    // CMSG_LFG_GET_STATUS (0x00555920) and LFG_UPDATE true.
+    const bool groupMade = prevSlots.empty() && !raidHeldBefore &&
+                           !partySlotsOf(partyData, owner_.getPlayerGuid()).empty();
+    if (groupMade || (!raidHeldBefore && groupIsRaid(partyData.groupType))) {
+        lfgPlayerUpdate_ = LfgUpdateBody{};
+        lfgPartyUpdate_ = LfgUpdateBody{};
+        if (owner_.getSocket() && wireOpcode(Opcode::CMSG_LFG_GET_STATUS) != 0xFFFF) {
+            network::Packet status(wireOpcode(Opcode::CMSG_LFG_GET_STATUS));
+            owner_.getSocket()->send(status);
+        }
+        owner_.fireAddonEvent("LFG_UPDATE", {eventBool(true)});
+    }
     if (owner_.addonEventCallbackRef()) {
-        // The roles came with this roster and UnitGroupRolesAssigned reads them
-        // straight out of it. The player frame draws its tank or healer badge
-        // on this event and nothing else, so the roles were parsed, readable,
-        // and never shown.
-        if (!rolesSaid) owner_.addonEventCallbackRef()("PLAYER_ROLES_ASSIGNED", {});
+        // PLAYER_ROLES_ASSIGNED when the player's own roles byte differs from
+        // the one held before this list (0x006d8870 :7145, 0x00bd198a), apart
+        // from 0x00572f90's above.
+        if (rolesBefore != ownRolesHeld_) owner_.addonEventCallbackRef()("PLAYER_ROLES_ASSIGNED", {});
         if (groupIsRaid(partyData.groupType))
             owner_.addonEventCallbackRef()("RAID_ROSTER_UPDATE", {});
     }
@@ -3515,6 +3537,7 @@ void SocialHandler::handleGroupUninvite(network::Packet& packet) {
     const bool wasRaid = groupIsRaid(partyData.groupType);
     const std::vector<uint64_t> slots = partySlotsOf(partyData, owner_.getPlayerGuid());
     partyData = GroupListData{};
+    ownRolesHeld_ = 0;   // 0x0052d6e0
     // 0x006cbe10 empties the party first (0x0052d6e0(1), which is where the
     // events come from, after the slots and the player are judged again),
     // then shows ERR_UNINVITE_YOU, then drops the pending summon (0x0055b120)
@@ -3552,6 +3575,7 @@ void SocialHandler::handlePartyCommandResult(network::Packet& packet) {
                 const bool wasRaid = groupIsRaid(partyData.groupType);
                 const std::vector<uint64_t> slots = partySlotsOf(partyData, owner_.getPlayerGuid());
                 partyData = GroupListData{};
+                ownRolesHeld_ = 0;   // 0x0052d6e0
                 judgeEmptiedPartySlots(owner_, slots);
                 firePartyClearedEvents(wasRaid);
                 gameError(owner_, ErrTo::Chat, "ERR_LEFT_GROUP_YOU", "You leave the group.");
