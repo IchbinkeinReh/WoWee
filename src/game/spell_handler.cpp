@@ -6299,6 +6299,17 @@ void SpellHandler::handleAuraUpdate(network::Packet& packet, bool isAll) {
         // shapeshift (aura 36) - a paladin's aura, a presence - came or went. A
         // real form says so through its form field instead (0x006da130).
         if (!playerAuraChanges.empty() && owner_.addonEventCallbackRef()) {
+            // First, for each aura spell that came or went, every action
+            // slot that casts it says so (0x005aab10: ACTIONBAR_SLOT_CHANGED
+            // with the slot). Here the slots holding the spell itself; a
+            // macro or item showing it is not looked through.
+            const auto& bar = owner_.getActionBar();
+            for (const uint32_t spell : playerAuraChanges) {
+                if (spell == 0) continue;
+                for (size_t i = 0; i < bar.size() && i < 0x90; ++i)
+                    if (bar[i].type == ActionBarSlot::SPELL && bar[i].id == spell)
+                        owner_.addonEventCallbackRef()("ACTIONBAR_SLOT_CHANGED", {std::to_string(i + 1)});
+            }
             const auto forms = owner_.stanceBarSpells();
             const bool barSpellChanged = std::any_of(forms.begin(), forms.end(), [&](uint32_t spell) {
                 return std::find(playerAuraChanges.begin(), playerAuraChanges.end(), spell) !=

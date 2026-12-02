@@ -3230,6 +3230,43 @@ TEST_CASE("a target change rescans before it is said", "[replay][fieldevents]") 
     s.handler().setAddonEventCallback({});
 }
 
+// 0x00727760 / 0x00722090 -> 0x005aab10: an aura come to or gone from the
+// player names every action slot casting its spell.
+TEST_CASE("a player's aura that comes or goes names its action slots", "[replay][fieldevents]") {
+    constexpr uint32_t kSpell = 1459, kOther = 1460;
+    Session s;
+    spawnPlayer(s);
+    s.setConnected(true);
+    auto& gh = s.handler();
+    gh.setActionBarSlot(2, wowee::game::ActionBarSlot::SPELL, kSpell);
+    gh.setActionBarSlot(40, wowee::game::ActionBarSlot::SPELL, kSpell);
+    gh.setActionBarSlot(5, wowee::game::ActionBarSlot::SPELL, kOther);
+    std::vector<std::string> slots;
+    gh.setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name == "ACTIONBAR_SLOT_CHANGED") slots.push_back(args.empty() ? "-" : args[0]);
+    });
+    const auto aura = [&](uint32_t spell) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_AURA_UPDATE));
+        p.writePackedGuid(Session::kPlayerGuid);
+        p.writeUInt8(0);
+        p.writeUInt32(spell);
+        if (spell != 0) {
+            p.writeUInt8(0x02 | 0x08);
+            p.writeUInt8(80);
+            p.writeUInt8(0);
+        }
+        s.receive(p);
+    };
+    aura(kSpell);
+    CHECK(slots == std::vector<std::string>{"3", "41"});
+    slots.clear();
+    aura(kSpell);   // the same aura again: nothing came or went
+    CHECK(slots.empty());
+    aura(0);
+    CHECK(slots == std::vector<std::string>{"3", "41"});
+    gh.setAddonEventCallback({});
+}
+
 // 0x005c4ef0
 TEST_CASE("the socketing window hears of the gems that went in", "[replay][fieldevents]") {
     constexpr uint64_t kHelm = 0x4000000000000777ull;
