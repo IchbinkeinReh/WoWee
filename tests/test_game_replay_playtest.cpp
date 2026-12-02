@@ -3109,6 +3109,54 @@ TEST_CASE("party rosters and the ghost flag judge reactions again", "[replay][fi
     s.handler().setAddonEventCallback({});
 }
 
+// 0x006cbec0: a LEAVE that went through (result 0) empties the party slots
+// (0x0052d6e0(1)) before ERR_LEFT_GROUP_YOU, as SMSG_GROUP_UNINVITE does.
+TEST_CASE("leaving the group by the command result empties the party", "[replay][fieldevents]") {
+    constexpr uint64_t kMate = 0x1001;
+    Session s;
+    spawnPlayer(s);
+    s.setConnected(true);
+    s.receive(UpdateObject().create(kMate, wowee::game::ObjectType::PLAYER, {{UF::UNIT_FIELD_HEALTH, 50}}));
+    wowee::network::Packet list(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+    list.writeUInt8(0);
+    for (int i = 0; i < 3; ++i) list.writeUInt8(0);
+    list.writeUInt64(0x1234);
+    list.writeUInt32(1);
+    list.writeUInt32(1);
+    list.writeString("Mate");
+    list.writeUInt64(kMate);
+    for (int b = 0; b < 4; ++b) list.writeUInt8(b == 0 ? 1 : 0);
+    list.writeUInt64(kMate);
+    for (int i = 0; i < 12; ++i) list.writeUInt8(0);
+    s.receive(list);
+    REQUIRE(s.handler().isInGroup());
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name == "UNIT_FACTION") events.push_back("UNIT_FACTION " + (args.empty() ? std::string() : args[0]));
+        if (name == "CANCEL_SUMMON") events.push_back(name);
+    });
+    const auto asked = [&] { return s.sent().of(Opcode::CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY).size(); };
+    const size_t before = asked();
+    const auto result = [&](uint32_t command, uint32_t code) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_PARTY_COMMAND_RESULT));
+        p.writeUInt32(command);
+        p.writeString("");
+        p.writeUInt32(code);
+        p.writeUInt32(0);
+        s.receive(p);
+    };
+    result(2, 6);   // a refused leave (ERR_NOT_IN_GROUP) empties nothing
+    CHECK(s.handler().isInGroup());
+    CHECK(events.empty());
+    result(2, 0);
+    CHECK_FALSE(s.handler().isInGroup());
+    CHECK(asked() == before + 1);   // the player judged again
+    CHECK(std::count(events.begin(), events.end(), "UNIT_FACTION player") == 1);
+    REQUIRE_FALSE(events.empty());
+    CHECK(events.back() == "CANCEL_SUMMON");
+    s.handler().setAddonEventCallback({});
+}
+
 // 0x005c4ef0
 TEST_CASE("the socketing window hears of the gems that went in", "[replay][fieldevents]") {
     constexpr uint64_t kHelm = 0x4000000000000777ull;

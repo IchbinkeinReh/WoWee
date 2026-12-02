@@ -3434,6 +3434,14 @@ void SocialHandler::handlePartyCommandResult(network::Packet& packet) {
             if (data.command == PartyCommand::INVITE && !data.name.empty())
                 gameError(owner_, ErrTo::Chat, "ERR_INVITE_PLAYER_S", "You have invited %s to join your group.", name);
             else if (data.command == PartyCommand::LEAVE) {
+                // 0x006cbec0 empties the party first (0x0052d6e0(1): the
+                // slots and the player judged again, then its events), as
+                // SMSG_GROUP_UNINVITE does, and only then says the line.
+                const bool wasRaid = groupIsRaid(partyData.groupType);
+                const std::vector<uint64_t> slots = partySlotsOf(partyData, owner_.getPlayerGuid());
+                partyData = GroupListData{};
+                judgeEmptiedPartySlots(owner_, slots);
+                firePartyClearedEvents(wasRaid);
                 gameError(owner_, ErrTo::Chat, "ERR_LEFT_GROUP_YOU", "You leave the group.");
                 leaveLfgGroup();   // 0x0055b120
                 if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("CANCEL_SUMMON", {});
