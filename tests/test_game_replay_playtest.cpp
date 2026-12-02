@@ -3212,6 +3212,24 @@ TEST_CASE("control and combo points run the whole cast check rescan", "[replay][
     s.handler().setAddonEventCallback({});
 }
 
+// 0x00524bf0 / 0x005241b0: a target taken or let go runs the rescan
+// 0x0053cf10 first, then PLAYER_TARGET_CHANGED (0x9d).
+TEST_CASE("a target change rescans before it is said", "[replay][fieldevents]") {
+    Session s;
+    spawnPlayer(s);
+    s.setConnected(true);
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>&) {
+        if (name == "SPELL_UPDATE_USABLE" || name == "PLAYER_TARGET_CHANGED") events.push_back(name);
+    });
+    s.handler().setTarget(Session::kPlayerGuid);
+    CHECK(events == std::vector<std::string>{"SPELL_UPDATE_USABLE", "PLAYER_TARGET_CHANGED"});
+    events.clear();
+    s.handler().clearTarget();
+    CHECK(events == std::vector<std::string>{"SPELL_UPDATE_USABLE", "PLAYER_TARGET_CHANGED"});
+    s.handler().setAddonEventCallback({});
+}
+
 // 0x005c4ef0
 TEST_CASE("the socketing window hears of the gems that went in", "[replay][fieldevents]") {
     constexpr uint64_t kHelm = 0x4000000000000777ull;

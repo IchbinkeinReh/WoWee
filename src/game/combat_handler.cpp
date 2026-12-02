@@ -1224,8 +1224,9 @@ void CombatHandler::handleUpdateComboPoints(network::Packet& packet) {
 }
 
 void CombatHandler::announceReactiveSpells() {
-    for (const std::string& name : owner_.reactiveSpellsRescan())
-        owner_.fireAddonEvent("COMBAT_TEXT_UPDATE", {"SPELL_ACTIVE", name});
+    // The target's sites (0x00524bf0, 0x005241b0) run the whole rescan
+    // 0x0053cf10: reactive spells, forms, SPELL_UPDATE_USABLE.
+    owner_.castCheckRescan();
 }
 
 void CombatHandler::handlePetUpdateComboPoints(network::Packet& packet) {
@@ -1838,8 +1839,10 @@ void CombatHandler::setTarget(uint64_t guid) {
     if (guid != 0) {
         LOG_INFO("Target set: 0x", std::hex, guid, std::dec);
     }
-    owner_.fireAddonEvent("PLAYER_TARGET_CHANGED", {});
+    // 0x00524bf0: the cast check rescan 0x0053cf10, then
+    // PLAYER_TARGET_CHANGED (0x9d).
     announceReactiveSpells();
+    owner_.fireAddonEvent("PLAYER_TARGET_CHANGED", {});
     // 0x006e4950 at the new target.
     if (wasAttacking && !stopsOnChange && guid != 0) startAutoAttack(guid);
 
@@ -1882,8 +1885,8 @@ void CombatHandler::clearTarget() {
         // the old one, and anything aimed at "the selected unit" - a GM
         // command among them - still went at a creature long let go.
         if (owner_.isInWorld() && owner_.getSocket()) owner_.getSocket()->send(SetSelectionPacket::build(0));
-        owner_.fireAddonEvent("PLAYER_TARGET_CHANGED", {});
         announceReactiveSpells();
+        owner_.fireAddonEvent("PLAYER_TARGET_CHANGED", {});
         // A repeating shot has nothing left to shoot at (0x00524bf0 with
         // none -> 0x00807560(1)).
         owner_.stopAutoRepeat(true);
@@ -1904,8 +1907,8 @@ void CombatHandler::forgetUnit(uint64_t guid) {
         // PLAYER_TARGET_CHANGED.
         owner_.setTargetGuidRaw(0);
         if (owner_.isInWorld() && owner_.getSocket()) owner_.getSocket()->send(SetSelectionPacket::build(0));
-        owner_.fireAddonEvent("PLAYER_TARGET_CHANGED", {});
         announceReactiveSpells();
+        owner_.fireAddonEvent("PLAYER_TARGET_CHANGED", {});
     }
     if (owner_.lastTargetGuidRef() == guid) owner_.lastTargetGuidRef() = 0;
     if (lastEnemyTargetGuid_ == guid) lastEnemyTargetGuid_ = 0;
