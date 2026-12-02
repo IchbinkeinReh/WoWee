@@ -4642,9 +4642,10 @@ void SpellHandler::openCraftingLink(const std::string& data, bool asked) {
     showCraftingWindow(line, link.spellId, std::move(shown));
 }
 
-// 0x005da8b0
+// 0x005da8b0 (CloseTradeSkill) / 0x005da5a0 (world left): no test of the
+// window - TRADE_SKILL_CLOSE goes out each time, open or not (FrameXML's
+// OnHide calls CloseTradeSkill after the event has hidden the frame).
 void SpellHandler::closeCraftingWindow() {
-    if (!craftingWindowOpen_) return;
     endCraftRepeat();
     craftingWindowOpen_ = false;
     craftingSkillLine_ = craftingSpellId_ = 0;

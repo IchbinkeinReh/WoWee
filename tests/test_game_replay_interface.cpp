@@ -3729,6 +3729,18 @@ TEST_CASE("a merchant's stock packets name its rows by number", "[replay][interf
     CHECK(ui.is("GetCursorInfo() == nil"));
 }
 
+// CloseTradeSkill (0x005da8b0) raises TRADE_SKILL_CLOSE whether or not a
+// trade skill window is open.
+TEST_CASE("CloseTradeSkill says the window closed each time (0x005da8b0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("closes = 0 local f = CreateFrame('Frame') f:RegisterEvent('TRADE_SKILL_CLOSE') "
+           "f:SetScript('OnEvent', function() closes = closes + 1 end)");
+    ui.run("CloseTradeSkill() CloseTradeSkill()");
+    CHECK(ui.is("closes == 2"));
+}
+
 // T350: PetCanBeRenamed (0x005d38c0) reads the pet - the player's first
 // controlled unit, summoned by the player - and its UNIT_CAN_BE_RENAMED bit
 // (UNIT_FIELD_BYTES_2's third byte, 0x01), not a note SMSG_PET_RENAMEABLE
