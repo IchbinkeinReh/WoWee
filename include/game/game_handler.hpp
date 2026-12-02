@@ -5262,9 +5262,14 @@ public:
     /// The repeating spell started (0x007fe130 answers it), which
     /// IsAutoRepeatSpell compares against.
     /// 0x006e4950 sets +0x1858 bit 2 and judges the binding mode.
+    /// 0x00800a00: START_AUTOREPEAT_SPELL (0x1ad) only when the repeat spell
+    /// (0x00d397d0) changes - the ranged-attack request beside it
+    /// (0x00d397cc, 0x007fe140) is never set here.
     void startAutoRepeat(uint32_t spellId) {
+        const bool changed = autoRepeatSpellId() != spellId;
         autoRepeating_ = true;
         autoRepeatSpellId_ = spellId;
+        if (changed) fireAddonEvent("START_AUTOREPEAT_SPELL", {});
         judgeBindingMode();
     }
     [[nodiscard]] uint32_t autoRepeatSpellId() const { return autoRepeating_ ? autoRepeatSpellId_ : 0; }

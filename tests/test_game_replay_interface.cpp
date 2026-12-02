@@ -8355,6 +8355,20 @@ TEST_CASE("a Shoot refused at its unit starts no repeat (T591)", "[replay][inter
     CHECK(ui.is("rep == 1"));
     CHECK(gh.isAutoRepeating());
     CHECK(s.sent().of(Opcode::CMSG_CANCEL_AUTO_REPEAT_SPELL).empty());
+    // 0x00800a00: START only when the repeat spell changes - the same one
+    // again says nothing, another one (any AttributesEx2 0x20 spell, not
+    // only Auto Shot and Shoot) says it again; the stop says STOP once.
+    gh.startAutoRepeat(kShoot);
+    CHECK(ui.is("rep == 1"));
+    gh.startAutoRepeat(9999);
+    CHECK(ui.is("rep == 2"));
+    ui.run("stops = 0 local t = CreateFrame('Frame') t:RegisterEvent('STOP_AUTOREPEAT_SPELL') "
+           "t:SetScript('OnEvent', function() stops = stops + 1 end)");
+    gh.stopAutoRepeat(false);
+    gh.stopAutoRepeat(false);
+    CHECK(ui.is("stops == 1"));
+    gh.startAutoRepeat(kShoot);
+    CHECK(ui.is("rep == 3"));
 }
 
 // ResetChatWindows (0x00501f00): the colour table back to its defaults, then
