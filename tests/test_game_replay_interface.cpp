@@ -9525,6 +9525,24 @@ TEST_CASE("a guild rank event names the rank (0x006d92d0 case 10)", "[replay][in
     CHECK(ui.is("select(1, GetGuildRosterInfo(1.4)) == 'Aona' and select(9, GetGuildRosterInfo(1)) == 1"));
     CHECK(ui.is("select(1, GetGuildRosterInfo(2)) == 'Bern' and select(9, GetGuildRosterInfo(2)) == nil"));
     CHECK(ui.is("select(4, GetGuildRosterInfo(2)) == 70 and select(11, GetGuildRosterInfo(2)) == 'WARLOCK'"));
+    // SortGuildRoster (0x005ca8b0): the key to the front, the first one
+    // asked again turned round, GUILD_ROSTER_UPDATE every time - the column
+    // headers call nothing else. SetGuildRosterShowOffline (0x005ca870)
+    // raises it on a change only. Left with the name forward in front.
+    ui.run("ups = 0 local f = CreateFrame('Frame') f:RegisterEvent('GUILD_ROSTER_UPDATE') "
+           "f:SetScript('OnEvent', function() ups = ups + 1 end)");
+    ui.run("SortGuildRoster('name')");
+    CHECK(ui.is("ups == 1 and select(1, GetGuildRosterInfo(1)) == 'Aona'"));
+    ui.run("SortGuildRoster('NAME')");
+    CHECK(ui.is("ups == 2 and select(1, GetGuildRosterInfo(1)) == 'Bern'"));
+    ui.run("SortGuildRoster('name')");
+    CHECK(ui.is("ups == 3 and select(1, GetGuildRosterInfo(1)) == 'Aona'"));
+    ui.run("SetGuildRosterShowOffline(1)");
+    CHECK(ui.is("ups == 3"));
+    ui.run("SetGuildRosterShowOffline(0)");
+    CHECK(ui.is("ups == 4 and GetNumGuildMembers() == 1"));
+    ui.run("SetGuildRosterShowOffline(1)");
+    CHECK(ui.is("ups == 5 and GetNumGuildMembers() == 2"));
     // The zone is the roster's for a member offline too (+0x44 read without
     // the online flag); no area names here, so the binding itself.
     const std::string api = wowee::test::slurp("src/addons/lua_social_api.cpp");

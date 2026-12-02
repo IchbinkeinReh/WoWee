@@ -858,8 +858,23 @@ bool inAGroup(game::GameHandler* gh) {
 /// that position; the wire wants the team's own id, which is what every arena
 /// command is addressed by. The same mapping the roster request uses.
 bool& guildShowOffline() { static bool show = true; return show; }
-std::string& guildSortField() { static std::string field = "name"; return field; }
-bool& guildSortReverse() { static bool rev = false; return rev; }
+
+/// The guild roster's sort keys (0x00c22a70): eight pairs of key and
+/// direction, set up by 0x005cd0e0's tail as rank, level, name, zone, class,
+/// group, online, note - all forward. SortGuildRoster (0x005ca8b0) turns the
+/// first round when it is asked again, or moves the asked one to the front
+/// with the direction it had.
+enum class GuildKey { Rank, Level, Name, Zone, Class, Group, Online, Note };
+struct GuildSortKey { GuildKey key; bool reverse; };
+std::array<GuildSortKey, 8>& guildSortKeys() {
+    static std::array<GuildSortKey, 8> keys = {{{GuildKey::Rank, false},   {GuildKey::Level, false},
+                                                {GuildKey::Name, false},   {GuildKey::Zone, false},
+                                                {GuildKey::Class, false},  {GuildKey::Group, false},
+                                                {GuildKey::Online, false}, {GuildKey::Note, false}}};
+    return keys;
+}
+
+int whoTextOrder(const std::string& a, const std::string& b);
 
 std::vector<const game::GuildRosterMember*> guildRosterView(game::GameHandler* gh) {
     std::vector<const game::GuildRosterMember*> view;
@@ -870,30 +885,53 @@ std::vector<const game::GuildRosterMember*> guildRosterView(game::GameHandler* g
         if (!guildShowOffline() && !m.online) continue;
         view.push_back(&m);
     }
-    const std::string& by = guildSortField();
-    // Ties break on name so a redraw cannot reorder equal rows under the
-    // player's cursor - a level sort over a guild of forty otherwise shuffles
-    // every row of the same level each time the roster arrives.
-    auto less = [&](const game::GuildRosterMember* a, const game::GuildRosterMember* b) {
-        if (by == "level")  { if (a->level != b->level) return a->level < b->level; }
-        else if (by == "class")  { if (a->classId != b->classId) return a->classId < b->classId; }
-        else if (by == "rank")   { if (a->rankIndex != b->rankIndex) return a->rankIndex < b->rankIndex; }
-        else if (by == "note")   { if (a->publicNote != b->publicNote) return a->publicNote < b->publicNote; }
-        else if (by == "zone")   {
-            // By the zone shown, which is an offline member's last one too.
+    // 0x005ca490, key by key until one tells the two apart: rank by its
+    // number, the higher first; level, the lower first; the name by code
+    // point; zone and class by their names (0x0076ec80), passed over where
+    // either has none; group never tells; online before offline, two offline
+    // by time away - the shorter first; the note.
+    using Member = game::GuildRosterMember;
+    const auto order = [&](GuildKey key, const Member* a, const Member* b) -> int {
+        switch (key) {
+        case GuildKey::Rank:
+            return a->rankIndex == b->rankIndex ? 0 : b->rankIndex < a->rankIndex ? -1 : 1;
+        case GuildKey::Level:
+            return a->level == b->level ? 0 : a->level >= b->level ? 1 : -1;
+        case GuildKey::Name:
+            return a->name.compare(b->name) < 0 ? -1 : a->name.compare(b->name) > 0 ? 1 : 0;
+        case GuildKey::Zone: {
             const std::string za = gh->getWhoAreaName(a->zoneId);
             const std::string zb = gh->getWhoAreaName(b->zoneId);
-            if (za != zb) return za < zb;
-        } else if (by == "online") {
-            // Longest offline last, which is what the "last online" column
-            // means; anyone online sorts above everyone who is not.
-            if (a->online != b->online) return a->online > b->online;
-            if (a->lastOnline != b->lastOnline) return a->lastOnline < b->lastOnline;
+            return za.empty() || zb.empty() ? 0 : whoTextOrder(za, zb);
         }
-        return a->name < b->name;
+        case GuildKey::Class: {
+            if (a->classId >= 12 || b->classId >= 12) return 0;
+            const std::string ca = localizedClassName(gh, a->classId, 2);
+            const std::string cb = localizedClassName(gh, b->classId, 2);
+            return ca.empty() || cb.empty() ? 0 : whoTextOrder(ca, cb);
+        }
+        case GuildKey::Group:
+            return 0;
+        case GuildKey::Online:
+            if (a->online && b->online) return 0;
+            if (a->online != b->online) return a->online ? -1 : 1;
+            // A tie is left to the next key here: 12340's "after" both ways
+            // would break the strict order a sort needs.
+            if (a->lastOnline == b->lastOnline) return 0;
+            return b->lastOnline < a->lastOnline ? 1 : -1;
+        case GuildKey::Note:
+            return whoTextOrder(a->publicNote, b->publicNote);
+        }
+        return 0;
     };
-    std::stable_sort(view.begin(), view.end(), less);
-    if (guildSortReverse()) std::reverse(view.begin(), view.end());
+    const auto keys = guildSortKeys();
+    std::stable_sort(view.begin(), view.end(), [&](const Member* a, const Member* b) {
+        for (const GuildSortKey& k : keys) {
+            const int o = order(k.key, a, b);
+            if (o != 0) return k.reverse ? o > 0 : o < 0;
+        }
+        return false;
+    });
     return view;
 }
 
@@ -2663,8 +2701,15 @@ void registerSocialLuaAPI(lua_State* L) {
             return 1;
         }},
                 {"SetGuildRosterShowOffline", [](lua_State* L) -> int {
-            // No argument shows them; 0 and "0" hide (0x005ca1b0).
-            guildShowOffline() = luaClientSwitchArg(L, 1, true);
+            // No argument shows them; 0 and "0" hide (0x005ca1b0). The
+            // CVar's setter (0x00512730 -> 0x005ca870) acts on a change only:
+            // the roster sorted again and GUILD_ROSTER_UPDATE, when it holds
+            // anyone - the panel redraws from that.
+            const bool show = luaClientSwitchArg(L, 1, true);
+            if (show == guildShowOffline()) return 0;
+            guildShowOffline() = show;
+            if (auto* gh = getGameHandler(L); gh && !gh->getGuildRoster().members.empty())
+                gh->fireAddonEvent("GUILD_ROSTER_UPDATE", {});
             return 0;
         }},
                 // SortWho(field) - name, zone, guild, race, level, class or
@@ -4005,9 +4050,26 @@ void registerSocialLuaAPI(lua_State* L) {
             // 0x005cb000
             if (!lua_isstring(L, 1))
                 return luaL_error(L, "Usage: SortGuildRoster(\"type\")");
-            const std::string field = luaL_optstring(L, 1, "name");
-            if (field == guildSortField()) guildSortReverse() = !guildSortReverse();
-            else { guildSortField() = field; guildSortReverse() = false; }
+            // The key without case; "name" and any unknown one is the name.
+            // 0x005ca8b0: the first key asked again turns round, another
+            // moves to the front with its own direction; the roster sorted
+            // and GUILD_ROSTER_UPDATE raised every time - the column headers
+            // call nothing else, the panel redraws from the event.
+            std::string field = lua_tostring(L, 1);
+            toLowerInPlace(field);
+            GuildKey key = GuildKey::Name;
+            if (field == "level") key = GuildKey::Level;
+            else if (field == "class") key = GuildKey::Class;
+            else if (field == "group") key = GuildKey::Group;
+            else if (field == "rank") key = GuildKey::Rank;
+            else if (field == "zone") key = GuildKey::Zone;
+            else if (field == "online") key = GuildKey::Online;
+            else if (field == "note") key = GuildKey::Note;
+            auto& keys = guildSortKeys();
+            const auto at = std::find_if(keys.begin(), keys.end(), [key](const GuildSortKey& k) { return k.key == key; });
+            if (at == keys.begin()) keys.front().reverse = !keys.front().reverse;
+            else if (at != keys.end()) std::rotate(keys.begin(), at, at + 1);
+            if (auto* gh = getGameHandler(L)) gh->fireAddonEvent("GUILD_ROSTER_UPDATE", {});
             return 0;
         }},
                 // The three answers to a battlefield manager prompt. All were
