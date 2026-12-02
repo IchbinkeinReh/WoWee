@@ -5429,6 +5429,13 @@ void SocialHandler::handleBattlefieldStatus(network::Packet& packet) {
             ? now - std::chrono::milliseconds(status.elapsedMs)
             : std::chrono::steady_clock::time_point{};
         battlefieldInstanceSlot_ = static_cast<int32_t>(queueSlot);
+        // 0x0054ae40 :8615-8616: the scoreboard shows both sides again
+        // (0x00acd170 = -1) and 0x0054aa30 runs - UPDATE_BATTLEFIELD_SCORE
+        // unless names are still owed (0x00bea590) - before the
+        // UPDATE_BATTLEFIELD_STATUS below.
+        bgScoreFaction_ = -1;
+        if (bgScorePending_ == 0 && owner_.addonEventCallbackRef())
+            owner_.addonEventCallbackRef()("UPDATE_BATTLEFIELD_SCORE", {});
     } else if (statusId == 0) {
         if (battlefieldInstanceSlot_ == static_cast<int32_t>(queueSlot)) {
             battlefieldInstanceExpiry_ = {};

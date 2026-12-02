@@ -6303,6 +6303,29 @@ uint64_t firstQword(wowee::network::Packet p) {
 }
 }  // namespace
 
+// Event review 19d/19e (FIXER EQ): a running battle's status (0x0054ae40
+// :8615) shows both sides on the scoreboard again and says
+// UPDATE_BATTLEFIELD_SCORE (0x0054aa30) before UPDATE_BATTLEFIELD_STATUS;
+// a queued status says the status only.
+TEST_CASE("a running battle's status resets the score filter first (0x0054ae40)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("SetBattlefieldScoreFaction(1)");
+    REQUIRE(s.handler().battlefieldScoreFactionRef() == 1);
+    ui.run("seq = '' f = CreateFrame('Frame') f:RegisterEvent('UPDATE_BATTLEFIELD_SCORE') "
+           "f:RegisterEvent('UPDATE_BATTLEFIELD_STATUS') "
+           "f:SetScript('OnEvent', function(self, e) seq = seq .. (e == 'UPDATE_BATTLEFIELD_SCORE' and 'S' or 'U') end)");
+    auto queued = bgStatus(0, kWarsongRecord, 1, 0);
+    queued.writeUInt32(61234); queued.writeUInt32(1500);
+    s.receive(queued);
+    CHECK(ui.is("seq == 'U'"));
+    CHECK(s.handler().battlefieldScoreFactionRef() == 1);
+    s.receive(bgStatus(0, kWarsongRecord, 3, 489));
+    CHECK(ui.is("seq == 'USU'"));
+    CHECK(s.handler().battlefieldScoreFactionRef() == -1);
+}
+
 // T392: LeaveBattlefield 0x0054c250 writes the running slot's record as one
 // uint64 (eight zeros without a battle); the opcode alone was dropped by the
 // realm.
