@@ -3331,6 +3331,31 @@ TEST_CASE("leaving the group by the command result empties the party", "[replay]
     s.handler().setAddonEventCallback({});
 }
 
+// 0x006cbec0 result 0xe: a failed swap (operation 4) says its line and then
+// RAID_ROSTER_UPDATE (006c0000.c:10217); for any other operation the line only.
+TEST_CASE("a failed raid swap says RAID_ROSTER_UPDATE (0x006cbec0)", "[replay][fieldevents]") {
+    Session s;
+    spawnPlayer(s);
+    s.setConnected(true);
+    int rosters = 0;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>&) {
+        if (name == "RAID_ROSTER_UPDATE") ++rosters;
+    });
+    const auto result = [&](uint32_t command, uint32_t code) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_PARTY_COMMAND_RESULT));
+        p.writeUInt32(command);
+        p.writeString("");
+        p.writeUInt32(code);
+        p.writeUInt32(0);
+        s.receive(p);
+    };
+    result(0, 14);
+    CHECK(rosters == 0);
+    result(4, 14);
+    CHECK(rosters == 1);
+    s.handler().setAddonEventCallback({});
+}
+
 // 0x00519780: UNIT_COMBO_POINTS through 0x0060bf10 - every token of the
 // player, so 'target' too when the player has itself targeted.
 TEST_CASE("combo points are said to every token of the player", "[replay][fieldevents]") {

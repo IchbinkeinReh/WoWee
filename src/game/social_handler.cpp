@@ -3485,9 +3485,13 @@ void SocialHandler::handlePartyCommandResult(network::Packet& packet) {
         case 12: gameError(owner_, ErrTo::Chat, "ERR_LFG_PENDING", "You cannot do that while in the Dungeon Finder queue."); break;
         case 13: gameError(owner_, ErrTo::Chat, "ERR_INVITE_RESTRICTED", "Trial accounts cannot invite characters into groups."); break;
         case 14:
-            if (data.command == PartyCommand::SWAP)
+            if (data.command == PartyCommand::SWAP) {
+                // 006c0000.c:10217: the failed swap is said, then
+                // RAID_ROSTER_UPDATE (0x1b3) - the raid frames put back the
+                // member they had moved.
                 gameError(owner_, ErrTo::Error, "ERR_GROUP_SWAP_FAILED", "Party member swap failed.");
-            else
+                owner_.fireAddonEvent("RAID_ROSTER_UPDATE", {});
+            } else
                 gameError(owner_, ErrTo::Error, "ERR_INVITE_IN_COMBAT", "You can't invite players while in combat.");
             break;
         case 15: gameError(owner_, ErrTo::Error, "ERR_INVITE_UNKNOWN_REALM", "You cannot invite players from that realm."); break;
