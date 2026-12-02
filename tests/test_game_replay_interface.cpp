@@ -12645,6 +12645,11 @@ TEST_CASE("an item dropped on a player waits on the cursor for the trade (0x0052
     REQUIRE(s.sent().of(Opcode::CMSG_INITIATE_TRADE).size() == 1);
     CHECK(ui.is("CursorHasItem()"));
     CHECK(s.sent().of(Opcode::CMSG_SET_TRADE_ITEM).empty());
+    // 0x005870a0 puts it in without TRADE_PLAYER_ITEM_CHANGED (that is
+    // 0x005869a0's); TRADE_SHOW comes after.
+    ui.run("tradeSeen = {} local t = CreateFrame('Frame') t:RegisterEvent('TRADE_PLAYER_ITEM_CHANGED') "
+           "t:RegisterEvent('TRADE_SHOW') "
+           "t:SetScript('OnEvent', function(self, event) tradeSeen[#tradeSeen + 1] = event end)");
     wowee::network::Packet open(wowee::game::wireOpcode(Opcode::SMSG_TRADE_STATUS));
     open.writeUInt32(2);
     open.writeUInt32(0);
@@ -12652,6 +12657,8 @@ TEST_CASE("an item dropped on a player waits on the cursor for the trade (0x0052
     REQUIRE(s.handler().isTradeOpen());
     REQUIRE(s.sent().of(Opcode::CMSG_SET_TRADE_ITEM).size() == 1);
     CHECK(ui.is("not CursorHasItem()"));
+    CHECK(ui.is("#tradeSeen == 1 and tradeSeen[1] == 'TRADE_SHOW'"));
+    CHECK(ui.is("GetTradePlayerItemLink(1) ~= nil or GetTradePlayerItemInfo(1) ~= nil"));
     // Already on the table: picked up again and dropped on them, it is not
     // placed a second time (0x00586b50).
     ui.run("PickupContainerItem(0, 8)");

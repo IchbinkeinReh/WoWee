@@ -3334,11 +3334,14 @@ void onTradeShown(lua_State* L) {
     uint8_t bag = 0, slot = 0;
     // 0x005870a0: an item still held goes into the first slot, or the one
     // not traded when it is bound (0x00708520), and the cursor is put down.
+    // 0x005870a0 fills the slot itself (0x007040b0, 0xbfa620): a bound one
+    // says TRADE_POTENTIAL_BIND_ENCHANT, but no TRADE_PLAYER_ITEM_CHANGED -
+    // that is 0x005869a0's, which this path does not go through.
     if (!pending || !gh || s_cursorType != CursorType::ITEM || !cursorWireSlot(bag, slot)) return;
     auto* inv = gh->getInventoryHandler();
     const uint64_t itemGuid = inv ? inv->itemGuidAtWire(bag, slot) : 0;
     if (itemGuid == 0) return;
-    gh->setTradeItem(static_cast<uint8_t>(inv->itemBound(itemGuid) ? 6 : 0), bag, slot);
+    inv->setTradeItem(static_cast<uint8_t>(inv->itemBound(itemGuid) ? 6 : 0), bag, slot, false);
     clearCursorItem(L);
 }
 

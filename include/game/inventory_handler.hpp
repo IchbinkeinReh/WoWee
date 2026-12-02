@@ -192,7 +192,9 @@ public:
     void sendBeginTrade();
     /// CloseTrade() (0x00587940), the trade window's OnHide.
     void closeTrade();
-    void setTradeItem(uint8_t tradeSlot, uint8_t srcBag, uint8_t srcSlot);
+    /// `sayItemChanged`: TRADE_PLAYER_ITEM_CHANGED after it (0x005869a0);
+    /// the window's opening with a held item (0x005870a0) says none.
+    void setTradeItem(uint8_t tradeSlot, uint8_t srcBag, uint8_t srcSlot, bool sayItemChanged = true);
     void clearTradeItem(uint8_t tradeSlot);
     void setTradeGold(uint64_t amount);
 

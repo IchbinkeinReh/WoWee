@@ -6837,7 +6837,7 @@ void InventoryHandler::closeTrade() {
     sendCancelTrade();
 }
 
-void InventoryHandler::setTradeItem(uint8_t tradeSlot, uint8_t srcBag, uint8_t srcSlot) {
+void InventoryHandler::setTradeItem(uint8_t tradeSlot, uint8_t srcBag, uint8_t srcSlot, bool sayItemChanged) {
     if (tradeStatus_ != TradeStatus::Open) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     // A bag with anything in it, or one worn in a bag slot, is not traded
@@ -6861,7 +6861,7 @@ void InventoryHandler::setTradeItem(uint8_t tradeSlot, uint8_t srcBag, uint8_t s
     // of the window is drawn from that item (0x00587eb0), the realm never
     // sends this side's offer back (T553) - and says so: TRADE_PLAYER_ITEM_CHANGED
     // (0x136) with slot + 1.
-    if (tradeSlot < TRADE_SLOT_COUNT)
+    if (sayItemChanged && tradeSlot < TRADE_SLOT_COUNT)
         owner_.fireAddonEvent("TRADE_PLAYER_ITEM_CHANGED", {std::to_string(tradeSlot + 1)});
 }
 
