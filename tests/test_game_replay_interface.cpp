@@ -5100,6 +5100,31 @@ TEST_CASE("the auction sell box refuses and swaps as 0x0059d410", "[replay][inte
     ui.run("ClearCursor()");
 }
 
+// 0x005d8650: UseContainerItem at an auctioneer with the Auctions tab showing
+// puts the item into the sell box (0x0059d0b0 refusing a conjured one), the
+// box's old item let go, NEW_AUCTION_UPDATE each time.
+TEST_CASE("UseContainerItem fills the auction sell box on the Auctions tab (0x005d8650)",
+          "[replay][interface][auction]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    s.handler().getInventoryHandler()->openAuctionHouse(0x77);
+    carryForAuction(s, 0, 0x4000000000000A01ull, 5512, 1, 0x2);   // conjured
+    carryForAuction(s, 1, 0x4000000000000A02ull, 2589, 5);
+    carryForAuction(s, 2, 0x4000000000000A03ull, 2592, 3);
+    ui.run("updates = 0 local f = CreateFrame('Frame') f:RegisterEvent('NEW_AUCTION_UPDATE') "
+           "f:SetScript('OnEvent', function() updates = updates + 1 end) SetAuctionsTabShowing(true)");
+    ui.run("UseContainerItem(0, 1)");
+    CHECK(ui.is("GetAuctionSellItemInfo() == nil and updates == 0"));
+    ui.run("UseContainerItem(0, 2)");
+    CHECK(ui.is("GetAuctionSellItemInfo() == 'Item 2589' and updates == 1"));
+    ui.run("UseContainerItem(0, 3)");
+    CHECK(ui.is("GetAuctionSellItemInfo() == 'Item 2592' and updates == 2"));
+    CHECK(ui.is("not select(3, GetContainerItemInfo(0, 2))"));
+    CHECK(ui.is("select(3, GetContainerItemInfo(0, 3))"));
+}
+
 // MSG_AUCTION_HELLO (0x0059ff40 -> 0x0059f000) lets a filled sell box go
 // with NEW_AUCTION_UPDATE before AUCTION_HOUSE_SHOW, and any close of the
 // house (0x0059f150) ends in the same 0x0059a560 - an empty box says nothing.

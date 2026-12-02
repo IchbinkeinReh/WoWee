@@ -3430,6 +3430,8 @@ static bool tradeEnchantingItem(game::GameHandler* gh, uint64_t itemGuid, uint32
     return false;
 }
 
+static void useIntoAuctionSellBox(game::GameHandler* gh, int bag, int slot, const game::ItemSlot& item);
+
 static int lua_UseContainerItem(lua_State* L) {
     if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2)) return luaL_error(L, "Usage: UseContainerItem(index, slot[, target])");   // 0x005d8650
     auto* gh = getGameHandler(L);
@@ -3492,6 +3494,15 @@ static int lua_UseContainerItem(lua_State* L) {
     if (gh->isMailComposeOpen()) {
         if (bag == 0) gh->attachItemFromBackpack(slot - 1);
         else          gh->attachItemFromBag(bag - 1, slot - 1);
+        return 0;
+    }
+
+    // 0x005d8650 (005d0000.c:7061-7075): at an auctioneer with the Auctions
+    // tab showing (SetAuctionsTabShowing, 0x00c0f3f5) the item goes into the
+    // sell box - unless 0x0059d0b0 refuses it, said.
+    if (gh->isAuctionHouseOpen() && gh->getAuctionActiveTab() == 2 && !isBankBagContainer(bag) &&
+        bag != kBankContainer) {
+        useIntoAuctionSellBox(gh, bag, slot, *itemSlot);
         return 0;
     }
 
@@ -5438,6 +5449,22 @@ std::vector<uint64_t> lockedItems(game::GameHandler* gh) {
     }
     std::sort(locked.begin(), locked.end());
     return locked;
+}
+
+/// UseContainerItem's auction branch (0x005d8650): refused by 0x0059d0b0
+/// with its reason said; else the boxed item let go (0x00513770), this one
+/// locked into the box (0x00513740, 0x0059a280) and NEW_AUCTION_UPDATE.
+static void useIntoAuctionSellBox(game::GameHandler* gh, int bag, int slot, const game::ItemSlot& item) {
+    const uint64_t guid = containerSlotGuid(gh, bag, slot);
+    if (guid == 0) return;
+    if (const auto* refusal = auctionRefusal(gh, item, guid)) {
+        sayAuctionRefusal(gh, *refusal);
+        return;
+    }
+    auctionSellSlot(gh) = AuctionSellSlot{.held = true,
+                                          .bag = containerWireBag(bag),
+                                          .slot = containerWireSlot(bag, slot)};
+    fireAuctionSellUpdate(gh);
 }
 
 bool itemLocked(game::GameHandler* gh, uint64_t guid) {
@@ -8573,6 +8600,13 @@ void registerInventoryLuaAPI(lua_State* L) {
             const int32_t row = dbc && dbc->isLoaded() ? dbc->findRecordById(gh->getAuctionHouseId()) : -1;
             const auto* held = row >= 0 ? auctionSellItemSlot(gh) : nullptr;
             const auto* info = held ? gh->getItemInfo(held->item.itemId) : nullptr;
+            if (held && !(info && info->valid)) {
+                // The template asked for with 0x0059a3e0, which says
+                // NEW_AUCTION_UPDATE when the answer found it.
+                gh->askItemThen(held->item.itemId, "auction deposit", [gh](bool found) {
+                    if (found) gh->fireAddonEvent("NEW_AUCTION_UPDATE", {});
+                });
+            }
             if (info && info->valid) {
                 const uint32_t minutes = game::auction_deposit::minutesForRunTime(lua_tonumber(L, 1));
                 const uint32_t count = lua_isnumber(L, 2)
