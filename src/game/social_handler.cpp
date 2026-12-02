@@ -6589,8 +6589,13 @@ void SocialHandler::fireLfgListChanged() {
 void SocialHandler::applyLfgUpdate(uint8_t updateType, const LfgUpdateBody& body, bool party) {
     using namespace lfg_update_type;
     LfgUpdateBody& stored = party ? lfgPartyUpdate_ : lfgPlayerUpdate_;
+    // 0x0055bdc0 cases 0x367/0x368 (00550000.c:10363, :10454): "in a party"
+    // is a first party slot filled (0x004fb0b0) or a raid roster held
+    // (0xbeb608) - not the group list's member count, which an uninvite
+    // empties before the list that drops the raid roster.
+    const bool grouped = !partySlotsOf(partyData, owner_.getPlayerGuid()).empty() || raidRosterHeld_;
     const LfgUpdateOutcome outcome = decideLfgUpdate(
-        updateType, body, stored, party, isInGroup(), lfgProposalValid_,
+        updateType, body, stored, party, grouped, lfgProposalValid_,
         [this](const LfgUpdateBody& b) { return lfgBodyHasRaid(b); });
 
     if (outcome.proposalEnds) {
