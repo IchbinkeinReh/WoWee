@@ -3721,6 +3721,12 @@ TEST_CASE("a merchant's stock packets name its rows by number", "[replay][interf
     CHECK(ui.is("updates == 1 and select(5, GetMerchantItemInfo(1)) == 5"));
     bought(kVendor, 1, 4);
     CHECK(ui.is("updates == 2 and select(5, GetMerchantItemInfo(1)) == 4"));
+    // 0x00584600: the merchant closed puts down a row the cursor holds.
+    // (The cursor is the process's own: an earlier case may leave one held.)
+    ui.run("ClearCursor() PickupMerchantItem(1)");
+    REQUIRE(ui.is("GetCursorInfo() == 'merchant'"));
+    s.handler().closeVendor();
+    CHECK(ui.is("GetCursorInfo() == nil"));
 }
 
 // T350: PetCanBeRenamed (0x005d38c0) reads the pet - the player's first

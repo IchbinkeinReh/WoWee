@@ -17237,10 +17237,15 @@ void LuaEngine::fireEventWith(const std::string& eventName, int nargs,
     // that puts the cursor down (0x00519280(1, 1)): what was held when the
     // player died goes back to its place - the forced death update, the
     // health running out and the far-sight or pet change alike.
+    // And MERCHANT_CLOSED (0x130), raised by 0x00584600, which then puts
+    // down a merchant row the cursor holds (cursor type 5 -> 0x00519280(1, 1)):
+    // it was left in the hand after the window had gone.
     struct CursorDownAfter {
         lua_State* L;
         ~CursorDownAfter() { if (L) wowee::addons::clearCursor(L); }
-    } cursorDownAfter{eventName == "PLAYER_DEAD" ? L_ : nullptr};
+    } cursorDownAfter{eventName == "PLAYER_DEAD" ||
+                              (eventName == "MERCHANT_CLOSED" && wowee::addons::cursorMerchantIndex() > 0)
+                          ? L_ : nullptr};
 
     // The tracked achievements, read back from trackedAchievements as the
     // character's settings come in (0x005128d0 -> 0x005b3840: each id put on
