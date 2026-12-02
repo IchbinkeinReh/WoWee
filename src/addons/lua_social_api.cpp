@@ -1004,6 +1004,9 @@ static int lua_GetGuildInfoFunc(lua_State* L) {
     const uint32_t guildId = (entity && entity->getType() == game::ObjectType::PLAYER) ? gh->getEntityGuildId(guid) : 0;
     const std::string name = guildId ? gh->lookupGuildName(guildId) : std::string();
     if (name.empty()) {
+        // An unknown guild is asked for with the callback 0x005e7760, one
+        // per call: PLAYER_GUILD_UPDATE for the unit's tokens when it comes.
+        if (guildId != 0) gh->askGuildInfoFor(guildId, guid);
         lua_pushnil(L); lua_pushnil(L); lua_pushnumber(L, 0);
         return 3;
     }

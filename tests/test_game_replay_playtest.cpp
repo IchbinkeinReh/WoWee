@@ -3016,6 +3016,46 @@ TEST_CASE("a player's guild fields say its guild news (0x006df7a0)", "[replay][f
     s.handler().setAddonEventCallback({});
 }
 
+// GetGuildInfo (0x005eaaf0) asks for an unknown guild with the callback
+// 0x005e7760, one per call; each found answer raises PLAYER_GUILD_UPDATE for
+// the unit's tokens, after the guild's own players are told (0x006e1b90).
+TEST_CASE("GetGuildInfo's callbacks say the guild when it comes (0x005e7760)", "[replay][fieldevents]") {
+    constexpr uint64_t kOther = 0x0000000000000078ull;
+    constexpr uint32_t kGuild = 4242;
+    Session s;
+    spawnPlayer(s);
+    s.receive(UpdateObject().create(kOther, wowee::game::ObjectType::PLAYER, {{UF::UNIT_FIELD_HEALTH, 50}}));
+    s.handler().setTarget(kOther);
+    const uint16_t unitEnd = wowee::game::fieldIndex(UF::UNIT_END);
+    REQUIRE(unitEnd != 0xFFFF);
+    s.receive(UpdateObject().valuesAt(kOther, {{static_cast<uint16_t>(unitEnd + 3), kGuild}}));
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name == "TABARD_CANSAVE_CHANGED" || name == "PLAYER_GUILD_UPDATE")
+            events.push_back(name + (args.empty() ? "" : " " + args[0]));
+    });
+    s.handler().askGuildInfoFor(kGuild, kOther);
+    s.handler().askGuildInfoFor(kGuild, kOther);
+    const auto answer = [&s](const char* name) {
+        wowee::network::Packet query(wowee::game::wireOpcode(Opcode::SMSG_GUILD_QUERY_RESPONSE));
+        query.writeUInt32(kGuild);
+        query.writeString(name);
+        for (int i = 0; i < 10; ++i) query.writeString(i == 0 ? "Meister" : "");
+        for (int i = 0; i < 5; ++i) query.writeUInt32(0);
+        query.writeUInt32(1);
+        s.receive(query);
+    };
+    answer("Callback Gilde");
+    CHECK(events == std::vector<std::string>{"TABARD_CANSAVE_CHANGED", "PLAYER_GUILD_UPDATE target",
+                                             "PLAYER_GUILD_UPDATE target", "PLAYER_GUILD_UPDATE target"});
+    // Known now: no callback is left, and none is added.
+    events.clear();
+    s.handler().askGuildInfoFor(kGuild, kOther);
+    answer("Callback Gilde");
+    CHECK(events == std::vector<std::string>{"TABARD_CANSAVE_CHANGED", "PLAYER_GUILD_UPDATE target"});
+    s.handler().setAddonEventCallback({});
+}
+
 // 0x0071f8f0 from the watchers 0x00723680, 0x00728d60, 0x0073c330, 0x00724d90,
 // 0x006d1b20 and 0x006d1b60: the unit's UNIT_FACTION; for the player the
 // quest givers asked again and every unit not answering to it (0x00718e50);

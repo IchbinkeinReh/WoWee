@@ -1465,6 +1465,8 @@ public:
     // Returns the guild name for a given guildId, or empty if unknown.
     // Automatically queries the server for unknown guild IDs.
     const std::string& lookupGuildName(uint32_t guildId);
+    /// GetGuildInfo's ask for an unknown guild (SocialHandler::askGuildInfoFor).
+    void askGuildInfoFor(uint32_t guildId, uint64_t playerGuid);
     std::string guildRankNameById(uint32_t guildId, uint32_t rank) const;
     // Returns the guildId for a player entity (from PLAYER_GUILDID update field).
     uint32_t getEntityGuildId(uint64_t guid) const;

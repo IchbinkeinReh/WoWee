@@ -4570,6 +4570,10 @@ const std::string& GameHandler::lookupGuildName(uint32_t guildId) {
     return kEmpty;
 }
 
+void GameHandler::askGuildInfoFor(uint32_t guildId, uint64_t playerGuid) {
+    if (socialHandler_) socialHandler_->askGuildInfoFor(guildId, playerGuid);
+}
+
 std::string GameHandler::guildRankNameById(uint32_t guildId, uint32_t rank) const {
     return socialHandler_ ? socialHandler_->guildRankNameById(guildId, rank) : std::string();
 }

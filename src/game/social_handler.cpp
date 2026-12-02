@@ -1437,6 +1437,12 @@ const std::string& SocialHandler::lookupGuildName(uint32_t guildId) {
     return kEmptyString;
 }
 
+void SocialHandler::askGuildInfoFor(uint32_t guildId, uint64_t playerGuid) {
+    if (guildId == 0 || playerGuid == 0 || guildNameCache_.count(guildId)) return;
+    guildInfoWaits_[guildId].push_back(playerGuid);
+    (void)lookupGuildName(guildId);
+}
+
 // ============================================================
 // Inspection
 // ============================================================
@@ -3892,6 +3898,8 @@ void SocialHandler::handleGuildQueryResponse(network::Packet& packet) {
         if (guildNameCache_.erase(data.guildId) != 0) saveGuildNameCache();
         guildRankNamesById_.erase(data.guildId);
         if (guildEmblems_.erase(data.guildId) != 0) ++guildEmblemGeneration_;
+        // GetGuildInfo's callbacks (0x005e7760) are told 'not found': nothing.
+        guildInfoWaits_.erase(data.guildId);
         return;
     }
     if (data.guildId != 0) {
@@ -3938,6 +3946,16 @@ void SocialHandler::handleGuildQueryResponse(network::Packet& packet) {
         owner_.fireAddonEvent("TABARD_CANSAVE_CHANGED", {});
         for (const auto& token : owner_.unitTokensForGuid(guid))
             owner_.fireAddonEvent("PLAYER_GUILD_UPDATE", {token});
+    }
+    // And GetGuildInfo's own callbacks (0x005e7760 -> 0x0060bf10(unit,
+    // 0x150)), one per call that found the guild unknown: PLAYER_GUILD_UPDATE
+    // for every token of the unit it was asked about.
+    if (const auto waits = guildInfoWaits_.find(data.guildId); waits != guildInfoWaits_.end()) {
+        const std::vector<uint64_t> asked = std::move(waits->second);
+        guildInfoWaits_.erase(waits);
+        for (const uint64_t guid : asked)
+            for (const auto& token : owner_.unitTokensForGuid(guid))
+                owner_.fireAddonEvent("PLAYER_GUILD_UPDATE", {token});
     }
 }
 

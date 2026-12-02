@@ -409,6 +409,11 @@ public:
         return it != guildRankNamesById_.end() && rank < it->second.size() ? it->second[rank] : std::string();
     }
     const std::string& lookupGuildName(uint32_t guildId);
+    /// GetGuildInfo (0x005eaaf0) for a player whose guild is not known yet:
+    /// asked with the callback 0x005e7760, one more per call, each raising
+    /// PLAYER_GUILD_UPDATE for every token of that player when the guild is
+    /// found (0x0060bf10).
+    void askGuildInfoFor(uint32_t guildId, uint64_t playerGuid);
     /// A guild's tabard design from its query answer, asking for it when
     /// it is not known yet (the guild cache, 0x0067d930).
     std::optional<GuildEmblem> lookupGuildEmblem(uint32_t guildId);
@@ -1135,6 +1140,8 @@ private:
     std::unordered_map<uint32_t, std::string> guildNameCache_;
     std::unordered_map<uint32_t, std::vector<std::string>> guildRankNamesById_;
     std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> pendingGuildNameQueries_;
+    /// askGuildInfoFor's callbacks still waiting: the player of each, per guild.
+    std::unordered_map<uint32_t, std::vector<uint64_t>> guildInfoWaits_;
     /// 0x00c207f1: the calendar asked for this session (0x005bbb40 sets it).
     bool calendarAsked_ = false;
     std::unordered_map<uint32_t, GuildEmblem> guildEmblems_;
