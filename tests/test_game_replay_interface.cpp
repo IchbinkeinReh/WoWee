@@ -13129,3 +13129,44 @@ TEST_CASE("a game object without its record shows no empty tooltip (0x0061cff0)"
     CHECK(ui.is("GameTooltip:IsShown()"));
     CHECK(ui.is("GameTooltip:NumLines() == 1"));
 }
+
+// V814: the first who list of a session comes in the start order of
+// 0x006b8990's key stack (zone, level, class, group, name, ... ascending),
+// not the realm's; a key not yet first, asked by SortWho (0x006b4eb0), comes
+// to the front in its own direction (ascending at first).
+TEST_CASE("the first who list is in the key stack's start order (0x006b8990)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("SetWhoToUI(1)");
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_WHO));
+    p.writeUInt32(5);
+    p.writeUInt32(5);
+    // The realm's order: level down, then names.
+    const auto row = [&p](const char* name, uint32_t level, uint32_t cls) {
+        p.writeString(name);
+        p.writeString("");
+        p.writeUInt32(level);
+        p.writeUInt32(cls);
+        p.writeUInt32(2);
+        p.writeUInt8(0);
+        p.writeUInt32(1637);
+    };
+    row("Borolo", 78, 9);
+    row("Ronatt", 78, 4);
+    row("Adamerick", 77, 4);
+    row("Cinde", 77, 11);
+    row("Ivango", 70, 6);
+    s.receive(p);
+    const char* order =
+        "o = {} for i = 1, GetNumWhoResults() do o[#o + 1] = (GetWhoInfo(i)) end o = table.concat(o, ' ')";
+    // Level up, ties by class name (Druid before Rogue before Warlock).
+    ui.run(order);
+    CHECK(ui.is("o == 'Ivango Cinde Adamerick Ronatt Borolo'"));
+    ui.run("SortWho('level')");
+    ui.run(order);
+    CHECK(ui.is("o == 'Ivango Cinde Adamerick Ronatt Borolo'"));
+    ui.run("SortWho('level')");
+    ui.run(order);
+    CHECK(ui.is("o == 'Ronatt Borolo Cinde Adamerick Ivango'"));
+}
