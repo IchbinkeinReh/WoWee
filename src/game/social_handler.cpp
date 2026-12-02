@@ -1741,11 +1741,6 @@ void SocialHandler::handleInspectResults(network::Packet& packet) {
     inspectResult_.talentTreePoints  = {};
     inspectResult_.talentGroups      = talentGroupCount;
     inspectResult_.activeTalentGroup = activeTalentGroup;
-    // The permanent enchant of each slot, which is what the inspect window's
-    // own row keeps; the gems, the property and the seed the same block
-    // carried go to the gear cache, where the links and tooltips ask for them.
-    for (size_t s = 0; s < gear.size(); ++s)
-        inspectResult_.enchantIds[s] = static_cast<uint16_t>(gear[s].enchantId);
     inspectResult_.talentRanksByGroup = std::move(inspectTalents);
     // T551: the inspected player's class, as 0x005c9f70 -> 0x005c64d0 takes it
     // from the unit object itself (UNIT_FIELD_BYTES_0's class byte) to build
@@ -1759,6 +1754,23 @@ void SocialHandler::handleInspectResults(network::Packet& packet) {
     }
     inspectResult_.classId = inspectedClass != 0 ? inspectedClass : owner_.lookupPlayerClass(guid);
 
+    LOG_INFO("Inspect results for ", playerName, ": ", totalTalents, " talents, ",
+             unspentTalents, " unspent, ", (int)talentGroupCount, " specs");
+    // 0x006ce0c0: the talents (0x005c9ff0) and then INSPECT_TALENT_READY (556),
+    // the name the talent tab of the inspect window redraws on, BEFORE
+    // 0x006cdf30 clears and refills the gear record - a handler still sees the
+    // gear the last answer left. No UNIT_INVENTORY_CHANGED here: the inspect
+    // paperdoll's slots read the unit's visible-item fields (0x006de360) and
+    // refresh on that event only when those fields change (0x0070aa40).
+    if (owner_.addonEventCallbackRef())
+        owner_.addonEventCallbackRef()("INSPECT_TALENT_READY", {});
+
+    // The permanent enchant of each slot, which is what the inspect window's
+    // own row keeps; the gems, the property and the seed the same block
+    // carried go to the gear cache, where the links and tooltips ask for them.
+    for (size_t s = 0; s < gear.size(); ++s)
+        inspectResult_.enchantIds[s] = static_cast<uint16_t>(gear[s].enchantId);
+
     // The gear is in this packet. It used to be looked up from the cache that
     // Classic's SMSG_INSPECT and TBC's SMSG_INSPECT_RESULTS_UPDATE fill, and
     // nothing filled it on WotLK, so inspecting anyone showed an empty
@@ -1771,20 +1783,6 @@ void SocialHandler::handleInspectResults(network::Packet& packet) {
         inspectResult_.itemEntries =
             (gearIt != owner_.inspectedPlayerItemEntriesRef().end()) ? gearIt->second
                                                                      : std::array<uint32_t, 19>{};
-    }
-
-    LOG_INFO("Inspect results for ", playerName, ": ", totalTalents, " talents, ",
-             unspentTalents, " unspent, ", (int)talentGroupCount, " specs");
-    if (owner_.addonEventCallbackRef()) {
-        // INSPECT_TALENT_READY (556) is the name the talent tab of the inspect
-        // window redraws on, and this packet is what carries the talents -
-        // inspecting anyone used to fill the paperdoll and leave the tab blank,
-        // however completely the ranks above had been parsed.
-        owner_.addonEventCallbackRef()("INSPECT_TALENT_READY", {});
-        const std::string inspectUnit = owner_.guidToUnitId(guid);
-        if (!inspectUnit.empty()) {
-            owner_.addonEventCallbackRef()("UNIT_INVENTORY_CHANGED", {inspectUnit});
-        }
     }
 }
 

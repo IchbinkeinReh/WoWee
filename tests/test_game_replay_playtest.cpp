@@ -5766,6 +5766,62 @@ TEST_CASE("the inspect talent class is the inspected unit's (T551)", "[replay][i
     CHECK(s.handler().getInspectResult()->arenaTeams[0].teamId == 0);
 }
 
+// Row 22c: 0x006ce0c0 reads the talents, raises INSPECT_TALENT_READY and only
+// then 0x006cdf30 refills the gear record - a handler sees the old gear. No
+// UNIT_INVENTORY_CHANGED from the inspect answer (that one is 0x0070aa40's).
+TEST_CASE("INSPECT_TALENT_READY comes before the inspect gear record (row 22c)", "[replay][inspect]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    constexpr uint64_t kPal = 0x81;
+    s.receive(UpdateObject().create(kPal, wowee::game::ObjectType::PLAYER,
+                                    {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10},
+                                     {UF::UNIT_FIELD_BYTES_0, 2u << 8}}));
+    s.handler().setTarget(kPal);
+    s.handler().inspectUnit(kPal);
+    std::vector<std::string> events;
+    uint16_t enchantSeen = 0xFFFF;
+    uint32_t unspentSeen = 0;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name != "INSPECT_TALENT_READY" && name != "UNIT_INVENTORY_CHANGED") return;
+        events.push_back(name + (args.empty() ? "" : " " + args[0]));
+        if (name == "INSPECT_TALENT_READY") {
+            const auto* r = s.handler().getInspectResult();
+            REQUIRE(r != nullptr);
+            enchantSeen = r->enchantIds[0];
+            unspentSeen = r->unspentTalents;
+        }
+    });
+    const auto answer = [&](uint32_t unspent, uint16_t enchant) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_INSPECT_TALENT));
+        p.writePackedGuid(kPal);
+        p.writeUInt32(unspent);
+        p.writeUInt8(1);  // groups
+        p.writeUInt8(0);  // active
+        p.writeUInt8(0);  // talents
+        p.writeUInt8(0);  // glyphs
+        p.writeUInt32(1); // head slot only
+        p.writeUInt32(12345);
+        p.writeUInt16(1); // permanent enchant block
+        p.writeUInt16(enchant);
+        p.writeUInt16(0); // property
+        p.writePackedGuid(0);
+        p.writeUInt32(0); // seed
+        s.receive(p);
+    };
+    answer(3, 1111);
+    CHECK(events == std::vector<std::string>{"INSPECT_TALENT_READY"});
+    CHECK(unspentSeen == 3);
+    CHECK(enchantSeen == 0);
+    REQUIRE(s.handler().getInspectResult() != nullptr);
+    CHECK(s.handler().getInspectResult()->enchantIds[0] == 1111);
+    events.clear();
+    answer(4, 2222);
+    CHECK(events == std::vector<std::string>{"INSPECT_TALENT_READY"});
+    CHECK(unspentSeen == 4);
+    CHECK(enchantSeen == 1111);
+    CHECK(s.handler().getInspectResult()->enchantIds[0] == 2222);
+}
+
 // T552: the honour and arena answers for the inspect target are kept and read
 // back without any talent answer (0x005e7a50 / 0x005e7b00 store them for
 // 0x00c24220 on their own), and a talent answer coming after them keeps them.
