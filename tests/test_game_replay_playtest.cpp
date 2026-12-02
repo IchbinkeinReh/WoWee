@@ -86,6 +86,36 @@ TEST_CASE("an accept that runs out asks its giver nothing", "[replay][playtest]"
     CHECK(s.sent().of(Opcode::CMSG_QUESTGIVER_QUERY_QUEST).empty());
 }
 
+// T582: AcceptQuest (0x0058cd20 -> 0x006d4ca0) only sends; the quest enters
+// the log with its slot field, under the title it was offered with, and a
+// refused accept (SMSG_QUESTLOG_FULL) never shows in it.
+TEST_CASE("an accepted quest enters the log with its slot (T582)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    int logUpdates = 0;
+    s.handler().setAddonEventCallback([&](const std::string& event, const std::vector<std::string>&) {
+        if (event == "QUEST_LOG_UPDATE") ++logUpdates;
+    });
+    const auto inLog = [&](uint32_t id) {
+        for (const auto& q : s.handler().getQuestLog())
+            if (q.questId == id) return &q;
+        return static_cast<const wowee::game::QuestHandler::QuestLogEntry*>(nullptr);
+    };
+    s.receive(questDetails(861));
+    s.handler().acceptQuest();
+    CHECK(inLog(861) == nullptr);
+    CHECK(logUpdates == 0);
+    s.receive(wowee::network::Packet(wowee::game::wireOpcode(Opcode::SMSG_QUESTLOG_FULL)));
+    CHECK(inLog(861) == nullptr);
+    CHECK(logUpdates == 0);
+    s.receive(questDetails(861));
+    s.handler().acceptQuest();
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_QUEST_LOG_START, 861}}));
+    REQUIRE(inLog(861) != nullptr);
+    CHECK(inLog(861)->title == "The Hunter's Way");
+    s.handler().setAddonEventCallback({});
+}
+
 // The vendor a gossip option leads to: the server says the gossip is over, and
 // the frame MERCHANT_SHOW puts in its place calls CloseGossip as it hides.
 TEST_CASE("a gossip is closed once", "[replay][playtest]") {

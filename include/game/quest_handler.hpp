@@ -590,6 +590,9 @@ private:
     /// DAT_00c9eb08: quests added this session while tutorial 0x14 waits.
     uint32_t questsAddedCount_ = 0;
     std::unordered_map<uint32_t, uint64_t> pendingQuestAcceptNpcGuids_;
+    /// The details' title and objectives of an accept waiting for its log
+    /// slot: the quest enters the log only when the slot field comes (T582).
+    std::unordered_map<uint32_t, std::pair<std::string, std::string>> pendingQuestAcceptTexts_;
     bool questOfferRewardOpen_ = false;
     QuestOfferRewardData currentQuestOfferReward_;
 

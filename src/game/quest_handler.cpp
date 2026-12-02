@@ -520,21 +520,11 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
         // 0x195). This was an English line of its own, in chat as well.
         owner_.addUIError(interfaceString("ERR_QUEST_LOG_FULL", "Your quest log is full."));
         owner_.playGameErrorSound("ERR_QUEST_LOG_FULL");
-        // Roll back the optimistic local entries the server refused; without
-        // this the local log drifts past the server cap with phantom quests.
-        bool removed = false;
-        for (const auto& [pendingQuestId, npcGuid] : pendingQuestAcceptNpcGuids_) {
-            (void)npcGuid;
-            if (findQuestLogSlotIndexFromServer(pendingQuestId) < 0) {
-                removed |= std::erase_if(questLog_, [&](const QuestLogEntry& q) {
-                    return q.questId == pendingQuestId;
-                }) > 0;
-            }
-        }
+        // The refused accepts wait no more. Nothing to take out of the log:
+        // an accept puts nothing there before its slot comes (T582).
         pendingQuestAcceptTimeouts_.clear();
         pendingQuestAcceptNpcGuids_.clear();
-        if (removed && owner_.addonEventCallbackRef())
-            owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
+        pendingQuestAcceptTexts_.clear();
     };
 
     // ---- SMSG_QUESTGIVER_REQUEST_ITEMS ----
@@ -1407,8 +1397,12 @@ void QuestHandler::acceptQuest() {
     pendingQuestAcceptTimeouts_[questId] = 5.0f;
     pendingQuestAcceptNpcGuids_[questId] = npcGuid;
 
-    // Immediately add to local quest log using available details
-    addQuestToLocalLogIfMissing(questId, currentQuestDetails_.title, currentQuestDetails_.objectives);
+    // Not into the log yet: 12340's log is the PLAYER_QUEST_LOG fields, so the
+    // quest shows when its slot comes, in its place, and an accept the realm
+    // refuses (a full log) never shows at all. An entry put in here showed a
+    // 26th quest for a frame and sat at the end of the list until the slot
+    // came (T582). The details' texts are kept for that moment.
+    pendingQuestAcceptTexts_[questId] = {currentQuestDetails_.title, currentQuestDetails_.objectives};
 
     // No watch of its own: AcceptQuest (0x0058cd20 -> 0x006d4ca0) only sends.
     // The watch is FrameXML's - QuestLogFrame's QUEST_ACCEPTED handler calls
@@ -2005,9 +1999,16 @@ void QuestHandler::addQuestToLocalLogIfMissing(uint32_t questId, const std::stri
     if (fromRecord) entry = known->second.record;
     entry.questId = questId;
     if (!fromRecord || entry.title.empty()) {
-        entry.title = title.empty() ? ("Quest #" + std::to_string(questId))
-                                    : normalizeQuestText(title, true);
-        entry.objectives = normalizeQuestText(objectives, false);
+        // An accepted quest whose slot has come: the details' texts it was
+        // offered with, rather than a stand-in.
+        const auto offered = pendingQuestAcceptTexts_.find(questId);
+        const bool standIn = title.empty() || title == "Quest #" + std::to_string(questId);
+        const bool useOffered = standIn && offered != pendingQuestAcceptTexts_.end() && !offered->second.first.empty();
+        const std::string& useTitle = useOffered ? offered->second.first : title;
+        const std::string& useObjectives = useOffered ? offered->second.second : objectives;
+        entry.title = useTitle.empty() ? ("Quest #" + std::to_string(questId))
+                                       : normalizeQuestText(useTitle, true);
+        entry.objectives = normalizeQuestText(useObjectives, false);
     }
     if (fromRecord) {
         applyPackedKillCountsFromFields(entry);
@@ -2430,6 +2431,7 @@ void QuestHandler::applyPackedKillCountsFromFields(QuestLogEntry& quest) {
 void QuestHandler::clearPendingQuestAccept(uint32_t questId) {
     pendingQuestAcceptTimeouts_.erase(questId);
     pendingQuestAcceptNpcGuids_.erase(questId);
+    pendingQuestAcceptTexts_.erase(questId);
 }
 
 void QuestHandler::triggerQuestAcceptResync(uint32_t questId, const char* reason) {
