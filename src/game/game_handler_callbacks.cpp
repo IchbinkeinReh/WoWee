@@ -921,11 +921,13 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
         // FrameXML arranges itself from this event, so the interface diagnostics
         // wait for it rather than describing a layout nobody ever sees.
         ui::frameXmlNoteWorldEntry();
-        // UPDATE_WORLD_STATES so map and battleground addons refresh. Not
+        // No UPDATE_WORLD_STATES here: 12340 raises it only from the world
+        // state packets (0x00526530: SMSG_INIT_WORLD_STATES when anything
+        // moved, SMSG_UPDATE_WORLD_STATE, the phase shift via 0x00513960)
+        // and from a capture point going (0x005285f0) - the realm's
+        // INIT_WORLD_STATES of the new place says it. Nor
         // ZONE_CHANGED_NEW_AREA: the client raises that from the player's
-        // area (0x005204c0), which Renderer::updatePlayerArea follows and
-        // which says it for the first area on a map.
-        fireAddonEvent("UPDATE_WORLD_STATES", {});
+        // area (0x005204c0), which Renderer::updatePlayerArea follows.
         // Entering a battleground, told apart by the map itself rather than by
         // anything the server says about it - BattlemasterList.dbc names the
         // maps and this client already reads it for the queue list.
