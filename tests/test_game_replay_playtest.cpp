@@ -559,6 +559,37 @@ TEST_CASE("a failed cast fizzles where the caster is", "[replay][playtest]") {
     CHECK(take() == own);
 }
 
+// V830 (d): the realm's refusal of the repeated recipe (0x00809af0 ->
+// 0x00808200 -> 0x005da020) ends the repeat with UPDATE_TRADESKILL_RECAST,
+// another spell's leaves it; SpellStopCasting (0x00809ea0 -> 0x00806200(cast,
+// 1, ...) -> 0x005d9ff0) ends it with the event too.
+TEST_CASE("an interrupted trade skill repeat says UPDATE_TRADESKILL_RECAST", "[replay][playtest]") {
+    constexpr uint32_t kRecipe = 2329;
+    Session s;
+    spawnPlayer(s);
+    int recast = 0;
+    s.handler().setAddonEventCallback([&](const std::string& event, const std::vector<std::string>&) {
+        if (event == "UPDATE_TRADESKILL_RECAST") ++recast;
+    });
+    auto& gh = s.handler();
+    gh.startCraftQueue(kRecipe, 3);
+    REQUIRE(gh.getCraftQueueRemaining() == 3);
+    s.receive(castFailed(9, kFireball, kInterrupted));
+    CHECK(gh.getCraftQueueRemaining() == 3);
+    CHECK(recast == 0);
+    s.receive(castFailed(1, kRecipe, kInterrupted));
+    CHECK(gh.getCraftQueueRemaining() == 0);
+    CHECK(recast == 1);
+
+    gh.startCraftQueue(kRecipe, 3);
+    s.receive(playerSpell(Opcode::SMSG_SPELL_START, 2, kRecipe, 0, 3000));
+    REQUIRE(gh.getSpellHandler()->hasOwnCast());
+    gh.cancelCast();   // SpellStopCasting's
+    CHECK(gh.getCraftQueueRemaining() == 0);
+    CHECK(recast == 2);
+    s.handler().setAddonEventCallback({});
+}
+
 // The fourth argument was the spell's id, not the count the cast bar holds it
 // against, and an interrupted cast's bar filled up and flashed.
 TEST_CASE("a cast's events carry its count", "[replay][playtest]") {

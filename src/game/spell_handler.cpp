@@ -4300,8 +4300,10 @@ void SpellHandler::cancelCast(uint8_t reason) {
     if (castIsChannel_) return;
     const uint8_t count = runningCastCount_;
     const uint32_t spellId = currentCastSpellId_;
-    craftQueueSpellId_ = 0;
-    craftQueueRemaining_ = 0;
+    // The trade skill repeat is not this one's to end: 0x00806200 ends it
+    // (0x005d9ff0, with UPDATE_TRADESKILL_RECAST) only for the callers that
+    // ask (second argument 1: SpellStopCasting, a cast's item gone), and a
+    // move's cancel (0x00806620) does not - the realm's refusal does.
     if (spellId != 0) endOwnCast(count, spellId, reason);
     casting_ = false;
     currentCastSpellId_ = 0;
@@ -4334,15 +4336,24 @@ void SpellHandler::cancelCastsOfItem(uint64_t itemGuid) {
     std::vector<std::pair<uint8_t, uint32_t>> pending;
     for (const auto& [count, cast] : sentCasts_)
         if (cast.item == itemGuid) pending.emplace_back(count, cast.spellId);
+    bool ended = false;
     for (const auto& [count, spellId] : pending) {
         if (casting_ && runningCastCount_ == count) continue;  // below
         endOwnCast(count, spellId, kCancelDontReport);
+        ended = true;
     }
-    if (!casting_ || castIsChannel_) return;
-    const bool running = castItemGuid_ == itemGuid ||
-        std::any_of(pending.begin(), pending.end(),
-                    [&](const auto& p) { return p.first == runningCastCount_; });
-    if (running) cancelCast(kCancelDontReport);
+    if (casting_ && !castIsChannel_) {
+        const bool running = castItemGuid_ == itemGuid ||
+            std::any_of(pending.begin(), pending.end(),
+                        [&](const auto& p) { return p.first == runningCastCount_; });
+        if (running) {
+            cancelCast(kCancelDontReport);
+            ended = true;
+        }
+    }
+    // Each through 0x00806200(cast, 1, ...): the trade skill repeat ends
+    // with them (0x005d9ff0, UPDATE_TRADESKILL_RECAST when one was set).
+    if (ended) cancelCraftQueue();
 }
 
 void SpellHandler::cancelOwnCasts() {
@@ -5129,6 +5140,12 @@ void SpellHandler::handleCastFailed(network::Packet& packet) {
                     " selectedTarget=0x", std::hex, owner_.getTargetGuid(), std::dec);
     }
 
+    // 0x00809af0 -> 0x00808200, which begins with 0x005da020(spell): a trade
+    // skill repeat of the refused spell ends with UPDATE_TRADESKILL_RECAST -
+    // an interrupt by moving or a refusal of the next craft; another spell's
+    // refusal leaves it.
+    if (data.spellId != 0 && craftQueueSpellId_ == data.spellId) cancelCraftQueue();
+
     // 0x00809af0 -> 0x00808200: the player's cast of that count ends
     // (0x007fecc0); auto-repeating, its auto-repeat bit goes for any result
     // but 0x1b (0x00807560, only while 0x00d397d0 - the player's
@@ -5234,8 +5251,6 @@ void SpellHandler::handleCastFailed(network::Packet& packet) {
     // refused SPELL_IN_PROGRESS leaves the running cast as it was.
     raiseCastEnd(owner_.getPlayerGuid(), data.castCount, data.spellId, data.result);
     if (casting_) return;
-    craftQueueSpellId_ = 0;
-    craftQueueRemaining_ = 0;
     // Remove lingering precast visual effects
     if (auto* renderer = owner_.services().renderer) {
         if (auto* svs = renderer->getSpellVisualSystem())
@@ -7177,7 +7192,12 @@ void SpellHandler::stopCasting() {
         return;
     }
 
+    // SpellStopCasting / /stopcasting (0x00809ea0 -> 0x00809a80 ->
+    // 0x00806200(cast, 1, 1, 0x1b)): the cast ends, and with its second
+    // argument set the trade skill repeat (0x005d9ff0).
+    const bool had = hasOwnCast();
     cancelCast();
+    if (had) cancelCraftQueue();
 }
 
 void SpellHandler::resetCastState() {

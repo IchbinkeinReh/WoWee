@@ -3454,7 +3454,12 @@ void GameHandler::castSpell(uint32_t spellId, uint64_t targetGuid) {
 }
 
 void GameHandler::cancelCast() {
-    if (spellHandler_) spellHandler_->cancelCast();
+    // SpellStopCasting's cancel (0x00809a80 -> 0x00806200(cast, 1, 1, 0x1b)):
+    // the trade skill repeat ends with the cast (0x005d9ff0).
+    if (!spellHandler_) return;
+    const bool had = spellHandler_->hasOwnCast();
+    spellHandler_->cancelCast();
+    if (had) spellHandler_->cancelCraftQueue();
 }
 
 bool GameHandler::isGroundTargeting() const { return spellHandler_ && spellHandler_->isGroundTargeting(); }
