@@ -521,10 +521,16 @@ void GameHandler::selectCharacter(uint64_t characterGuid) {
     if (inventoryHandler_) inventoryHandler_->forgetEquipmentSetList();
     // A new combat log, timed from now (0x007538a0).
     if (combatLogFeed_) combatLogFeed_->enterWorld();
-    // The player in the first phase again (0x0052b550: 0xac80a4 = 1).
+    // The player in the first phase again (0x0052b550: 0xac80a4 = 1), and the
+    // world state frame's place forgotten (0x0052b550 -> 0x00548570: map -1,
+    // zone 0) - so the login's SMSG_INIT_WORLD_STATES always finds the place
+    // moved and says UPDATE_WORLD_STATES (0x00526530 case 0x2c2), also on a
+    // relog in the same spot with the same values (V828 note).
     {
         world_state_ui::Place place = worldStateUiPlace_;
         place.phaseMask = 1;
+        place.mapId = -1;
+        place.zoneId = 0;
         setWorldStateUiPlace(place);
     }
     arenaRoster_.clear();
