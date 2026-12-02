@@ -3481,7 +3481,16 @@ uint64_t GameHandler::getCloneCasterGuid(const Unit& unit) const {
 
 std::string GameHandler::shownUnitName(const Unit& unit) {
     const uint64_t caster = getCloneCasterGuid(unit);
-    if (caster == 0) return unit.getName();
+    if (caster == 0) {
+        // 0x0072a000 (00720000.c:7791-7812): a unit with a pet number goes
+        // by the pet name cache's record at its name timestamp, never by its
+        // creature's name; without one the realm is asked and it is
+        // UNKNOWNOBJECT until the answer.
+        const std::string* petName = nullptr;
+        if (spellHandler_ && spellHandler_->petNumberName(unit.getGuid(), petName))
+            return petName ? *petName : interfaceString("UNKNOWNOBJECT", "Unknown");
+        return unit.getName();
+    }
     // The caster's own name while it is about; else what is cached for it
     // (0x0074d750), which a name query fills for a player.
     if (auto e = entityController_->getEntityManager().getEntity(caster); e && e->isUnit()) {

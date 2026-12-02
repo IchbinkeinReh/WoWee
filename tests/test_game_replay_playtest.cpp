@@ -4542,6 +4542,55 @@ TEST_CASE("a released demon is called by its creature's name again", "[replay][p
     REQUIRE(gh.getSpellHandler()->ownPetName(kDemon) == nullptr);
 }
 
+// 0x0072a000 (00720000.c:7791-7812): a unit with a pet number is named from
+// the pet name cache by that number at its name timestamp; uncached it is
+// UNKNOWNOBJECT and the getter asks the realm - anyone's pet, not only the
+// player's. A record of another timestamp is dropped and asked again.
+TEST_CASE("an uncached pet is Unknown and its name is asked by the getter", "[replay][playtest]") {
+    constexpr uint64_t kWolf = 0xF140000007000123ull;
+    Session s;
+    spawnPlayer(s);
+    auto& gh = s.handler();
+    s.receive(UpdateObject().create(kWolf, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10},
+                                     {UF::UNIT_FIELD_PETNUMBER, 9}, {UF::UNIT_FIELD_PET_NAME_TIMESTAMP, 4}}));
+    const auto unit = std::dynamic_pointer_cast<wowee::game::Unit>(gh.getEntityManager().getEntity(kWolf));
+    REQUIRE(unit);
+    unit->setName("Wolf");
+    const auto asked = [&] { return s.sent().of(Opcode::CMSG_PET_NAME_QUERY).size(); };
+    const size_t before = asked();
+    const std::string unknown = gh.shownUnitName(*unit);
+    CHECK(unknown != "Wolf");
+    CHECK(asked() == before + 1);
+    CHECK(gh.shownUnitName(*unit) == unknown);
+    CHECK(asked() == before + 1);  // one question out at a time
+    const auto answer = [&](const char* name, uint32_t stamp) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_PET_NAME_QUERY_RESPONSE));
+        p.writeUInt32(s.sent().of(Opcode::CMSG_PET_NAME_QUERY).back().readUInt32());
+        p.writeString(name);
+        p.writeUInt32(stamp);
+        p.writeUInt8(0);
+        s.receive(p);
+    };
+    answer("Fluffy", 4);
+    CHECK(gh.shownUnitName(*unit) == "Fluffy");
+    CHECK(asked() == before + 1);
+    // Renamed: another timestamp, the record goes and the realm is asked.
+    s.receive(UpdateObject().values(kWolf, {{UF::UNIT_FIELD_PET_NAME_TIMESTAMP, 5}}));
+    CHECK(gh.shownUnitName(*unit) == unknown);
+    CHECK(asked() == before + 2);
+    // No name for it: not asked again at every call.
+    answer("", 0);
+    CHECK(gh.shownUnitName(*unit) == unknown);
+    CHECK(gh.shownUnitName(*unit) == unknown);
+    CHECK(asked() == before + 2);
+    // A player is not named this way.
+    const auto me = std::dynamic_pointer_cast<wowee::game::Unit>(gh.getEntityManager().getEntity(Session::kPlayerGuid));
+    REQUIRE(me);
+    gh.shownUnitName(*me);
+    CHECK(asked() == before + 2);
+}
+
 // P59: the player stayed, for the game, where it got on, and stood there when it was let go;
 // jumped onto it, it fell on from there.
 TEST_CASE("the player in a vehicle's seat is its place there, and is let go at it", "[replay][playtest]") {

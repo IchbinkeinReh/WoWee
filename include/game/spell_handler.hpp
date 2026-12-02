@@ -788,6 +788,13 @@ public:
     /// the cache holds by that number, at the unit's name timestamp, has it at
     /// once (00720000.c:7791-7806) - a pet made again with a new guid.
     [[nodiscard]] const std::string* ownPetName(uint64_t guid) const;
+    /// 0x0072a000 for a unit with UNIT_FIELD_PETNUMBER (00720000.c:7791-7812):
+    /// whether the getter goes by the pet name cache, and `name` set to the
+    /// record at the unit's name timestamp - else the record dropped
+    /// (0x0067a940), the realm asked (0x0067ea30 with 0x00728ca0) and `name`
+    /// null, which the caller says as UNKNOWNOBJECT. False for a unit without
+    /// a pet number (its creature's name).
+    bool petNumberName(uint64_t guid, const std::string*& name);
     /// Its pet number gone back to 0: called by its creature's name again (T431).
     void forgetPetName(uint64_t guid) { petNames_.erase(guid); }
     /// The pets' names still without an answer, once more.
@@ -876,6 +883,9 @@ private:
     std::unordered_map<uint32_t, PetNameRecord> petNamesByNumber_;
     /// The pet number a pending question's answer is kept under, by guid.
     std::unordered_map<uint64_t, uint32_t> pendingPetNumbers_;
+    /// Pet numbers the realm answered with no name, by the name timestamp the
+    /// unit had when asked: the name getter does not ask again at every call.
+    std::unordered_map<uint32_t, uint32_t> petNamesUnanswered_;
     uint32_t nextPetNameQueryKey_ = 1;
 
     // --- Packet handlers ---

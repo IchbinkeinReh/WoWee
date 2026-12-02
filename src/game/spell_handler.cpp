@@ -869,6 +869,34 @@ const std::string* SpellHandler::ownPetName(uint64_t guid) const {
     return rec && rec->stamp == entity->getField(stampAt) ? &rec->name : nullptr;
 }
 
+bool SpellHandler::petNumberName(uint64_t guid, const std::string*& name) {
+    name = nullptr;
+    const auto entity = owner_.getEntityManager().getEntity(guid);
+    // A player (type mask 0x10) is named by the name cache, not here.
+    if (!entity || entity->getType() != ObjectType::UNIT) return false;
+    const uint16_t numberAt = fieldIndex(UF::UNIT_FIELD_PETNUMBER);
+    const uint16_t stampAt = fieldIndex(UF::UNIT_FIELD_PET_NAME_TIMESTAMP);
+    if (numberAt == 0xFFFF || stampAt == 0xFFFF) return false;
+    const uint32_t number = entity->getField(numberAt);
+    if (number == 0) return false;
+    const uint32_t stamp = entity->getField(stampAt);
+    if (const PetNameRecord* rec = petNameByNumber(number)) {
+        if (rec->stamp == stamp) {
+            name = &rec->name;
+            return true;
+        }
+        // 0x0074f400 / 0x0067a940: a record of another timestamp is dropped
+        // and asked for again.
+        dropPetNameByNumber(number);
+    }
+    // An answer with no name for this timestamp is not asked again at every
+    // call of the getter.
+    if (const auto it = petNamesUnanswered_.find(number); it != petNamesUnanswered_.end() && it->second == stamp)
+        return true;
+    requestPetName(guid, number);
+    return true;
+}
+
 void SpellHandler::requestPetName(uint64_t petGuid, uint32_t petNumber) {
     if (petGuid == 0 || !owner_.getSocket()) return;
     if (owner_.getState() != WorldState::IN_WORLD) return;
@@ -929,6 +957,14 @@ void SpellHandler::registerOpcodes(DispatchTable& table) {
         if (number == 0 && (static_cast<uint32_t>(guid >> 32) & 0xF0F00000u) == 0xF0400000u)
             number = static_cast<uint32_t>(guid >> 24) & 0xFFFFFFu;
         if (number != 0 && !name.empty()) petNamesByNumber_[number] = PetNameRecord{name, stamp};
+        if (number != 0) {
+            if (!name.empty()) {
+                petNamesUnanswered_.erase(number);
+            } else {
+                const uint16_t stampAt = fieldIndex(UF::UNIT_FIELD_PET_NAME_TIMESTAMP);
+                petNamesUnanswered_[number] = unit && stampAt != 0xFFFF ? unit->getField(stampAt) : stamp;
+            }
+        }
         if (number != 0) owner_.combatLogFeed().petNameAnswered(number, name, !name.empty());
         if (name.empty()) return;
         // Only a unit with a pet number is called by the pet's name
