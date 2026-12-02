@@ -7463,12 +7463,16 @@ void registerInventoryLuaAPI(lua_State* L) {
                 //
                 // MAIL_UNLOCK_SEND_ITEMS either way: the lock is the dialog
                 // being up, and it comes down whichever button was pressed.
+                // Only while that question waits (0x00beb1b8); any other
+                // call does nothing.
                 {"RespondMailLockSendItem", [](lua_State* L) -> int {
             if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: RespondMailLockSendItem(slot, keepItem)");   // 0x0056f410
             auto* gh = getGameHandler(L);
             const int slot = static_cast<int>(luaL_optnumber(L, 1, 0));
             const bool keep = luaClientSwitchArg(L, 2, false);
             if (!gh) return 0;
+            auto* inv = gh->getInventoryHandler();
+            if (!inv || !inv->takeMailLockQuestion()) return 0;
             if (!keep && slot >= 1) gh->detachMailAttachment(slot - 1);
             gh->fireAddonEvent("MAIL_UNLOCK_SEND_ITEMS", {});
             return 0;

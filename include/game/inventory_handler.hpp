@@ -675,6 +675,14 @@ public:
     /// Raise MAIL_LOCK_SEND_ITEMS when the attachment still has a refund
     /// window, which posting it ends.
     void noteMailAttachRefundable(int attachIndex);
+    /// Whether MAIL_LOCK_SEND_ITEMS is waiting for its answer (0x00beb1b8),
+    /// which this takes: RespondMailLockSendItem (0x0056f410) does nothing
+    /// without one.
+    bool takeMailLockQuestion() {
+        const bool asked = mailLockAsked_;
+        mailLockAsked_ = false;
+        return asked;
+    }
     bool attachItemFromBag(int bagIndex, int slotIndex, int attachIndex = -1);
     bool detachMailAttachment(int attachIndex);
     void clearMailAttachments();
@@ -1468,6 +1476,9 @@ private:
     /// table to read.
     bool loadStationeryRows() const;
     std::array<MailAttachSlot, MAIL_MAX_ATTACHMENTS> mailAttachments_{};
+    /// MAIL_LOCK_SEND_ITEMS asked and not yet answered (0x00beb1b8); the
+    /// letter cleared (0x0056d4d0) drops it.
+    bool mailLockAsked_ = false;
 
     /// Write one attachment row, which is all either attach path does once it
     /// has found the item.

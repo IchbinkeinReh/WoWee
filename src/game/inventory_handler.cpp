@@ -4819,6 +4819,7 @@ void InventoryHandler::noteMailAttachRefundable(int attachIndex) {
     const game::ItemLinkInstance inst = owner_.itemLinkInstance(att.itemGuid);
     std::string linkName = owner_.itemNameWithProperty(
         info ? info->name : att.item.name, inst.randomPropertyId);
+    mailLockAsked_ = true;   // 0x0056fff0 sets 0x00beb1b8 with the event
     owner_.addonEventCallbackRef()(
         "MAIL_LOCK_SEND_ITEMS",
         {std::to_string(attachIndex + 1),
@@ -4934,11 +4935,13 @@ bool InventoryHandler::detachMailAttachment(int attachIndex) {
 
 void InventoryHandler::clearMailAttachments() {
     for (auto& a : mailAttachments_) a = MailAttachSlot{};
+    mailLockAsked_ = false;   // 0x0056d4d0
     notifyMailComposeChanged();
 }
 
 void InventoryHandler::clearSendMail(bool announce) {
     for (auto& a : mailAttachments_) a = MailAttachSlot{};
+    mailLockAsked_ = false;   // 0x0056d4d0
     sendMailMoney_ = 0;
     sendMailCOD_ = 0;
     mailSendPending_ = false;
