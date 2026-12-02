@@ -146,7 +146,10 @@ GameErrorText inventoryChangeError(uint8_t code) {
         case 52: case 57:
                  return {"ERR_VENDOR_SOLD_OUT", "That item is currently sold out."};
         case 58: return {"ERR_OBJECT_IS_BUSY", "That object is busy."};
-        case 59: return {"ERR_CANT_BE_DISENCHANTED", "Item cannot be disenchanted"};
+        // 0x3b -> game error 0x182, ERR_CANT_BE_DISENCHANTED - a name the
+        // interface's GlobalStrings do not carry, so 0x00819d40 answers ""
+        // and 0x005216f0 says no line (the sound only). No English stand-in.
+        case 59: return {"ERR_CANT_BE_DISENCHANTED", nullptr};
         case 60: return {"ERR_NOT_IN_COMBAT", "You can't do that while in combat"};
         case 61: return {"ERR_NOT_WHILE_DISARMED", "You can't do that while disarmed"};
         case 63: return {"ERR_CANT_EQUIP_RANK", "You don't have the required rank for that item"};
@@ -1019,7 +1022,9 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
             } else {
                 msg = uiText(err.key, err.enUS);
             }
-            owner_.addUIError(msg);
+            // 0x005216f0 raises UI_ERROR_MESSAGE only for a line that has
+            // words; the sound comes either way.
+            if (!msg.empty()) owner_.addUIError(msg);
             // And the line the game error speaks, where the client's table
             // gives it one (0x005216f0): a full bag's for every code that ends
             // in ERR_BAG_FULL, a missing proficiency's own, none for a full bank.

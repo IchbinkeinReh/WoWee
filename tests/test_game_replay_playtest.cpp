@@ -3356,6 +3356,32 @@ TEST_CASE("a failed raid swap says RAID_ROSTER_UPDATE (0x006cbec0)", "[replay][f
     s.handler().setAddonEventCallback({});
 }
 
+// T596: inventory code 59 is game error 0x182, ERR_CANT_BE_DISENCHANTED,
+// which the interface has no words for - 0x005216f0 then raises no
+// UI_ERROR_MESSAGE (no English stand-in); another code still says its line.
+TEST_CASE("inventory code 59 says no line without its global string (T596)", "[replay][fieldevents]") {
+    Session s;
+    spawnPlayer(s);
+    s.setConnected(true);
+    std::vector<std::string> lines;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name == "UI_ERROR_MESSAGE") lines.push_back(args.empty() ? std::string() : args[0]);
+    });
+    const auto failure = [&](uint8_t code) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_INVENTORY_CHANGE_FAILURE));
+        p.writeUInt8(code);
+        p.writeUInt64(0);
+        p.writeUInt64(0);
+        p.writeUInt8(0);
+        s.receive(p);
+    };
+    failure(59);
+    CHECK(lines.empty());
+    failure(3);
+    CHECK(lines.size() == 1);
+    s.handler().setAddonEventCallback({});
+}
+
 // 0x00519780: UNIT_COMBO_POINTS through 0x0060bf10 - every token of the
 // player, so 'target' too when the player has itself targeted.
 TEST_CASE("combo points are said to every token of the player", "[replay][fieldevents]") {
