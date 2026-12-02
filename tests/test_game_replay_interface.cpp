@@ -1951,6 +1951,67 @@ TEST_CASE("a letter emptied of all it held is deleted", "[replay][interface]") {
     }
 }
 
+// Event review 198/1b4 (FIXER EQ): 0x0056fe30 marks only an unread listed
+// letter and says UPDATE_PENDING_MAIL (0x0056de00, then the waiting mail
+// gone) before MAIL_INBOX_UPDATE; 0x0056dc70 / 0x0056f8d0 say
+// MAIL_INBOX_UPDATE only for a listed letter / an attachment it still holds.
+TEST_CASE("mail events follow 0x0056fe30, 0x0056dc70 and 0x0056f8d0", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.handler().getInventoryHandler()->openMailbox(0xF110000000000099ull);
+    wowee::network::Packet next(wowee::game::wireOpcode(Opcode::MSG_QUERY_NEXT_MAIL_TIME));
+    next.writeFloat(0.0f);   // mail there now, from 0x77
+    next.writeUInt32(1);
+    next.writeUInt64(0x77);
+    for (uint32_t v : {0u, 0u, 41u}) next.writeUInt32(v);
+    next.writeFloat(0.0f);
+    s.receive(next);
+    wowee::network::Packet m;
+    m.writeUInt32(501);
+    m.writeUInt8(0);
+    m.writeUInt64(0x77);
+    for (uint32_t v : {0u, 0u, 41u, 0u, 0u}) m.writeUInt32(v);
+    m.writeFloat(29.0f);
+    m.writeUInt32(0);
+    m.writeString("Parcel");
+    m.writeString("Hello");
+    m.writeUInt8(1);
+    m.writeUInt8(0);
+    m.writeUInt32(9001);
+    m.writeUInt32(12047);
+    for (int i = 0; i < 21; ++i) m.writeUInt32(0);
+    for (uint32_t v : {0u, 0u, 1u, 0u, 0u, 0u}) m.writeUInt32(v);
+    m.writeUInt8(0);
+    wowee::network::Packet list(wowee::game::wireOpcode(Opcode::SMSG_MAIL_LIST_RESULT));
+    list.writeUInt32(1);
+    list.writeUInt8(1);
+    list.writeUInt16(static_cast<uint16_t>(m.getData().size() + 2));
+    list.writeBytes(m.getData().data(), m.getData().size());
+    s.receive(list);
+    REQUIRE(ui.is("GetInboxNumItems() == 1"));
+    ui.run("seq = '' f = CreateFrame('Frame') f:RegisterEvent('MAIL_INBOX_UPDATE') f:RegisterEvent('UPDATE_PENDING_MAIL') "
+           "f:SetScript('OnEvent', function(self, e) seq = seq .. (e == 'MAIL_INBOX_UPDATE' and 'I' or 'P') end)");
+    // An item the letter does not hold, a letter not listed: nothing said.
+    wowee::network::Packet taken(wowee::game::wireOpcode(Opcode::SMSG_SEND_MAIL_RESULT));
+    for (uint32_t v : {501u, 2u, 0u, 9999u, 1u}) taken.writeUInt32(v);
+    s.receive(taken);
+    wowee::network::Packet gone(wowee::game::wireOpcode(Opcode::SMSG_SEND_MAIL_RESULT));
+    for (uint32_t v : {777u, 4u, 0u}) gone.writeUInt32(v);
+    s.receive(gone);
+    CHECK(ui.is("seq == ''"));
+    CHECK(ui.is("GetInboxNumItems() == 1 and select(8, GetInboxHeaderInfo(1)) == 1"));
+    // Reading it: the sender leaves the list, the waiting mail goes, then
+    // the inbox; a second read asks nothing.
+    ui.run("GetInboxText(1)");
+    CHECK(s.sent().of(Opcode::CMSG_MAIL_MARK_AS_READ).size() == 1);
+    CHECK(ui.is("seq == 'PPI'"));
+    CHECK(ui.is("not HasNewMail()"));
+    ui.run("GetInboxText(1)");
+    CHECK(s.sent().of(Opcode::CMSG_MAIL_MARK_AS_READ).size() == 1);
+    CHECK(ui.is("seq == 'PPI'"));
+}
+
 // T278: 0x004fdbc0: what a chat line's event has.
 TEST_CASE("the client's own chat lines are from no one", "[replay][interface]") {
     Session s;

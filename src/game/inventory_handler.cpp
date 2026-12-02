@@ -5140,48 +5140,35 @@ void InventoryHandler::deleteMailIfEmptied(const MailMessage& mail, uint32_t rea
 
 void InventoryHandler::mailMarkAsRead(uint32_t mailId) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || mailboxGuid_ == 0) return;
-    auto packet = MailMarkAsReadPacket::build(mailboxGuid_, mailId);
-    owner_.getSocket()->send(packet);
-
-    // And locally, because the server does not send the list again for this.
-    // Without it the letter stays bold and HasNewMail keeps answering true
-    // until something else refreshes the inbox - which, for a player who reads
-    // their mail and walks away, is never.
+    // 0x0056fe30: only a listed letter not read yet - CMSG_MAIL_MARK_AS_READ
+    // goes out and the letter is read here too (the server sends no list for
+    // it). A read letter asks nothing.
     //
     // The flag is set *before* the event, and that order is load-bearing:
     // MailFrame answers MAIL_INBOX_UPDATE with OpenMail_Update, which asks
     // GetInboxText, which is what marks a letter read. Setting the flag first
-    // makes the second pass find it already read and stop. Firing first would
-    // recur until the stack ran out.
-    bool marked = false;
-    for (auto& mail : mailInbox_) {
-        if (mail.messageId != mailId || mail.read) continue;
-        mail.read = true;
-        marked = true;
-        if (owner_.addonEventCallbackRef())
-            owner_.addonEventCallbackRef()("MAIL_INBOX_UPDATE", {});
-        break;
-    }
+    // makes the second pass find it already read and stop.
+    const auto it = std::find_if(mailInbox_.begin(), mailInbox_.end(),
+        [mailId](const MailMessage& m) { return m.messageId == mailId; });
+    if (it == mailInbox_.end() || it->read) return;
+    owner_.getSocket()->send(MailMarkAsReadPacket::build(mailboxGuid_, mailId));
+    it->read = true;
 
-    // And the envelope on the minimap, which is a different event and was
-    // never fired. MAIL_INBOX_UPDATE redraws the list of letters;
-    // MiniMapMailFrame does not listen to it and answers UPDATE_PENDING_MAIL
-    // alone. So the last unread letter could be read with the list in front of
-    // the player and the notification stayed up - nothing had said the thing
-    // it was reporting had stopped being true.
-    // 0x0056fe30: the read letter's sender may leave the latest-senders
-    // list, and with nothing unread left the waiting mail is gone too.
-    if (marked) {
-        dropReadPendingSenders();
-        bool anyUnread = false;
-        for (const auto& mail : mailInbox_) {
-            if (!mail.read) { anyUnread = true; break; }
-        }
-        if (hasNewMail() && !anyUnread) {
-            nextMailTime_ = -1.0f;
-            nextMailTimeChanged();
-        }
+    // Then, in 0x0056fe30's order: the read letter's sender may leave the
+    // latest-senders list (0x0056de00, UPDATE_PENDING_MAIL), with nothing
+    // unread left the waiting mail is gone too (UPDATE_PENDING_MAIL), and
+    // MAIL_INBOX_UPDATE comes last.
+    dropReadPendingSenders();
+    bool anyUnread = false;
+    for (const auto& mail : mailInbox_) {
+        if (!mail.read) { anyUnread = true; break; }
     }
+    if (hasNewMail() && !anyUnread) {
+        nextMailTime_ = -1.0f;
+        nextMailTimeChanged();
+    }
+    if (owner_.addonEventCallbackRef())
+        owner_.addonEventCallbackRef()("MAIL_INBOX_UPDATE", {});
 }
 
 void InventoryHandler::handleShowMailbox(network::Packet& packet) {
@@ -5346,8 +5333,9 @@ void InventoryHandler::handleSendMailResult(network::Packet& packet) {
                 if (mailTotalCount_ > 0) --mailTotalCount_;
                 if (selectedMailIndex_ == erasedIndex) selectedMailIndex_ = -1;
                 else if (selectedMailIndex_ > erasedIndex) --selectedMailIndex_;
+                // MAIL_INBOX_UPDATE only for a letter that was listed.
+                if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_INBOX_UPDATE", {});
             }
-            if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_INBOX_UPDATE", {});
         }
     }
     // 0x005717b0: a taken item's answer carries the item and its count
@@ -5357,14 +5345,19 @@ void InventoryHandler::handleSendMailResult(network::Packet& packet) {
     if (action == MAIL_ITEM_TAKEN && (error == 0 || error == 0x15) && packet.hasRemaining(8)) {
         const uint32_t takenGuid = packet.readUInt32();
         packet.readUInt32();  // count
+        // 0x0056f8d0: only an attachment the letter still lists is taken off
+        // (with the letter's COD, a possible auto-delete and MAIL_INBOX_UPDATE);
+        // an unknown item changes and says nothing.
         if (mailIt != mailInbox_.end()) {
             auto& atts = mailIt->attachments;
-            atts.erase(std::remove_if(atts.begin(), atts.end(),
-                           [takenGuid](const MailAttachment& a) { return a.itemGuidLow == takenGuid; }),
-                       atts.end());
-            mailIt->cod = 0;
-            deleteMailIfEmptied(*mailIt, 3);
-            if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_INBOX_UPDATE", {});
+            const auto taken = std::find_if(atts.begin(), atts.end(),
+                [takenGuid](const MailAttachment& a) { return a.itemId != 0 && a.itemGuidLow == takenGuid; });
+            if (taken != atts.end()) {
+                atts.erase(taken);
+                mailIt->cod = 0;
+                deleteMailIfEmptied(*mailIt, 3);
+                if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_INBOX_UPDATE", {});
+            }
         }
     }
     if (action == MAIL_ITEM_TAKEN && error != 0) mailAutoLootId_ = 0;
