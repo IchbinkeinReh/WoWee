@@ -377,6 +377,27 @@ TEST_CASE("a new item object of a log quest asks the quest givers (T559)", "[rep
     CHECK(asked() == before + 1);
 }
 
+// Row 26a: the world entry's 0x0054ca50 says every arena slot is cleared,
+// arenaN then arenapetN for N = 1..5 (00540000.c:9782-9801).
+TEST_CASE("the world entry clears the arena opponents' slots (row 26a)", "[replay][arena]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181}});
+    s.setConnected(true);
+    std::vector<std::string> told;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name == "ARENA_OPPONENT_UPDATE" && args.size() == 2) told.push_back(args[0] + " " + args[1]);
+    });
+    s.handler().setInterfaceLoaded(true);
+    REQUIRE(s.handler().worldEntryListRun());
+    std::vector<std::string> want;
+    for (int i = 1; i <= 5; ++i) {
+        want.push_back("arena" + std::to_string(i) + " cleared");
+        want.push_back("arenapet" + std::to_string(i) + " cleared");
+    }
+    CHECK(told == want);
+    CHECK(s.handler().arenaRoster().numOpponents() == 0);
+}
+
 // Not a quest's, but of the same kind: what the client asks by itself. The time
 // played went to the chat at every press of the character window's key.
 TEST_CASE("the time played is asked for quietly as the player is made", "[replay][played]") {

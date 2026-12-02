@@ -3693,6 +3693,15 @@ void GameHandler::runWorldEntryList() {
     // 0x00571530: the letters on their way forgotten and the next mail time
     // asked for (0x0056ff70, MSG_QUERY_NEXT_MAIL_TIME), unconditionally.
     if (inventoryHandler_) inventoryHandler_->queryNextMailTimeAtEntry();
+    // 0x0054ca50 (00540000.c:9782-9801): the arena's opponents and their pets
+    // forgotten and ARENA_OPPONENT_UPDATE(arenaN, "cleared") then
+    // (arenapetN, "cleared") for each of the five slots - outside a display
+    // restart (DAT_00bd0790), which this client has none of.
+    arenaRoster_.clear();
+    for (int i = 1; i <= static_cast<int>(arena::Roster::kSlots); ++i) {
+        fireAddonEvent("ARENA_OPPONENT_UPDATE", {"arena" + std::to_string(i), "cleared"});
+        fireAddonEvent("ARENA_OPPONENT_UPDATE", {"arenapet" + std::to_string(i), "cleared"});
+    }
     // 0x0054ca50: CMSG_BATTLEFIELD_STATUS; 0x00557240: CMSG_LFG_GET_STATUS
     // (0x00555920) and the player's lock list (0x00555990).
     requestEntryQueueStatus();
