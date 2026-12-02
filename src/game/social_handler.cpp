@@ -4223,6 +4223,10 @@ void SocialHandler::handleGuildEvent(network::Packet& packet) {
             default: break;
         }
     }
+    // T594: the MOTD case goes on to keep the new message as the guild's
+    // (0x005ca060 into 0x00c22868, what GetGuildRosterMOTD 0x005ca190
+    // answers) - after GUILD_MOTD, so its handlers still read the old one.
+    if (data.eventType == GuildEvent::MOTD) guildRoster_.motd = data.numStrings >= 1 ? data.strings[0] : "";
 
     // 0x006d92d0 ends every other type (0-11 and the default past 19: the
     // lines, the MOTD, the rank cases) with 0x005ca0f0(1): GuildRoster()'s ten seconds are given up

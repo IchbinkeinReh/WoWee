@@ -9363,6 +9363,24 @@ TEST_CASE("a renamed guild bank tab shows its new name at once (0x005a4220)", "[
     CHECK(ui.is("select(2, GetGuildBankTabInfo(1)):find('INV_Misc_Herb_01') ~= nil"));
 }
 
+// T594: guild event 2 (MOTD) says GUILD_MOTD and then keeps the message as
+// the guild's (0x006d92d0 -> 0x005ca060), which GetGuildRosterMOTD answers
+// (0x005ca190) - the old one during GUILD_MOTD, the new one after.
+TEST_CASE("a new guild MOTD is the roster's at once (0x005ca060)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("during = nil local f = CreateFrame('Frame') f:RegisterEvent('GUILD_MOTD') "
+           "f:SetScript('OnEvent', function() during = GetGuildRosterMOTD() end)");
+    wowee::network::Packet event(wowee::game::wireOpcode(Opcode::SMSG_GUILD_EVENT));
+    event.writeUInt8(2);
+    event.writeUInt8(1);
+    event.writeString("Neue Nachricht");
+    s.receive(event);
+    CHECK(ui.is("during == ''"));
+    CHECK(ui.is("GetGuildRosterMOTD() == 'Neue Nachricht'"));
+}
+
 // 0x006359e0: a guild query answer with an empty name is a not-found one;
 // the cached guild goes (0x0067a4f0). WoWee kept its ranks and emblem.
 TEST_CASE("a guild query answer with no name drops the cached guild (0x006359e0)", "[replay][interface]") {
