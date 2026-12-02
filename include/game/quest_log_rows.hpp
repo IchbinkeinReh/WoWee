@@ -13,6 +13,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace wowee::game {
@@ -33,6 +34,8 @@ struct QuestLogRows {
     /// How many of them the log shows: the quests under a collapsed header are
     /// behind these, and have their places all the same.
     size_t visible = 0;
+    /// How many quests are listed, collapsed or not (GetNumQuestLogEntries' second).
+    size_t quests = 0;
 
     /// The place of a quest, from one; 0 for one not in the log (0x005deeb0).
     [[nodiscard]] int indexOf(uint32_t questId) const {
@@ -44,13 +47,16 @@ struct QuestLogRows {
 };
 
 /// `titleOf(group)` names a header; `playerLevel` stands for a level of -1.
-template <class Entry, class TitleOf>
+/// `listed(entry)` leaves a quest out while it is false: 0x005e6940 skips a slot
+/// whose quest the cache (0x0067de90) does not hold yet and builds the list again
+/// when it comes (0xc23af4, callback 0x005de8f0).
+template <class Entry, class TitleOf, class Listed>
 QuestLogRows<Entry> questLogRows(const std::vector<Entry>& log, const std::set<int32_t>& collapsed,
-                                 TitleOf&& titleOf, int32_t playerLevel) {
+                                 TitleOf&& titleOf, int32_t playerLevel, Listed&& listed) {
     using Row = typename QuestLogRows<Entry>::Row;
     std::map<int32_t, std::vector<const Entry*>> groups;
     for (const Entry& q : log) {
-        if (q.questId != 0) groups[q.zoneOrSort].push_back(&q);
+        if (q.questId != 0 && listed(q)) groups[q.zoneOrSort].push_back(&q);
     }
 
     // By name, zones and QuestSort groups (Epic, class, profession) alike (0x005dfdc0),
@@ -92,11 +98,20 @@ QuestLogRows<Entry> questLogRows(const std::vector<Entry>& log, const std::set<i
             row.group = g.key;
             row.quest = q;
             to.push_back(std::move(row));
+            ++out.quests;
         }
     }
     out.visible = out.rows.size();
     out.rows.insert(out.rows.end(), hidden.begin(), hidden.end());
     return out;
+}
+
+/// Every quest of the log listed.
+template <class Entry, class TitleOf>
+QuestLogRows<Entry> questLogRows(const std::vector<Entry>& log, const std::set<int32_t>& collapsed,
+                                 TitleOf&& titleOf, int32_t playerLevel) {
+    return questLogRows(log, collapsed, std::forward<TitleOf>(titleOf), playerLevel,
+                        [](const Entry&) { return true; });
 }
 
 /// The items a quest's button may be of (0x005e0da0), in the order they are looked

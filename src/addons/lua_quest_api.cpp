@@ -287,15 +287,15 @@ static int lua_GetNumQuestLogEntries(lua_State* L) {
     // numEntries counts the rows the log displays - headers included, and the
     // quests under a collapsed header excluded, because that is what the frame
     // walks with GetQuestLogTitle.
-    lua_pushnumber(L, gh->getQuestHandler() ? static_cast<double>(gh->getQuestHandler()->questLogRows().visible) : 0.0);
-    // numQuests is every quest held, whatever is collapsed: it is what
+    // numQuests is every quest listed, whatever is collapsed: it is what
     // QuestLog_UpdateQuestCount prints against MAX_QUESTLOG_QUESTS, and
-    // QuestLogFrame only picks a first selection when it is above zero.
-    size_t quests = 0;
-    for (const auto& q : gh->getQuestLog()) {
-        if (q.questId != 0) ++quests;
-    }
-    lua_pushnumber(L, quests);
+    // QuestLogFrame only picks a first selection when it is above zero. A quest
+    // whose record has not come is not listed yet (0x005e6940).
+    const auto* qh = gh->getQuestHandler();
+    if (!qh) { lua_pushnumber(L, 0); lua_pushnumber(L, 0); return 2; }
+    const auto rows = qh->questLogRows();
+    lua_pushnumber(L, static_cast<double>(rows.visible));
+    lua_pushnumber(L, static_cast<double>(rows.quests));
     return 2;
 }
 

@@ -374,6 +374,7 @@ TEST_CASE("a quest is named by its row in the log, headers counted", "[replay][q
     Session s;
     s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181}});
     s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{slotField(0, 0, 5), 9387}, {slotField(1, 0, 5), 9340}}));
+    for (uint32_t id : {9387u, 9340u}) s.receive(questAnswer(id, "wotlk"));
     s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
         if (name == "QUEST_WATCH_UPDATE") events.emplace_back(name, args.empty() ? std::string() : args[0]);
     });
@@ -599,9 +600,29 @@ TEST_CASE("quests without a zone stand under the client's own header", "[replay]
     Session s;
     s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181}});
     s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{slotField(0, 0, 5), 8021}}));
+    s.receive(questAnswer(8021, "wotlk"));  // its record names no zone
     const auto rows = s.handler().getQuestHandler()->questLogRows();
     REQUIRE(rows.rows.size() == 2);
     CHECK(rows.rows[0].headerTitle == "Missing header! (quest designers)");
+}
+
+// V800 (b): 0x005e6940 leaves a slot's quest out while the cache (0x0067de90)
+// does not hold its record (0xc23af4 counts it, callback 0x005de8f0 builds the
+// list again), so it is never shown at the end under the no-header row.
+TEST_CASE("a quest is listed only once its record has come", "[replay][quest]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181}});
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{slotField(0, 0, 5), 9387}}));
+    s.receive(questAnswer(9387, "wotlk"));
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{slotField(1, 0, 5), 7810}}));
+    auto* quests = s.handler().getQuestHandler();
+    CHECK(questOf(s, 7810));  // held all the same
+    CHECK(quests->questLogIndexOf(7810) == 0);
+    CHECK(quests->questLogRows().rows.size() == 2);
+    CHECK(quests->questLogRows().quests == 1);
+    s.receive(questAnswer(7810, "wotlk"));
+    CHECK(quests->questLogIndexOf(7810) == 3);
+    CHECK(quests->questLogRows().quests == 2);
 }
 
 // The selection was a row: with a quest gone from above it, or a header folded
@@ -612,6 +633,7 @@ TEST_CASE("the quest log's selection is a quest, wherever its row goes", "[repla
     s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{slotField(0, 0, 5), 9387},
                                                              {slotField(1, 0, 5), 9340},
                                                              {slotField(2, 0, 5), 9360}}));
+    for (uint32_t id : {9387u, 9340u, 9360u, 9399u}) s.receive(questAnswer(id, "wotlk"));
     auto& gh = s.handler();
     auto* quests = gh.getQuestHandler();
     for (auto& q : quests->questLogRef()) {

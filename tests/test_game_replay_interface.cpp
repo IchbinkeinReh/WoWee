@@ -402,6 +402,17 @@ TEST_CASE("GetGossipActiveQuests asks the quest log whether a quest is done", "[
     CHECK(ui.is("select(16, GetGossipActiveQuests()) == nil"));
 }
 
+// A WotLK SMSG_QUEST_QUERY_RESPONSE with a title only: the quest's record in the
+// cache (0x0067de90), without which the log does not list it (0x005e6940).
+static wowee::network::Packet questRecordAnswer(uint32_t questId) {
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_QUEST_QUERY_RESPONSE));
+    for (int i = 0; i < 65; ++i) p.writeUInt32(i == 0 ? questId : i == 1 ? 2u : i == 2 ? 20u : 0u);
+    for (const char* text : {"Quest", "", "", "", ""}) p.writeString(text);
+    for (int i = 0; i < 16 + 12; ++i) p.writeUInt32(0);
+    for (int i = 0; i < 4; ++i) p.writeString("");
+    return p;
+}
+
 // T449: 0x005e5cc0 takes the level from 0x005e0d20 - the player's
 // UNIT_FIELD_LEVEL for a quest of level -1.
 TEST_CASE("GetQuestLogTitle answers a level -1 quest at the player's level", "[replay][interface]") {
@@ -410,6 +421,7 @@ TEST_CASE("GetQuestLogTitle answers a level -1 quest at the player's level", "[r
     Interface ui(s);
     auto* quests = s.handler().getQuestHandler();
     for (uint32_t id : {911u, 912u}) quests->addQuestToLocalLogIfMissing(id, "Quest", "");
+    for (uint32_t id : {911u, 912u}) s.receive(questRecordAnswer(id));
     for (auto& q : quests->questLogRef()) q.level = q.questId == 911 ? -1 : 78;
     ui.run("levels = {} for i = 1, GetNumQuestLogEntries() do local t, l, _, _, h, _, _, _, id = GetQuestLogTitle(i) "
            "if not h then levels[id] = l end end");
@@ -11733,6 +11745,7 @@ TEST_CASE("the quest log's rewards are read by their raw slot", "[replay][interf
     Interface ui(s);
     auto* quests = s.handler().getQuestHandler();
     quests->addQuestToLocalLogIfMissing(911, "Quest", "");
+    s.receive(questRecordAnswer(911));
     for (auto& q : quests->questLogRef()) {
         q.level = 78;
         q.rewardItems[1] = {.itemId = 25002, .count = 3};

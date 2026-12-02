@@ -116,8 +116,11 @@ QuestLogRows<QuestHandler::QuestLogEntry> QuestHandler::questLogRows() const {
         if (group < 0) return std::string(owner_.getQuestSortName(static_cast<uint32_t>(-group)));
         return std::string(kQuestLogNoHeader);
     };
+    // A slot whose quest record has not come stays out (0x005e6940), so it is
+    // never listed at the end under the no-header row.
+    const auto listed = [this](const QuestLogEntry& q) { return questCacheRecord(q.questId) != nullptr; };
     return wowee::game::questLogRows(questLog_, collapsedQuestGroups_, titleOf,
-                                     static_cast<int32_t>(owner_.getPlayerLevel()));
+                                     static_cast<int32_t>(owner_.getPlayerLevel()), listed);
 }
 
 void QuestHandler::selectQuestLogRow(int index) {
