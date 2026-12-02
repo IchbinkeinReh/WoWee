@@ -55,14 +55,22 @@ bool executedAsMacroLine(const std::string& line) {
 
 }  // namespace
 
+// 0x00564db0 cuts the body with 0x0076f1e0 on "\r\n" (0x009f15f0): each run
+// of characters between line breaks is one line, a run of breaks gives no
+// empty lines, and nothing else is cut off - a line's leading spaces stay,
+// so an indented "/cast" goes to the edit box as typed (FrameXML's
+// ChatEdit_ParseText then reads it as no command) and an indented "#" or "-"
+// line is run.
 std::vector<std::string> macroCommandLines(const std::string& macroText) {
     std::vector<std::string> commands;
-    LineReader reader(macroText);
-    std::string line;
-    while (reader.next(line)) {
-        if (executedAsMacroLine(line)) {
-            commands.push_back(line);
-        }
+    size_t pos = 0;
+    while (pos < macroText.size()) {
+        const size_t start = macroText.find_first_not_of("\r\n", pos);
+        if (start == std::string::npos) break;
+        const size_t end = macroText.find_first_of("\r\n", start);
+        const std::string line = macroText.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        if (executedAsMacroLine(line)) commands.push_back(line);
+        pos = end == std::string::npos ? macroText.size() : end;
     }
     return commands;
 }

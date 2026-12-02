@@ -35,7 +35,7 @@ TEST_CASE("comments and blank lines are not commands", "[macrotext]") {
     const std::string macro =
         "#showtooltip\n"
         "\n"
-        "   \n"
+        "\n"
         "# a note to self\n"
         "/cast Frostbolt\n";
     CHECK(macroCommandLines(macro) == std::vector<std::string>{"/cast Frostbolt"});
@@ -59,13 +59,18 @@ TEST_CASE("carriage returns are stripped", "[macrotext]") {
           std::vector<std::string>{"/cast Frostbolt"});
 }
 
-TEST_CASE("leading whitespace goes and trailing stays", "[macrotext]") {
-    // Trailing space is kept because a slash command's argument may end in
-    // one, and trimming it changes what the command is given.
+TEST_CASE("a line is handed over as written, spaces and all (0x0076f1e0)", "[macrotext]") {
+    // 0x00564db0 cuts only on "\r\n": leading and trailing spaces stay, so
+    // an indented command reaches the edit box indented (and FrameXML's
+    // ChatEdit_ParseText takes it for no command), and an indented '#' or
+    // '-' line is run. A run of breaks makes no empty line.
     CHECK(macroCommandLines("   /cast Frostbolt") ==
-          std::vector<std::string>{"/cast Frostbolt"});
+          std::vector<std::string>{"   /cast Frostbolt"});
     CHECK(macroCommandLines("\t/cast Frostbolt ") ==
-          std::vector<std::string>{"/cast Frostbolt "});
+          std::vector<std::string>{"\t/cast Frostbolt "});
+    CHECK(macroCommandLines(" #x\n\r\n -y\n   ") ==
+          std::vector<std::string>{" #x", " -y", "   "});
+    CHECK(macroCommandLines("/a\r/b") == std::vector<std::string>{"/a", "/b"});
 }
 
 TEST_CASE("an empty body has no commands", "[macrotext]") {
