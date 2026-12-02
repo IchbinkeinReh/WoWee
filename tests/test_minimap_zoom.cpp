@@ -95,6 +95,33 @@ TEST_CASE("the frame takes the map's level, never the other way (V458)", "[minim
     CHECK(f.level == 5);
 }
 
+TEST_CASE("an entry's indoor state waits for the world around the player (V812 (a))", "[minimap_zoom]") {
+    double since = -1.0;
+    // Loading, or settling behind the loading screen: the place is not known.
+    CHECK_FALSE(mz::releaseEntryHold(false, false, true, 1.0, since));
+    CHECK(since < 0.0);
+    // Known, but the player's building not yet in and tiles still coming.
+    CHECK_FALSE(mz::releaseEntryHold(true, false, true, 2.0, since));
+    CHECK(since == 2.0);
+    CHECK_FALSE(mz::releaseEntryHold(true, false, true, 5.0, since));
+    // Linked to its group: judged now, inside again - no flip.
+    CHECK(mz::releaseEntryHold(true, true, true, 5.5, since));
+    // Outdoors: once no tile is left to come.
+    double out = -1.0;
+    CHECK(mz::releaseEntryHold(true, false, false, 3.0, out));
+    // Tiles that never stop coming: at most kEntryHoldSeconds after the place.
+    double slow = -1.0;
+    CHECK_FALSE(mz::releaseEntryHold(true, false, true, 10.0, slow));
+    CHECK_FALSE(mz::releaseEntryHold(true, false, true, 19.0, slow));
+    CHECK(mz::releaseEntryHold(true, false, true, 10.0 + mz::kEntryHoldSeconds, slow));
+
+    // Inside -> inside: the frame sees no change while held, nor after.
+    bool wasIndoors = true;
+    Frame f;
+    CHECK_FALSE(mz::syncFrame(f.zoom(), wasIndoors, true, 2));   // held
+    CHECK_FALSE(mz::syncFrame(f.zoom(), wasIndoors, true, 2));   // judged inside
+}
+
 TEST_CASE("a config from before T348 gives its levels to the client's names (V469)", "[minimap_zoom]") {
     // The tester's config held wowee_minimapinsidezoom=5 and
     // wowee_minimapzoom=0: the maps opened at 5 and 0 while GetCVar answered

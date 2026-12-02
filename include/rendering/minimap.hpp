@@ -99,7 +99,17 @@ public:
     /// drawn from the WMO groups' own pictures, at the inside zoom - or none
     /// outdoors (minimap_indoor.hpp). Set every frame, before compositePass.
     void setIndoorScene(std::optional<minimap_indoor::Scene> scene);
-    [[nodiscard]] bool isIndoors() const { return indoorScene_.has_value(); }
+    /// Indoors or out, as the zoom levels and MINIMAP_UPDATE_ZOOM go by: the
+    /// scene's answer, or the one held over a world entry (holdIndoors).
+    [[nodiscard]] bool isIndoors() const { return indoorsHeld_ ? *indoorsHeld_ : indoorScene_.has_value(); }
+    /// A world entry keeps the indoor state it found until the world around
+    /// the player is in (V812 (a)): 12340 judges it (0x007f5ba0) only with
+    /// that world loaded behind its loading screen, while here the player's
+    /// buildings come in after the entry and the scene answers 'outside' for
+    /// the frames before them - a flip out and back in, with an event each.
+    void holdIndoors() { indoorsHeld_ = isIndoors(); }
+    void releaseIndoors() { indoorsHeld_.reset(); }
+    [[nodiscard]] bool indoorsHeld() const { return indoorsHeld_.has_value(); }
     /// The reach the indoor map would have, for finding the groups that make
     /// it up before it is known to be indoors.
     [[nodiscard]] float insideViewRadius() const {
@@ -222,6 +232,7 @@ private:
     // player rather than the terrain tiles, and compositeCenter_ and
     // compositeSpan_ say where it is, in render axes.
     std::optional<minimap_indoor::Scene> indoorScene_;
+    std::optional<bool> indoorsHeld_;   ///< holdIndoors
     bool indoorDirty_ = false;
     // A picture asked for was still coming from the streaming server.
     bool picturesPending_ = false;

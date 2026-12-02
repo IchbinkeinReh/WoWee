@@ -85,4 +85,23 @@ inline bool syncFrame(FrameZoom frame, bool& wasIndoors, bool mapIndoors, int ma
     return due;
 }
 
+/// How long after the player's place is first known an entry's held indoor
+/// state waits at most for the world around the player (Minimap::holdIndoors).
+inline constexpr double kEntryHoldSeconds = 10.0;
+
+/// Whether an entry's held indoor state may go now (V812 (a)). Not before the
+/// player's place is known - nothing is asked of the world while it loads or
+/// settles behind the loading screen - and then once the player stands linked
+/// to a building's group or no terrain tile is left to come (a building that
+/// would link the player comes with its tile), or kEntryHoldSeconds after the
+/// place became known. `placeSince` keeps that moment, below 0 before it.
+inline bool releaseEntryHold(bool placeKnown, bool linked, bool tilesPending, double now, double& placeSince) {
+    if (!placeKnown) {
+        placeSince = -1.0;
+        return false;
+    }
+    if (placeSince < 0.0) placeSince = now;
+    return linked || !tilesPending || now - placeSince >= kEntryHoldSeconds;
+}
+
 }  // namespace wowee::rendering::minimap_zoom

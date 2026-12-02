@@ -1712,6 +1712,9 @@ private:
     /// building groups the player is linked to (0x007c2a70), the area of the
     /// first of them (0x00782560, none where it names none), and the texts.
     std::vector<minimap_indoor::GroupRef> playerLinks_;
+    /// When the player's place was first known while the minimap holds an
+    /// entry's indoor state (minimap_zoom::releaseEntryHold), below 0 before.
+    double minimapHoldPlaceSince_ = -1.0;
     uint32_t playerLinkedArea_ = 0;
     /// The WMO group id (MOGP's, WMOAreaTable's WMOGroupID) the area ray under
     /// the player met (0x00bd080c as SetMapToCurrentZone reads it), 0 outdoors.

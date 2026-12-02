@@ -8888,6 +8888,18 @@ void Renderer::buildFrameGraph(game::GameHandler* gameHandler) {
         minimap->setIndoorScene(wmoRenderer
             ? wmoRenderer->indoorMinimapAt(minimapCenter, minimap->insideViewRadius(), playerLinks_)
             : std::nullopt);
+        // An entry's indoor state stands until the world around the player
+        // is in (Minimap::holdIndoors, V812 (a)).
+        if (!minimap->indoorsHeld()) {
+            minimapHoldPlaceSince_ = -1.0;
+        } else {
+            const double now = std::chrono::duration<double>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            const bool tilesPending = terrainManager && terrainManager->getRemainingTileCount() > 0;
+            if (minimap_zoom::releaseEntryHold(playerPlace_.known, !playerLinks_.empty(), tilesPending, now,
+                                               minimapHoldPlaceSince_))
+                minimap->releaseIndoors();
+        }
     }
 
     // Minimap composites (no dependencies - standalone off-screen render target)
