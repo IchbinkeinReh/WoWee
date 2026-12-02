@@ -612,6 +612,44 @@ TEST_CASE("a repeated craft is cast again after its UNIT_SPELLCAST_SUCCEEDED", "
     gh.setAddonEventCallback({});
 }
 
+// 0x00751150: environmental damage to the unit the combat text follows raises
+// COMBAT_TEXT_UPDATE - RESIST, else ABSORB, else DAMAGE.
+TEST_CASE("environmental damage says its combat text", "[replay][playtest]") {
+    using wowee::game::combat_log::Arg;
+    Session s;
+    spawnPlayer(s);
+    auto& gh = s.handler();
+    // The log announces a record once its names are known.
+    wowee::network::Packet name(wowee::game::wireOpcode(Opcode::SMSG_NAME_QUERY_RESPONSE));
+    name.writePackedGuid(Session::kPlayerGuid);
+    name.writeUInt8(0);
+    name.writeString("Locki");
+    name.writeString("");
+    for (int i = 0; i < 4; ++i) name.writeUInt8(i == 0 ? 2 : 0);
+    s.receive(name);
+    gh.setCombatTextUnit(Session::kPlayerGuid);
+    std::vector<std::vector<Arg>> heard;
+    gh.setAddonEventValuesCallback([&](const std::string& event, const std::vector<Arg>& args) {
+        if (event == "COMBAT_TEXT_UPDATE") heard.push_back(args);
+    });
+    const auto env = [&](uint32_t damage, uint32_t absorbed, uint32_t resisted) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_ENVIRONMENTAL_DAMAGE_LOG));
+        p.writeUInt64(Session::kPlayerGuid);
+        p.writeUInt8(3);   // lava
+        p.writeUInt32(damage);
+        p.writeUInt32(absorbed);
+        p.writeUInt32(resisted);
+        s.receive(p);
+        return std::exchange(heard, {});
+    };
+    CHECK(env(20, 0, 0) == std::vector<std::vector<Arg>>{{Arg::str("DAMAGE"), Arg::num(20)}});
+    CHECK(env(20, 5, 0) == std::vector<std::vector<Arg>>{{Arg::str("ABSORB"), Arg::num(20), Arg::num(5)}});
+    CHECK(env(20, 5, 7) == std::vector<std::vector<Arg>>{{Arg::str("RESIST"), Arg::num(20), Arg::num(7)}});
+    gh.setCombatTextUnit(0);
+    CHECK(env(20, 0, 0).empty());
+    gh.setAddonEventValuesCallback({});
+}
+
 // The fourth argument was the spell's id, not the count the cast bar holds it
 // against, and an interrupted cast's bar filled up and flashed.
 TEST_CASE("a cast's events carry its count", "[replay][playtest]") {

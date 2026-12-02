@@ -523,6 +523,16 @@ void CombatLogFeed::noteCombatText(const cl::Entry& e) {
                 raise(0x2a, {cl::Arg::num(e.damage.amount)});
             break;
         }
+        case cl::Event::EnvironmentalDamage:
+            // 0x00751150: RESIST with the amount and what was resisted, else
+            // ABSORB with what was absorbed, else DAMAGE with the amount.
+            if (e.damage.resisted != 0)
+                raise(0x0a, {cl::Arg::num(e.damage.amount), cl::Arg::num(e.damage.resisted)});
+            else if (e.damage.absorbed != 0)
+                raise(0x0c, {cl::Arg::num(e.damage.amount), cl::Arg::num(e.damage.absorbed)});
+            else
+                raise(0x02, {cl::Arg::num(e.damage.amount)});
+            break;
         case cl::Event::SwingMissed:
         case cl::Event::RangeMissed:
         case cl::Event::SpellMissed:
