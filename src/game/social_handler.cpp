@@ -13,6 +13,7 @@
 #include "addons/lua_api_registrations.hpp"
 #include "ui/framexml_takeover.hpp"
 #include "game/game_handler.hpp"
+#include "mcp/gate.hpp"
 #include "game/game_utils.hpp"
 #include "game/interface_text.hpp"
 #include "game/inventory_handler.hpp"
@@ -2048,9 +2049,8 @@ void SocialHandler::randomRoll(uint32_t minRoll, uint32_t maxRoll) {
 // ============================================================
 
 void SocialHandler::requestLogout(bool exitAfterLogout) {
-    // Exit Game has to close the program. Everything below is about leaving the
-    // world tidily first, which is worth doing and is not worth being trapped
-    // by: each way the request cannot be made is answered by going anyway.
+    // Exit Game leaves the world tidily first (0x006b1930: CMSG_LOGOUT_REQUEST,
+    // quit flag +0x2f58); a realm's refusal keeps the client (0x006b08b0).
     //
     // With no connection there is nobody to ask. At the login screen, or after
     // a disconnect, the button did nothing whatsoever.
@@ -5067,21 +5067,18 @@ void SocialHandler::handleLogoutResponse(network::Packet& packet) {
             }
         }
     } else {
-        // The server said no, and what that means depends on what was asked.
-        //
-        // For /logout it is the whole answer: the player stays in the world and
-        // is told why. For Exit Game it is not. That button asks the program to
-        // close, and a refusal governs whether the character leaves the world
-        // tidily rather than whether this process keeps running - so printing
-        // the error and staying put left a quit button that says no, which is
-        // the one thing a quit button must never do.
+        // The server said no: ERR_LOGOUT_FAILED (0x19a) and the pending flag
+        // +0x2f59 cleared, nothing else (0x006b08b0) - for /logout and for
+        // Quit / Exit Game / /quit alike, the client stays in the world. This
+        // closed the program anyway on a refused Quit.
         const bool exiting = exitAfterLogout_;
         loggingOut_ = false; exitAfterLogout_ = false; logoutCountdown_ = 0.0f;
-        if (exiting) {
-            LOG_WARNING("Logout refused, but Exit Game was asked for - closing anyway");
+        if (exiting && mcp::gate::quitToolAsked()) {
+            // Not the game's: the MCP server's quit tool ends the client even
+            // in combat (its testers rely on that).
+            LOG_WARNING("Logout refused, but the MCP quit tool asked - closing anyway");
             if (owner_.logoutCompleteCallbackRef()) owner_.logoutCompleteCallbackRef()(true);
         } else {
-            // ERR_LOGOUT_FAILED on screen (0x006b08b0); this was English.
             gameError(owner_, ErrTo::Error, "ERR_LOGOUT_FAILED", "You can't logout now.");
         }
     }

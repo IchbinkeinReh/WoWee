@@ -20,6 +20,9 @@ inline bool (*allowsSend)(uint16_t wireOpcode, std::span<const uint8_t> payload)
 inline bool (*allowsLua)() = nullptr;
 /// Whether the client may be ended from inside it.
 inline bool (*allowsQuit)() = nullptr;
+/// Whether the server's own quit tool asked the client to end (it ends even
+/// where the realm refuses the logout, which the game's Quit does not).
+inline bool (*quitByTool)() = nullptr;
 /// A setting is changed (settings_ledger.hpp), of which kind of account data
 /// or, with -1, none; true: put back as the client ends.
 inline bool (*settingChanged)(const std::string& name, const std::string& before, const std::string& after,
@@ -46,5 +49,6 @@ inline bool accountDataAllowed(uint32_t type, const std::string& before, const s
 }
 inline bool luaAllowed() { return allowsLua == nullptr || allowsLua(); }
 inline bool quitAllowed() { return allowsQuit == nullptr || allowsQuit(); }
+inline bool quitToolAsked() { return quitByTool != nullptr && quitByTool(); }
 
 }  // namespace wowee::mcp::gate

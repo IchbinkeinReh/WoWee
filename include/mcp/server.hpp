@@ -68,6 +68,7 @@ private:
     static bool gateAccountData(uint32_t type, const std::string& before, const std::string& after);
     static bool gateLua();
     static bool gateQuit();
+    static bool gateQuitByTool();
     static void gateEvent(const std::string& event, const std::vector<std::string>& args);
     static void gateChatWindowLine(const std::string& window, const std::string& text);
     static void logTap(int level, const std::string& text);

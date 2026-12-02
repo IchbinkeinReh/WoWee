@@ -101,6 +101,7 @@ std::unique_ptr<Server> Server::start(core::Application& app, const Options& opt
     gate::allowsSend = &Server::gateSend;
     gate::allowsLua = &Server::gateLua;
     gate::allowsQuit = &Server::gateQuit;
+    gate::quitByTool = &Server::gateQuitByTool;
     gate::settingChanged = &Server::gateSetting;
     gate::allowsAccountData = &Server::gateAccountData;
     gate::heardEvent = &Server::gateEvent;
@@ -154,6 +155,7 @@ Server::~Server() {
     gate::allowsSend = nullptr;
     gate::allowsLua = nullptr;
     gate::allowsQuit = nullptr;
+    gate::quitByTool = nullptr;
     gate::settingChanged = nullptr;
     gate::allowsAccountData = nullptr;
     gate::heardEvent = nullptr;
@@ -419,6 +421,8 @@ bool Server::gateQuit() {
     LOG_WARNING("MCP server: quitting from inside the game refused; the quit tool does that");
     return false;
 }
+
+bool Server::gateQuitByTool() { return gServer && gServer->context_.quitting; }
 
 void Server::gateEvent(const std::string& event, const std::vector<std::string>& args) {
     if (gServer) gServer->heard(event, args);

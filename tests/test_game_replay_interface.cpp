@@ -8927,6 +8927,33 @@ TEST_CASE("a new world calls off a logout asked (0x006b1840)", "[replay][interfa
     s.handler().setWorldEntryCallback({});
 }
 
+// A refused logout (0x006b08b0, result != 0) says ERR_LOGOUT_FAILED and
+// clears the pending flag +0x2f59 - for Quit (quit flag +0x2f58) too: the
+// client stays in the world, the next Quit asks again.
+TEST_CASE("a refused Quit keeps the client in the world (0x006b08b0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    int closed = 0;
+    s.handler().setLogoutCompleteCallback([&closed](bool) { ++closed; });
+    ui.run("errs = {} local g = CreateFrame('Frame') g:RegisterEvent('UI_ERROR_MESSAGE') "
+           "g:SetScript('OnEvent', function(_, _, m) errs[#errs + 1] = m end)");
+    s.handler().requestLogout(true);
+    REQUIRE(s.handler().isLoggingOut());
+    wowee::network::Packet refused(wowee::game::wireOpcode(Opcode::SMSG_LOGOUT_RESPONSE));
+    refused.writeUInt32(1);
+    refused.writeUInt8(0);
+    s.receive(refused);
+    CHECK(closed == 0);
+    CHECK_FALSE(s.handler().isLoggingOut());
+    REQUIRE(ui.is("#errs == 1"));
+    CHECK(ui.is("errs[1] == (ERR_LOGOUT_FAILED or \"You can't logout now.\")"));
+    s.handler().requestLogout(true);
+    CHECK(s.sent().of(Opcode::CMSG_LOGOUT_REQUEST).size() == 2);
+    s.handler().setLogoutCompleteCallback({});
+}
+
 // Arena team review (found by Z in code): the roster's order is a list of the
 // seven columns (0x005a2e80): the clicked one to the front with its own
 // direction, the front one clicked again turns round, ties go to the next
