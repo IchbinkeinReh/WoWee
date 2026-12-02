@@ -4359,7 +4359,9 @@ void InventoryHandler::openSocketing(uint64_t itemGuid) {
 }
 
 void InventoryHandler::closeSocketing() {
-    if (!socketSession_.open) return;
+    // 0x005c4680(0, 0) - from CloseSocketInfo (0x005c49c0) and the world's
+    // end (0x005c4ee0): the item and its gems let go and SOCKET_INFO_CLOSE
+    // (0x1e0), with a window open or not.
     socketSession_ = SocketSession{};
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("SOCKET_INFO_CLOSE", {});
 }

@@ -3503,6 +3503,11 @@ TEST_CASE("AcceptSockets only sends; the gems go with their objects (0x005c4f40)
     destroy(kHelm);
     CHECK(events.back() == "SOCKET_INFO_CLOSE");
     CHECK_FALSE(gh.isSocketingOpen());
+    // CloseSocketInfo (0x005c49c0 -> 0x005c4680(0, 0)) says it again with
+    // nothing open.
+    events.clear();
+    gh.closeSocketing();
+    CHECK(events == std::vector<std::string>{"SOCKET_INFO_CLOSE"});
     gh.setAddonEventCallback({});
 }
 
