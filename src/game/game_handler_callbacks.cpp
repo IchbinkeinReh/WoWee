@@ -911,7 +911,13 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
     // Fire PLAYER_ENTERING_WORLD - THE most important event for addon initialization.
     // Fires on initial login, teleports, instance transitions, and zone changes.
     if (addonEventCallback_) {
-        fireAddonEvent("PLAYER_ENTERING_WORLD", {initialWorldEntry ? "1" : "0"});
+        // In the world already, this is another map (0x00403b70): the player
+        // is made anew and its 0x006e7f50 says PLAYER_ENTERING_WORLD and then
+        // PLAYER_ALIVE/PLAYER_DEAD once - WorldLoader says both when that
+        // map's load ends, as for SMSG_NEW_WORLD. Said here too, they came
+        // twice.
+        if (initialWorldEntry)
+            fireAddonEvent("PLAYER_ENTERING_WORLD", {"1"});
         // FrameXML arranges itself from this event, so the interface diagnostics
         // wait for it rather than describing a layout nobody ever sees.
         ui::frameXmlNoteWorldEntry();
@@ -984,7 +990,7 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
         // pulls them to the graveyard. Same reason every UNIT_ value above is
         // re-sent here: a frame built after the fact has missed the event that
         // would have filled it in.
-        if (isPlayerDead()) {
+        if (initialWorldEntry && isPlayerDead()) {
             // Stamped first, and here rather than at the fields: the original
             // decides this countdown at the death (FUN_006dc070 beside the rest
             // of 0x006dc0f0) and at the forced-death packet, and never again

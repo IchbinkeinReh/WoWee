@@ -5335,6 +5335,29 @@ TEST_CASE("a forced death update asks the player's health (0x00520f70)", "[repla
     s.handler().setAddonEventCallback({});
 }
 
+// SMSG_LOGIN_VERIFY_WORLD for another map while in the world (0x00403b70):
+// the new player's 0x006e7f50 says PLAYER_ENTERING_WORLD and PLAYER_DEAD once,
+// after the map's load (WorldLoader) - the packet itself says neither.
+TEST_CASE("another map's login verify leaves the entry events to the load", "[replay][death]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 0}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    REQUIRE(s.handler().isPlayerDead());
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& event, const std::vector<std::string>&) {
+        if (event == "PLAYER_DEAD" || event == "PLAYER_ALIVE" || event == "PLAYER_ENTERING_WORLD")
+            events.push_back(event);
+    });
+    wowee::network::Packet verify(wowee::game::wireOpcode(Opcode::SMSG_LOGIN_VERIFY_WORLD));
+    verify.writeUInt32(s.handler().getCurrentMapId() == 1 ? 0u : 1u);
+    verify.writeFloat(1629.0f);
+    verify.writeFloat(-4373.0f);
+    verify.writeFloat(31.0f);
+    verify.writeFloat(0.0f);
+    s.receive(verify);
+    CHECK(events.empty());
+    s.handler().setAddonEventCallback({});
+}
+
 // 0x006db1c0: the talent wipe is asked, and confirmed (ConfirmTalentWipe
 // 0x0051bf50), only beside the trainer - its combat reach plus 4 yards -
 // and confirmed only with the money for it (ERR_NOT_ENOUGH_MONEY).
