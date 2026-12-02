@@ -650,6 +650,26 @@ TEST_CASE("environmental damage says its combat text", "[replay][playtest]") {
     gh.setAddonEventValuesCallback({});
 }
 
+// 0x006da3c0 (honor) and 0x006da430 (arena points) are two watchers, each
+// raising HONOR_CURRENCY_UPDATE and CURRENCY_DISPLAY_UPDATE.
+TEST_CASE("each currency counter says its own currency events", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    int honor = 0, display = 0;
+    s.handler().setAddonEventCallback([&](const std::string& event, const std::vector<std::string>&) {
+        honor += event == "HONOR_CURRENCY_UPDATE";
+        display += event == "CURRENCY_DISPLAY_UPDATE";
+    });
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_FIELD_HONOR_CURRENCY, 10},
+                                                           {UF::PLAYER_FIELD_ARENA_CURRENCY, 5}}));
+    CHECK(honor == 2);
+    CHECK(display == 2);
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_FIELD_HONOR_CURRENCY, 12}}));
+    CHECK(honor == 3);
+    CHECK(display == 3);
+    s.handler().setAddonEventCallback({});
+}
+
 // The fourth argument was the spell's id, not the count the cast bar holds it
 // against, and an interrupted cast's bar filled up and flashed.
 TEST_CASE("a cast's events carry its count", "[replay][playtest]") {

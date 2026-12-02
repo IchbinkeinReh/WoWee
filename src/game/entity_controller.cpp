@@ -3404,7 +3404,6 @@ void EntityController::onValuesUpdatePlayer(const UpdateBlock& block, std::share
         // pair because the client watches them one after the other, and each
         // watcher gets its own callback: two counters moving in one block is two
         // coin sounds asked for, not one.
-        bool currencyChanged = false;
         for (const uint16_t probe : {fieldIndex(UF::PLAYER_FIELD_HONOR_CURRENCY),
                                      fieldIndex(UF::PLAYER_FIELD_ARENA_CURRENCY)}) {
             if (probe == 0xFFFF) continue;  // a layout naming no such counter
@@ -3413,7 +3412,6 @@ void EntityController::onValuesUpdatePlayer(const UpdateBlock& block, std::share
             const auto was = lastFields.find(probe);
             const uint32_t oldVal = (was == lastFields.end()) ? 0u : was->second;
             if (oldVal == now->second) continue;
-            currencyChanged = true;
             // Both callbacks play the loot window's coin, and only when the
             // counter came up (0x006da3c0, 0x006da430): each compares the field
             // as stored against what the watcher was handed, and stores it only
@@ -3431,8 +3429,8 @@ void EntityController::onValuesUpdatePlayer(const UpdateBlock& block, std::share
                     if (auto* sfx = ac->getUiSoundManager()) sfx->playLootCoinSmall();
                 }
             }
-        }
-        if (currencyChanged) {
+            // Each watcher raises its own pair: both counters moving in one
+            // block is two HONOR_CURRENCY_UPDATE / CURRENCY_DISPLAY_UPDATE.
             pendingEvents_.emit("HONOR_CURRENCY_UPDATE", {});
             pendingEvents_.emit("CURRENCY_DISPLAY_UPDATE", {});
         }
