@@ -13020,3 +13020,35 @@ TEST_CASE("an invitee's status and rank carry the player's own invite id (0x005f
     CHECK(rank[0].readUInt32() == 1);
     CHECK_FALSE(s.handler().isCalendarActionPending());
 }
+
+// T586: a game object's tooltip (0x00626720) whose record has not come has no
+// name line, and its Show (0x0048f660 -> 0x0061cff0) hides a tooltip with no
+// line - not an empty one shown.
+TEST_CASE("a game object without its record shows no empty tooltip (0x0061cff0)", "[replay][interface]") {
+    constexpr uint64_t kChest = 0xF110000000000AB1ull;
+    constexpr uint32_t kEntry = 4711;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("tip = CreateFrame('GameTooltip', 'GameTooltip', UIParent) "
+           "tip:SetScript('OnTooltipSetDefaultAnchor', function(self) self:SetOwner(UIParent, 'ANCHOR_NONE') end)");
+    s.receive(UpdateObject().create(kChest, wowee::game::ObjectType::GAMEOBJECT, {{UF::OBJECT_FIELD_ENTRY, kEntry}}));
+    using Kind = wowee::addons::LuaEngine::MouseoverKind;
+    ui.engine.worldMouseoverChanged(0, kChest, Kind::GameObject);
+    CHECK(ui.is("not GameTooltip:IsShown()"));
+    wowee::network::Packet answer(wowee::game::wireOpcode(Opcode::SMSG_GAMEOBJECT_QUERY_RESPONSE));
+    answer.writeUInt32(kEntry);
+    answer.writeUInt32(9);
+    answer.writeUInt32(2059);
+    answer.writeString("Truhe");
+    for (int i = 0; i < 6; ++i) answer.writeString("");
+    for (int i = 0; i < 24; ++i) answer.writeUInt32(0);
+    answer.writeFloat(1.0f);
+    for (int i = 0; i < 6; ++i) answer.writeUInt32(0);
+    s.receive(answer);
+    CHECK(ui.is("not GameTooltip:IsShown()"));   // nothing builds it again
+    ui.engine.worldMouseoverChanged(kChest, 0, Kind::None);
+    ui.engine.worldMouseoverChanged(0, kChest, Kind::GameObject);
+    CHECK(ui.is("GameTooltip:IsShown()"));
+    CHECK(ui.is("GameTooltip:NumLines() == 1"));
+}

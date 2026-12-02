@@ -6531,6 +6531,17 @@ static bool fillGameObjectTooltip(lua_State* L, wowee::ui::Widget* w, game::Game
         s_destructibleGuid = 0;
         s_destructibleTooltip = 0;
     }
+    // Shown the tooltip's way (0x00626720 ends in 0x0048f660 -> 0x0061cff0):
+    // an object whose record has not come has no name line, and a tooltip
+    // without a line is hidden, not shown empty (T586). Nothing builds it
+    // again when the record comes.
+    if (w->tooltipOwnerId == 0 || w->tooltipLines.empty()) {
+        if (auto* tree = wowee::addons::getWidgetTree(L); tree && w->shown) {
+            w->shown = false;
+            tooltipGone(L, *tree, w);
+        }
+        return true;
+    }
     w->shown = true;
     return true;
 }
