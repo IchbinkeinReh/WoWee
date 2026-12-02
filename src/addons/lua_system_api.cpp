@@ -5383,23 +5383,36 @@ static int lua_SetChatWindowSavedDimensions(lua_State* L) {
     return 0;
 }
 
-/// ResetChatWindows() - back to the layout a new character starts with.
+/// ResetChatWindows() (0x00501f00) - back to the layout a new character
+/// starts with, and the chat colour table with it: every type's colour and
+/// class flag from the defaults (0x009fa598), CHANNEL1..10 in CHANNEL's.
 ///
-/// Announced, because the settings changing is not something the windows can
-/// see. Every floating chat frame answers UPDATE_FLOATING_CHAT_WINDOWS by
-/// re-reading its own settings, which is exactly what has just changed
-/// underneath it; without the event the store is reset and the windows stay
-/// where they were until something else happens to reload them.
+/// Then announced as 12340 does: UPDATE_CHAT_WINDOWS (0x182) - every chat
+/// frame re-reads its settings and its message groups and channels on it,
+/// the floating ones as on UPDATE_FLOATING_CHAT_WINDOWS - and after it one
+/// UPDATE_CHAT_COLOR (0xbd) and one UPDATE_CHAT_COLOR_NAME_BY_CLASS (0x28e)
+/// per type and channel.
 static int lua_ResetChatWindows(lua_State* L) {
     auto& windows = chatWindows();
     windows = std::array<ChatWindowSettings, kNumChatWindows>{};
     windows[0].shown = true; windows[0].docked = 1;
     windows[1].shown = true; windows[1].docked = 2;
+    chatColorTable().setDefaults();
 
     lua_getfield(L, LUA_REGISTRYINDEX, "wowee_lua_engine");
     auto* engine = static_cast<LuaEngine*>(lua_touserdata(L, -1));
     lua_pop(L, 1);
-    if (engine) engine->fireEvent("UPDATE_FLOATING_CHAT_WINDOWS", {});
+    if (engine) {
+        engine->fireEvent("UPDATE_CHAT_WINDOWS", {});
+        char r[16], g[16], b[16];
+        for (const auto& c : chatColorTable().entries()) {
+            std::snprintf(r, sizeof(r), "%.3f", c.r / 255.0);
+            std::snprintf(g, sizeof(g), "%.3f", c.g / 255.0);
+            std::snprintf(b, sizeof(b), "%.3f", c.b / 255.0);
+            engine->fireEvent("UPDATE_CHAT_COLOR", {c.name, r, g, b});
+            engine->fireEvent("UPDATE_CHAT_COLOR_NAME_BY_CLASS", {c.name, game::eventBool(c.nameByClass)});
+        }
+    }
     saveInterfaceState();
     return 0;
 }

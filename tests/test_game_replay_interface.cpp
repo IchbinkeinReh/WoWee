@@ -8301,6 +8301,29 @@ TEST_CASE("a Shoot refused at its unit starts no repeat (T591)", "[replay][inter
     CHECK(s.sent().of(Opcode::CMSG_CANCEL_AUTO_REPEAT_SPELL).empty());
 }
 
+// ResetChatWindows (0x00501f00): the colour table back to its defaults, then
+// UPDATE_CHAT_WINDOWS and after it every type's UPDATE_CHAT_COLOR and
+// UPDATE_CHAT_COLOR_NAME_BY_CLASS - no UPDATE_FLOATING_CHAT_WINDOWS (that is
+// the interface scale's, 0x00513240).
+TEST_CASE("ResetChatWindows says the windows, then every chat colour (0x00501f00)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("SetChatColorNameByClass('SAY', true) ChangeChatColor('SAY', 0, 0, 0)");
+    ui.run("seq = {} say = nil sayClass = 'unset' local f = CreateFrame('Frame') "
+           "f:RegisterEvent('UPDATE_CHAT_WINDOWS') f:RegisterEvent('UPDATE_FLOATING_CHAT_WINDOWS') "
+           "f:RegisterEvent('UPDATE_CHAT_COLOR') f:RegisterEvent('UPDATE_CHAT_COLOR_NAME_BY_CLASS') "
+           "f:SetScript('OnEvent', function(_, e, t, a) seq[#seq + 1] = e "
+           "if t == 'SAY' and e == 'UPDATE_CHAT_COLOR' then say = a end "
+           "if t == 'SAY' and e == 'UPDATE_CHAT_COLOR_NAME_BY_CLASS' then sayClass = a end end)");
+    ui.run("ResetChatWindows()");
+    CHECK(ui.is("seq[1] == 'UPDATE_CHAT_WINDOWS'"));
+    CHECK(ui.is("seq[2] == 'UPDATE_CHAT_COLOR' and seq[3] == 'UPDATE_CHAT_COLOR_NAME_BY_CLASS'"));
+    CHECK(ui.is("#seq == 1 + 2 * 72"));
+    CHECK(ui.is("say == 1"));
+    CHECK(ui.is("sayClass == nil"));
+}
+
 // FIXER W (found in code): IsSpellKnown(id, isPet) also finds a spell on a
 // slot of the pet's bar that its book lacks (0x0053c3a0 -> 0x005d3560).
 TEST_CASE("IsSpellKnown of the pet sees its bar (0x0053c3a0)", "[replay][interface]") {
