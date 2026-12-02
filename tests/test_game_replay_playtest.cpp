@@ -2957,6 +2957,35 @@ TEST_CASE("a unit's tokens hear of its fields", "[replay][fieldevents]") {
     s.handler().setAddonEventCallback({});
 }
 
+// 0x00614190's whole-run watchers of a player: the visible items (0x0060c260,
+// UNIT_INVENTORY_CHANGED) and the quest log (0x0060c280,
+// UNIT_QUEST_LOG_CHANGED), once a block for every token of that player.
+TEST_CASE("a player's visible items and quest log fields say so to its tokens", "[replay][fieldevents]") {
+    constexpr uint64_t kOther = 0x0000000000000077ull;
+    Session s;
+    spawnPlayer(s);
+    s.receive(UpdateObject().create(kOther, wowee::game::ObjectType::PLAYER, {{UF::UNIT_FIELD_HEALTH, 50}}));
+    s.handler().setTarget(kOther);
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name == "UNIT_INVENTORY_CHANGED" || name == "UNIT_QUEST_LOG_CHANGED")
+            events.push_back(name + (args.empty() ? "" : " " + args[0]));
+    });
+    const uint16_t questLog = wowee::game::fieldIndex(UF::PLAYER_QUEST_LOG_START);
+    REQUIRE(questLog != 0xFFFF);
+    s.receive(UpdateObject().valuesAt(kOther, {{static_cast<uint16_t>(questLog + 1), 3},
+                                               {static_cast<uint16_t>(questLog + 6), 4}}));
+    CHECK(events == std::vector<std::string>{"UNIT_QUEST_LOG_CHANGED target"});
+    events.clear();
+    s.receive(UpdateObject().valuesAt(kOther, {{static_cast<uint16_t>(questLog + 125), 39496},
+                                               {static_cast<uint16_t>(questLog + 127), 6125}}));
+    CHECK(events == std::vector<std::string>{"UNIT_INVENTORY_CHANGED target"});
+    events.clear();
+    s.receive(UpdateObject().valuesAt(kOther, {{static_cast<uint16_t>(questLog + 125), 39496}}));
+    CHECK(events.empty());
+    s.handler().setAddonEventCallback({});
+}
+
 // 0x0071f8f0 from the watchers 0x00723680, 0x00728d60, 0x0073c330, 0x00724d90,
 // 0x006d1b20 and 0x006d1b60: the unit's UNIT_FACTION; for the player the
 // quest givers asked again and every unit not answering to it (0x00718e50);

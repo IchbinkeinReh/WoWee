@@ -4355,6 +4355,22 @@ void EntityController::handleValuesUpdate(const UpdateBlock& block) {
             }
             fieldEvents.push_back(event);
         }
+        // A player's two whole-run watchers of 0x00614190: its visible items
+        // (PLAYER_VISIBLE_ITEM_1_ENTRYID, 0x98 bytes -> 0x0060c260,
+        // UNIT_INVENTORY_CHANGED) and its quest log (PLAYER_QUEST_LOG_1_1, 500
+        // bytes -> 0x0060c280, UNIT_QUEST_LOG_CHANGED), once a block each. The
+        // 3.3.5 layout only: the items follow the 25 five-field quest slots.
+        if (entity->getType() == ObjectType::PLAYER && isActiveExpansion("wotlk")) {
+            if (const uint16_t questLog = fieldIndex(UF::PLAYER_QUEST_LOG_START); questLog != 0xFFFF) {
+                const auto runMoved = [&](uint32_t first, uint32_t count) {
+                    for (const auto& [key, value] : block.fields)
+                        if (key >= first && key < first + count && entity->getField(key) != value) return true;
+                    return false;
+                };
+                if (runMoved(questLog + 125u, 38u)) fieldEvents.push_back("UNIT_INVENTORY_CHANGED");
+                if (runMoved(questLog, 125u)) fieldEvents.push_back("UNIT_QUEST_LOG_CHANGED");
+            }
+        }
     }
 
     // Set fields (common)

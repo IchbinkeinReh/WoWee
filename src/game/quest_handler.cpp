@@ -176,7 +176,8 @@ void QuestHandler::reconcileItemObjectivesFromInventory(
     // auto-watched every such quest.
     if (changedAny && owner_.addonEventCallbackRef()) {
         owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
-        owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
+        if (!isActiveExpansion("wotlk"))  // 3.3.5: the quest log fields' watcher alone (0x0060c280)
+            owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
     }
 }
 
@@ -234,7 +235,8 @@ void QuestHandler::announceQuestLogChanged(uint32_t questId, bool watchUpdate) {
         owner_.addonEventCallbackRef()("QUEST_WATCH_UPDATE", {std::to_string(index)});
     }
     owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
-    owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
+    if (!isActiveExpansion("wotlk"))  // 3.3.5: the quest log fields' watcher alone (0x0060c280)
+            owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
 }
 
 int QuestHandler::dailyQuestsDone() const {
@@ -793,6 +795,7 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
         }
         if (owner_.addonEventCallbackRef()) {
             owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
+            if (!isActiveExpansion("wotlk"))  // 3.3.5: the quest log fields' watcher alone (0x0060c280)
             owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
         }
     };
@@ -858,7 +861,8 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
                         owner_.addonEventCallbackRef()("QUEST_WATCH_UPDATE",
                             {std::to_string(questLogIndexOf(questId))});
                         owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
-                        owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
+                        if (!isActiveExpansion("wotlk"))  // 3.3.5: the quest log fields' watcher alone (0x0060c280)
+            owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
                     }
 
                     LOG_INFO("Updated kill count for quest ", questId, ": ",
@@ -1678,6 +1682,7 @@ void QuestHandler::abandonQuest(uint32_t questId) {
         // quest that is gone.
         if (owner_.addonEventCallbackRef()) {
             owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
+            if (!isActiveExpansion("wotlk"))  // 3.3.5: the quest log fields' watcher alone (0x0060c280)
             owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
         }
     }
@@ -2012,7 +2017,8 @@ void QuestHandler::addQuestToLocalLogIfMissing(uint32_t questId, const std::stri
     if (owner_.addonEventCallbackRef()) {
         // QUEST_ACCEPTED is announceQuestAdded's, with the log index.
         owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
-        owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
+        if (!isActiveExpansion("wotlk"))  // 3.3.5: the quest log fields' watcher alone (0x0060c280)
+            owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
     }
 }
 
@@ -2204,7 +2210,8 @@ void QuestHandler::applyQuestStateFromFields(const FlatFieldMap& fields) {
     // Last: what the interface asks for on it is the log as it is now.
     if (questSlotWatch_.update(fields, ufQuestStart, qStride) && owner_.addonEventCallbackRef()) {
         owner_.addonEventCallbackRef()("QUEST_LOG_UPDATE", {});
-        owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
+        if (!isActiveExpansion("wotlk"))  // 3.3.5: the quest log fields' watcher alone (0x0060c280)
+            owner_.addonEventCallbackRef()("UNIT_QUEST_LOG_CHANGED", {"player"});
     }
 }
 
