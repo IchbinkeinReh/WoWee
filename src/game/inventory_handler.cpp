@@ -2587,6 +2587,25 @@ void InventoryHandler::repairAll(uint64_t vendorGuid, bool useGuildBank) {
 
 namespace {
 
+/// SpellItemEnchantment `enchantId` gives a use spell: an Effect 7 with its
+/// EffectArg (+0x2c) set, as 0x005210d0 and 0x00706ec0 read the row
+/// (types fields 2-4, args 11-13).
+bool enchantGivesUseSpell(GameHandler& owner, uint32_t enchantId) {
+    if (enchantId == 0) return false;
+    auto* am = owner.services().assetManager;
+    if (!am || !am->isInitialized()) return false;
+    auto dbc = am->loadDBC("SpellItemEnchantment.dbc");
+    if (!dbc || !dbc->isLoaded() || dbc->getFieldCount() < 14) return false;
+    const int32_t row = dbc->findRecordById(enchantId);
+    if (row < 0) return false;
+    for (uint32_t k = 0; k < 3; ++k) {
+        if (dbc->getUInt32(static_cast<uint32_t>(row), 2 + k) == 7 &&
+            dbc->getUInt32(static_cast<uint32_t>(row), 11 + k) != 0)
+            return true;
+    }
+    return false;
+}
+
 /// T572: the bind prompt is asked only for an item CanUseItem (0x006dc3f0)
 /// passes - 0x006dfc40 (auto equip), 0x006dff90 (equip to a slot) and
 /// 0x006df890 (a swap onto the character) all test it after the bond type.
@@ -3417,6 +3436,37 @@ void InventoryHandler::completeItemUseOnItem(uint64_t targetItemGuid, bool confi
                 if (owner_.addonEventCallbackRef())
                     owner_.addonEventCallbackRef()(
                         "END_BOUND_TRADEABLE", {pending.fromSpell ? "spellenchant" : "itemenchant"});
+                return;
+            }
+        }
+
+        // 0x005210d0: an enchant that gives a use spell (Effect 7 with a
+        // spell) going onto an item whose template has a use spell of its own
+        // (0x00707c60(0)), and no enchant on it that gives one (0x00706ec0),
+        // is refused here - SPELL_FAILED_ON_USE_ENCHANT (0xaa) through
+        // 0x00808200, nothing sent.
+        if (!asksNothing && targetInfo && targetInfo->valid) {
+            bool templateUse = false;
+            for (const auto& sp : targetInfo->spells)
+                if (sp.spellId != 0 && sp.spellTrigger == 0) templateUse = true;
+            bool enchantUse = false;
+            if (templateUse) {
+                if (const auto it = owner_.onlineItemsRef().find(targetItemGuid); it != owner_.onlineItemsRef().end())
+                    for (const uint32_t id : it->second.enchantIds)
+                        if (enchantGivesUseSpell(owner_, id)) enchantUse = true;
+            }
+            bool incomingUse = false;
+            if (templateUse && !enchantUse)
+                if (const auto it = owner_.spellNameCacheRef().find(pending.spellId); it != owner_.spellNameCacheRef().end())
+                    for (int i = 0; i < 3; ++i) {
+                        const uint32_t effect = it->second.effectIds[i];
+                        if ((effect == 53 || effect == 54 || effect == 156) &&
+                            enchantGivesUseSpell(owner_, it->second.effectMiscValues[i]))
+                            incomingUse = true;
+                    }
+            if (incomingUse) {
+                cancelItemTargeting();
+                if (auto* spells = owner_.getSpellHandler()) spells->reportLocalCastFailure(pending.spellId, 0xaa);
                 return;
             }
         }
