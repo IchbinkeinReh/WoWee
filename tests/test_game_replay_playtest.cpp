@@ -800,6 +800,64 @@ TEST_CASE("joining and leaving a party says the dungeon difficulty that changed"
     CHECK(gh.getDungeonDifficulty().first == 0);
 }
 
+// T601: 0x0074f720 names a pet from the pet name cache by its number
+// (0x0067ea30), the record holding while its timestamp is the unit's. A pet
+// re-created with a new guid (each teleport) keeps its number and is named
+// at once - not by its creature's name.
+TEST_CASE("the combat log names a re-created pet by its number", "[replay][playtest]") {
+    using wowee::game::combat_log::Arg;
+    constexpr uint64_t kOld = 0xF14000000600009Dull, kNew = 0xF14000000600009Eull;
+    Session s;
+    spawnPlayer(s);
+    auto& gh = s.handler();
+    const auto pet = [&](uint64_t guid) {
+        s.receive(UpdateObject().create(guid, wowee::game::ObjectType::UNIT,
+                                        {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10},
+                                         {UF::UNIT_FIELD_PETNUMBER, 6}, {UF::UNIT_FIELD_PET_NAME_TIMESTAMP, 5}}));
+    };
+    const auto answer = [&](const char* name, uint32_t stamp) {
+        REQUIRE_FALSE(s.sent().of(Opcode::CMSG_PET_NAME_QUERY).empty());
+        wowee::network::Packet a(wowee::game::wireOpcode(Opcode::SMSG_PET_NAME_QUERY_RESPONSE));
+        a.writeUInt32(s.sent().of(Opcode::CMSG_PET_NAME_QUERY).back().readUInt32());
+        a.writeString(name);
+        a.writeUInt32(stamp);
+        a.writeUInt8(0);
+        s.receive(a);
+    };
+    pet(kOld);
+    gh.getSpellHandler()->requestPetName(kOld);
+    answer("Karuri", 5);
+    pet(kNew);
+    auto unit = std::dynamic_pointer_cast<wowee::game::Unit>(gh.getEntityManager().getEntity(kNew));
+    REQUIRE(unit);
+    unit->setName("Wichtel");
+    std::vector<std::string> names;
+    gh.setCombatLogEventCallback([&](const std::vector<Arg>& args, bool) {
+        if (args.size() > 6) names.push_back(args[6].text);
+    });
+    const auto lava = [&] {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_ENVIRONMENTAL_DAMAGE_LOG));
+        p.writeUInt64(kNew);
+        p.writeUInt8(3);
+        p.writeUInt32(20);
+        p.writeUInt32(0);
+        p.writeUInt32(0);
+        s.receive(p);
+    };
+    const size_t asked = s.sent().of(Opcode::CMSG_PET_NAME_QUERY).size();
+    lava();
+    CHECK(names == std::vector<std::string>{"Karuri"});
+    CHECK(s.sent().of(Opcode::CMSG_PET_NAME_QUERY).size() == asked);
+    // Renamed: another timestamp drops the record, asks again and waits.
+    s.receive(UpdateObject().values(kNew, {{UF::UNIT_FIELD_PET_NAME_TIMESTAMP, 6}}));
+    lava();
+    CHECK(names.size() == 1);
+    CHECK(s.sent().of(Opcode::CMSG_PET_NAME_QUERY).size() == asked + 1);
+    answer("Karu", 6);
+    CHECK(names == std::vector<std::string>{"Karuri", "Karu"});
+    gh.setCombatLogEventCallback({});
+}
+
 // The fourth argument was the spell's id, not the count the cast bar holds it
 // against, and an interrupted cast's bar filled up and flashed.
 TEST_CASE("a cast's events carry its count", "[replay][playtest]") {

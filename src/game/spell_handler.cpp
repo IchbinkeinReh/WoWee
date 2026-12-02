@@ -853,9 +853,10 @@ void SpellHandler::cancelCastsOnMove() {
         cancelCast(kCancelInterrupted);
 }
 
-void SpellHandler::requestPetName(uint64_t petGuid) {
+void SpellHandler::requestPetName(uint64_t petGuid, uint32_t petNumber) {
     if (petGuid == 0 || !owner_.getSocket()) return;
     if (owner_.getState() != WorldState::IN_WORLD) return;
+    if (petNumber != 0) pendingPetNumbers_[petGuid] = petNumber;
     // One that is out already is waited for with it (0x0067ea30).
     for (const auto& [key, guid] : pendingPetNameQueries_)
         if (guid == petGuid) return;
@@ -888,16 +889,32 @@ void SpellHandler::registerOpcodes(DispatchTable& table) {
         if (!packet.hasRemaining(4)) { packet.skipAll(); return; }
         const uint32_t key = packet.readUInt32();
         const std::string name = packet.readString();
+        const uint32_t stamp = packet.hasRemaining(4) ? packet.readUInt32() : 0u;
         packet.skipAll();
 
         auto it = pendingPetNameQueries_.find(key);
         if (it == pendingPetNameQueries_.end()) return;
         const uint64_t guid = it->second;
         pendingPetNameQueries_.erase(it);
-        owner_.combatLogFeed().petNameAnswered(guid, name, !name.empty());
-        if (name.empty()) return;
         auto entity = owner_.getEntityManager().getEntity(guid);
         auto unit = std::dynamic_pointer_cast<Unit>(entity);
+        // The number the answer is kept under (0x0067ea30's cache): the
+        // unit's pet number, else the one it was asked with, else a pet
+        // guid's own.
+        uint32_t number = 0;
+        if (const auto asked = pendingPetNumbers_.find(guid); asked != pendingPetNumbers_.end()) {
+            number = asked->second;
+            pendingPetNumbers_.erase(asked);
+        }
+        if (unit) {
+            if (const uint16_t at = fieldIndex(UF::UNIT_FIELD_PETNUMBER); at != 0xFFFF && unit->getField(at) != 0)
+                number = unit->getField(at);
+        }
+        if (number == 0 && (static_cast<uint32_t>(guid >> 32) & 0xF0F00000u) == 0xF0400000u)
+            number = static_cast<uint32_t>(guid >> 24) & 0xFFFFFFu;
+        if (number != 0 && !name.empty()) petNamesByNumber_[number] = PetNameRecord{name, stamp};
+        if (number != 0) owner_.combatLogFeed().petNameAnswered(number, name, !name.empty());
+        if (name.empty()) return;
         // Only a unit with a pet number is called by the pet's name
         // (00720000.c ~7791-7812: UNIT_FIELD_PETNUMBER 0 takes the creature
         // cache's, localised); an enslaved or charmed creature keeps its own,

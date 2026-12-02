@@ -299,16 +299,18 @@ void CombatLogFeed::nameOf(cl::Party& side) {
     if (cl::isPlayerGuid(guid)) {
         key = cl::NameKey{.kind = cl::NameKey::Kind::Player, .id = guid};
     } else if (kind == cl::kGuidCreature || kind == cl::kGuidVehicle) {
-        // A pet the unit says it is, by its name; otherwise its template's.
+        // A pet the unit says it is, by its pet number (0x0074fd40: the
+        // unit's +0x114); otherwise its template's. A pet guid carries its
+        // number (bits 24..43).
         const auto entity = owner_.getEntityManager().getEntity(guid);
         if (entity && entity->isUnit() && plainField(*entity, UF::UNIT_FIELD_PETNUMBER) != 0)
-            key = cl::NameKey{.kind = cl::NameKey::Kind::Pet, .id = guid};
+            key = cl::NameKey{.kind = cl::NameKey::Kind::Pet, .id = plainField(*entity, UF::UNIT_FIELD_PETNUMBER)};
         else if (const uint32_t entry = entity ? plainField(*entity, UF::OBJECT_FIELD_ENTRY) : 0; entry != 0)
             key = cl::NameKey{.kind = cl::NameKey::Kind::Creature, .id = entry};
         else
             key = cl::NameKey{.kind = cl::NameKey::Kind::Creature, .id = cl::guidEntry(guid)};
     } else if (kind == cl::kGuidPet) {
-        key = cl::NameKey{.kind = cl::NameKey::Kind::Pet, .id = guid};
+        key = cl::NameKey{.kind = cl::NameKey::Kind::Pet, .id = cl::guidEntry(guid)};
     } else if (kind == cl::kGuidGameObject) {
         key = cl::NameKey{.kind = cl::NameKey::Kind::GameObject, .id = cl::guidEntry(guid)};
     }
@@ -331,15 +333,25 @@ void CombatLogFeed::nameOf(cl::Party& side) {
             break;
         }
         case cl::NameKey::Kind::Pet: {
+            // 0x0074f720 case 2: the pet name cache by number (0x0067ea30),
+            // never the unit's creature name. A record holds for a unit in
+            // sight whose name timestamp (+0x118) is the record's (+0x58);
+            // a different one, or no unit while the entry may wait, drops it
+            // (0x0067a940) and asks again. A pet re-created with a new guid
+            // (each teleport) keeps its number and is named at once (T601).
+            const auto number = static_cast<uint32_t>(key->id);
+            auto* spells = owner_.getSpellHandler();
+            if (!spells) break;
             const auto entity = owner_.getEntityManager().getEntity(guid);
-            if (entity && entity->isUnit()) {
-                const auto& name = static_cast<const Unit&>(*entity).getName();
-                if (!name.empty()) {
-                    side.name = name;
+            const bool inSight = entity && entity->isUnit();
+            if (const auto* rec = spells->petNameByNumber(number)) {
+                if (inSight ? plainField(*entity, UF::UNIT_FIELD_PET_NAME_TIMESTAMP) == rec->stamp : !canAsk) {
+                    side.name = rec->name;
                     return;
                 }
+                spells->dropPetNameByNumber(number);
             }
-            if (canAsk && owner_.getSpellHandler()) owner_.getSpellHandler()->requestPetName(guid);
+            if (canAsk) spells->requestPetName(guid, number);
             break;
         }
         case cl::NameKey::Kind::Creature: {
@@ -670,8 +682,8 @@ void CombatLogFeed::creatureAnswered(uint32_t entry, const std::string& name, bo
 void CombatLogFeed::gameObjectAnswered(uint32_t entry, const std::string& name, bool found) {
     log_.answer({.kind = cl::NameKey::Kind::GameObject, .id = entry}, found ? name : unknownName(), {});
 }
-void CombatLogFeed::petNameAnswered(uint64_t guid, const std::string& name, bool found) {
-    log_.answer({.kind = cl::NameKey::Kind::Pet, .id = guid}, found ? name : unknownName(), {});
+void CombatLogFeed::petNameAnswered(uint32_t petNumber, const std::string& name, bool found) {
+    log_.answer({.kind = cl::NameKey::Kind::Pet, .id = petNumber}, found ? name : unknownName(), {});
 }
 void CombatLogFeed::itemAnswered(uint32_t entry, const std::string& name, bool found) {
     log_.answer({.kind = cl::NameKey::Kind::Item, .id = entry}, found ? name : unknownName(), {});

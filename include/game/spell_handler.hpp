@@ -767,7 +767,22 @@ public:
     /// not look anything up with: SendPetNameQuery finds the pet by guid. So
     /// this sends a number of its own making and uses it to match the reply to
     /// the pet it asked about, which is what the field would have been for.
-    void requestPetName(uint64_t petGuid);
+    /// `petNumber`, when known, is the number the answer is kept under (the
+    /// unit's UNIT_FIELD_PETNUMBER wins when the unit is in sight then).
+    void requestPetName(uint64_t petGuid, uint32_t petNumber = 0);
+    /// The pet name cache as 0x0067ea30 keeps it: by pet number, with the
+    /// name's timestamp (record +0x58), which a unit's
+    /// UNIT_FIELD_PET_NAME_TIMESTAMP (+0x118) must match for the name to hold.
+    struct PetNameRecord {
+        std::string name;
+        uint32_t stamp = 0;
+    };
+    [[nodiscard]] const PetNameRecord* petNameByNumber(uint32_t number) const {
+        const auto it = petNamesByNumber_.find(number);
+        return it != petNamesByNumber_.end() ? &it->second : nullptr;
+    }
+    /// 0x0067a940: the record dropped, to be asked for again.
+    void dropPetNameByNumber(uint32_t number) { petNamesByNumber_.erase(number); }
     /// A pet's own name as the realm told it, null before: its creature's is none of it
     /// (0x0072a000 asks UNIT_FIELD_PETNUMBER first).
     [[nodiscard]] const std::string* ownPetName(uint64_t guid) const {
@@ -858,6 +873,10 @@ private:
     std::unordered_map<uint32_t, uint64_t> pendingPetNameQueries_;
     /// What the realm has told of pets' own names, by guid.
     std::unordered_map<uint64_t, std::string> petNames_;
+    /// The same answers by pet number (0x0067ea30's cache).
+    std::unordered_map<uint32_t, PetNameRecord> petNamesByNumber_;
+    /// The pet number a pending question's answer is kept under, by guid.
+    std::unordered_map<uint64_t, uint32_t> pendingPetNumbers_;
     uint32_t nextPetNameQueryKey_ = 1;
 
     // --- Packet handlers ---

@@ -107,7 +107,8 @@ public:
     void playerNameAnswered(uint64_t guid, const std::string& name, const std::string& realm, bool found);
     void creatureAnswered(uint32_t entry, const std::string& name, bool found);
     void gameObjectAnswered(uint32_t entry, const std::string& name, bool found);
-    void petNameAnswered(uint64_t guid, const std::string& name, bool found);
+    /// By pet number, as 0x0074f720 waits on the pet name cache (0x0067ea30).
+    void petNameAnswered(uint32_t petNumber, const std::string& name, bool found);
     void itemAnswered(uint32_t entry, const std::string& name, bool found);
 
     // combat_log::UnitWorld
