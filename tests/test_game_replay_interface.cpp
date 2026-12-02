@@ -8247,6 +8247,60 @@ TEST_CASE("a spell whose reagent is not carried is refused before it is sent (T4
     CHECK(ui.is("rep == 0"));
 }
 
+// T591: a Shoot refused at a dead target is never sent and starts no repeat
+// (0x0080ac90 -> 0x00805330 -> 0x007fa2e0 only for a cast that goes out); the
+// next Shoot at a live one is a cast, not the stale repeat's toggle-off.
+TEST_CASE("a Shoot refused at its unit starts no repeat (T591)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::UNIT_FIELD_LEVEL, 80},
+                   {UF::UNIT_FIELD_FLAGS, 0x8}});
+    auto& gh = s.handler();
+    constexpr uint64_t kCorpse = 0xF1300008CC000001ull, kOgre = 0xF1300008CC000002ull;
+    s.receive(UpdateObject().create(kCorpse, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 0},
+                                     {UF::UNIT_FIELD_MAXHEALTH, 100},
+                                     {UF::UNIT_FIELD_FACTIONTEMPLATE, 14}}));
+    s.receive(UpdateObject().create(kOgre, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 100},
+                                     {UF::UNIT_FIELD_MAXHEALTH, 100},
+                                     {UF::UNIT_FIELD_FACTIONTEMPLATE, 14}}));
+    REQUIRE(gh.unitMayAttack(Session::kPlayerGuid, kOgre));
+    constexpr uint32_t kShoot = 5019;
+    auto& shoot = gh.spellNameCacheRef()[kShoot];
+    shoot.name = "Shoot";
+    shoot.attrEx2 = 0x20;
+    shoot.implicitTargetsA[0] = 6;
+    shoot.hasRangeRow = true;
+    shoot.rangeMax[0] = shoot.rangeMax[1] = 30.0f;
+    wowee::network::Packet known(wowee::game::wireOpcode(Opcode::SMSG_INITIAL_SPELLS));
+    known.writeUInt8(0);
+    known.writeUInt16(1);
+    known.writeUInt32(kShoot);
+    known.writeUInt16(0);
+    known.writeUInt16(0);
+    s.receive(known);
+    Interface ui(s);
+    ui.run("rep = 0 local r = CreateFrame('Frame') r:RegisterEvent('START_AUTOREPEAT_SPELL') "
+           "r:SetScript('OnEvent', function() rep = rep + 1 end)");
+    ui.run("errs = '' local g = CreateFrame('Frame') g:RegisterEvent('UI_ERROR_MESSAGE') "
+           "g:SetScript('OnEvent', function(_, _, m) errs = errs .. tostring(m) .. ';' end)");
+    const auto casts = [&] { return s.sent().of(Opcode::CMSG_CAST_SPELL).size(); };
+    gh.setTarget(kCorpse);
+    ui.run("CastSpellByID(" + std::to_string(kShoot) + ")");
+    CHECK(casts() == 0);
+    CHECK(ui.is("rep == 0"));
+    CHECK_FALSE(gh.isAutoRepeating());
+    CHECK(ui.is("errs ~= ''"));  // said, as 12340 says it
+    ui.run("errs = ''");
+    gh.setTarget(kOgre);
+    ui.run("CastSpellByID(" + std::to_string(kShoot) + ")");
+    CHECK(ui.is("errs == ''"));
+    CHECK(casts() == 1);
+    CHECK(ui.is("rep == 1"));
+    CHECK(gh.isAutoRepeating());
+    CHECK(s.sent().of(Opcode::CMSG_CANCEL_AUTO_REPEAT_SPELL).empty());
+}
+
 // FIXER W (found in code): IsSpellKnown(id, isPet) also finds a spell on a
 // slot of the pet's bar that its book lacks (0x0053c3a0 -> 0x005d3560).
 TEST_CASE("IsSpellKnown of the pet sees its bar (0x0053c3a0)", "[replay][interface]") {

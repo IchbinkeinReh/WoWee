@@ -2711,19 +2711,10 @@ void SpellHandler::castSpell(uint32_t spellId, uint64_t targetGuid) {
         }
     }
     if (!castChecksPass(spellId, targetGuid)) return;
-    // Auto Shot and the wand's Shoot keep going once started, and the action
-    // button flashes for as long as they do. The stop half comes from the
-    // server on SMSG_CANCEL_AUTO_REPEAT; this is the start - only for a cast
-    // that passed 0x0080cce0's checks: START_AUTOREPEAT_SPELL (0x1ad) comes
-    // from 0x007fe140 as the repeat runs (0x006e2be0), never for a Shoot
-    // refused for want of its wand (V581 c).
-    constexpr uint32_t kAutoShot = 75, kShoot = 5019;
-    // A spell with AttributesEx2 0x20 repeats: +0xa38 0x200 while it does
-    // (0x007fa2e0), which the ranged readies read (0x00714f90).
-    if ((owner_.getSpellAttributesEx2(spellId) & 0x20u) != 0) owner_.startAutoRepeat(spellId);
-    if ((spellId == kAutoShot || spellId == kShoot) && owner_.addonEventCallbackRef()) {
-        owner_.addonEventCallbackRef()("START_AUTOREPEAT_SPELL", {});
-    }
+    // The repeat of Auto Shot / Shoot starts only with the cast sent
+    // (sendPlayerCast: 0x0080ac90 -> 0x00805330 -> 0x007fa2e0), so a Shoot
+    // refused before it - no wand (V581 c), no or a dead unit (T591) -
+    // starts none.
     playCastActivateSound(spellId, 0);
 
     // A spell that wants a place on the ground waits for it (0x0080c790).
@@ -3069,6 +3060,16 @@ void SpellHandler::sendPlayerCast(uint32_t spellId, uint64_t target, uint64_t it
         owner_.addonEventCallbackRef()("UNIT_SPELLCAST_SENT",
             {"player", owner_.getSpellName(spellId), owner_.getSpellRank(spellId), targetName});
     }
+    // Then 0x00805330 -> 0x007fa2e0: a spell with AttributesEx2 0x20 repeats
+    // (+0xa38 0x200 while it does, which the ranged readies read, 0x00714f90)
+    // - only for a cast that went out, so one refused by the client's own
+    // checks (no wand, no or a dead unit: T591) starts no repeat. Auto Shot
+    // and the wand's Shoot say START_AUTOREPEAT_SPELL (0x1ad, 0x007fe140 as
+    // the repeat runs, 0x006e2be0).
+    if ((owner_.getSpellAttributesEx2(spellId) & 0x20u) != 0) owner_.startAutoRepeat(spellId);
+    constexpr uint32_t kAutoShot = 75, kShoot = 5019;
+    if ((spellId == kAutoShot || spellId == kShoot) && owner_.addonEventCallbackRef())
+        owner_.addonEventCallbackRef()("START_AUTOREPEAT_SPELL", {});
 }
 
 bool SpellHandler::castChecksPass(uint32_t spellId, uint64_t targetGuid, uint64_t itemGuid) {
