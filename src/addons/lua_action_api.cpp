@@ -4523,12 +4523,14 @@ static void takeBindings(lua_State* L, BindingKeyMap keys) {
 
 // SaveBindings(which) (0x005640c0): the keys as the account's set or the
 // character's, which is the one from then on; with the account's the character
-// has none of its own.
+// has none of its own. The set is the current one before the copy's taint
+// check (0x005640c0 writes +0x124, then 0x00562b80 refuses): a refused save
+// still moves GetCurrentBindingSet, it only writes nothing.
 static int lua_SaveBindings(lua_State* L) {
     const int set = bindingSetSaved(lua_tonumber(L, 1));
     if (set == 0) return luaL_error(L, "Usage: SaveBindings(1||2)");
-    if (!taint::allowed(L, 0xd)) return 0;   // 0x00562b80
     currentBindingSet() = set == 2 && characterBindingsPath().empty() ? 1 : set;
+    if (!taint::allowed(L, 0xd)) return 0;   // 0x00562b80
     seedBindingDefaults();
     writeBindingsFile(currentBindingSet(), bindingKeys());
     if (set == 1 && !characterBindingsPath().empty()) {
