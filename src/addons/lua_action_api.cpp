@@ -4379,8 +4379,8 @@ static bool bindKey(lua_State* L, const std::string& key, const char* command);
 static int lua_SetBinding(lua_State* L) {
     const std::string key = luaL_checkstring(L, 1);
     const char* command = lua_isnoneornil(L, 2) ? nullptr : luaL_checkstring(L, 2);
-    if (!bindKey(L, key, command)) return 0;
-    luaPushOneOrNil(L, 1);
+    // 0x00563520: 1 when bound, else nil (0x0084e280) - one value either way.
+    luaPushOneOrNil(L, bindKey(L, key, command));
     return 1;
 }
 
