@@ -2455,7 +2455,10 @@ void ChatHandler::updateLoginChannelJoin() {
     // Asked for as an automatic join, whatever it is called by: 0x00507d30
     // hands 0x00507a80 the same 1 and 0 the login mask does, and this was the
     // one join of the three that reached the wire as two noughts.
-    guildRecruitmentOn_ = addons::storedCVarValue("guildRecruitmentChannel", "1") != "0";
+    //
+    // The option itself (0x00ac7a3c) is not taken again here: it lives over
+    // relogs, set by the CVar (0x00512750) and by chat-cache.txt
+    // (0x00508320), and a manual join or leave turns it off for good.
     // 0x00507d30 says UPDATE_CHAT_WINDOWS itself when it joined or left.
     if (settleGuildRecruitment(owner_.isInGuild()) && owner_.addonEventCallbackRef())
         owner_.addonEventCallbackRef()("UPDATE_CHAT_WINDOWS", {});
@@ -2465,7 +2468,7 @@ bool ChatHandler::settleGuildRecruitment(bool inGuild) {
     // 0x00507d30: the option (0x00ac7a3c) on, the login join done
     // (0x00bcefe8), the channel's row found by its flag (0x004fe260) and
     // whether it is joined by that row's id (0x004fe020).
-    if (!guildRecruitmentOn_ || !loginChannelJoinDone_) return false;
+    if (!guildRecruitmentOption() || !loginChannelJoinDone_) return false;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return false;
     const chat_channels::Row* row = nullptr;
     for (const auto& r : channelRows()) {
@@ -2490,7 +2493,7 @@ bool ChatHandler::settleGuildRecruitment(bool inGuild) {
 void ChatHandler::guildRecruitmentOptionSet(bool on) {
     // 0x00508260(value, 0): nothing unless the option changes, and nothing
     // more before the login join.
-    if (on == guildRecruitmentOn_) return;
+    if (on == guildRecruitmentOption()) return;
     guildRecruitmentOn_ = on;
     if (!loginChannelJoinDone_) return;
     bool asked = false;
@@ -2506,6 +2509,25 @@ void ChatHandler::guildRecruitmentOptionSet(bool on) {
         }
     }
     if (asked && owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("UPDATE_CHAT_WINDOWS", {});
+}
+
+bool ChatHandler::guildRecruitmentOption() {
+    // 0x00ac7a3c starts as the CVar left it (its registration runs the
+    // setter with the stored value, 0x00767fc0 -> 0x00512750), default on.
+    if (!guildRecruitmentOn_)
+        guildRecruitmentOn_ = addons::storedCVarValue("guildRecruitmentChannel", "1") != "0";
+    return *guildRecruitmentOn_;
+}
+
+void ChatHandler::guildRecruitmentCacheRead(bool on) {
+    // 0x00508320's OPTION_GUILD_RECRUITMENT_CHANNEL line (00500000.c:7410):
+    // a change only; turned on after the login join it settles (0x00507d30,
+    // which says UPDATE_CHAT_WINDOWS itself when it asked for anything).
+    if (on == guildRecruitmentOption()) return;
+    guildRecruitmentOn_ = on;
+    if (on && loginChannelJoinDone_ && settleGuildRecruitment(owner_.isInGuild()) &&
+        owner_.addonEventCallbackRef())
+        owner_.addonEventCallbackRef()("UPDATE_CHAT_WINDOWS", {});
 }
 
 void ChatHandler::addLocalChatMessage(const MessageChatData& msg) {

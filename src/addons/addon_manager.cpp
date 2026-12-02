@@ -5,6 +5,7 @@
 #include "addons/addon_manager.hpp"
 #include "addons/addon_trust.hpp"
 #include "game/game_handler.hpp"
+#include "game/chat_handler.hpp"
 #include <zlib.h>
 #include "addons/interface_prefetch.hpp"
 #include "addons/lua_handler_globals.hpp"
@@ -1103,6 +1104,10 @@ bool AddonManager::loadFrameXml(const std::string& frameXmlDir) {
                 std::stringstream text;
                 text << in.rdbuf();
                 table.parse(text.str());
+                // And the Guild Recruitment option kept with it (0x00508320).
+                if (const auto on = guildRecruitmentCacheOption(text.str()))
+                    if (auto* chat = gameHandler_ ? gameHandler_->getChatHandler() : nullptr)
+                        chat->guildRecruitmentCacheRead(*on);
             }
         }
         char r[16], g[16], b[16];
@@ -1942,11 +1947,14 @@ void AddonManager::saveAllSavedVariables() {
         std::ofstream out(path, std::ios::trunc);
         if (out) out << luaEngine_.layoutCacheText();
     }
-    // The chat colour table, as chat-cache.txt's COLORS section (0x004fd300).
+    // The chat colour table, as chat-cache.txt's COLORS section (0x004fd300),
+    // after the Guild Recruitment option's line that 0x004fd300 writes first.
     if (const std::string path = chatCachePath(); !path.empty()) {
         std::error_code ec;
         std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
         std::ofstream out(path, std::ios::trunc);
+        auto* chat = gameHandler_ ? gameHandler_->getChatHandler() : nullptr;
+        if (out && chat) out << guildRecruitmentCacheLine(chat->guildRecruitmentOption());
         if (out) out << chatColorTable().serialize();
     }
     // Of every addon that has been loaded, those on demand too (0x005f5620): of one that was

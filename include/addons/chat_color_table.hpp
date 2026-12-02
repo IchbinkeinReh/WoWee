@@ -12,7 +12,9 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace wowee::addons {
@@ -173,6 +175,33 @@ private:
 
     std::vector<Entry> entries_;
 };
+
+/// chat-cache.txt's Guild Recruitment line, as 0x004fd300 writes it: "AUTO"
+/// with the option (0x00ac7a3c) on, "STANDARD" off, and a blank line after.
+inline std::string guildRecruitmentCacheLine(bool on) {
+    return std::string("OPTION_GUILD_RECRUITMENT_CHANNEL ") + (on ? "AUTO" : "STANDARD") + "\n\n";
+}
+
+/// The same read back (0x00508320, 00500000.c:7385-7410): the line found
+/// ahead of any section; "STANDARD" is off, any other word on. Nothing
+/// without the line.
+inline std::optional<bool> guildRecruitmentCacheOption(const std::string& text) {
+    static constexpr std::string_view kName = "OPTION_GUILD_RECRUITMENT_CHANNEL";
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string::npos) eol = text.size();
+        std::string line = text.substr(pos, eol - pos);
+        pos = eol + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line == "CHANNELS" || line == "COLORS") break;
+        if (line.compare(0, kName.size(), kName) != 0) continue;
+        std::string value = line.substr(kName.size());
+        while (!value.empty() && value.front() == ' ') value.erase(value.begin());
+        return value != "STANDARD";
+    }
+    return std::nullopt;
+}
 
 /// The one table the interface's calls and the load and save share.
 inline ChatColorTable& chatColorTable() {

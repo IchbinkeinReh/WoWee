@@ -68,3 +68,19 @@ TEST_CASE("The COLORS section reads back what it wrote", "[chat_colors]") {
     CHECK(find(u, "RAID")->nameByClass);
     CHECK_FALSE(find(u, "SAY")->nameByClass);
 }
+
+// 0x004fd300 writes OPTION_GUILD_RECRUITMENT_CHANNEL AUTO|STANDARD ahead of the
+// sections; 0x00508320 reads STANDARD as off, anything else as on.
+TEST_CASE("The Guild Recruitment option line reads back what it wrote", "[chat_colors]") {
+    using wowee::addons::guildRecruitmentCacheLine;
+    using wowee::addons::guildRecruitmentCacheOption;
+    CHECK(guildRecruitmentCacheLine(true) == "OPTION_GUILD_RECRUITMENT_CHANNEL AUTO\n\n");
+    const std::string off = "VERSION 5\n\n" + guildRecruitmentCacheLine(false) + ChatColorTable().serialize();
+    REQUIRE(guildRecruitmentCacheOption(off).has_value());
+    CHECK_FALSE(*guildRecruitmentCacheOption(off));
+    CHECK(*guildRecruitmentCacheOption("OPTION_GUILD_RECRUITMENT_CHANNEL AUTO\r\n"));
+    CHECK_FALSE(guildRecruitmentCacheOption(ChatColorTable().serialize()).has_value());
+    ChatColorTable t;
+    t.parse(off);   // the option line is passed over by the colours
+    CHECK(find(t, "SAY")->r == 255);
+}

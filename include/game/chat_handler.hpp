@@ -144,6 +144,12 @@ public:
     /// the channel is settled as above; off, it is left. Says
     /// UPDATE_CHAT_WINDOWS when it asked for either.
     void guildRecruitmentOptionSet(bool on);
+    /// The option (0x00ac7a3c): taken from the CVar the first time it is
+    /// asked, then kept over relogs.
+    bool guildRecruitmentOption();
+    /// chat-cache.txt's OPTION_GUILD_RECRUITMENT_CHANNEL read back
+    /// (0x00508320): a change only; on after the login join settles.
+    void guildRecruitmentCacheRead(bool on);
     /// Whether the player owns this channel - the one who created it, or who
     /// it passed to. SMSG_CHANNEL_NOTIFY says so with OWNER_CHANGED, which
     /// carries the new owner's guid: AzerothCore's Channel::MakeOwnerChanged
@@ -383,8 +389,8 @@ private:
     bool loginChannelJoinArmed_ = false;
     bool loginChannelJoinDone_ = false;
     /// The guild recruitment option as the client holds it (0x00ac7a3c),
-    /// taken from its CVar at the login join.
-    bool guildRecruitmentOn_ = true;
+    /// unset until guildRecruitmentOption first takes it from the CVar.
+    std::optional<bool> guildRecruitmentOn_;
     std::set<std::string> ownedChannels_;
     /// An invite waiting on its inviter's name, as 0x0050e120 case 0x18 leaves it
     /// in the 0x80 bytes at DAT_00b75950. One at a time: a second invite while
