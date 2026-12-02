@@ -623,7 +623,9 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
         // group. Both handlers that empty the party this way do it, at
         // 0x006cbe5a-0x006cbe66 and 0x006cbe1e-0x006cbe2f; Ghidra never cut these
         // two handlers out of the file as functions, so the disassembly of the exe
-        // at those addresses is what shows it.
+        // at those addresses is what shows it. 0x0055b120 is the dungeon
+        // finder's leave too: party locks, a beginning role check, a proposal.
+        leaveLfgGroup();
         if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("CANCEL_SUMMON", {});
     };
     table[Opcode::SMSG_GROUP_CANCEL] = [this](network::Packet& /*packet*/) {
@@ -1259,6 +1261,8 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
         // LFG_OFFER_CONTINUE alone; the dialog it opens says the rest
         // (0x0055bdc0). This printed "Dungeon Finder: You may continue ...".
         std::string name = owner_.getLfgDungeonName(dungeonId);
+        // A dungeon with no LFGDungeons.dbc row says nothing (0x0055bdc0 :10039).
+        if (name.empty()) return;
         if (owner_.addonEventCallbackRef()) {
             owner_.addonEventCallbackRef()("LFG_OFFER_CONTINUE",
                                            {name, std::to_string(dungeonId),
@@ -3521,6 +3525,7 @@ void SocialHandler::handleGroupUninvite(network::Packet& packet) {
     // ERR_UNINVITE_YOU, a system line (0x006cbe10). This said it in English,
     // on screen and in chat.
     gameError(owner_, ErrTo::Chat, "ERR_UNINVITE_YOU", "You have been removed from the group.");
+    leaveLfgGroup();   // 0x0055b120 (0x006cbe1e)
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("CANCEL_SUMMON", {});
 }
 
@@ -6260,13 +6265,15 @@ void SocialHandler::handleLfgRoleCheckUpdate(network::Packet& packet) {
     }
     constexpr uint32_t kRoleCheckBeginning = 2;
     const bool showPopup = roleCheckState == kRoleCheckBeginning && !selfChosen;
+    // Likewise GetLFGRoleUpdate, which reports the check in progress. Raised
+    // first (0x0055bdc0 case 0x363 :10265); the deny sound and the aborted
+    // line come after it, just before the hide.
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("LFG_ROLE_CHECK_UPDATE", {});
     if (!showPopup && (roleCheckState == 5 || roleCheckState == 6))
         playLfgSound(lfg_sound::kDenied);
     if (roleCheckState == 5)
         gameError(owner_, ErrTo::Chat, "ERR_LFG_ROLE_CHECK_ABORTED", "The role check has been aborted.");
-    // Likewise GetLFGRoleUpdate, which reports the check in progress.
     if (owner_.addonEventCallbackRef()) {
-        owner_.addonEventCallbackRef()("LFG_ROLE_CHECK_UPDATE", {});
         // The role-check popup shows on one event and hides on another, and
         // neither was ever fired - so the interface's own popup could not
         // appear at all, whichever side is drawing it.

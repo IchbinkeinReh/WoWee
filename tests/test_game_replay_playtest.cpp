@@ -670,6 +670,44 @@ TEST_CASE("each currency counter says its own currency events", "[replay][playte
     s.handler().setAddonEventCallback({});
 }
 
+// 0x0055bdc0 case 0x363: LFG_ROLE_CHECK_UPDATE before an aborted check's
+// line; SMSG_GROUP_UNINVITE (0x006cbe10) drops a beginning role check
+// (0x0055b120: LFG_ROLE_CHECK_HIDE) before CANCEL_SUMMON.
+TEST_CASE("a role check's update comes before its abort, and an uninvite drops it", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    auto& gh = s.handler();
+    std::vector<std::string> heard;
+    gh.setAddonEventCallback([&](const std::string& event, const std::vector<std::string>&) {
+        if (event.rfind("LFG_ROLE_CHECK", 0) == 0 || event == "CANCEL_SUMMON")
+            heard.push_back(event + "@" + std::to_string(gh.getChatHistory().size()));
+    });
+    const auto check = [&](uint32_t state) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_LFG_ROLE_CHECK_UPDATE));
+        p.writeUInt32(state);
+        p.writeUInt8(0);
+        p.writeUInt8(0);   // no dungeons
+        p.writeUInt8(1);
+        p.writeUInt64(Session::kPlayerGuid);
+        p.writeUInt8(0);
+        p.writeUInt32(0);
+        p.writeUInt8(80);
+        s.receive(p);
+    };
+    check(5);   // aborted
+    const size_t lines = gh.getChatHistory().size();
+    REQUIRE(lines >= 1);
+    CHECK(heard == std::vector<std::string>{"LFG_ROLE_CHECK_UPDATE@" + std::to_string(lines - 1),
+                                            "LFG_ROLE_CHECK_HIDE@" + std::to_string(lines)});
+    check(2);   // beginning, the player has not chosen
+    heard.clear();
+    s.receive(wowee::network::Packet(wowee::game::wireOpcode(Opcode::SMSG_GROUP_UNINVITE)));
+    REQUIRE(heard.size() == 2);
+    CHECK(heard[0].rfind("LFG_ROLE_CHECK_HIDE@", 0) == 0);
+    CHECK(heard[1].rfind("CANCEL_SUMMON@", 0) == 0);
+    gh.setAddonEventCallback({});
+}
+
 // The fourth argument was the spell's id, not the count the cast bar holds it
 // against, and an interrupted cast's bar filled up and flashed.
 TEST_CASE("a cast's events carry its count", "[replay][playtest]") {
