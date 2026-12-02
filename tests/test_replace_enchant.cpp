@@ -15,3 +15,9 @@ TEST_CASE("an enchant takes the place of its own kind", "[replace_enchant]") {
     CHECK_FALSE(replacedEnchant(53, 0, 803, 0).asks());
     CHECK_FALSE(replacedEnchant(6, 13, 803, 40).asks());
 }
+
+TEST_CASE("the prismatic socket is weighed against the temporary slot (0x005210d0)", "[replace_enchant]") {
+    CHECK(replacedEnchant(156, 3729, 803, 40).existing == 40);
+    CHECK(replacedEnchant(156, 3729, 803, 40).incoming == 3729);
+    CHECK_FALSE(replacedEnchant(156, 3729, 803, 0).asks());
+}

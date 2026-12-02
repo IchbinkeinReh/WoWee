@@ -3353,6 +3353,8 @@ void InventoryHandler::completeItemUseOnItem(uint64_t targetItemGuid, bool confi
         // item with an InventoryType (0x00707280) - whatever its bind type.
         const uint32_t targetEntry = owner_.getItemEntryByGuid(targetItemGuid);
         const auto* targetInfo = targetEntry ? owner_.getItemInfo(targetEntry) : nullptr;
+        // A template with 0x2000 is asked none of the four questions.
+        const bool asksNothing = targetInfo && targetInfo->valid && (targetInfo->itemFlags & 0x2000u) != 0;
         bool bindingEnchant = false;
         if (const auto it = owner_.spellNameCacheRef().find(pending.spellId); it != owner_.spellNameCacheRef().end())
             for (int i = 0; i < 3 && !bindingEnchant; ++i) {
@@ -3361,8 +3363,8 @@ void InventoryHandler::completeItemUseOnItem(uint64_t targetItemGuid, bool confi
                     owner_.enchantSoulbinds(it->second.effectMiscValues[i]))
                     bindingEnchant = true;
             }
-        if (!confirmed && bindingEnchant && targetInfo && targetInfo->valid &&
-            (targetInfo->itemFlags & 0x2000u) == 0 && targetInfo->inventoryType != 0 &&
+        if (!confirmed && bindingEnchant && !asksNothing && targetInfo && targetInfo->valid &&
+            targetInfo->inventoryType != 0 &&
             !owner_.isItemSoulbound(targetItemGuid)) {
             pendingItemTarget_.reset();
             pendingEnchant_ = PendingEnchant{.active = true, .targetItemGuid = targetItemGuid, .request = pending};
@@ -3388,7 +3390,7 @@ void InventoryHandler::completeItemUseOnItem(uint64_t targetItemGuid, bool confi
                 }
             }
         }
-        if (enchanting && !confirmed) {
+        if (enchanting && !confirmed && !asksNothing) {
             // The window is two hours of played time (0x1c20 s), as
             // noteMailAttachRefundable counts it.
             const auto* refund = owner_.getItemRefundInfo(targetItemGuid);
@@ -3424,7 +3426,7 @@ void InventoryHandler::completeItemUseOnItem(uint64_t targetItemGuid, bool confi
                                            enchants.second);
         const std::string existing = replaced.asks() ? owner_.getEnchantName(replaced.existing) : std::string();
         const std::string incoming = replaced.asks() ? owner_.getEnchantName(replaced.incoming) : std::string();
-        if (!existing.empty() && !incoming.empty()) {
+        if (!asksNothing && !existing.empty() && !incoming.empty()) {
             // Taken out of the parked slot entirely: see PendingEnchant.
             pendingItemTarget_.reset();
             pendingEnchant_ = PendingEnchant{.active = true, .targetItemGuid = targetItemGuid, .request = pending};
