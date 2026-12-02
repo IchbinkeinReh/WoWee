@@ -860,7 +860,7 @@ bool inAGroup(game::GameHandler* gh) {
 bool& guildShowOffline() { static bool show = true; return show; }
 
 /// The guild roster's sort keys (0x00c22a70): eight pairs of key and
-/// direction, set up by 0x005cd0e0's tail as rank, level, name, zone, class,
+/// direction, set up by 0x005cd0b0's tail as rank, level, name, zone, class,
 /// group, online, note - all forward. SortGuildRoster (0x005ca8b0) turns the
 /// first round when it is asked again, or moves the asked one to the front
 /// with the direction it had.

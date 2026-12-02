@@ -4859,6 +4859,12 @@ bool InventoryHandler::attachAt(int attachIndex, uint64_t itemGuid, const game::
             owner_.addUIError(interfaceString(key, enUS));
             return false;
         };
+        // First of all, nothing goes on while the lock question waits
+        // (0x00beb1b8): ERR_CLIENT_LOCKED_OUT, with its sound.
+        if (mailLockAsked_) {
+            owner_.playGameErrorSound("ERR_CLIENT_LOCKED_OUT");
+            return refuse("ERR_CLIENT_LOCKED_OUT", "You can't do that right now.");
+        }
         if (!info || !info->valid) return refuse("ERR_ITEM_NOT_FOUND", "Item not found.");
         // Bound: ITEM_FIELD_FLAGS 0x1 or a binding enchant (0x00708520).
         if (owner_.isItemSoulbound(itemGuid)) {

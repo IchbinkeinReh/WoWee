@@ -2847,6 +2847,9 @@ static int lua_ClickSendMailItemButton(lua_State* L) {
                    : false);
         if (attached) {
             clearCursorItem(L);
+            // 0x00570550 says MAIL_SEND_INFO_UPDATE once more after
+            // 0x0056fff0's own (0x00520770, then 0x196): two for a click.
+            gh->fireAddonEvent("MAIL_SEND_INFO_UPDATE", {});
             return 0;
         }
         // "That is not one of the letter's squares", which is what a row

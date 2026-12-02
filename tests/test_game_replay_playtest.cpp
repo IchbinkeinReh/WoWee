@@ -694,6 +694,11 @@ TEST_CASE("a mailed item warns of its refund only from its record", "[replay][pl
     REQUIRE(s.handler().itemRefundLeft(kItem) > 0);
     REQUIRE(s.handler().attachItemFromBackpack(0, 0));
     CHECK(locks == 1);
+    // While that question waits (0x00beb1b8) nothing is attached: 0x0056fff0
+    // refuses with ERR_CLIENT_LOCKED_OUT. Answered, attaching goes on.
+    CHECK_FALSE(s.handler().attachItemFromBackpack(0, 0));
+    CHECK(locks == 1);
+    REQUIRE(s.handler().getInventoryHandler()->takeMailLockQuestion());
     // A gem in the second socket (slot 3): no warning any more.
     s.handler().onlineItemsRef()[kItem].enchantIds[3] = 3448;
     REQUIRE(s.handler().attachItemFromBackpack(0, 0));

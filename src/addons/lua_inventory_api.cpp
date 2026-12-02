@@ -7473,7 +7473,10 @@ void registerInventoryLuaAPI(lua_State* L) {
             if (!gh) return 0;
             auto* inv = gh->getInventoryHandler();
             if (!inv || !inv->takeMailLockQuestion()) return 0;
-            if (!keep && slot >= 1) gh->detachMailAttachment(slot - 1);
+            // Not kept: the row emptied and MAIL_SEND_INFO_UPDATE whatever the
+            // row held (0x0056d8a0, then 0x196 unconditionally).
+            if (!keep && !(slot >= 1 && gh->detachMailAttachment(slot - 1)))
+                gh->fireAddonEvent("MAIL_SEND_INFO_UPDATE", {});
             gh->fireAddonEvent("MAIL_UNLOCK_SEND_ITEMS", {});
             return 0;
         }},
