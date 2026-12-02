@@ -199,4 +199,25 @@ inline bool facesUp(const glm::mat4& world, const glm::vec3& v0, const glm::vec3
     return n.z >= 0.0f;
 }
 
+/// The cells of the map's ground grid a box reaches across: `unit` a side,
+/// counted down from `origin` on both axes, as the terrain's quads and the
+/// liquids' cells lie. `cell(x0, y0, x1, y1)` is called for each; nothing for
+/// a box wider than 64 cells.
+template <class Cell>
+void forEachGridCell(const glm::vec3& boxMin, const glm::vec3& boxMax, float unit, float origin, Cell&& cell) {
+    if (!(unit > 0.0f)) return;
+    const int kMin = static_cast<int>(std::floor((origin - boxMax.x) / unit));
+    const int kMax = static_cast<int>(std::floor((origin - boxMin.x) / unit));
+    const int lMin = static_cast<int>(std::floor((origin - boxMax.y) / unit));
+    const int lMax = static_cast<int>(std::floor((origin - boxMin.y) / unit));
+    if (kMax - kMin > 64 || lMax - lMin > 64) return;
+    for (int k = kMin; k <= kMax; ++k) {
+        const float x1 = origin - static_cast<float>(k) * unit;
+        for (int l = lMin; l <= lMax; ++l) {
+            const float y1 = origin - static_cast<float>(l) * unit;
+            cell(x1 - unit, y1 - unit, x1, y1);
+        }
+    }
+}
+
 }  // namespace wowee::rendering::blob_shadow

@@ -3959,7 +3959,8 @@ void Renderer::update(float deltaTime) {
         }
         blobShadowRenderer->prepareSpellTarget(spellCircle, spellTargetCircle_ && spellTargetCircle_->unacceptable,
                                                camera ? camera->getViewProjectionMatrix() : glm::mat4(1.0f),
-                                               terrainManager.get(), wmoRenderer.get(), m2Renderer.get());
+                                               terrainManager.get(), wmoRenderer.get(), m2Renderer.get(),
+                                               waterRenderer.get());
     }
     { WOWEE_PROFILE_SCOPE("footsteps", Cpu); WOWEE_STEP_TIMER("footsteps"); if (animationController_) animationController_->updateFootsteps(deltaTime); }
 

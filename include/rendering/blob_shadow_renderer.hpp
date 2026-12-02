@@ -20,6 +20,7 @@ namespace rendering {
 class TerrainManager;
 class WMORenderer;
 class M2Renderer;
+class WaterRenderer;
 
 /// The client's blob shadows (0x007e49e0 and below): for each unit, the
 /// ground's triangles under it - terrain, buildings, doodads - gathered on the
@@ -65,10 +66,13 @@ public:
 
     /// Gather the ground under the circle of a spell waiting for a place
     /// (0x004f8a40), `unacceptable` choosing Spell-Shadow-Unacceptable. After
-    /// prepare and on the same thread; nothing when `circle` is empty.
+    /// prepare and on the same thread; nothing when `circle` is empty. The
+    /// liquids' surfaces in its box are laid with it (the client's second
+    /// pass, 0x007e4370 with 0x20000), so it shows over water too (T587).
     void prepareSpellTarget(const std::optional<blob_shadow::Projection>& circle, bool unacceptable,
                             const glm::mat4& viewProj, const TerrainManager* terrain,
-                            const WMORenderer* wmo, const M2Renderer* m2);
+                            const WMORenderer* wmo, const M2Renderer* m2,
+                            const WaterRenderer* water = nullptr);
     /// Draw it, once the world is down, as the target's circle is.
     void renderSpellTarget(VkCommandBuffer cmd, VkDescriptorSet perFrameSet);
 
@@ -90,7 +94,8 @@ private:
     bool createSpellTargetPipeline();
     /// Gather the ground in a projection's box into the frame's buffer.
     std::optional<Draw> gather(const blob_shadow::Projection& projection, const TerrainManager* terrain,
-                               const WMORenderer* wmo, const M2Renderer* m2, glm::vec3* dst);
+                               const WMORenderer* wmo, const M2Renderer* m2, glm::vec3* dst,
+                               const WaterRenderer* water = nullptr);
 
     VkContext* vkCtx_ = nullptr;
     VkDescriptorSetLayout perFrameLayout_ = VK_NULL_HANDLE;

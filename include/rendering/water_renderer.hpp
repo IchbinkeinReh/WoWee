@@ -389,6 +389,10 @@ public:
     /// above lands on. Not what the point is in, which the place decides
     /// (liquid_query).
     std::optional<float> getNearestWaterHeightAt(float glX, float glY, float queryZ, float maxAbove = 15.0f) const;
+    /// The highest liquid surface over a point whose level is within
+    /// [zLo, zHi]: what the spell target circle's liquid pass lays itself on
+    /// (0x004f8a40 -> 0x007e4370 with 0x20000).
+    std::optional<float> levelWithin(float glX, float glY, float zLo, float zHi) const;
     std::optional<uint16_t> getWaterTypeAt(float glX, float glY) const;
     /// Every liquid cell whose middle - its centre, half way up between the
     /// liquid's lowest and highest - is within `radius` of `at`, with its

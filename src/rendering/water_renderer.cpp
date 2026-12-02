@@ -2156,6 +2156,18 @@ std::optional<float> WaterRenderer::getNearestWaterHeightAt(float glX, float glY
     return best;
 }
 
+std::optional<float> WaterRenderer::levelWithin(float glX, float glY, float zLo, float zHi) const {
+    std::optional<float> best;
+    for (const auto& surface : surfaces) {
+        const auto grid = wateredGridPosition(surface, glX, glY);
+        if (!grid) continue;
+        const auto h = sampleGridHeight(surface.heights, surface.width, surface.height, grid->x, grid->y);
+        if (!h || *h < zLo || *h > zHi) continue;
+        if (!best || *h > *best) best = *h;
+    }
+    return best;
+}
+
 std::optional<uint16_t> WaterRenderer::getWaterTypeAt(float glX, float glY) const {
     std::optional<float> bestHeight;
     std::optional<uint16_t> bestType;

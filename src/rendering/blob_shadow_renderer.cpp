@@ -1,16 +1,19 @@
 #include "rendering/blob_shadow_renderer.hpp"
 #include "rendering/depth_convention.hpp"
 
+#include "core/coordinates.hpp"
 #include "core/logger.hpp"
 #include "game/ground_target.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "pipeline/blp_loader.hpp"
 #include "rendering/frustum.hpp"
 #include "rendering/m2_renderer.hpp"
+#include "rendering/spell_target_circle.hpp"
 #include "rendering/terrain_manager.hpp"
 #include "rendering/vk_pipeline.hpp"
 #include "rendering/vk_shader.hpp"
 #include "rendering/vk_utils.hpp"
+#include "rendering/water_renderer.hpp"
 #include "rendering/wmo_renderer.hpp"
 
 #include <cstring>
@@ -319,13 +322,22 @@ void BlobShadowRenderer::recreatePipelines() {
 std::optional<BlobShadowRenderer::Draw> BlobShadowRenderer::gather(const blob_shadow::Projection& projection,
                                                                    const TerrainManager* terrain,
                                                                    const WMORenderer* wmo, const M2Renderer* m2,
-                                                                   glm::vec3* dst) {
+                                                                   glm::vec3* dst, const WaterRenderer* water) {
     // The ground in the box: terrain, then buildings, then doodads
     // (0x007e35f0 through 0x0077f340, 0x007a6af0).
     scratch_.clear();
     if (terrain) terrain->gatherBlobShadowGround(projection.boxMin, projection.boxMax, scratch_);
     if (wmo) wmo->gatherBlobShadowGround(projection.boxMin, projection.boxMax, scratch_);
     if (m2) m2->gatherBlobShadowGround(projection.boxMin, projection.boxMax, scratch_);
+    // And the liquids' surfaces in it, the spell circle's second pass
+    // (0x004f8a40 -> 0x007e4370 with 0x20000). Water writes no depth here, so
+    // the one draw after the water lays both.
+    if (water) {
+        spell_target_circle::gatherLiquid(
+            projection.boxMin, projection.boxMax, core::coords::TILE_SIZE / 128.0f, core::coords::ZEROPOINT,
+            [water](float x, float y, float zLo, float zHi) { return water->levelWithin(x, y, zLo, zHi); },
+            scratch_);
+    }
     if (scratch_.empty()) return std::nullopt;
     const uint32_t count = static_cast<uint32_t>(
         std::min<size_t>(scratch_.size() - scratch_.size() % 3, kMaxVertices - written_));
@@ -419,7 +431,7 @@ void BlobShadowRenderer::prepareMoveMarker(const std::optional<blob_shadow::Proj
 void BlobShadowRenderer::prepareSpellTarget(const std::optional<blob_shadow::Projection>& circle,
                                             bool unacceptable, const glm::mat4& viewProj,
                                             const TerrainManager* terrain, const WMORenderer* wmo,
-                                            const M2Renderer* m2) {
+                                            const M2Renderer* m2, const WaterRenderer* water) {
     spellTargetDraw_.reset();
     spellTargetTexture_ = unacceptable ? 1 : 0;
     if (!circle || !vkCtx_ || !spellTargetPipeline_ || spellTargetSets_[spellTargetTexture_] == VK_NULL_HANDLE)
@@ -429,7 +441,7 @@ void BlobShadowRenderer::prepareSpellTarget(const std::optional<blob_shadow::Pro
     Frustum frustum;
     frustum.extractFromMatrix(viewProj);
     if (!frustum.intersectsAABB(circle->boxMin, circle->boxMax)) return;
-    spellTargetDraw_ = gather(*circle, terrain, wmo, m2, dst);
+    spellTargetDraw_ = gather(*circle, terrain, wmo, m2, dst, water);
     if (spellTargetDraw_) spellTargetDraw_->push.params = glm::vec4(1.0f);
 }
 

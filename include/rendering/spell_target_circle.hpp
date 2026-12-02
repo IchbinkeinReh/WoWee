@@ -12,7 +12,9 @@
 
 #include <glm/glm.hpp>
 
+#include <cmath>
 #include <optional>
+#include <vector>
 
 namespace wowee::rendering::spell_target_circle {
 
@@ -34,6 +36,30 @@ inline std::optional<blob_shadow::Projection> project(const glm::vec3& place, fl
     const float kh = 1.0f / (2.0f * h);
     p.hRow = glm::vec4(0.0f, 0.0f, kh, 0.5f - place.z * kh);
     return p;
+}
+
+/// 0x004f8a40 draws the circle twice: after the world (the gather's flags
+/// 0x200122 - doodads, buildings, terrain, units) and again after the
+/// liquids with 0x20000, the liquids' own surfaces in the box. Those cells
+/// lie on the terrain's grid, `unit` (an eighth of a chunk) a side counted
+/// down from `origin`; a cell whose four corners all have a surface within
+/// the box's height (`levelAt(x, y, zLo, zHi)` -> optional height) gives
+/// two triangles at those heights. The corners are read a hair inside the
+/// cell, so a cell on a surface's edge reads its own.
+template <class LevelAt>
+void gatherLiquid(const glm::vec3& boxMin, const glm::vec3& boxMax, float unit, float origin,
+                  LevelAt&& levelAt, std::vector<glm::vec3>& out) {
+    constexpr float kInset = 1e-3f;
+    using blob_shadow::forEachGridCell;
+    forEachGridCell(boxMin, boxMax, unit, origin, [&](float x0, float y0, float x1, float y1) {
+        const std::optional<float> h00 = levelAt(x0 + kInset, y0 + kInset, boxMin.z, boxMax.z);
+        const std::optional<float> h10 = levelAt(x1 - kInset, y0 + kInset, boxMin.z, boxMax.z);
+        const std::optional<float> h11 = levelAt(x1 - kInset, y1 - kInset, boxMin.z, boxMax.z);
+        const std::optional<float> h01 = levelAt(x0 + kInset, y1 - kInset, boxMin.z, boxMax.z);
+        if (!h00 || !h10 || !h11 || !h01) return;
+        const glm::vec3 p00(x0, y0, *h00), p10(x1, y0, *h10), p11(x1, y1, *h11), p01(x0, y1, *h01);
+        for (const glm::vec3& v : {p00, p10, p11, p00, p11, p01}) out.push_back(v);
+    });
 }
 
 /// One fragment before blend mode 2 lays it over the ground by its alpha:

@@ -89,6 +89,29 @@ TEST_CASE("the circle's box is +-r across and +-2 up", "[ground_target]") {
     CHECK(glm::dot(p->hRow, glm::vec4(10.0f, 20.0f, 7.0f, 1.0f)) == Catch::Approx(1.0f));
 }
 
+// T587: the circle's second pass lays it on the liquids in its box (0x004f8a40
+// -> 0x007e4370 with 0x20000), cell by cell on the terrain's grid.
+TEST_CASE("the circle is laid on the liquid's surface in its box", "[ground_target]") {
+    namespace stc = wowee::rendering::spell_target_circle;
+    // A grid of 4-yard cells counted down from 100; water at 5.0 where x < 92.
+    const auto levelAt = [](float x, float, float zLo, float zHi) -> std::optional<float> {
+        if (x >= 92.0f || 5.0f < zLo || 5.0f > zHi) return std::nullopt;
+        return 5.0f;
+    };
+    std::vector<glm::vec3> out;
+    // Box x 85..95 (cells 84-88, 88-92, 92-96), y 85..87 (cell 84-88).
+    stc::gatherLiquid(glm::vec3(85.0f, 85.0f, 3.0f), glm::vec3(95.0f, 87.0f, 7.0f), 4.0f, 100.0f, levelAt, out);
+    REQUIRE(out.size() == 2 * 6);  // two watered cells, two triangles each
+    for (const auto& v : out) {
+        CHECK(v.z == 5.0f);
+        CHECK(v.x <= 92.0f);
+    }
+    // The surface above the box's height is not laid.
+    out.clear();
+    stc::gatherLiquid(glm::vec3(85.0f, 85.0f, -3.0f), glm::vec3(95.0f, 87.0f, 1.0f), 4.0f, 100.0f, levelAt, out);
+    CHECK(out.empty());
+}
+
 TEST_CASE("a place on a transport names it before the place", "[ground_target][packet]") {
     auto p = CastSpellPacket::buildDestination(10, 1.0f, 2.0f, 3.0f, 1, 0x1FC0000000000005ull);
     const auto& b = p.getData();
