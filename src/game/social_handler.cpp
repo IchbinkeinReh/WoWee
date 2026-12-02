@@ -4882,6 +4882,31 @@ void SocialHandler::handleFriendStatus(network::Packet& packet) {
     // (0x006b7200(guid, 1)) or lets it go (0x006b3e50, 0x006b6490) before the
     // line is said (T476: they were only said).
     constexpr uint8_t kIgnoreAdded = 0x0F, kIgnoreRemoved = 0x10;
+    // The list event of the result (0x006b73a0): FRIENDLIST_UPDATE for a
+    // friend result (2, 3, 5-8; 0x1a / 0x1b at once and without a line),
+    // IGNORELIST_UPDATE for an ignore result (0xe-0x10), raised in front of
+    // the line once the name is known - else by the name answer's callback
+    // (0x006b6760 / 0x006b68b0 -> 0x006b3d90 / 0x006b3dd0), found or not.
+    // The ignore list's own add (0x006b7200(guid, 1), with the name known)
+    // and removal of a row it held (0x006b6490, name or not) raise it once
+    // more first. An error result raises nothing. This raised
+    // FRIENDLIST_UPDATE for every result, twice where a name was asked for,
+    // and never IGNORELIST_UPDATE.
+    const char* listEvent = nullptr;
+    switch (data.status) {
+        case kOnline: case kOffline: case kRemoved: case kAddedOnline: case kAddedOffline: case kAlready:
+        case 0x1A: case 0x1B:
+            listEvent = "FRIENDLIST_UPDATE";
+            break;
+        case 0x0E: case kIgnoreAdded: case kIgnoreRemoved:
+            listEvent = "IGNORELIST_UPDATE";
+            break;
+        default: break;
+    }
+    const auto raiseList = [this, listEvent] {
+        if (listEvent && owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()(listEvent, {});
+    };
+    const bool wasIgnored = owner_.ignoreListGuidsRef().count(data.guid) != 0;
     if (data.status == kIgnoreAdded) {
         owner_.ignoreListGuidsRef().insert(data.guid);
         if (!playerName.empty()) owner_.ignoreCacheRef()[playerName] = data.guid;
@@ -4901,6 +4926,8 @@ void SocialHandler::handleFriendStatus(network::Packet& packet) {
             if (cit->flags == 0) owner_.contactsRef().erase(cit);
         }
     }
+    if ((data.status == kIgnoreAdded && !playerName.empty()) || (data.status == kIgnoreRemoved && wasIgnored))
+        raiseList();
     if (data.status == kRemoved) {
         if (cit != owner_.contactsRef().end())
             owner_.contactsRef().erase(cit);
@@ -4976,17 +5003,19 @@ void SocialHandler::handleFriendStatus(network::Packet& packet) {
                              status == kAddedOnline || status == kAddedOffline || status == kAlready ||
                              status == 0x0E || status == 0x0F || status == 0x10;
     if (!namesPlayer || !playerName.empty()) {
+        raiseList();
         emit(playerName);
     } else {
         const uint64_t guid = data.guid;
         owner_.askNameThen(guid, "friend status " + std::to_string(status),
-                           [this, guid, emit](bool found, const std::string& name) {
+                           [this, guid, emit, raiseList](bool found, const std::string& name) {
             auto& contacts = owner_.contactsRef();
             const auto row = std::find_if(contacts.begin(), contacts.end(),
                                           [guid](const ContactEntry& e) { return e.guid == guid; });
             if (!found || name.empty()) {
                 gameError(owner_, ErrTo::Chat, "ERR_FRIEND_ERROR", "Unknown friend response from server.");
                 if (row != contacts.end()) contacts.erase(row);
+                raiseList();
             } else {
                 const std::string& realm = owner_.getCachedPlayerRealm(guid);
                 const std::string full = realm.empty() ? name : name + "-" + realm;
@@ -4995,12 +5024,11 @@ void SocialHandler::handleFriendStatus(network::Packet& packet) {
                     if (row->isFriend()) owner_.friendsCacheRef()[full] = guid;
                     if (row->isIgnored()) owner_.ignoreCacheRef()[full] = guid;
                 }
+                raiseList();
                 emit(full);
             }
-            if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("FRIENDLIST_UPDATE", {});
         });
     }
-    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("FRIENDLIST_UPDATE", {});
 }
 
 void SocialHandler::handleRandomRoll(network::Packet& packet) {

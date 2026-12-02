@@ -3100,6 +3100,50 @@ TEST_CASE("the ignore list follows SMSG_FRIEND_STATUS (0x006b73a0)", "[replay][i
     CHECK(s.sent().of(Opcode::CMSG_DEL_FRIEND)[0].readUInt64() == kToti);
 }
 
+// 0x006b73a0: a friend result raises FRIENDLIST_UPDATE, an ignore result
+// IGNORELIST_UPDATE - the ignore list's own add (0x006b7200) and removal
+// (0x006b6490) once more first - and an error result neither.
+TEST_CASE("friend status results raise their own list's event (0x006b73a0)", "[replay][interface]") {
+    constexpr uint64_t kMuh = 0xA;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    Interface ui(s);
+    wowee::network::Packet answer(wowee::game::wireOpcode(Opcode::SMSG_NAME_QUERY_RESPONSE));
+    answer.writePackedGuid(kMuh);
+    answer.writeUInt8(0);
+    answer.writeString("Muh");
+    answer.writeString("");
+    for (int i = 0; i < 4; ++i) answer.writeUInt8(i == 0 ? 2 : 0);
+    s.receive(answer);
+    const auto status = [&](uint8_t result) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_FRIEND_STATUS));
+        p.writeUInt8(result);
+        p.writeUInt64(kMuh);
+        if (result == 2) {
+            p.writeUInt8(0);
+            for (int i = 0; i < 3; ++i) p.writeUInt32(1);
+        }
+        s.receive(p);
+    };
+    ui.run("ev = {} local f = CreateFrame('Frame') f:RegisterEvent('FRIENDLIST_UPDATE') "
+           "f:RegisterEvent('IGNORELIST_UPDATE') f:SetScript('OnEvent', function(_, e) "
+           "ev[#ev + 1] = e .. ':' .. GetNumIgnores() end)");
+    status(0x0F);
+    CHECK(ui.is("#ev == 2 and ev[1] == 'IGNORELIST_UPDATE:1' and ev[2] == 'IGNORELIST_UPDATE:1'"));
+    ui.run("ev = {}");
+    status(0x10);
+    CHECK(ui.is("#ev == 2 and ev[1] == 'IGNORELIST_UPDATE:0' and ev[2] == 'IGNORELIST_UPDATE:0'"));
+    ui.run("ev = {}");
+    status(0x10);   // not on the list: the line's event only
+    CHECK(ui.is("#ev == 1 and ev[1] == 'IGNORELIST_UPDATE:0'"));
+    ui.run("ev = {}");
+    status(0x04);   // ERR_FRIEND_NOT_FOUND: nothing
+    CHECK(ui.is("#ev == 0"));
+    status(0x02);
+    CHECK(ui.is("#ev == 1 and ev[1] == 'FRIENDLIST_UPDATE:0'"));
+}
+
 // ShowFriends asks for the friend list alone (0x006b44f0: CMSG_CONTACT_LIST
 // flags 1, every call), and SMSG_CONTACT_LIST replaces only the lists its
 // mask names (0x006b7dd0) - the ignore row the login list brought stays.
