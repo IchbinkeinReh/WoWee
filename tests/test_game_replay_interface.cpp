@@ -3037,6 +3037,29 @@ TEST_CASE("GetBindingKey answers only the keys there are (0x0055e9b0)", "[replay
     CHECK(ui.is("select('#', GetBindingKey('TOGGLEWORLDSTATESCORES')) == 1"));
 }
 
+// T593: 12340 keeps the bindings per key (0x00562ed0) and GetBindingKey
+// (0x0055e9b0) answers every key of the command in its place (0x0055e750);
+// WoWee kept two per command, so a third key silently took the second's.
+TEST_CASE("a third key joins a command's two (T593, 0x00562ed0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("SetBinding('CTRL-F5', 'EK_THREE_KEYS') SetBinding('CTRL-F6', 'EK_THREE_KEYS')");
+    CHECK(ui.is("SetBinding('CTRL-F7', 'EK_THREE_KEYS') == 1"));
+    CHECK(ui.is("select('#', GetBindingKey('EK_THREE_KEYS')) == 3"));
+    CHECK(ui.is("select(1, GetBindingKey('EK_THREE_KEYS')) == 'CTRL-F5'"));
+    CHECK(ui.is("select(2, GetBindingKey('EK_THREE_KEYS')) == 'CTRL-F6'"));
+    CHECK(ui.is("select(3, GetBindingKey('EK_THREE_KEYS')) == 'CTRL-F7'"));
+    CHECK(ui.is("GetBindingAction('CTRL-F6') == 'EK_THREE_KEYS'"));
+    // The middle key unbound: the last moves up (0x0055f430).
+    ui.run("SetBinding('CTRL-F6')");
+    CHECK(ui.is("GetBindingAction('CTRL-F6') == ''"));
+    CHECK(ui.is("select('#', GetBindingKey('EK_THREE_KEYS')) == 2"));
+    CHECK(ui.is("select(2, GetBindingKey('EK_THREE_KEYS')) == 'CTRL-F7'"));
+    ui.run("SetBinding('CTRL-F5') SetBinding('CTRL-F7')");
+    CHECK(ui.is("select('#', GetBindingKey('EK_THREE_KEYS')) == 0"));
+}
+
 // Found by AD in code (AC's note): GetFriendInfo (0x006b4130) and
 // GetIgnoreName (0x006b4620) round the index to nearest (fistp), and a
 // friend's name is found without case (0x006b3570 -> 0x0076ea40); WoWee

@@ -31,10 +31,10 @@ TEST_CASE("the default bindings are the file's", "[bindings]") {
                                                          "bind SHIFT-1 ACTIONPAGE1\r\n"
                                                          "bind CTRL-- MASTERVOLUMEDOWN\r\n"
                                                          "bind F12 TOGGLEBACKPACK\r\n");
-    CHECK(keys.at("MOVEFORWARD") == std::array<std::string, 2>{"W", "UP"});
-    CHECK(keys.at("ACTIONPAGE1")[0] == "SHIFT-1");
-    CHECK(keys.at("MASTERVOLUMEDOWN")[0] == "CTRL--");
-    CHECK(keys.at("TOGGLEBACKPACK")[0] == "F12");
+    CHECK(keys.keysOf("MOVEFORWARD") == Keys{"W", "UP"});
+    CHECK(keys.keysOf("ACTIONPAGE1") == Keys{"SHIFT-1"});
+    CHECK(keys.keysOf("MASTERVOLUMEDOWN") == Keys{"CTRL--"});
+    CHECK(keys.keysOf("TOGGLEBACKPACK") == Keys{"F12"});
 }
 
 TEST_CASE("a binding's own modifiers are not held for its script", "[bindings]") {
@@ -79,8 +79,7 @@ int slashKeyOf(const Layout& layout) {
 
 std::string runs(const BindingKeyMap& keys, const std::string& pressed) {
     for (const std::string& key : bindingLookups(pressed))
-        for (const auto& [command, slots] : keys)
-            if (slots[0] == key || slots[1] == key) return command;
+        if (std::string command = keys.commandOf(key); !command.empty()) return command;
     return {};
 }
 }  // namespace

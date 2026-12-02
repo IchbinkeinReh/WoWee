@@ -3977,8 +3977,8 @@ static int lua_BeginTrade(lua_State* L) {
 
 namespace {
 
-/// command → its two keys, empty meaning not bound. Two because the UI offers a
-/// primary and a secondary and will write either.
+/// The live key bindings, per key as 0x00562ed0 keeps them: a command has as
+/// many keys as are bound to it (the panel shows the first two).
 BindingKeyMap& bindingKeys() {
     static BindingKeyMap keys;
     return keys;
@@ -4064,11 +4064,11 @@ ImGuiKey imGuiKeyFromWow(const std::string& name) {
 /// Hand a binding to the client's own keybinding manager, if it answers that
 /// command at all.
 ///
-/// The interface allows two keys per command and the manager holds one per
-/// action, so what is pushed here is keys[0] - the primary. The second stays
-/// in the Lua map above. Both are kept past the session: SaveBindings writes
-/// the two slots of every command in that map, and LoadBindings reads them
-/// back and pushes the primary here again.
+/// A command may have any number of keys and the manager holds one per
+/// action, so what is pushed here is the command's first key. The others stay
+/// in the map above. All are kept past the session: SaveBindings writes every
+/// key of every command in that map, and LoadBindings reads them back and
+/// pushes the first here again.
 ///
 /// A binding for a command not in kLiveBindings does not reach the manager at
 /// all. That is intended: those are the commands the interface answers for
@@ -4142,18 +4142,17 @@ BindingKeyMap defaultBindingKeys() {
     };
     keys = shippedBindings();
     if (keys.empty())
-        for (const auto& d : kDefaults) keys[d.command] = {d.key, ""};
+        for (const auto& d : kDefaults) keys.bind(d.key, d.command);
 
     // Where a command corresponds to something the client itself listens for,
-    // the key it listens for is one of the command's.
+    // the key it listens for is one of the command's - its first.
     auto& manager = wowee::ui::KeybindingManager::getInstance();
     for (const auto& live : kLiveBindings) {
         const std::string key = wowKeyFromImGui(manager.getKeyForAction(live.action));
         if (key.empty()) continue;
-        auto& slots = keys[live.command];
-        if (slots[0] == key || slots[1] == key) continue;
-        placeBindingKey(keys, key, live.command);
-        if (slots[0] != key) std::swap(slots[0], slots[1]);
+        if (keys.hasKey(live.command, key)) continue;
+        keys.bind(key, live.command);
+        keys.putFirst(key);
     }
 
     // And the controller's own defaults, as second keys.
@@ -4170,16 +4169,17 @@ BindingKeyMap defaultBindingKeys() {
     // that sits down - stay the client's own, having nothing in the
     // interface's vocabulary to be.
     //
-    // Second rather than first, so the keyboard's key is still the one shown
-    // where only one fits.
+    // After the keyboard's, so the keyboard's key is still the one shown
+    // where only one fits; only where the command has at most one key and the
+    // button is on nothing yet, as the panel shows two.
     const auto seedPad = [&keys](std::span<const wowee::ui::PadBinding> rows) {
         for (const wowee::ui::PadBinding& row : rows) {
             const char* command = row.command;
             if (!command || !*command) continue;
             const char* padKey = wowee::ui::padKeyName(row.button);
             if (!padKey || !*padKey) continue;
-            auto& pair = keys[command];
-            if (pair[1].empty()) pair[1] = padKey;
+            keys.addCommand(command);
+            if (keys.keysOf(command).size() < 2 && keys.commandOf(padKey).empty()) keys.bind(padKey, command);
         }
     };
     seedPad(wowee::ui::padBindings());
@@ -4264,24 +4264,18 @@ static int lua_GetBindingKey(lua_State* L) {
     if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: GetBindingKey(\"COMMAND\"[, mode])");   // 0x0055e9b0
     seedBindingDefaults();
     const std::string command = luaL_checkstring(L, 1);
-    auto it = bindingKeys().find(command);
     // 0x0055e9b0 pushes each key bound to the command (0x0055e750 by index
     // until none) and nothing else: no value at all for an unbound command,
-    // one for a command with one key - not a pair padded with nils.
-    if (auto live = liveKeyFor(command); live && (it == bindingKeys().end() ||
-                                                  (it->second[0] != *live && it->second[1] != *live))) {
+    // one for a command with one key - not a pair padded with nils - and
+    // three for one with three.
+    if (auto live = liveKeyFor(command); live && !bindingKeys().hasKey(command, *live)) {
         lua_pushstring(L, live->c_str());
         return 1;
     }
-    if (it == bindingKeys().end()) return 0;
-    if (!lua_checkstack(L, static_cast<int>(it->second.size()))) return 0;
-    int pushed = 0;
-    for (const std::string& key : it->second) {
-        if (key.empty()) continue;
-        lua_pushstring(L, key.c_str());
-        ++pushed;
-    }
-    return pushed;
+    const std::vector<std::string> keys = bindingKeys().keysOf(command);
+    if (!lua_checkstack(L, static_cast<int>(keys.size()))) return 0;
+    for (const std::string& key : keys) lua_pushstring(L, key.c_str());
+    return static_cast<int>(keys.size());
 }
 
 // GetBindingAction(key[, checkOverride]) → command, or "" for a key that
@@ -4310,13 +4304,7 @@ static int lua_GetBindingAction(lua_State* L) {
             return 1;
         }
     }
-    for (const auto& [command, keys] : bindingKeys()) {
-        if (keys[0] == key || keys[1] == key) {
-            lua_pushstring(L, command.c_str());
-            return 1;
-        }
-    }
-    lua_pushstring(L, "");
+    lua_pushstring(L, bindingKeys().commandOf(key).c_str());
     return 1;
 }
 
@@ -4333,11 +4321,8 @@ static int lua_GetBindingByKey(lua_State* L) {
     for (const std::string& chord : ui::bindingChords(key)) {
         std::string command;
         if (const auto over = overrideBindings().lookup(chord)) command = *over;
-        for (const auto& [name, keys] : bindingKeys()) {
-            if (!command.empty()) break;
-            if (keys[0] == chord || keys[1] == chord) command = name;
-        }
-        if (command.empty() || (!ui::bindsDirectly(command) && bindingKeys().count(command) == 0)) continue;
+        if (command.empty()) command = bindingKeys().commandOf(chord);
+        if (command.empty() || (!ui::bindsDirectly(command) && !bindingKeys().knows(command))) continue;
         lua_pushstring(L, command.c_str());
         return 1;
     }
@@ -4350,26 +4335,24 @@ static int lua_GetNumBindings(lua_State* L) {
     return 1;
 }
 
-// GetBinding(index) → command, key1, key2. A header row is a command like
-// "HEADER_MOVEMENT" with no keys, which is how the UI tells the two apart.
+// GetBinding(index) → command, then each of its keys (0x0055e8d0: the
+// command, then 0x0055e750 by index until none - no nils padded). A header
+// row is a command like "HEADER_MOVEMENT" with no keys, which is how the UI
+// tells the two apart.
 static int lua_GetBinding(lua_State* L) {
     seedBindingDefaults();
     const int index = static_cast<int>(luaL_checkinteger(L, 1));
     const std::string command = bindingAt(L, index);
     if (command.empty()) { lua_pushnil(L); return 1; }
     lua_pushstring(L, command.c_str());
-    auto it = bindingKeys().find(command);
-    if (auto live = liveKeyFor(command); live && (it == bindingKeys().end() ||
-                                                  (it->second[0] != *live && it->second[1] != *live))) {
+    if (auto live = liveKeyFor(command); live && !bindingKeys().hasKey(command, *live)) {
         lua_pushstring(L, live->c_str());
-        lua_pushnil(L);
-        return 3;
+        return 2;
     }
-    if (it == bindingKeys().end()) { lua_pushnil(L); lua_pushnil(L); return 3; }
-    for (const std::string& key : it->second) {
-        if (key.empty()) lua_pushnil(L); else lua_pushstring(L, key.c_str());
-    }
-    return 3;
+    const std::vector<std::string> keys = bindingKeys().keysOf(command);
+    if (!lua_checkstack(L, static_cast<int>(keys.size()))) return 1;
+    for (const std::string& key : keys) lua_pushstring(L, key.c_str());
+    return 1 + static_cast<int>(keys.size());
 }
 
 // SetBinding(key, command) → true. A nil command clears whatever holds the key,
@@ -4393,23 +4376,22 @@ static bool bindKey(lua_State* L, const std::string& key, const char* command) {
     if (!taint::allowed(L, 0xd)) return false;
 
     // A key belongs to one command at a time, so it leaves the one that had it
-    // before it joins another - otherwise both claim it and which one answers
-    // depends on map order.
-    for (auto& [existing, keys] : bindingKeys()) {
-        for (std::string& slot : keys) {
-            if (slot != key) continue;
-            slot.clear();
-            // The command that just lost the key has to be told, not only the
-            // one that gained it, or the client answers to both. What it
-            // answers to now is whichever slot still holds something, which is
-            // not always the first.
-            pushBindingToClient(existing, keys[0].empty() ? keys[1] : keys[0]);
-        }
+    // before it joins another (0x00562ed0 keeps the bindings per key); the
+    // command it joins gets it as its last key, however many it has
+    // (0x0055e7e0) - T593: a third key no longer takes the second's place.
+    auto& keys = bindingKeys();
+    const std::string previous = keys.commandOf(key);
+    const std::string wanted = command ? command : "";
+    if (!previous.empty() && previous != wanted) {
+        keys.unbind(key);
+        // The command that just lost the key has to be told, not only the
+        // one that gained it, or the client answers to both. What it
+        // answers to now is its first key left.
+        pushBindingToClient(previous, keys.firstKeyOf(previous));
     }
     if (command) {
-        auto& keys = bindingKeys()[command];
-        if (keys[0].empty()) keys[0] = key; else keys[1] = key;
-        pushBindingToClient(command, keys[0]);
+        keys.bind(key, command);
+        pushBindingToClient(command, keys.firstKeyOf(command));
     }
     // Six frames wait on this, the action buttons among them: it is what
     // redraws the little key printed in the corner. Without it a rebind takes
@@ -4466,10 +4448,19 @@ static void writeBindingsFile(int set, const BindingKeyMap& keys) {
         LOG_WARNING("Could not write the key bindings to ", path);
         return;
     }
-    for (const auto& [command, slots] : keys) {
-        // Both slots on one line, the second empty when there is no second key,
-        // so a command that lost one is recorded as having lost it.
-        out << command << "=" << slots[0] << "," << slots[1] << "\n";
+    for (const std::string& command : keys.commands()) {
+        // Two keys to a line, the second empty when there is no second key,
+        // so a command that lost one is recorded as having lost it. A command
+        // with more keys goes on with more lines of two: the format files of
+        // earlier builds have, which reads them back in order (readBindingSet).
+        const std::vector<std::string> bound = keys.keysOf(command);
+        size_t at = 0;
+        do {
+            const std::string first = at < bound.size() ? bound[at] : std::string();
+            const std::string second = at + 1 < bound.size() ? bound[at + 1] : std::string();
+            out << command << "=" << first << "," << second << "\n";
+            at += 2;
+        } while (at < bound.size());
     }
 }
 
@@ -4497,7 +4488,7 @@ static BindingKeyMap readBindingSet(int asked) {
                                    [](const auto& row) { return row[0] == "TOGGLESOCIAL"; });
     for (const auto& row : saved) {
         if (!known && row[0] == "TOGGLEGUILDTAB" && row[1] == "O") continue;
-        keys[row[0]] = {};
+        keys.clearCommand(row[0]);
     }
     for (const auto& row : saved) {
         if (!known && row[0] == "TOGGLEGUILDTAB" && row[1] == "O") continue;
@@ -4512,12 +4503,8 @@ static void takeBindings(lua_State* L, BindingKeyMap keys) {
     bindingKeys() = std::move(keys);
     // What was loaded is what the client should answer to, not what it started
     // with.
-    for (const auto& live : kLiveBindings) {
-        const auto it = bindingKeys().find(live.command);
-        pushBindingToClient(live.command, it == bindingKeys().end() ? std::string()
-                                          : it->second[0].empty()   ? it->second[1]
-                                                                    : it->second[0]);
-    }
+    for (const auto& live : kLiveBindings)
+        pushBindingToClient(live.command, bindingKeys().firstKeyOf(live.command));
     if (auto* gh = getGameHandler(L)) gh->fireAddonEvent("UPDATE_BINDINGS", {});
 }
 
@@ -4581,17 +4568,14 @@ void applyAccountBindingsText(lua_State* L, bool perCharacter, const std::string
     currentBindingSet() = bindingSetAtLogin(bindingSetKept(2));
     if (!perCharacter && currentBindingSet() != 1) return;
     BindingKeyMap keys = readBindingSet(currentBindingSet());
-    for (const auto& [command, old] : bindingKeys()) {
-        (void)old;
-        if (!keys.count(command)) pushBindingToClient(command, "");
-    }
+    for (const std::string& command : bindingKeys().commands())
+        if (!keys.knows(command)) pushBindingToClient(command, "");
     bindingKeys() = std::move(keys);
-    for (const auto& [command, k] : bindingKeys()) pushBindingToClient(command, k[0].empty() ? k[1] : k[0]);
+    for (const std::string& command : bindingKeys().commands())
+        pushBindingToClient(command, bindingKeys().firstKeyOf(command));
     // 0x00564310 -> 0x00562d60 once the bindings are in: a key bound to
     // TOGGLEMOUSE (0x0055e750) turns the cursor off.
-    if (const auto it = bindingKeys().find("TOGGLEMOUSE");
-        it != bindingKeys().end() && (!it->second[0].empty() || !it->second[1].empty()))
-        cursorBitCleared() = true;
+    if (!bindingKeys().keysOf("TOGGLEMOUSE").empty()) cursorBitCleared() = true;
     if (auto* gh = getGameHandler(L)) gh->fireAddonEvent("UPDATE_BINDINGS", {});
 }
 
@@ -4601,10 +4585,9 @@ static int lua_WoweeBindDefault(lua_State* L) {
     seedBindingDefaults();
     auto& keys = bindingKeys();
     const std::string command = luaL_checkstring(L, 1), key = luaL_checkstring(L, 2);
-    if (keys.count(command)) return 0;
-    for (const auto& [other, slots] : keys)
-        if (slots[0] == key || slots[1] == key) return 0;
-    placeBindingKey(keys, key, command);
+    if (keys.knows(command)) return 0;
+    if (!keys.commandOf(key).empty()) return 0;
+    keys.bind(key, command);
     return 0;
 }
 
