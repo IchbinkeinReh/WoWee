@@ -2448,14 +2448,55 @@ void ChatHandler::updateLoginChannelJoin() {
     // Asked for as an automatic join, whatever it is called by: 0x00507d30
     // hands 0x00507a80 the same 1 and 0 the login mask does, and this was the
     // one join of the three that reached the wire as two noughts.
-    if (addons::storedCVarValue("guildRecruitmentChannel", "1") != "0" && !owner_.isInGuild()) {
-        for (const auto& r : rows) {
+    guildRecruitmentOn_ = addons::storedCVarValue("guildRecruitmentChannel", "1") != "0";
+    settleGuildRecruitment(owner_.isInGuild());
+}
+
+bool ChatHandler::settleGuildRecruitment(bool inGuild) {
+    // 0x00507d30: the option (0x00ac7a3c) on, the login join done
+    // (0x00bcefe8), the channel's row found by its flag (0x004fe260) and
+    // whether it is joined by that row's id (0x004fe020).
+    if (!guildRecruitmentOn_ || !loginChannelJoinDone_) return false;
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return false;
+    const chat_channels::Row* row = nullptr;
+    for (const auto& r : channelRows()) {
+        if (r.flags & chat_channels::kFlagGuildRecruitment) {
+            row = &r;
+            break;
+        }
+    }
+    if (!row) return false;
+    const bool joined = channelSlots_.byZoneId(row->id) != nullptr;
+    if (inGuild) {
+        // In a guild: left when in it (0x005093f0), else nothing.
+        if (!joined) return false;
+        leaveChannel(row->shortcut);
+        return true;
+    }
+    if (joined) return false;
+    joinChannel(row->shortcut, "", true, false);
+    return true;
+}
+
+void ChatHandler::guildRecruitmentOptionSet(bool on) {
+    // 0x00508260(value, 0): nothing unless the option changes, and nothing
+    // more before the login join.
+    if (on == guildRecruitmentOn_) return;
+    guildRecruitmentOn_ = on;
+    if (!loginChannelJoinDone_) return;
+    bool asked = false;
+    if (on) {
+        asked = settleGuildRecruitment(owner_.isInGuild());
+    } else {
+        for (const auto& r : channelRows()) {
             if (r.flags & chat_channels::kFlagGuildRecruitment) {
-                joinChannel(r.shortcut, "", true, false);
+                leaveChannel(r.shortcut);
+                asked = true;
                 break;
             }
         }
     }
+    if (asked && owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("UPDATE_CHAT_WINDOWS", {});
 }
 
 void ChatHandler::addLocalChatMessage(const MessageChatData& msg) {

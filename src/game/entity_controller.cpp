@@ -4421,6 +4421,14 @@ void EntityController::handleValuesUpdate(const UpdateBlock& block) {
         // PLAYER_GUILD_UPDATE for every token of the player (0x0060bf10); the
         // player's own also MERCHANT_UPDATE while a merchant is open.
         emitPlayerGuildNews(block.guid);
+        // The player's own then settles Guild Recruitment (0x00507d30: a
+        // guild joined leaves it, a guild left joins it) and says
+        // UPDATE_CHAT_WINDOWS when it asked for either.
+        if (block.guid == owner_.getPlayerGuid()) {
+            auto* chat = owner_.getChatHandler();
+            if (chat && chat->settleGuildRecruitment(entity->getField(guildIdAt) != 0))
+                pendingEvents_.emit("UPDATE_CHAT_WINDOWS", {});
+        }
         if (block.guid == owner_.getPlayerGuid() && owner_.isVendorWindowOpen())
             pendingEvents_.emit("MERCHANT_UPDATE", {});
     }

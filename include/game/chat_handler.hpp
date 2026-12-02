@@ -132,6 +132,16 @@ public:
     /// zone's text changes, 0x00720000's flag update when a flight ends).
     /// Called every tick; does its work once per login.
     void updateLoginChannelJoin();
+    /// Guild Recruitment against the player's guild (0x00507d30): with the
+    /// option on and the login join done, a player in a guild leaves the
+    /// channel if in it, one in none joins it if not in it. True when it
+    /// asked for either - the client then says UPDATE_CHAT_WINDOWS.
+    bool settleGuildRecruitment(bool inGuild);
+    /// The guildRecruitmentChannel CVar set (0x00512750 -> 0x00508260(v, 0)):
+    /// only a change of the option acts, and only after the login join; on,
+    /// the channel is settled as above; off, it is left. Says
+    /// UPDATE_CHAT_WINDOWS when it asked for either.
+    void guildRecruitmentOptionSet(bool on);
     /// Whether the player owns this channel - the one who created it, or who
     /// it passed to. SMSG_CHANNEL_NOTIFY says so with OWNER_CHANGED, which
     /// carries the new owner's guid: AzerothCore's Channel::MakeOwnerChanged
@@ -370,6 +380,9 @@ private:
     /// (0x00bcefe4 and 0x00bcefe8).
     bool loginChannelJoinArmed_ = false;
     bool loginChannelJoinDone_ = false;
+    /// The guild recruitment option as the client holds it (0x00ac7a3c),
+    /// taken from its CVar at the login join.
+    bool guildRecruitmentOn_ = true;
     std::set<std::string> ownedChannels_;
     /// An invite waiting on its inviter's name, as 0x0050e120 case 0x18 leaves it
     /// in the 0x80 bytes at DAT_00b75950. One at a time: a second invite while

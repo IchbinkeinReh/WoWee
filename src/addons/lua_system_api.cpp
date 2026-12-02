@@ -2482,6 +2482,12 @@ static void applyCVarSideEffects(lua_State* L, const std::string& key,
     if (key == "predictedpower") {
         if (auto* gh = getGameHandler(L)) gh->setPredictedPowerEnabled(value != "0");
     }
+    // 0x00512750 -> 0x00508260(value, 0): Guild Recruitment joined or left
+    // with the option.
+    if (key == "guildrecruitmentchannel" && !g_replayingStoredCVars) {
+        if (auto* gh = getGameHandler(L))
+            if (auto* chat = gh->getChatHandler()) chat->guildRecruitmentOptionSet(std::atoi(value.c_str()) != 0);
+    }
     if (key == "uiscale") {
         if (auto* tree = getWidgetTree(L)) {
             // Only when the switch beside it is on. Otherwise the stored value
