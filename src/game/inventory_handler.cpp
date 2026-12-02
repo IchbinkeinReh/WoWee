@@ -6675,6 +6675,9 @@ void InventoryHandler::handleAuctionCommandResult(network::Packet& packet) {
             if (ownerListAnswersDue_ < 1) auctionListOwnerItems(0);
         } else if (action == 1) {
             owner_.addSystemChatMessage(uiText("ERR_AUCTION_REMOVED", "Auction cancelled."));
+            // 0x0059ffb0: the item comes back by mail, so the mail is looked
+            // at again (0x005704d0(0)) before the auction leaves the lists.
+            checkForMail(0.0f);
             forgetAuction(auctionId);
         } else if (action == 2) {
             owner_.addSystemChatMessage(uiText("ERR_AUCTION_BID_PLACED", "Bid accepted."));
@@ -6726,8 +6729,20 @@ void InventoryHandler::handleAuctionCommandResult(network::Packet& packet) {
                 if (packet.hasRemaining(16)) {
                     const uint64_t bidder = packet.readUInt64();
                     const uint32_t bid = packet.readUInt32();
-                    // 0x0059ffb0 case 5 leaves the rows' time as it is.
-                    auctionBidIs(auctionId, bid, packet.readUInt32(), bidder, /*inSearch=*/true,
+                    const uint32_t increment = packet.readUInt32();
+                    // 0x0059ffb0 case 5 leaves the rows' time as it is, and
+                    // tells the search's row (AUCTION_ITEM_LIST_UPDATE) before
+                    // the bid on's (AUCTION_BIDDER_LIST_UPDATE).
+                    for (AuctionEntry& e : auctionBrowseResults_.auctions) {
+                        if (e.auctionId != auctionId) continue;
+                        e.currentBid = bid;
+                        e.minBidIncrement = increment;
+                        e.bidderGuid = bidder;
+                        if (auctionBrowseItemsDue_.empty() && owner_.addonEventCallbackRef())
+                            owner_.addonEventCallbackRef()("AUCTION_ITEM_LIST_UPDATE", {});
+                        break;
+                    }
+                    auctionBidIs(auctionId, bid, increment, bidder, /*inSearch=*/false,
                                  /*ownAuction=*/false, /*keepTime=*/true);
                 }
                 err = {"ERR_AUCTION_HIGHER_BID", "There is already a higher bid on that item."};

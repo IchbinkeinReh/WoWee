@@ -4474,8 +4474,11 @@ TEST_CASE("the auction house's lists are asked for as they may have changed", "[
     };
     result(10, 0, 0);   // one begun: the own are asked for at once
     CHECK(count(Opcode::CMSG_AUCTION_LIST_OWNER_ITEMS) == 2);
+    const size_t mailAskedBeforeCancel = count(Opcode::MSG_QUERY_NEXT_MAIL_TIME);
     result(7, 1, 0);    // one cancelled is in no list any more
     CHECK(inv->getAuctionOwnerResults().auctions.size() == 1);
+    // Its item comes back by mail: the mail is looked at again (0x005704d0(0)).
+    CHECK(count(Opcode::MSG_QUERY_NEXT_MAIL_TIME) == mailAskedBeforeCancel + 1);
     // The search's answer is the search's, whatever was asked for since.
     REQUIRE(inv->getAuctionBrowseResults().auctions.size() == 1);
     CHECK(count(Opcode::CMSG_AUCTION_LIST_PENDING_SALES) == 3);
@@ -4592,6 +4595,21 @@ TEST_CASE("an auction list waits for its items before it is told (0x0059e160)", 
     CHECK(told("AUCTION_BIDDER_LIST_UPDATE") == 1);
     answer(4003, true);
     CHECK(told("AUCTION_BIDDER_LIST_UPDATE") == 1);
+    // A bid refused for a higher one (0x0059ffb0 case 5) changes both rows,
+    // the search's told first, then the bid on's.
+    list(Opcode::SMSG_AUCTION_LIST_RESULT, {{6, 4001}});
+    events.clear();
+    wowee::network::Packet higher(wowee::game::wireOpcode(Opcode::SMSG_AUCTION_COMMAND_RESULT));
+    for (uint32_t v : {6u, 2u, 5u}) higher.writeUInt32(v);
+    higher.writeUInt64(0x1003);
+    higher.writeUInt32(400);
+    higher.writeUInt32(40);
+    s.receive(higher);
+    REQUIRE(events.size() >= 2);
+    CHECK(events[0] == "AUCTION_ITEM_LIST_UPDATE");
+    CHECK(events[1] == "AUCTION_BIDDER_LIST_UPDATE");
+    CHECK(gh.getInventoryHandler()->getAuctionBrowseResults().auctions[0].currentBid == 400);
+    CHECK(gh.getInventoryHandler()->getAuctionBidderResults().auctions[0].bidderGuid == 0x1003);
 }
 
 // 0x0059e480 / 0x0059e880: the own list waits as the others do, on both its
