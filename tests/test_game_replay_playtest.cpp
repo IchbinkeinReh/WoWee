@@ -3411,6 +3411,23 @@ TEST_CASE("party stats events go to every token of the member and its pet (0x006
     petLook("Wauz", 1234);
     CHECK(seen("UNIT_NAME_UPDATE partypet1") == 1);
     CHECK(seen("UNIT_MODEL_CHANGED partypet1") == 0);
+    // The vehicle seat (0x80000 -> 0x00749fb0), only as it moves, last.
+    std::vector<std::pair<uint64_t, uint32_t>> seats;
+    gh.setPartySeatMovedCallback([&](uint64_t guid, uint32_t seat) { seats.emplace_back(guid, seat); });
+    const auto seat = [&](uint32_t id) {
+        wowee::network::Packet r(wowee::game::wireOpcode(Opcode::SMSG_PARTY_MEMBER_STATS));
+        r.writePackedGuid(kMember);
+        r.writeUInt32(0x80000);
+        r.writeUInt32(id);
+        s.receive(r);
+    };
+    seat(2343);
+    seat(2343);
+    seat(0);
+    REQUIRE(seats.size() == 2);
+    CHECK(seats[0] == std::make_pair(kMember, 2343u));
+    CHECK(seats[1] == std::make_pair(kMember, 0u));
+    gh.setPartySeatMovedCallback({});
     gh.setAddonEventCallback({});
 }
 

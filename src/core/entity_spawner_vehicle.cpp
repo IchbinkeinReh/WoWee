@@ -436,6 +436,34 @@ void EntitySpawner::refirePlayerSeatEvents() {
 
 void EntitySpawner::fireSeatEvents(uint64_t guid, const SeatedPassenger& p, SeatState from, SeatState to) {
     if (!gameHandler_) return;
+    // 0x00749fb0: which of the four a change from one state to another says.
+    constexpr uint32_t kEntering = 1, kEntered = 2, kExiting = 4, kExited = 8;
+    uint32_t which = 0;
+    switch (to) {
+        case SeatState::None: which = from == SeatState::Seated ? kExiting | kExited : kExited; break;
+        case SeatState::EnterDelay: which = kEntering; break;
+        case SeatState::Entering: which = from == SeatState::EnterDelay ? 0 : kEntering; break;
+        case SeatState::Seated:
+            which = from != SeatState::None && from != SeatState::Seated ? kEntered : kEntering | kEntered;
+            break;
+        case SeatState::ExitDelay: which = kExiting; break;
+        case SeatState::Exiting: which = from == SeatState::ExitDelay ? 0 : kExiting; break;
+    }
+    fireSeatEventBits(guid, which, vehicleTables_.seatById(p.seatId),
+                      vehicleTables_.vehicle(gameHandler_->vehicleRoster().vehicleId(p.vehicleGuid)));
+}
+
+void EntitySpawner::partySeatMoved(uint64_t guid, uint32_t seatId) {
+    // 0x006cf740: a seat row says entering and entered (0x00749fb0(.., 0, 3)),
+    // with the seat and no vehicle; none says exiting and exited (.., 3, 0),
+    // with neither.
+    const game::vehicle::SeatRecord* seat = seatId != 0 ? vehicleTables_.seatById(seatId) : nullptr;
+    fireSeatEventBits(guid, seat ? 1u | 2u : 4u | 8u, seat, nullptr);
+}
+
+void EntitySpawner::fireSeatEventBits(uint64_t guid, uint32_t which, const game::vehicle::SeatRecord* seat,
+                                      const game::vehicle::VehicleRecord* vehicle) {
+    if (!gameHandler_ || which == 0) return;
     // The unit's tokens (0x0060bb70): the player, a party or raid member.
     std::vector<std::string> units;
     if (guid == gameHandler_->getPlayerGuid()) units.emplace_back("player");
@@ -453,22 +481,7 @@ void EntitySpawner::fireSeatEvents(uint64_t guid, const SeatedPassenger& p, Seat
         }
     }
     if (units.empty()) return;
-    // 0x00749fb0: which of the four a change from one state to another says.
     constexpr uint32_t kEntering = 1, kEntered = 2, kExiting = 4, kExited = 8;
-    uint32_t which = 0;
-    switch (to) {
-        case SeatState::None: which = from == SeatState::Seated ? kExiting | kExited : kExited; break;
-        case SeatState::EnterDelay: which = kEntering; break;
-        case SeatState::Entering: which = from == SeatState::EnterDelay ? 0 : kEntering; break;
-        case SeatState::Seated:
-            which = from != SeatState::None && from != SeatState::Seated ? kEntered : kEntering | kEntered;
-            break;
-        case SeatState::ExitDelay: which = kExiting; break;
-        case SeatState::Exiting: which = from == SeatState::ExitDelay ? 0 : kExiting; break;
-    }
-    const game::vehicle::SeatRecord* seat = vehicleTables_.seatById(p.seatId);
-    const game::vehicle::VehicleRecord* vehicle =
-        vehicleTables_.vehicle(gameHandler_->vehicleRoster().vehicleId(p.vehicleGuid));
     // 0x00748810's arguments: the unit; whether the seat has the vehicle UI
     // (Flags 0x20000000); its UiSkin; its EnterUISoundID's name; whether it is a control seat (Flags
     // 0x800); the vehicle's VehicleUIIndicatorID.

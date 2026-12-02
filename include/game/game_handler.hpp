@@ -2375,6 +2375,14 @@ public:
     void vehicleSeatMoved(uint64_t guid) const {
         if (vehicleSeatMovedCallback_) vehicleSeatMovedCallback_(guid);
     }
+    /// A party member's stats name another vehicle seat (0x006cf740, flag
+    /// 0x80000): its seat events from the seat record alone (0x00749fb0).
+    void setPartySeatMovedCallback(std::function<void(uint64_t, uint32_t)> cb) {
+        partySeatMovedCallback_ = std::move(cb);
+    }
+    void partySeatMoved(uint64_t guid, uint32_t seatId) const {
+        if (partySeatMovedCallback_) partySeatMovedCallback_(guid, seatId);
+    }
     void releaseVehicleMove(uint64_t mover);
 
     // Unit move-flags callback: fired on every MSG_MOVE_* for other players with the raw flags field.
@@ -7960,6 +7968,7 @@ private:
     std::array<int, 12> inventoryAlerts_{};  ///< DAT_00c24238
     VehicleMoveHoldCallback vehicleMoveHoldCallback_;
     std::function<void(uint64_t)> vehicleSeatMovedCallback_;
+    std::function<void(uint64_t, uint32_t)> partySeatMovedCallback_;
     OverrideLightCallback overrideLightCallback_;
     PlacedFallCallback placedFallCallback_;
     PlacedFallCallback fallEndsCallback_;

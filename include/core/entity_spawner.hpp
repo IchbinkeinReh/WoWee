@@ -560,6 +560,10 @@ public:
     /// The unit's change of transport, as its packet comes (0x0074b200 -> 0x00749aa0): its state
     /// and the events of it are there before the next packet's.
     void vehicleSeatMoved(uint64_t guid);
+    /// A party member's stats named another seat (0x006cf740 0x80000 ->
+    /// 0x00749fb0): entering and entered for a VehicleSeat row, else exiting
+    /// and exited, with no vehicle.
+    void partySeatMoved(uint64_t guid, uint32_t seatId);
     /// The local player's passenger state while it is in or on its way into
     /// or out of a seat (CGUnit_C +0xf60 +0x14), and where it is drawn.
     [[nodiscard]] std::optional<game::vehicle::SeatState> localPassengerState() const;
@@ -877,6 +881,10 @@ private:
     /// member (0x0074ad70 -> 0x00749fb0 -> 0x00749650).
     void fireSeatEvents(uint64_t guid, const SeatedPassenger& p, game::vehicle::SeatState from,
                         game::vehicle::SeatState to);
+    /// The four seat events of 0x00749650 (bits 1 entering, 2 entered,
+    /// 4 exiting, 8 exited) for every token of the unit (0x0060bb70).
+    void fireSeatEventBits(uint64_t guid, uint32_t which, const game::vehicle::SeatRecord* seat,
+                           const game::vehicle::VehicleRecord* vehicle);
     /// A SoundEntries.dbc row's Name, "" for none.
     std::string soundEntryName(uint32_t id);
     std::unordered_map<uint32_t, std::string> soundEntryNames_;

@@ -48,6 +48,9 @@ struct GroupMember {
     uint8_t petPowerType = 0;
     uint16_t petCurPower = 0;
     uint16_t petMaxPower = 0;
+    /// The member's VehicleSeat id (flag 0x80000, +0x308 of the block); a
+    /// full stats packet without the flag clears it.
+    uint32_t vehicleSeatId = 0;
 };
 
 /// A group member's pet, the way 0x0052c6e0 (partypetN) and 0x00518ce0

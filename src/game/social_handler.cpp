@@ -3641,7 +3641,11 @@ void SocialHandler::handlePartyMemberStats(network::Packet& packet, bool isFull)
             }
         }
     }
-    if (isWotLK && (updateFlags & 0x80000)) { if (remaining() >= 4) packet.readUInt32(); }
+    // The member's vehicle seat (+0x308 of the block), from an empty block on
+    // the full packet like the rest.
+    const uint32_t prevSeatId = member->vehicleSeatId;
+    if (isFull) member->vehicleSeatId = 0;
+    if (isWotLK && (updateFlags & 0x80000)) { if (remaining() >= 4) member->vehicleSeatId = packet.readUInt32(); }
 
     member->hasPartyStats = true;
 
@@ -3733,6 +3737,10 @@ void SocialHandler::handlePartyMemberStats(network::Packet& packet, bool isFull)
                 }
                 if (petAurasNamed) fire("UNIT_AURA");
             }
+            // A seat that moved, last (0x006cf740 0x80000 -> 0x00749fb0):
+            // entering and entered from a VehicleSeat row, else exiting and
+            // exited.
+            if (member->vehicleSeatId != prevSeatId) owner_.partySeatMoved(memberGuid, member->vehicleSeatId);
         }
         // Fired without arguments, as the retail client does - the interface
         // re-reads the whole roster rather than acting on one member. Not

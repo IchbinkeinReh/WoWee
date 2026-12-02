@@ -1355,6 +1355,9 @@ void Application::openGameData(const std::string& dataPath, bool atStartup) {
         gameHandler->setVehicleSeatMovedCallback([this](uint64_t guid) {
             if (entitySpawner_) entitySpawner_->vehicleSeatMoved(guid);
         });
+        gameHandler->setPartySeatMovedCallback([this](uint64_t guid, uint32_t seatId) {
+            if (entitySpawner_) entitySpawner_->partySeatMoved(guid, seatId);
+        });
         // The player's placed fall (0x006eccf0), into the camera controller.
         // The camera off a vehicle's frame as it goes (0x00604a70(0, 0)).
         gameHandler->setCameraTransportClearedCallback([this](uint64_t transportGuid) {
