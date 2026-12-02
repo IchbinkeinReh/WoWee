@@ -22,6 +22,14 @@ namespace wowee::game::transport_boarding {
 // GO_FLAG_TRANSPORT.
 constexpr uint32_t kGoFlagTransport = 0x8;
 
+// 0x00762e00: the mover is stepped - and the ground under it looked at -
+// only while its movement flags have one of 0x40c0100f (forward, backward,
+// strafing, falling, ascending, descending, hovering) and not the root
+// (0x800). Turning alone or standing still takes no step.
+inline bool stepsMover(uint32_t movementFlags) {
+    return (movementFlags & 0x40c0100fu) != 0 && (movementFlags & 0x800u) == 0;
+}
+
 // 0x00712f20: (GAMEOBJECT_FLAGS >> 3) & 1.
 inline bool isTransportObject(uint32_t gameObjectFlags) {
     return (gameObjectFlags & kGoFlagTransport) != 0;

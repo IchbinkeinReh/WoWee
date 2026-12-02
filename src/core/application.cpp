@@ -4338,6 +4338,12 @@ void Application::connectWorldHooks() {
                                 gameHandler->getMovementInfo().z, ")");
                 }
                 gameHandler->setPosition(landed.x, landed.y, landed.z);
+                // The landing is a step of the fall, and it looks at the
+                // ground it came down on (0x007612b0 -> 0x006ec7b0): a deck
+                // there takes the passenger, falling still, before the
+                // landing goes out - with no key held after it, no later
+                // step would.
+                if (gameHandler->getTransportManager()) gameHandler->updateM2TransportBoarding(landed);
             }
             if (opcode == static_cast<uint32_t>(game::Opcode::MSG_MOVE_FALL_LAND)) {
                 if (auto* mh = gameHandler->getMovementHandler()) mh->landFall(cc->lastFallDrop());

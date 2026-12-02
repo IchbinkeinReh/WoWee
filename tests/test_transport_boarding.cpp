@@ -20,6 +20,22 @@ TEST_CASE("only an object flagged a transport is one (0x00712f20)", "[transport_
     CHECK_FALSE(isTransportObject(0));
 }
 
+TEST_CASE("only a mover that moves, falls or hovers takes a step (0x00762e00)", "[transport_boarding]") {
+    // Standing still, or turning on the spot: no step, no new transport -
+    // a zeppelin docking under a standing player passes him by (T577).
+    CHECK_FALSE(stepsMover(0));
+    CHECK_FALSE(stepsMover(0x10 | 0x20 | 0x100));  // turning, walking mode
+    CHECK_FALSE(stepsMover(0x200));                 // on a transport, still
+    CHECK(stepsMover(0x1));                         // forward
+    CHECK(stepsMover(0x8 | 0x200));                 // strafing on a deck
+    CHECK(stepsMover(0x1000));                      // falling
+    CHECK(stepsMover(0x400000));                    // ascending
+    CHECK(stepsMover(0x40000000));                  // hovering
+    // Rooted, nothing steps.
+    CHECK_FALSE(stepsMover(0x1 | 0x800));
+    CHECK_FALSE(stepsMover(0x1000 | 0x800));
+}
+
 TEST_CASE("standing on a transport's floor puts the mover on it", "[transport_boarding]") {
     CHECK(afterGroundStep(0, kLift, true, false) == kLift);
     // From one straight onto another.

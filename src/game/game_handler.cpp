@@ -2003,6 +2003,20 @@ void GameHandler::updateM2TransportBoarding(const glm::vec3& playerCanonical) {
                     std::dec, " - no longer waited for");
         forgetPendingPlayerTransport();
     }
+    // Only a step hands the ground's owner on (0x00762e00), and a mover
+    // that stands still takes none: a zeppelin that docks under a standing
+    // player passes him by, and he boards with his first step on its deck
+    // (T577).
+    if (!transport_boarding::stepsMover(movementInfo.flags)) return;
+    // A step that changed the transport tells the server so, the player
+    // being the active mover (0x00762e00 -> 0x006eb0b0: CMSG_MOVE_CHNG_TRANSPORT,
+    // 0x38d) - without it the realm never had the passenger, and the
+    // zeppelin it moved to the next map left him behind.
+    const uint64_t before = getPlayerTransportGuid();
+    const auto sayChange = [this, before] {
+        if (getPlayerTransportGuid() == before || activeMover() != playerGuid) return;
+        sendMovement(Opcode::CMSG_MOVE_CHNG_TRANSPORT);
+    };
 
     float ownerDeckZ = 0.0f;
     const uint64_t owner = tm->groundTransportUnder(playerCanonical, &ownerDeckZ);
@@ -2033,6 +2047,7 @@ void GameHandler::updateM2TransportBoarding(const glm::vec3& playerCanonical) {
                             transport->isM2 ? "box" : "convex volume");
             }
             clearPlayerTransport();
+            sayChange();
         }
         return;
     }
@@ -2062,6 +2077,7 @@ void GameHandler::updateM2TransportBoarding(const glm::vec3& playerCanonical) {
         LOG_DEBUG("Transport disembark: guid=0x", std::hex, current, std::dec,
                   " - the ground underfoot is the world's");
         clearPlayerTransport();
+        sayChange();
         return;
     }
     // The offset through the inverse of its matrix (0x004f47b0 -> 0x004c2300),
@@ -2075,6 +2091,7 @@ void GameHandler::updateM2TransportBoarding(const glm::vec3& playerCanonical) {
     const glm::vec3 offset =
         tm->worldToTransportLocal(next, standing).value_or(glm::vec3(0.0f));
     setPlayerOnTransport(next, offset);
+    sayChange();
     LOG_DEBUG("Transport boarding: guid=0x", std::hex, next, std::dec,
               " local=(", offset.x, ",", offset.y, ",", offset.z, ")");
 }
