@@ -3152,6 +3152,10 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
     const uint8_t prevLootThreshold = partyData.lootThreshold;
     const bool wasInGroup = !partyData.isEmpty();
     const bool wasRaid = wasInGroup && groupIsRaid(partyData.groupType);
+    // The raid roster's count (DAT_00beb608) as it stood: only this handler's
+    // 0x00572f90 clears it, so an uninvite or a disband before the list
+    // leaves it held.
+    const bool raidHeldBefore = raidRosterHeld_;
     const std::vector<GroupMember> prevMembers = partyData.members;
     const std::vector<uint64_t> prevSlots = partySlotsOf(partyData, owner_.getPlayerGuid());
     const bool partyCountWasNone = realGroup_.partyCount == 0;
@@ -3361,8 +3365,6 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
     // turned into one - is ERR_RAID_YOU_JOINED (0x00574f10 at 0x005751e7).
     if (nowInGroup && groupIsRaid(partyData.groupType) && !wasRaid)
         gameError(owner_, ErrTo::Chat, "ERR_RAID_YOU_JOINED", "You have joined a raid group.");
-    if (!nowInGroup && wasRaid)
-        gameError(owner_, ErrTo::Chat, "ERR_RAID_YOU_LEFT", "You have left the raid group.");
     if (nowInGroup != wasInGroup) LOG_INFO(nowInGroup ? "Joined group" : "Left group");
     // The loot rules, as 0x0052bd90 announces them - on joining a group, and
     // afterwards whenever one changes: ERR_SET_LOOT_* for the method,
@@ -3413,13 +3415,34 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
     // comes from the roles landing on the player object (:7142), which in the
     // client is a field change and so can precede 181. Here it follows it, which
     // is the one position that differs.
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("PARTY_MEMBERS_CHANGED", {});
+    // 0x006d8870 :7076-7079 -> 0x00572f90: a list without the raid flag while
+    // a raid roster is held, or one that leaves no party member (the empty
+    // list the realm sends on leaving), drops the raid's info: a raid roster
+    // held says ERR_RAID_YOU_LEFT (0x1b6), is cleared and raises
+    // RAID_ROSTER_UPDATE; then the raid marks are cleared whatever was held
+    // (also the ones set out of a group) with RAID_TARGET_UPDATE and
+    // PLAYER_ROLES_ASSIGNED. The marks stayed on until the next list asked.
+    bool rolesSaid = false;
+    if (!groupIsRaid(partyData.groupType) &&
+        (raidHeldBefore || partySlotsOf(partyData, owner_.getPlayerGuid()).empty())) {
+        if (raidHeldBefore) {
+            gameError(owner_, ErrTo::Chat, "ERR_RAID_YOU_LEFT", "You have left the raid group.");
+            if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("RAID_ROSTER_UPDATE", {});
+        }
+        raidTargetGuids_.fill(0);
+        if (owner_.addonEventCallbackRef()) {
+            owner_.addonEventCallbackRef()("RAID_TARGET_UPDATE", {});
+            owner_.addonEventCallbackRef()("PLAYER_ROLES_ASSIGNED", {});
+        }
+        rolesSaid = true;
+    }
     if (owner_.addonEventCallbackRef()) {
-        owner_.addonEventCallbackRef()("PARTY_MEMBERS_CHANGED", {});
         // The roles came with this roster and UnitGroupRolesAssigned reads them
         // straight out of it. The player frame draws its tank or healer badge
         // on this event and nothing else, so the roles were parsed, readable,
         // and never shown.
-        owner_.addonEventCallbackRef()("PLAYER_ROLES_ASSIGNED", {});
+        if (!rolesSaid) owner_.addonEventCallbackRef()("PLAYER_ROLES_ASSIGNED", {});
         if (groupIsRaid(partyData.groupType))
             owner_.addonEventCallbackRef()("RAID_ROSTER_UPDATE", {});
     }

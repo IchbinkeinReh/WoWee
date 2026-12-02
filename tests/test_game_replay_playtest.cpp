@@ -6107,6 +6107,58 @@ TEST_CASE("joining a party asks for the raid marks already set", "[replay][playt
     CHECK(s.sent().of(Opcode::MSG_RAID_TARGET_UPDATE).size() == 1);
 }
 
+// 0x006d8870 :7076-7079 -> 0x00572f90: a list without the raid flag that
+// leaves no party member (or comes while a raid roster is held) clears the
+// raid marks with RAID_TARGET_UPDATE and PLAYER_ROLES_ASSIGNED; a raid roster
+// held also says RAID_ROSTER_UPDATE. A list with members keeps the marks.
+TEST_CASE("an empty group list clears the raid marks (0x00572f90)", "[replay][playtest]") {
+    Session s;
+    s.setConnected(true);
+    spawnPlayer(s);
+    std::map<std::string, int> events;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>&) {
+        ++events[name];
+    });
+    uint32_t counter = 0;
+    const auto list = [&](uint8_t type, bool member) {
+        wowee::network::Packet group(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+        group.writeUInt8(type);
+        for (int i = 0; i < 3; ++i) group.writeUInt8(0);
+        group.writeUInt64(0x1234);
+        group.writeUInt32(++counter);
+        group.writeUInt32(member ? 1 : 0);
+        if (member) {
+            group.writeString("Nahbert");
+            group.writeUInt64(0x0000000000000778ull);
+            for (int i = 0; i < 4; ++i) group.writeUInt8(i == 0 ? 1 : 0);
+        }
+        group.writeUInt64(member ? Session::kPlayerGuid : 0);
+        for (int i = 0; i < 12; ++i) group.writeUInt8(0);
+        s.receive(group);
+    };
+    constexpr uint64_t kMob = 0xF130000000000999ull;
+    s.handler().setRaidMark(kMob, 7);
+    REQUIRE(s.handler().getRaidMarkGuid(7) == kMob);
+    events.clear();
+    list(0, true);
+    CHECK(s.handler().getRaidMarkGuid(7) == kMob);
+    CHECK(events["RAID_TARGET_UPDATE"] == 0);
+    CHECK(events["PLAYER_ROLES_ASSIGNED"] == 1);
+    events.clear();
+    list(0x10, false);
+    CHECK(s.handler().getRaidMarkGuid(7) == 0);
+    CHECK(events["RAID_TARGET_UPDATE"] == 1);
+    CHECK(events["PLAYER_ROLES_ASSIGNED"] == 1);
+    CHECK(events["RAID_ROSTER_UPDATE"] == 0);
+    list(2, true);
+    events.clear();
+    list(0x10, false);
+    CHECK(events["RAID_ROSTER_UPDATE"] == 1);
+    CHECK(events["RAID_TARGET_UPDATE"] == 1);
+    CHECK(events["PLAYER_ROLES_ASSIGNED"] == 1);
+    s.handler().setAddonEventCallback({});
+}
+
 // T566: an item answered in one run is known in the next at once, nothing
 // asked (12340's itemcache.wdb, 0x0067cdd0 / 0x0066a980); a not-found answer
 // drops it from the file (0x0067cbd0), and a new cache version from the realm
