@@ -10720,6 +10720,12 @@ TEST_CASE("INIT_WORLD_STATES keeps the values it does not name (0x00549440)", "[
     // The same again moves nothing: no event.
     s.receive(init(1, 14, {{1581, 0}, {3191, 8}}));
     CHECK(ui.is("n == 2"));
+    // A key not held yet that comes with 0 is no change either (FIXER EQ:
+    // a new entry starts at 0 and 0x00549440 answers 'unchanged').
+    s.receive(init(1, 14, {{4000, 0}}));
+    CHECK(ui.is("n == 2"));
+    s.receive(init(1, 14, {{4001, 1}}));
+    CHECK(ui.is("n == 3"));
 }
 
 // FIXER CJ: SMSG_SPIRIT_HEALER_CONFIRM (0x006db010) asks only a ghost, and

@@ -1988,22 +1988,21 @@ void GameHandler::registerCoreOpcodes() {
         // packet leaves out keeps its value. 12340 never empties its table
         // of held values (0x00be8f58: written only by 0x00549440, freed only
         // at exit), so a state from an earlier place stays as it was.
-        const auto before = worldStates_;
+        // A key not held yet starts at 0 (0x006ded60), so a new key that
+        // comes with 0 is no change; only a value that differs counts. The
+        // arena season (3191) moving says so as its value is set.
+        bool valueMoved = false;
         for (uint16_t i = 0; i < count; ++i) {
             uint32_t key = packet.readUInt32();
             uint32_t val = packet.readUInt32();
-            worldStates_[key] = val;
-        }
-        // The arena season (3191) moving, as each value is set (0x00549440).
-        {
+            uint32_t& held = worldStates_[key];
+            if (held == val) continue;
+            held = val;
+            valueMoved = true;
             constexpr uint32_t kArenaSeason = 0xc77;
-            const auto was = before.find(kArenaSeason);
-            const auto now = worldStates_.find(kArenaSeason);
-            const uint32_t wasValue = was != before.end() ? was->second : 0;
-            if (now != worldStates_.end() && now->second != wasValue)
-                fireAddonEvent("ARENA_SEASON_WORLD_STATE", {});
+            if (key == kArenaSeason) fireAddonEvent("ARENA_SEASON_WORLD_STATE", {});
         }
-        if (worldStates_ != before || worldStateMapId_ != mapBefore || worldStateZoneId_ != zoneBefore || placeMoved)
+        if (valueMoved || worldStateMapId_ != mapBefore || worldStateZoneId_ != zoneBefore || placeMoved)
             fireAddonEvent("UPDATE_WORLD_STATES", {});
     };
 
