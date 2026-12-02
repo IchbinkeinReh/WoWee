@@ -609,6 +609,7 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
         const bool wasInGroup = !partyData.members.empty();
         const bool wasRaid = groupIsRaid(partyData.groupType);
         const std::vector<uint64_t> slots = partySlotsOf(partyData, owner_.getPlayerGuid());
+        const DifficultiesInForce difficultiesBefore = difficultiesInForce();
         partyData.members.clear();
         partyData.memberCount = 0;
         partyData.groupType = 0;   // a raid of one is a group too (isEmpty)
@@ -618,7 +619,7 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
             gameError(owner_, ErrTo::Chat, "ERR_GROUP_DISBANDED", "Your group has been disbanded.");
         // 0x0052d6e0(1): the slots and the player judged again, then its events.
         judgeEmptiedPartySlots(owner_, slots);
-        firePartyClearedEvents(wasRaid);
+        firePartyClearedEvents(wasRaid, difficultiesBefore);
         // That handler then drops the pending summon (0x0055b120) and fires
         // CANCEL_SUMMON (455) whatever was pending: a summon offer dies with the
         // group. Both handlers that empty the party this way do it, at
@@ -3143,7 +3144,11 @@ void SocialHandler::handleGroupDecline(network::Packet& packet) {
 /// appear once as plaintext; and the FrameXML shipped here has no listener for
 /// it. Every fire of it was into the void, and the refresh it was written to
 /// cause was taken by nobody.
-void SocialHandler::firePartyClearedEvents(bool wasRaid) {
+void SocialHandler::firePartyClearedEvents(bool wasRaid, DifficultiesInForce before) {
+    // 0x0052d6e0(1) :10378: the difficulty lines (0x005248e0 with the ones in
+    // force as it began) before its two events. The raid roster is not the
+    // emptier's to drop, so only the dungeon line can come here.
+    sayDifficultyChanges(before);
     if (!owner_.addonEventCallbackRef()) return;
     // Both queued (0x00615020 -> 0x006143f0), raised at the frame's end: a
     // leave list in the same frame says its 0x00572f90 RAID_TARGET_UPDATE and
@@ -3180,6 +3185,9 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
     const std::vector<GroupMember> prevMembers = partyData.members;
     const std::vector<uint64_t> prevSlots = partySlotsOf(partyData, owner_.getPlayerGuid());
     const bool partyCountWasNone = realGroup_.partyCount == 0;
+    // 0x006d8870 :6865-6866: the dungeon and raid difficulties in force as
+    // the list begins (0x005138d0, 0x00513900), for 0x005248e0 at its end.
+    const DifficultiesInForce difficultiesBefore = difficultiesInForce();
     GroupListData incoming;
     const bool parsed = GroupListParser::parse(packet, incoming, hasRoles, hasBattleGroupFlag);
     // 0x006d8870 :6814-6845: a roster with a group guid and a send counter is
@@ -3292,9 +3300,10 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
     // a restricted group: every roster of one re-fires this. What listens -
     // `raidframe.lua:18, :61`, whose roster refresh is the only FrameXML consumer.
     if (partyData.lfgRestricted) owner_.fireAddonEvent("PARTY_LFG_RESTRICTED", {});
-    // 0x006d8870: a group with members sets the party's dungeon and raid
-    // difficulties and the player's (0xbd1978, 0xbd197c, 0xbd1980).
-    if (partyData.hasPlayerDifficulty) {
+    // 0x006d8870 :7057-7073: a group with members sets the party's dungeon
+    // and raid difficulties and the player's (0xbd1978, 0xbd197c, 0xbd1980);
+    // a list of none leaves them as they were.
+    if (partyData.hasPlayerDifficulty && partyData.memberCount > 0) {
         dungeonDifficulty_.group = partyData.difficultyId;
         raidDifficulty_.group = partyData.raidDifficultyId;
         owner_.playerDifficultyRef() = partyData.playerDifficulty;
@@ -3484,6 +3493,12 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
         }
         owner_.fireAddonEvent("LFG_UPDATE", {eventBool(true)});
     }
+    // :7144: 0x005248e0 - the raid line when the raid difficulty in force
+    // changed (a raid roster now held or dropped, or the raid's own setting),
+    // then the dungeon line likewise (a party slot filled or emptied, or the
+    // party's setting). Joining a group whose leader set another difficulty
+    // than the player's own says it here.
+    sayDifficultyChanges(difficultiesBefore);
     if (owner_.addonEventCallbackRef()) {
         // PLAYER_ROLES_ASSIGNED when the player's own roles byte differs from
         // the one held before this list (0x006d8870 :7145, 0x00bd198a), apart
@@ -3536,6 +3551,7 @@ void SocialHandler::handleGroupUninvite(network::Packet& packet) {
     (void)packet;
     const bool wasRaid = groupIsRaid(partyData.groupType);
     const std::vector<uint64_t> slots = partySlotsOf(partyData, owner_.getPlayerGuid());
+    const DifficultiesInForce difficultiesBefore = difficultiesInForce();
     partyData = GroupListData{};
     ownRolesHeld_ = 0;   // 0x0052d6e0
     // 0x006cbe10 empties the party first (0x0052d6e0(1), which is where the
@@ -3544,7 +3560,7 @@ void SocialHandler::handleGroupUninvite(network::Packet& packet) {
     // and fires CANCEL_SUMMON (455). The order is the handler's own; the
     // events go out before the line, and 455 after it.
     judgeEmptiedPartySlots(owner_, slots);
-    firePartyClearedEvents(wasRaid);
+    firePartyClearedEvents(wasRaid, difficultiesBefore);
     // ERR_UNINVITE_YOU, a system line (0x006cbe10). This said it in English,
     // on screen and in chat.
     gameError(owner_, ErrTo::Chat, "ERR_UNINVITE_YOU", "You have been removed from the group.");
@@ -3574,10 +3590,11 @@ void SocialHandler::handlePartyCommandResult(network::Packet& packet) {
                 // SMSG_GROUP_UNINVITE does, and only then says the line.
                 const bool wasRaid = groupIsRaid(partyData.groupType);
                 const std::vector<uint64_t> slots = partySlotsOf(partyData, owner_.getPlayerGuid());
+                const DifficultiesInForce difficultiesBefore = difficultiesInForce();
                 partyData = GroupListData{};
                 ownRolesHeld_ = 0;   // 0x0052d6e0
                 judgeEmptiedPartySlots(owner_, slots);
-                firePartyClearedEvents(wasRaid);
+                firePartyClearedEvents(wasRaid, difficultiesBefore);
                 gameError(owner_, ErrTo::Chat, "ERR_LEFT_GROUP_YOU", "You leave the group.");
                 leaveLfgGroup();   // 0x0055b120
                 if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("CANCEL_SUMMON", {});
@@ -5833,9 +5850,24 @@ void SocialHandler::handleInstanceDifficulty(network::Packet& packet) {
     if (packet.hasRemaining(4)) owner_.playerDifficultyRef() = packet.readUInt32();
 }
 
+// 0x005138d0: the party's dungeon difficulty with a first party slot filled
+// (0xbd1948) and no raid roster held (0xbeb608), else the player's own.
 bool SocialHandler::inDungeonParty() const {
-    if (partyData.isEmpty() || game::groupIsRaid(partyData.groupType)) return false;
-    return !partyData.members.empty();
+    return !raidRosterHeld_ && !partySlotsOf(partyData, owner_.getPlayerGuid()).empty();
+}
+
+SocialHandler::DifficultiesInForce SocialHandler::difficultiesInForce() const {
+    return {dungeonDifficulty_.effective(inDungeonParty()), raidDifficulty_.effective(raidDifficultyFromGroup())};
+}
+
+// 0x005248e0(dungeonBefore, raidBefore), from the group list (0x006d8870
+// :7144) and the party emptier 0x0052d6e0(1) (:10378): the raid line
+// (0x00524780) when the raid difficulty in force changed, then the dungeon
+// line (0x00524720) when the dungeon difficulty in force changed.
+void SocialHandler::sayDifficultyChanges(DifficultiesInForce before) {
+    const DifficultiesInForce now = difficultiesInForce();
+    if (before.raid != now.raid) sayRaidDifficulty();
+    if (before.dungeon != now.dungeon) sayDungeonDifficulty();
 }
 
 // MSG_SET_DUNGEON_DIFFICULTY (0x00526530 case 0x329): the difficulty, whether
@@ -5902,14 +5934,20 @@ void SocialHandler::handleSetRaidDifficulty(network::Packet& packet) {
 // 0x005255a0: the difficulty stored, the player's own and/or the group's, and
 // said where the one in force changed.
 void SocialHandler::applyRaidDifficulty(uint32_t difficulty, bool own, bool group) {
-    const bool inGroup = !owner_.getPartyData().isEmpty();
+    // The group's is in force with a raid roster held (0x00513900), not in
+    // a party: a party's leader's raid setting leaves the members' own.
+    const bool fromGroup = raidDifficultyFromGroup();
     const bool dynamicMap = owner_.isDynamicDifficultyMap();
     const auto applied =
-        difficulty_change::applyRaidDifficulty(raidDifficulty_, difficulty, own, group, dynamicMap, inGroup);
+        difficulty_change::applyRaidDifficulty(raidDifficulty_, difficulty, own, group, dynamicMap, fromGroup);
     if (applied.askPlayer) owner_.changePlayerDifficulty(*applied.askPlayer);
-    if (!applied.changed) return;
+    if (applied.changed) sayRaidDifficulty();
+}
 
-    const std::string raidKey = "RAID_DIFFICULTY" + std::to_string(raidDifficulty_.effective(inGroup) + 1);
+void SocialHandler::sayRaidDifficulty() {
+    const bool dynamicMap = owner_.isDynamicDifficultyMap();
+    const std::string raidKey =
+        "RAID_DIFFICULTY" + std::to_string(raidDifficulty_.effective(raidDifficultyFromGroup()) + 1);
     const std::string raidWords = interfaceString(raidKey.c_str(), raidKey.c_str());
     switch (difficulty_change::raidChangeWords(dynamicMap, owner_.currentMapInstanceType())) {
         case difficulty_change::RaidChangeWords::Lockout: {

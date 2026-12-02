@@ -753,6 +753,53 @@ TEST_CASE("a group list asks the finder status when a group forms, roles only wh
     gh.setAddonEventCallback({});
 }
 
+// 0x005248e0 from the group list (0x006d8870 :7144) and from the emptier
+// 0x0052d6e0(1) (:10378): a difficulty line when the one in force changed.
+// The party's dungeon difficulty is in force with a party slot filled
+// (0x005138d0); the group's raid difficulty only with a raid roster
+// (0x00513900), so a party's leaves the player's own.
+TEST_CASE("joining and leaving a party says the dungeon difficulty that changed", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    auto& gh = s.handler();
+    const auto lines = [&](const char* what) {
+        size_t n = 0;
+        for (const auto& m : gh.getChatHistory()) n += m.message.find(what) != std::string::npos ? 1u : 0u;
+        return n;
+    };
+    const auto list = [&](uint32_t counter, uint8_t dungeon, uint8_t raid) {
+        wowee::network::Packet g(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+        g.writeUInt8(0);
+        g.writeUInt8(0);
+        g.writeUInt8(0);
+        g.writeUInt8(0);
+        g.writeUInt64(0x1234);
+        g.writeUInt32(counter);
+        g.writeUInt32(1);
+        g.writeString("Nah");
+        g.writeUInt64(0x1001);
+        for (int i = 0; i < 4; ++i) g.writeUInt8(i == 0 ? 1 : 0);
+        g.writeUInt64(Session::kPlayerGuid);
+        g.writeUInt8(0);    // loot method
+        g.writeUInt64(0);   // looter
+        g.writeUInt8(2);    // threshold
+        g.writeUInt8(dungeon);
+        g.writeUInt8(raid);
+        g.writeUInt8(0);    // the player's difficulty
+        s.receive(g);
+    };
+    list(1, 1, 1);
+    CHECK(lines("Dungeon difficulty set to") == 1);
+    CHECK(lines("Raid Difficulty set to") == 0);
+    CHECK(gh.getDungeonDifficulty().first == 1);
+    CHECK(gh.getRaidDifficulty().first == 0);
+    list(2, 1, 1);
+    CHECK(lines("Dungeon difficulty set to") == 1);
+    s.receive(wowee::network::Packet(wowee::game::wireOpcode(Opcode::SMSG_GROUP_UNINVITE)));
+    CHECK(lines("Dungeon difficulty set to") == 2);
+    CHECK(gh.getDungeonDifficulty().first == 0);
+}
+
 // The fourth argument was the spell's id, not the count the cast bar holds it
 // against, and an interrupted cast's bar filled up and flashed.
 TEST_CASE("a cast's events carry its count", "[replay][playtest]") {

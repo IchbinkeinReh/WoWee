@@ -563,8 +563,17 @@ public:
     /// The dungeon difficulty MSG_SET_DUNGEON_DIFFICULTY keeps (0xbd0898, 0xbd1978).
     [[nodiscard]] const difficulty_change::DungeonDifficulty& getDungeonDifficulty() const { return dungeonDifficulty_; }
     /// The party's dungeon difficulty is the one in force: a party slot is
-    /// filled and there is no raid (0x00515790's test).
+    /// filled and no raid roster is held (0x005138d0, 0x00515790's test).
     [[nodiscard]] bool inDungeonParty() const;
+    /// The group's raid difficulty is the one in force: a raid roster is held
+    /// (0x00513900, GetRaidDifficulty 0x00515810) - not in a party.
+    [[nodiscard]] bool raidDifficultyFromGroup() const { return raidRosterHeld_; }
+    /// The dungeon and raid difficulties in force (0x005138d0, 0x00513900).
+    struct DifficultiesInForce {
+        uint32_t dungeon = 0;
+        uint32_t raid = 0;
+    };
+    [[nodiscard]] DifficultiesInForce difficultiesInForce() const;
     /// SetDungeonDifficulty (0x00526050).
     bool setDungeonDifficulty(uint32_t difficulty);
     bool setRaidDifficulty(uint32_t difficulty);
@@ -960,7 +969,7 @@ private:
     /// The client's own emptier 0x0052d6e0 fires the first two; the note on the
     /// definition gives each one's site, and why none of them is the
     /// GROUP_ROSTER_UPDATE that these sites used to fire instead.
-    void firePartyClearedEvents(bool wasRaid);
+    void firePartyClearedEvents(bool wasRaid, DifficultiesInForce before);
 
     void handlePartyCommandResult(network::Packet& packet);
     void handlePartyMemberStats(network::Packet& packet, bool isFull);
@@ -993,6 +1002,11 @@ private:
     void handleSetDungeonDifficulty(network::Packet& packet);
     /// 0x00524720: ERR_DUNGEON_DIFFICULTY_CHANGED_S with the one in force.
     void sayDungeonDifficulty();
+    /// 0x00524780: the raid difficulty in force, worded by the current map.
+    void sayRaidDifficulty();
+    /// 0x005248e0: the raid line, then the dungeon line, each when the one in
+    /// force differs from the one before.
+    void sayDifficultyChanges(DifficultiesInForce before);
     void handleInstanceDifficulty(network::Packet& packet);
     void handleSetRaidDifficulty(network::Packet& packet);
     void handleDuelRequested(network::Packet& packet);

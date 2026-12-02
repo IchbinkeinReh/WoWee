@@ -6170,7 +6170,9 @@ uint32_t GameHandler::getInstanceDifficulty() const {
 std::pair<uint32_t, uint32_t> GameHandler::getRaidDifficulty() const {
     if (!socialHandler_) return {0, 0};
     const auto& raid = socialHandler_->getRaidDifficulty();
-    return {raid.effective(!getPartyData().isEmpty()), raid.personal};
+    // 0x00515810: the group's with a raid roster held (0xbeb608), else the
+    // player's own - in a party too.
+    return {raid.effective(socialHandler_->raidDifficultyFromGroup()), raid.personal};
 }
 
 std::optional<uint32_t> GameHandler::randomSuffixPoints(uint32_t itemId) const {
