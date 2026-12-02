@@ -3157,6 +3157,26 @@ TEST_CASE("leaving the group by the command result empties the party", "[replay]
     s.handler().setAddonEventCallback({});
 }
 
+// 0x00519780: UNIT_COMBO_POINTS through 0x0060bf10 - every token of the
+// player, so 'target' too when the player has itself targeted.
+TEST_CASE("combo points are said to every token of the player", "[replay][fieldevents]") {
+    Session s;
+    spawnPlayer(s);
+    s.setConnected(true);
+    s.handler().setTarget(Session::kPlayerGuid);
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name == "UNIT_COMBO_POINTS") events.push_back(args.empty() ? std::string() : args[0]);
+    });
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_UPDATE_COMBO_POINTS));
+    p.writePackedGuid(0xF130000ABC000009ull);
+    p.writeUInt8(3);
+    s.receive(p);
+    CHECK(std::count(events.begin(), events.end(), "player") == 1);
+    CHECK(std::count(events.begin(), events.end(), "target") == 1);
+    s.handler().setAddonEventCallback({});
+}
+
 // 0x005c4ef0
 TEST_CASE("the socketing window hears of the gems that went in", "[replay][fieldevents]") {
     constexpr uint64_t kHelm = 0x4000000000000777ull;

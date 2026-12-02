@@ -1216,7 +1216,10 @@ void CombatHandler::handleUpdateComboPoints(network::Packet& packet) {
     //
     // The rescan that comes with the store (0x0053cf10): what can be cast now.
     announceReactiveSpells();
-    owner_.fireAddonEvent("UNIT_COMBO_POINTS", {"player"});
+    // 0x0060bf10: once for every token of the player ('target'/'focus' too
+    // when the player is that).
+    for (const auto& token : owner_.unitTokensForGuid(owner_.getPlayerGuid()))
+        owner_.fireAddonEvent("UNIT_COMBO_POINTS", {token});
 }
 
 void CombatHandler::announceReactiveSpells() {
@@ -1242,7 +1245,10 @@ void CombatHandler::handlePetUpdateComboPoints(network::Packet& packet) {
     // re-read their state on that name alone (petactionbarframe.lua:26, :47),
     // and this site used to announce neither, so a pet working its combo points
     // up left its bar untouched.
-    owner_.fireAddonEvent("UNIT_COMBO_POINTS", {"pet"});
+    announceReactiveSpells();
+    // Every token of the pet (0x0060bf10), as for the player.
+    for (const auto& token : owner_.unitTokensForGuid(pet))
+        owner_.fireAddonEvent("UNIT_COMBO_POINTS", {token});
     owner_.fireAddonEvent("PET_BAR_UPDATE_USABLE", {});
 }
 
