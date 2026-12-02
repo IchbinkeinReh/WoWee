@@ -359,6 +359,9 @@ private:
 
     void onCreateUnit(const UpdateBlock& block, std::shared_ptr<Entity>& entity);
     void onCreatePlayer(const UpdateBlock& block, std::shared_ptr<Entity>& entity);
+    /// 0x006df7a0: TABARD_CANSAVE_CHANGED, then PLAYER_GUILD_UPDATE for every
+    /// token of the player (0x0060bf10).
+    void emitPlayerGuildNews(uint64_t playerGuid);
     void onCreateGameObject(const UpdateBlock& block, std::shared_ptr<Entity>& entity);
     void onCreateItem(const UpdateBlock& block, bool& newItemCreated);
     void onCreateCorpse(const UpdateBlock& block, const std::shared_ptr<Entity>& entity);

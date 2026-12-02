@@ -2648,6 +2648,15 @@ void EntityController::onCreateUnit(const UpdateBlock& block, std::shared_ptr<En
     }
 }
 
+void EntityController::emitPlayerGuildNews(uint64_t playerGuid) {
+    // TABARD_CANSAVE_CHANGED (0x16e) with no unit, then PLAYER_GUILD_UPDATE
+    // (0x150) for each token naming the player - none for a player nothing
+    // names.
+    pendingEvents_.emit("TABARD_CANSAVE_CHANGED", {});
+    for (const auto& token : owner_.unitTokensForGuid(playerGuid))
+        pendingEvents_.emit("PLAYER_GUILD_UPDATE", {token});
+}
+
 void EntityController::onCreatePlayer(const UpdateBlock& block, std::shared_ptr<Entity>& entity) {
     static const bool kVerboseUpdateObject = core::envFlagEnabled("WOWEE_LOG_UPDATE_OBJECT_VERBOSE", false);
 
@@ -2673,6 +2682,8 @@ void EntityController::onCreatePlayer(const UpdateBlock& block, std::shared_ptr<
         // queue can be asked about from anywhere again.
         pendingEvents_.emit("PVPQUEUE_ANYWHERE_UPDATE_AVAILABLE", {});
     }
+    // Every player's creation says its guild (0x006e8280 -> 0x006df7a0(0)).
+    emitPlayerGuildNews(block.guid);
 
     // Name query + visible items
     queryPlayerName(block.guid);
@@ -3188,23 +3199,18 @@ void EntityController::onValuesUpdatePlayer(const UpdateBlock& block, std::share
         // 0x250 + 0xc / + 0x10 and called only on a change, 0x004d5150) ask
         // for the guild rights and the money the player may take
         // (0x005caa40).
+        // (Their events, any player's, are applyValuesUpdate's.)
         if (const uint16_t unitEnd = fieldIndex(UF::UNIT_END); unitEnd != 0xFFFF) {
             bool guildMoved = false;
-            bool guildIdMoved = false;
             for (const uint16_t key : {static_cast<uint16_t>(unitEnd + 3),
                                        static_cast<uint16_t>(unitEnd + 4)}) {
                 const auto now = block.fields.find(key);
                 if (now == block.fields.end()) continue;
                 const auto& last = owner_.lastPlayerFieldsRef();
                 const auto was = last.find(key);
-                if ((was == last.end() ? 0u : was->second) != now->second) {
-                    guildMoved = true;
-                    if (key == unitEnd + 3) guildIdMoved = true;
-                }
+                if ((was == last.end() ? 0u : was->second) != now->second) guildMoved = true;
             }
             if (guildMoved) owner_.requestGuildPermissions();
-            // 0x006e1bb0 -> 0x006df7a0: TABARD_CANSAVE_CHANGED (event 0x16e).
-            if (guildIdMoved) owner_.fireAddonEvent("TABARD_CANSAVE_CHANGED", {});
         }
         // The glyph sockets, watched one dword each exactly as the client watches
         // them: 0x004d5a80(kind 4, +0x1248 .. +0x125c, 4, 0x006daa80) for the six
@@ -4297,6 +4303,15 @@ void EntityController::handleValuesUpdate(const UpdateBlock& block) {
     const bool watchesEntry = entity->getType() == ObjectType::UNIT && entryAt != 0xFFFF &&
                               block.fields.find(entryAt) != block.fields.end();
     const uint32_t oldEntry = watchesEntry ? entity->getField(entryAt) : 0;
+    // Every player's PLAYER_GUILDID and PLAYER_GUILDRANK (UNIT_END + 3, + 4),
+    // which the client watches on every player (0x006e45d0 registers
+    // 0x006e1bb0 and 0x006d1ae0 at 0xc / 0x10 of the player block).
+    const uint16_t unitEndAt = fieldIndex(UF::UNIT_END);
+    const bool watchesGuild = entity->getType() == ObjectType::PLAYER && unitEndAt != 0xFFFF;
+    const uint16_t guildIdAt = watchesGuild ? static_cast<uint16_t>(unitEndAt + 3) : 0xFFFF;
+    const uint16_t guildRankAt = watchesGuild ? static_cast<uint16_t>(unitEndAt + 4) : 0xFFFF;
+    const uint32_t oldGuildId = watchesGuild ? entity->getField(guildIdAt) : 0;
+    const uint32_t oldGuildRank = watchesGuild ? entity->getField(guildRankAt) : 0;
 
     // The events of its fields (unit_field_events.hpp), for the tokens it has.
     const auto tokens = isUnit && owner_.addonEventCallbackRef() ? owner_.unitTokensForGuid(block.guid)
@@ -4386,6 +4401,17 @@ void EntityController::handleValuesUpdate(const UpdateBlock& block) {
         for (const char* event : fieldEvents)
             for (const auto& token : tokens) pendingEvents_.emit(event, {token});
     }
+    if (watchesGuild && entity->getField(guildIdAt) != oldGuildId) {
+        // 0x006e1bb0 -> 0x006df7a0(1): TABARD_CANSAVE_CHANGED, then
+        // PLAYER_GUILD_UPDATE for every token of the player (0x0060bf10); the
+        // player's own also MERCHANT_UPDATE while a merchant is open.
+        emitPlayerGuildNews(block.guid);
+        if (block.guid == owner_.getPlayerGuid() && owner_.isVendorWindowOpen())
+            pendingEvents_.emit("MERCHANT_UPDATE", {});
+    }
+    // 0x006d1ae0: PLAYER_GUILD_UPDATE with no unit (0x0081b530(0x150, 0)).
+    if (watchesGuild && entity->getField(guildRankAt) != oldGuildRank)
+        pendingEvents_.emit("PLAYER_GUILD_UPDATE", {});
     if (watchesCharmer && charmerOf() != oldCharmer) {
         // 0x00728d60 also clears +0xa30 0x1000 (named like the player).
         if (owner_.getMovementHandler()) owner_.getMovementHandler()->onCharmedByChanged(block.guid);

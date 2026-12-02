@@ -2986,6 +2986,36 @@ TEST_CASE("a player's visible items and quest log fields say so to its tokens", 
     s.handler().setAddonEventCallback({});
 }
 
+// Every player's guild news comes from its own object, as 12340 says it: its
+// creation (0x006e8280 -> 0x006df7a0), PLAYER_GUILDID (0x006e1bb0) and
+// PLAYER_GUILDRANK (0x006d1ae0) - never from a guild packet.
+TEST_CASE("a player's guild fields say its guild news (0x006df7a0)", "[replay][fieldevents]") {
+    constexpr uint64_t kOther = 0x0000000000000077ull;
+    Session s;
+    spawnPlayer(s);
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name == "TABARD_CANSAVE_CHANGED" || name == "PLAYER_GUILD_UPDATE")
+            events.push_back(name + (args.empty() ? "" : " " + args[0]));
+    });
+    // Nothing names the new player yet: the tabard event alone.
+    s.receive(UpdateObject().create(kOther, wowee::game::ObjectType::PLAYER, {{UF::UNIT_FIELD_HEALTH, 50}}));
+    CHECK(events == std::vector<std::string>{"TABARD_CANSAVE_CHANGED"});
+    s.handler().setTarget(kOther);
+    events.clear();
+    const uint16_t unitEnd = wowee::game::fieldIndex(UF::UNIT_END);
+    REQUIRE(unitEnd != 0xFFFF);
+    s.receive(UpdateObject().valuesAt(kOther, {{static_cast<uint16_t>(unitEnd + 3), 7}}));
+    CHECK(events == std::vector<std::string>{"TABARD_CANSAVE_CHANGED", "PLAYER_GUILD_UPDATE target"});
+    events.clear();
+    s.receive(UpdateObject().valuesAt(kOther, {{static_cast<uint16_t>(unitEnd + 4), 2}}));
+    CHECK(events == std::vector<std::string>{"PLAYER_GUILD_UPDATE"});
+    events.clear();
+    s.receive(UpdateObject().valuesAt(kOther, {{static_cast<uint16_t>(unitEnd + 4), 2}}));
+    CHECK(events.empty());
+    s.handler().setAddonEventCallback({});
+}
+
 // 0x0071f8f0 from the watchers 0x00723680, 0x00728d60, 0x0073c330, 0x00724d90,
 // 0x006d1b20 and 0x006d1b60: the unit's UNIT_FACTION; for the player the
 // quest givers asked again and every unit not answering to it (0x00718e50);

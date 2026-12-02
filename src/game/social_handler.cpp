@@ -3817,7 +3817,6 @@ void SocialHandler::handleGuildRoster(network::Packet& packet) {
     // written for a character that already had one. So the social window's
     // guild tab stayed empty for a player who had just accepted an invite, and
     // stayed empty until the next login.
-    const bool newlyIn = !inGuild_;
     inGuild_ = true;
     if (guildName_.empty() && !joinedGuildName_.empty()) {
         guildName_ = joinedGuildName_;
@@ -3828,11 +3827,9 @@ void SocialHandler::handleGuildRoster(network::Packet& packet) {
         // Asked only where no answer is cached or on its way (T492).
         if (const uint32_t id = ownGuildId()) (void)lookupGuildName(id);
     }
-    if (newlyIn && owner_.addonEventCallbackRef()) {
-        // What the social window listens for to rebuild its guild tab. Without
-        // it the frame has a roster and no idea it is meant to draw one.
-        owner_.addonEventCallbackRef()("PLAYER_GUILD_UPDATE", {});
-    }
+    // No PLAYER_GUILD_UPDATE here: 12340 raises it from the player's guild
+    // fields (0x006e1bb0, 0x006d1ae0), its creation and the guild's query
+    // answer (0x006df7a0), never from a roster.
     // With no argument (0x0081b530(400, 0)): the roster in hand is the fresh
     // one, so nothing should ask again. The argument elsewhere is "you may
     // request a roster", and every reader answers it with
@@ -3920,11 +3917,7 @@ void SocialHandler::handleGuildQueryResponse(network::Packet& packet) {
     // the player's own field once they have joined one, not the character
     // list's copy from login.
     const bool isLocalGuild = (ownGuildId() != 0 && ownGuildId() == data.guildId);
-    // The player in that guild told so (0x006e1b40 -> 0x006df7a0):
-    // TABARD_CANSAVE_CHANGED (event 0x16e).
-    if (isLocalGuild) owner_.fireAddonEvent("TABARD_CANSAVE_CHANGED", {});
     if (isLocalGuild) {
-        const bool wasUnknown = guildName_.empty();
         guildName_ = data.guildName;
         guildQueryData_ = data;
         guildRankNames_.clear();
@@ -3932,9 +3925,19 @@ void SocialHandler::handleGuildQueryResponse(network::Packet& packet) {
         // The name arriving is news for the interface and not for chat: the
         // original's query answer (0x006359e0) prints nothing. This said
         // "Guild: <Name>".
-        if (wasUnknown && !guildName_.empty()) {
-            if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("PLAYER_GUILD_UPDATE", {});
-        }
+    }
+    // Every player in that guild told so (0x006e1b90 -> 0x006e1b40 for each
+    // player object whose PLAYER_GUILDID it is -> 0x006df7a0(0)):
+    // TABARD_CANSAVE_CHANGED, then PLAYER_GUILD_UPDATE for its tokens.
+    if (data.guildId == 0) return;
+    std::vector<uint64_t> members;
+    for (const auto& [guid, entity] : owner_.getEntityManager().getEntities())
+        if (entity && entity->getType() == ObjectType::PLAYER && getEntityGuildId(guid) == data.guildId)
+            members.push_back(guid);
+    for (const uint64_t guid : members) {
+        owner_.fireAddonEvent("TABARD_CANSAVE_CHANGED", {});
+        for (const auto& token : owner_.unitTokensForGuid(guid))
+            owner_.fireAddonEvent("PLAYER_GUILD_UPDATE", {token});
     }
 }
 
@@ -4010,7 +4013,6 @@ void SocialHandler::handleGuildEvent(network::Packet& packet) {
             // 0x006d92d0 case 8: and the vault let go (0x005a4270(0):
             // GUILDBANKFRAME_CLOSED), as at a quit.
             if (auto* inv = owner_.getInventoryHandler()) inv->closeGuildBank();
-            if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("PLAYER_GUILD_UPDATE", {});
             break;
         case GuildEvent::SIGNED_ON:
         case GuildEvent::SIGNED_OFF: {
@@ -4254,14 +4256,14 @@ void SocialHandler::handleGuildCommandResult(network::Packet& packet) {
         // Leaving a guild emptied the name, the ranks and the whole roster and
         // told nobody, so the interface's guild tab kept showing the guild the
         // player had just left - every row of it, until something else
-        // happened to fire a roster update. PLAYER_GUILD_UPDATE is what
-        // friendsframe and the paperdoll re-check IsInGuild on.
+        // happened to fire a roster update. PLAYER_GUILD_UPDATE, which
+        // friendsframe and the paperdoll re-check IsInGuild on, is the
+        // PLAYER_GUILDID watcher's (0x006e1bb0) when the server clears it.
         //
         // The roster event carries false, which is the established contract
         // here: every reader answers a true with `if arg1 then GuildRoster()
         // end`, and the reply to that would fire this again without end.
         if (membershipChanged && owner_.addonEventCallbackRef()) {
-            owner_.addonEventCallbackRef()("PLAYER_GUILD_UPDATE", {});
             owner_.addonEventCallbackRef()("GUILD_ROSTER_UPDATE", {eventBool(false)});
         }
         return;

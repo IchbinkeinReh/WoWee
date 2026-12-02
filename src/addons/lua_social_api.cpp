@@ -980,8 +980,10 @@ static int channelSilenceAll(lua_State* L, bool silence, const char* fn) {
 
 // IsInGuild() → boolean
 static int lua_IsInGuild(lua_State* L) {
+    // 0x0060db20: the player's PLAYER_GUILDID, nothing else - what
+    // PLAYER_GUILD_UPDATE is raised on (0x006e1bb0).
     auto* gh = getGameHandler(L);
-    luaPushOneOrNil(L, gh && gh->isInGuild());
+    luaPushOneOrNil(L, gh && gh->getEntityGuildId(gh->getPlayerGuid()) != 0);
     return 1;
 }
 
