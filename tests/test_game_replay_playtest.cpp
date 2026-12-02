@@ -3313,6 +3313,27 @@ TEST_CASE("party stats events go to every token of the member and its pet (0x006
     q.writeUInt64(kPet);
     s.receive(q);
     CHECK(seen("UNIT_PET party1") == 0);
+    // The pet's name (0x800 -> 0x00512b00) and model (0x1000 -> 0x00618110),
+    // each only as it moves.
+    const auto petLook = [&](const char* name, uint16_t model) {
+        events.clear();
+        wowee::network::Packet r(wowee::game::wireOpcode(Opcode::SMSG_PARTY_MEMBER_STATS));
+        r.writePackedGuid(kMember);
+        r.writeUInt32(0x0800 | 0x1000);
+        r.writeString(name);
+        r.writeUInt16(model);
+        s.receive(r);
+        gh.raiseQueuedAddonEvents();
+    };
+    petLook("Wuff", 1234);
+    CHECK(seen("UNIT_NAME_UPDATE partypet1") == 1);
+    CHECK(seen("UNIT_PORTRAIT_UPDATE partypet1") == 1);
+    CHECK(seen("UNIT_MODEL_CHANGED partypet1") == 1);
+    petLook("Wuff", 1234);
+    CHECK(events.empty());
+    petLook("Wauz", 1234);
+    CHECK(seen("UNIT_NAME_UPDATE partypet1") == 1);
+    CHECK(seen("UNIT_MODEL_CHANGED partypet1") == 0);
     gh.setAddonEventCallback({});
 }
 

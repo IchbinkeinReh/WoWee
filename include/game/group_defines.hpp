@@ -40,6 +40,9 @@ struct GroupMember {
     /// power +0x64, maximum +0x66), which UnitHealth, UnitPower and their
     /// maxima answer for the pet out of sight (0x00513cb0 -> 0x0052bf80).
     std::string petName;
+    /// Its display id (flag 0x1000, +0x1ba of the block): only compared, a
+    /// change says the pet's portrait and model moved (0x00512b50).
+    uint16_t petModelId = 0;
     uint32_t petCurHealth = 0;
     uint32_t petMaxHealth = 0;
     uint8_t petPowerType = 0;

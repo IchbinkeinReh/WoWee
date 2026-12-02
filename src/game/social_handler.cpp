@@ -3594,18 +3594,21 @@ void SocialHandler::handlePartyMemberStats(network::Packet& packet, bool isFull)
     const uint8_t prevPetPowerType = member->petPowerType;
     const uint16_t prevPetPower = member->petCurPower;
     const uint16_t prevPetMaxPower = member->petMaxPower;
+    const std::string prevPetName = member->petName;
+    const uint16_t prevPetModelId = member->petModelId;
     if (isFull) {
         member->petGuid = 0;
         member->petName.clear();
+        member->petModelId = 0;
         member->petCurHealth = member->petMaxHealth = 0;
         member->petPowerType = 0;
         member->petCurPower = member->petMaxPower = 0;
     }
     if (updateFlags & 0x0400) { if (remaining() >= 8) member->petGuid = packet.readUInt64(); }
     // The pet's own stats (0x006cf9b0 -> the pet record at +0x160), which
-    // the getters answer for the pet out of sight. Its model is not kept.
+    // the getters answer for the pet out of sight; its model only to see it move.
     if (updateFlags & 0x0800) { if (remaining() > 0) member->petName = packet.readString(); }
-    if (updateFlags & 0x1000) { if (remaining() >= 2) packet.readUInt16(); }
+    if (updateFlags & 0x1000) { if (remaining() >= 2) member->petModelId = packet.readUInt16(); }
     if (updateFlags & 0x2000) {
         if (isWotLK) { if (remaining() >= 4) member->petCurHealth = packet.readUInt32(); }
         else { if (remaining() >= 2) member->petCurHealth = packet.readUInt16(); }
@@ -3703,6 +3706,14 @@ void SocialHandler::handlePartyMemberStats(network::Packet& packet, bool isFull)
             if (member->petGuid != 0) {
                 const std::vector<std::string> petTokens = owner_.unitTokensForGuid(member->petGuid);
                 const auto fire = [&](const char* name) { fireAll(petTokens, name); };
+                // Its name (0x800 -> 0x00512b00: UNIT_NAME_UPDATE) and its
+                // model (0x1000 -> 0x00512b50 -> 0x00618110(pet, 3): portrait
+                // and model, queued by unit) first.
+                if (member->petName != prevPetName) owner_.announceUnitName(member->petGuid);
+                if (member->petModelId != prevPetModelId) {
+                    fire("UNIT_PORTRAIT_UPDATE");
+                    fire("UNIT_MODEL_CHANGED");
+                }
                 if (member->petCurHealth != prevPetHealth) fire("UNIT_HEALTH");
                 if (member->petMaxHealth != prevPetMaxHealth) fire("UNIT_MAXHEALTH");
                 if (member->petPowerType != prevPetPowerType) fire("UNIT_DISPLAYPOWER");
