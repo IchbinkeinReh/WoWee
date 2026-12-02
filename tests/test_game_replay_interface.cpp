@@ -10990,6 +10990,32 @@ TEST_CASE("a quest-starting item offers its quest by name too (T583)", "[replay]
     CHECK(s.sent().of(Opcode::CMSG_QUESTGIVER_QUERY_QUEST).size() == 2);
 }
 
+// T602: an item with nothing to use (no use spell, no text, no loot) is no
+// cast - 0x00708c20 returns at 0x00709106 and sends nothing; with control
+// lost it says ERR_CLIENT_LOCKED_OUT (game error 0x88) first.
+TEST_CASE("an item with nothing to use sends nothing (T602)", "[replay][interface]") {
+    constexpr uint64_t kFlour = 0x4000000000000B33ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    auto& gh = s.handler();
+    carryForAuction(s, 0, kFlour, 30817, 15);
+    ui.run("said = nil local f = CreateFrame('Frame') f:RegisterEvent('UI_ERROR_MESSAGE') "
+           "f:SetScript('OnEvent', function(self, e, msg) said = msg end)");
+    gh.useItemBySlot(0);
+    ui.run("UseContainerItem(0, 1)");
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).empty());
+    CHECK(ui.is("said == nil"));
+    // Given a use spell, it is used.
+    auto& info = gh.itemInfoCacheRef()[30817];
+    info.spells[0].spellId = 430;
+    info.spells[0].spellTrigger = 0;
+    gh.spellNameCacheRef()[430].name = "Drink";
+    gh.useItemBySlot(0);
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).size() == 1);
+}
+
 // T580: the use goes out through 0x0080ac90 as a cast does, which gets the
 // player down first (autoDismount) - the hearthstone from the saddle.
 TEST_CASE("using an item while mounted gets the player down first (T580)", "[replay][interface]") {
@@ -11193,6 +11219,9 @@ TEST_CASE("UseInventoryItem uses the slot's own item, in 0x005e7c00's ranges", "
     key.entry = 7146;
     key.valid = true;
     key.name = "Key";
+    // With a use of its own: one with nothing to use sends nothing (T602).
+    key.spells[0].spellId = 25746;
+    key.spells[0].spellTrigger = 0;
     wowee::game::ItemDef keyDef;
     keyDef.itemId = 7146;
     keyDef.name = "Key";

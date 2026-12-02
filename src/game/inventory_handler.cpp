@@ -2933,6 +2933,21 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
     }
     LOG_DEBUG("useItem: bag=", (int)wowBag, " slot=", (int)wowSlot, " entry=", item.itemId,
               " spellId=", useSpellId);
+    // T602: an item with nothing to use - no use spell of its own or of an
+    // enchantment (0x00707c60(0)), no text to read (+0x180), no loot (ItemFlags
+    // 0x4) - is no cast: 0x00708c20 returns there (0x00709106) and sends
+    // nothing. With the player's control lost (0x00bcfb8c 0) it says game error
+    // 0x88, ERR_CLIENT_LOCKED_OUT, first. Flour sent CMSG_USE_ITEM with spell 0.
+    constexpr uint32_t kItemFlagHasLoot = 0x4;
+    if (useSpellId == 0 && itemInfo && itemInfo->valid && itemInfo->pageTextId == 0 &&
+        (itemInfo->itemFlags & kItemFlagHasLoot) == 0 &&
+        owner_.itemCopyEnchantUseSpell(item.itemId, itemGuid) == 0) {
+        if (!owner_.isServerMovementAllowed()) {
+            owner_.playGameErrorSound("ERR_CLIENT_LOCKED_OUT");
+            owner_.addUIError(interfaceString("ERR_CLIENT_LOCKED_OUT", "You can't do that right now."));
+        }
+        return;
+    }
     if (useSpellId != 0 && itemInfo && itemInfo->valid &&
         !itemUseAllowed(wowBag, wowSlot, itemGuid, *itemInfo, useSpellId))
         return;
