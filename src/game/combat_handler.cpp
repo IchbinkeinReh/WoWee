@@ -1732,6 +1732,20 @@ bool CombatHandler::isSelectableUnit(uint64_t guid) const {
         if (type == ObjectType::GAMEOBJECT || type == ObjectType::DYNAMICOBJECT) {
             return false;
         }
+        // T599: 0x00524bf0 asks the unit (+0xa8 -> 0x0071a390) and leaves the
+        // target alone for one flagged NOT_SELECTABLE - an invisible trigger
+        // found by /target NAME among them - but for the player's own pet.
+        if (auto* unit = dynamic_cast<const Unit*>(entity.get())) {
+            const uint16_t madeAt = fieldIndex(UF::UNIT_FIELD_CREATEDBY);
+            const uint64_t createdBy =
+                madeAt == 0xFFFF ? 0
+                                 : (static_cast<uint64_t>(unit->getField(madeAt)) |
+                                    (static_cast<uint64_t>(unit->getField(static_cast<uint16_t>(madeAt + 1))) << 32));
+            if (!unit_target::unitSelectable(unit->getUnitFlags(), createdBy, owner_.getPlayerGuid(), guid,
+                                             owner_.getPetGuid())) {
+                return false;
+            }
+        }
     }
 
     // Everything the player clicks is selectable; the server arbitrates whether a

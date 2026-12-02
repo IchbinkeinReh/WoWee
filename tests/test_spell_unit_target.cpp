@@ -517,3 +517,18 @@ TEST_CASE("an item to be used on another is refused by the spell's item class", 
     CHECK_FALSE(badItemTarget(-1, 0, (1u << 5) | (1u << 20), 4, 1, 20));
     CHECK(badItemTarget(-1, 0, (1u << 5) | (1u << 20), 4, 1, 7));
 }
+
+// T599: 0x00524bf0 asks the unit (vtable +0xa8 -> 0x0071a390) and leaves the
+// target as it is for one flagged NOT_SELECTABLE, unless the player made it
+// and it is the player's first pet.
+TEST_CASE("a unit flagged not selectable cannot be the target (0x0071a390)", "[unit_target]") {
+    using wowee::game::unit_target::unitSelectable;
+    constexpr uint64_t kPlayer = 0x10;
+    constexpr uint64_t kPet = 0xF140000000000020ull;
+    constexpr uint64_t kTrigger = 0xF1300055F1003695ull;
+    CHECK(unitSelectable(0x300, 0, kPlayer, kTrigger, kPet));
+    CHECK_FALSE(unitSelectable(0x2000300, 0, kPlayer, kTrigger, kPet));
+    CHECK(unitSelectable(0x2000000, kPlayer, kPlayer, kPet, kPet));
+    CHECK_FALSE(unitSelectable(0x2000000, 0x99, kPlayer, kPet, kPet));
+    CHECK_FALSE(unitSelectable(0x2000000, kPlayer, kPlayer, kTrigger, kPet));
+}

@@ -453,6 +453,18 @@ template <typename Take>
     return mayAttack;
 }
 
+/// 0x0071a390 (vtable +0xa4 of units and players, asked through +0xa8 by the
+/// target setter 0x00524bf0, which then leaves the target as it is): a unit
+/// with UNIT_FIELD_FLAGS 0x02000000 (NOT_SELECTABLE) cannot be the target -
+/// by click, /target NAME (0x00525a30 finds it, the setter refuses), a macro
+/// or TargetUnit - unless the player made it (UNIT_FIELD_CREATEDBY) and it is
+/// the first of the player's pets (PetInfo, 0x005d3390(0)).
+[[nodiscard]] constexpr bool unitSelectable(uint32_t unitFlags, uint64_t createdBy, uint64_t player,
+                                            uint64_t unit, uint64_t firstPet) {
+    if ((unitFlags & 0x02000000u) == 0) return true;
+    return createdBy == player && unit == firstPet;
+}
+
 /// 0x0071f5c0 between the player and another player: in a duel with each
 /// other - the same PLAYER_DUEL_ARBITER, both on a PLAYER_DUEL_TEAM, not the
 /// same one.
