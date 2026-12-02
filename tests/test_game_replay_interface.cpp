@@ -2890,6 +2890,36 @@ TEST_CASE("a buff the spell marks for it is to be consolidated", "[replay][inter
     CHECK(ui.is("select(11, UnitAura('player', 'Power Word: Shield')) == 17"));
 }
 
+// T576: UnitAura's expirationTime is the aura's own end (0x006147c0: record
+// +0x14 ms x 0.001), the same at every call and whole milliseconds.
+TEST_CASE("an aura's expiration time stays put between calls (T576)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::UNIT_FIELD_LEVEL, 80}});
+    auto& gh = s.handler();
+    constexpr uint32_t kShield = 17;
+    gh.spellNameCacheRef()[kShield].name = "Power Word: Shield";
+    Interface ui(s);
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_AURA_UPDATE));
+    p.writePackedGuid(Session::kPlayerGuid);
+    p.writeUInt8(0);
+    p.writeUInt32(kShield);
+    p.writeUInt8(0x20 | 0x10 | 0x08 | 0x01);
+    p.writeUInt8(80);
+    p.writeUInt8(0);
+    p.writeUInt32(30000);
+    p.writeUInt32(30000);
+    s.receive(p);
+    // The live clock, as the client runs: GetTime and the auras' receipt
+    // move together.
+    wowee::core::holdTestClock(false);
+    ui.run("e1 = select(7, UnitAura('player', 'Power Word: Shield')) "
+           "local x = 0 for i = 1, 200000 do x = x + i end "
+           "e2 = select(7, UnitAura('player', 'Power Word: Shield'))");
+    CHECK(ui.is("e1 == e2"));
+    CHECK(ui.is("math.abs(e1 * 1000 - math.floor(e1 * 1000 + 0.5)) < 1e-6"));
+    CHECK(ui.is("e1 - GetTime() > 29 and e1 - GetTime() <= 30.001"));
+}
+
 // Found by AD in code: UnitAura's eighth value is the caster's unit token
 // as 0x0060b420 finds it - also for a caster that is a totem or guardian of
 // someone with a token (CREATEDBY / CHARMEDBY), here the player's own totem

@@ -600,6 +600,19 @@ static AskedAura findAskedAura(lua_State* L, game::GameHandler* gh, int forced) 
     return out;
 }
 
+/// An aura's expirationTime: its own end on GetTime's clock, whole
+/// milliseconds, the same at every call - 12340 answers the aura record's
+/// end (+0x14, ms) x 0.001 (0x006147c0), set when its update came, not
+/// now + what remains (T576). The end is the steady clock's receipt plus the
+/// duration; the steady clock and GetTime's differ by a constant.
+static double auraExpirationTime(const game::AuraSlot& aura) {
+    const double rawNowMs = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count();
+    const double appMinusRawMs = luaGetTimeNow() * 1000.0 - rawNowMs;
+    const double endMs = static_cast<double>(aura.receivedAtMs) + aura.durationMs + appMinusRawMs;
+    return std::floor(endMs) / 1000.0;
+}
+
 static int lua_UnitAura(lua_State* L, int forced) {
     auto* gh = getGameHandler(L);
     if (!gh) { return 0; }
@@ -647,13 +660,9 @@ static int lua_UnitAura(lua_State* L, int forced) {
         }
     }
     lua_pushnumber(L, aura.maxDurationMs > 0 ? aura.maxDurationMs / 1000.0 : 0); // duration
-    // expirationTime: GetTime() + remaining seconds (so addons can compute countdown)
+    // expirationTime: the aura's fixed end (auraExpirationTime).
     if (aura.durationMs > 0) {
-        uint64_t auraNowMs = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count());
-        int32_t remMs = aura.getRemainingMs(auraNowMs);
-        lua_pushnumber(L, luaGetTimeNow() + remMs / 1000.0);
+        lua_pushnumber(L, auraExpirationTime(aura));
     } else {
         lua_pushnumber(L, 0);  // permanent aura
     }
