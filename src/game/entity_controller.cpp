@@ -1962,14 +1962,9 @@ bool EntityController::applyPlayerStatFields(const FlatFieldMap& fields,
                 if (!isCreate) pendingEvents_.emit("PLAYER_UNGHOST", {});
                 if (owner_.refreshCorpsePlace()) pendingEvents_.emit("CORPSE_OUT_OF_RANGE", {});
             }
-            // Which unit's flags, because that is the only thing the
-            // handlers do with it: TargetFrame compares arg1 against its
-            // own unit before redrawing the away and busy markers, so an
-            // absent one matched no frame and none of them ever redrew.
-            // The event only where something changed. A create block is the
-            // interface being told what is, not what moved, and every frame
-            // reads the current values when it is built.
-            if (!isCreate) pendingEvents_.emit("PLAYER_FLAGS_CHANGED", {"player"});
+            // PLAYER_FLAGS_CHANGED, with the unit token TargetFrame compares
+            // against its own, is said before all this for every token of
+            // the player (handleValuesUpdate, 0x006e0fd0's 0x0060bf10).
           }
         }
         else if (pfi.meleeAP  != 0xFFFF && key >= pfi.meleeAP && key < pfi.meleeAP + 3)  {
@@ -4327,6 +4322,13 @@ void EntityController::handleValuesUpdate(const UpdateBlock& block) {
     const uint16_t guildRankAt = watchesGuild ? static_cast<uint16_t>(unitEndAt + 4) : 0xFFFF;
     const uint32_t oldGuildId = watchesGuild ? entity->getField(guildIdAt) : 0;
     const uint32_t oldGuildRank = watchesGuild ? entity->getField(guildRankAt) : 0;
+    // And PLAYER_FLAGS (0x8 of the player block, 0x006e1c20 -> 0x006e0fd0),
+    // whose watcher first says PLAYER_FLAGS_CHANGED to every token of that
+    // player (0x0060bf10(guid, 0x18f)) and only then, for the player's own,
+    // the ghost, resting and PvP answers (onValuesUpdatePlayer).
+    const uint16_t anyPlayerFlagsAt = watchesGuild ? fieldIndex(UF::PLAYER_FLAGS) : 0xFFFF;
+    const bool playerFlagsCame =
+        anyPlayerFlagsAt != 0xFFFF && block.fields.find(anyPlayerFlagsAt) != block.fields.end();
 
     // The events of its fields (unit_field_events.hpp), for the tokens it has.
     const auto tokens = isUnit && owner_.addonEventCallbackRef() ? owner_.unitTokensForGuid(block.guid)
@@ -4407,6 +4409,10 @@ void EntityController::handleValuesUpdate(const UpdateBlock& block) {
     for (const auto& field : block.fields) {
         entity->setField(field.first, field.second);
     }
+
+    if (playerFlagsCame)
+        for (const auto& token : owner_.unitTokensForGuid(block.guid))
+            pendingEvents_.emit("PLAYER_FLAGS_CHANGED", {token});
 
     // Dispatch to type-specific handler
     auto* handler = getTypeHandler(entity->getType());

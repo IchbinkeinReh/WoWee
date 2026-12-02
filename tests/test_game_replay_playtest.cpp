@@ -3084,6 +3084,37 @@ TEST_CASE("a player's guild fields say its guild news (0x006df7a0)", "[replay][f
     s.handler().setAddonEventCallback({});
 }
 
+// PLAYER_FLAGS' watcher (0x006e1c20 -> 0x006e0fd0) is on every player: it
+// says PLAYER_FLAGS_CHANGED to each token of that player first, and only
+// then, for the player's own, the ghost and resting answers.
+TEST_CASE("every player's flags say PLAYER_FLAGS_CHANGED first (0x006e0fd0)", "[replay][fieldevents]") {
+    constexpr uint64_t kOther = 0x0000000000000079ull;
+    Session s;
+    spawnPlayer(s);
+    s.receive(UpdateObject().create(kOther, wowee::game::ObjectType::PLAYER, {{UF::UNIT_FIELD_HEALTH, 50}}));
+    s.handler().setTarget(kOther);
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name == "PLAYER_FLAGS_CHANGED" || name == "PLAYER_UNGHOST" || name == "PLAYER_UPDATE_RESTING")
+            events.push_back(name + (args.empty() ? "" : " " + args[0]));
+    });
+    // Another player going away: its own tokens, here the target.
+    s.receive(UpdateObject().values(kOther, {{UF::PLAYER_FLAGS, 0x2}}));
+    CHECK(events == std::vector<std::string>{"PLAYER_FLAGS_CHANGED target"});
+    events.clear();
+    // The player's own resting, then a ghost coming back: the flags first.
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_FLAGS, 0x20}}));
+    CHECK(events == std::vector<std::string>{"PLAYER_FLAGS_CHANGED player", "PLAYER_UPDATE_RESTING"});
+    events.clear();
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_FLAGS, 0x10}}));
+    events.clear();
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_FLAGS, 0}}));
+    REQUIRE(events.size() >= 2);
+    CHECK(events[0] == "PLAYER_FLAGS_CHANGED player");
+    CHECK(std::find(events.begin(), events.end(), "PLAYER_UNGHOST") != events.end());
+    s.handler().setAddonEventCallback({});
+}
+
 // GetGuildInfo (0x005eaaf0) asks for an unknown guild with the callback
 // 0x005e7760, one per call; each found answer raises PLAYER_GUILD_UPDATE for
 // the unit's tokens, after the guild's own players are told (0x006e1b90).
