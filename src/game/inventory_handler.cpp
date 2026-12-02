@@ -3346,13 +3346,23 @@ void InventoryHandler::completeItemUseOnItem(uint64_t targetItemGuid, bool confi
     // askReplace: 0x005210d0 with its third argument set passes the bind,
     // refund and bound-tradeable questions and still asks the replace one.
     if ((!confirmed || askReplace) && !destroysTarget) {
-        // Enchanting an unbound item binds it. Same family as the equip, use
-        // and loot warnings, and the one of the five that was missed: the
-        // interface has raised BIND_ENCHANT for it all along and nothing ever
-        // fired it.
+        // An enchant that binds (SpellItemEnchantment Flags 0x1) going onto
+        // an item not bound yet (0x00708520) asks BIND_ENCHANT first
+        // (0x005210d0): for each enchanting effect (53, 54, 156) by its
+        // EffectMiscValue, not for a template with 0x2000, and only for an
+        // item with an InventoryType (0x00707280) - whatever its bind type.
         const uint32_t targetEntry = owner_.getItemEntryByGuid(targetItemGuid);
         const auto* targetInfo = targetEntry ? owner_.getItemInfo(targetEntry) : nullptr;
-        if (!confirmed && targetInfo && targetInfo->bindType == 2 &&
+        bool bindingEnchant = false;
+        if (const auto it = owner_.spellNameCacheRef().find(pending.spellId); it != owner_.spellNameCacheRef().end())
+            for (int i = 0; i < 3 && !bindingEnchant; ++i) {
+                const uint32_t effect = it->second.effectIds[i];
+                if ((effect == 53 || effect == 54 || effect == 156) &&
+                    owner_.enchantSoulbinds(it->second.effectMiscValues[i]))
+                    bindingEnchant = true;
+            }
+        if (!confirmed && bindingEnchant && targetInfo && targetInfo->valid &&
+            (targetInfo->itemFlags & 0x2000u) == 0 && targetInfo->inventoryType != 0 &&
             !owner_.isItemSoulbound(targetItemGuid)) {
             pendingItemTarget_.reset();
             pendingEnchant_ = PendingEnchant{.active = true, .targetItemGuid = targetItemGuid, .request = pending};
