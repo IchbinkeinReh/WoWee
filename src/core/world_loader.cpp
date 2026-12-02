@@ -1667,6 +1667,9 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
         // Right after it the entry list sets up the map's minimap
         // (0x005831c0 -> 0x007f6730): MINIMAP_UPDATE_ZOOM.
         addonManager_->fireEvent("MINIMAP_UPDATE_ZOOM");
+        // Further down the list the vehicle frame's events (0x00757180), and
+        // near its end a fight the player is in (0x98).
+        if (gameHandler_) gameHandler_->sayVehicleOnEntry();
         if (gameHandler_) gameHandler_->sayFightOnEntry();
         // Then the player's life (0x00520f70). The login's own PLAYER_DEAD
         // went to nobody here, so a character logged out as a corpse came
@@ -1688,6 +1691,7 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
         // Subsequent world entries (e.g. teleport, instance entry)
         addonManager_->fireEvent("PLAYER_ENTERING_WORLD");
         addonManager_->fireEvent("MINIMAP_UPDATE_ZOOM");  // 0x005831c0 -> 0x007f6730
+        if (gameHandler_) gameHandler_->sayVehicleOnEntry();  // 0x00757180
         if (gameHandler_) gameHandler_->sayFightOnEntry();
         // Then the player's life (0x00520f70), as at the login: alive
         // PLAYER_ALIVE, a corpse carried to another map PLAYER_DEAD with the

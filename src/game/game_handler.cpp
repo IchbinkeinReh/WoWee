@@ -4719,6 +4719,20 @@ void GameHandler::sayFightOnEntry() {
     if (playerFights()) fireAddonEvent("PLAYER_REGEN_DISABLED", {});
 }
 
+void GameHandler::sayVehicleOnEntry() {
+    // 0x00757180: 0x0074c5a0(0, 0) - no mover, so neither the aim's angle nor
+    // its power shown - and then the player's own vehicle record (+0xf5c,
+    // its +0xc row): PLAYER_GAINS_VEHICLE_DATA with VehicleUIIndicatorID.
+    fireAddonEvent("VEHICLE_ANGLE_SHOW", {});
+    fireAddonEvent("VEHICLE_POWER_SHOW", {});
+    if (vehicleId_ == 0) return;
+    const auto* tables = vehicleRoster_.tables();
+    const auto* row = tables ? tables->vehicle(vehicleId_) : nullptr;
+    if (!row) return;
+    for (const auto& token : unitTokensForGuid(playerGuid))
+        fireAddonEvent("PLAYER_GAINS_VEHICLE_DATA", {token, std::to_string(row->uiIndicatorId)});
+}
+
 void GameHandler::onLeaveWorld(bool worldport) {
     // CGGameUI's leaving of the world (0x00528c30). The client reaches it from
     // the player object's end (0x006e78d0 -> 0x006e5090), so on every

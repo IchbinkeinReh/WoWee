@@ -5358,6 +5358,22 @@ TEST_CASE("another map's login verify leaves the entry events to the load", "[re
     s.handler().setAddonEventCallback({});
 }
 
+// 0x00528010 -> 0x00757180: every world entry says the vehicle aim hidden
+// (0x0074c5a0(0, 0): both events without an argument); a player who is no
+// vehicle gains no vehicle data.
+TEST_CASE("the world entry says the vehicle aim hidden (0x00757180)", "[replay][vehicle]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    std::vector<std::pair<std::string, size_t>> events;
+    s.handler().setAddonEventCallback([&](const std::string& event, const std::vector<std::string>& args) {
+        if (event.rfind("VEHICLE_", 0) == 0 || event == "PLAYER_GAINS_VEHICLE_DATA")
+            events.emplace_back(event, args.size());
+    });
+    s.handler().sayVehicleOnEntry();
+    CHECK(events == std::vector<std::pair<std::string, size_t>>{{"VEHICLE_ANGLE_SHOW", 0}, {"VEHICLE_POWER_SHOW", 0}});
+    s.handler().setAddonEventCallback({});
+}
+
 // 0x006db1c0: the talent wipe is asked, and confirmed (ConfirmTalentWipe
 // 0x0051bf50), only beside the trainer - its combat reach plus 4 yards -
 // and confirmed only with the money for it (ERR_NOT_ENOUGH_MONEY).

@@ -4092,6 +4092,11 @@ public:
     /// player comes into the world in (0x00528010, event 0x98).
     [[nodiscard]] bool playerFights() const;
     void sayFightOnEntry();
+    /// The vehicle part of the world entry list (0x00528010 -> 0x00757180):
+    /// VEHICLE_ANGLE_SHOW and VEHICLE_POWER_SHOW with nothing (0x0074c5a0(0,
+    /// 0)), then, while the player is itself a vehicle, PLAYER_GAINS_VEHICLE_DATA
+    /// for each of its tokens with the row's indicator (0x0074bbd0).
+    void sayVehicleOnEntry();
     /// What goes with the world on a way out of it to the character selection
     /// or the login screen (0x00406510); the socket is the caller's.
     void leaveWorldState(bool wasInWorld, const char* why);
