@@ -828,6 +828,10 @@ TEST_CASE("the combat log names a re-created pet by its number", "[replay][playt
     gh.getSpellHandler()->requestPetName(kOld);
     answer("Karuri", 5);
     pet(kNew);
+    // The unit's own name too (00720000.c:7791-7806): by number, at its timestamp.
+    const std::string* own = gh.getSpellHandler()->ownPetName(kNew);
+    REQUIRE(own != nullptr);
+    CHECK(*own == "Karuri");
     auto unit = std::dynamic_pointer_cast<wowee::game::Unit>(gh.getEntityManager().getEntity(kNew));
     REQUIRE(unit);
     unit->setName("Wichtel");
@@ -850,6 +854,7 @@ TEST_CASE("the combat log names a re-created pet by its number", "[replay][playt
     CHECK(s.sent().of(Opcode::CMSG_PET_NAME_QUERY).size() == asked);
     // Renamed: another timestamp drops the record, asks again and waits.
     s.receive(UpdateObject().values(kNew, {{UF::UNIT_FIELD_PET_NAME_TIMESTAMP, 6}}));
+    CHECK(gh.getSpellHandler()->ownPetName(kNew) == nullptr);
     lava();
     CHECK(names.size() == 1);
     CHECK(s.sent().of(Opcode::CMSG_PET_NAME_QUERY).size() == asked + 1);

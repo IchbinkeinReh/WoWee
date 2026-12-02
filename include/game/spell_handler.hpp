@@ -784,11 +784,10 @@ public:
     /// 0x0067a940: the record dropped, to be asked for again.
     void dropPetNameByNumber(uint32_t number) { petNamesByNumber_.erase(number); }
     /// A pet's own name as the realm told it, null before: its creature's is none of it
-    /// (0x0072a000 asks UNIT_FIELD_PETNUMBER first).
-    [[nodiscard]] const std::string* ownPetName(uint64_t guid) const {
-        const auto it = petNames_.find(guid);
-        return it != petNames_.end() ? &it->second : nullptr;
-    }
+    /// (0x0072a000 asks UNIT_FIELD_PETNUMBER first). A unit with a pet number
+    /// the cache holds by that number, at the unit's name timestamp, has it at
+    /// once (00720000.c:7791-7806) - a pet made again with a new guid.
+    [[nodiscard]] const std::string* ownPetName(uint64_t guid) const;
     /// Its pet number gone back to 0: called by its creature's name again (T431).
     void forgetPetName(uint64_t guid) { petNames_.erase(guid); }
     /// The pets' names still without an answer, once more.

@@ -853,6 +853,22 @@ void SpellHandler::cancelCastsOnMove() {
         cancelCast(kCancelInterrupted);
 }
 
+const std::string* SpellHandler::ownPetName(uint64_t guid) const {
+    if (const auto it = petNames_.find(guid); it != petNames_.end()) return &it->second;
+    // 0x0072a000 (00720000.c:7791-7806): UNIT_FIELD_PETNUMBER set, the name is
+    // the pet name cache's by that number (0x0067ea30) while the record's
+    // timestamp (+0x58) is the unit's UNIT_FIELD_PET_NAME_TIMESTAMP.
+    const auto entity = owner_.getEntityManager().getEntity(guid);
+    if (!entity) return nullptr;
+    const uint16_t numberAt = fieldIndex(UF::UNIT_FIELD_PETNUMBER);
+    const uint16_t stampAt = fieldIndex(UF::UNIT_FIELD_PET_NAME_TIMESTAMP);
+    if (numberAt == 0xFFFF || stampAt == 0xFFFF) return nullptr;
+    const uint32_t number = entity->getField(numberAt);
+    if (number == 0) return nullptr;
+    const PetNameRecord* rec = petNameByNumber(number);
+    return rec && rec->stamp == entity->getField(stampAt) ? &rec->name : nullptr;
+}
+
 void SpellHandler::requestPetName(uint64_t petGuid, uint32_t petNumber) {
     if (petGuid == 0 || !owner_.getSocket()) return;
     if (owner_.getState() != WorldState::IN_WORLD) return;
