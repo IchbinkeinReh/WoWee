@@ -54,6 +54,9 @@ public:
     /// The count the next CMSG_CAST_SPELL or CMSG_USE_ITEM carries
     /// (0x00805010: 1..255, never 0, one counter for both).
     uint8_t nextCastCount() { return cast_check::nextCastCount(castCount_); }
+    /// 0x0080ac90 before it sends (a cast or an item's use): stand up, get
+    /// down, leave a form the spell may not be cast in.
+    void readyPlayerForCast(uint32_t spellId);
 
     /// An item template arrived: the cooldown of a cast from that item made
     /// before it was cached (0x00808de0).
@@ -1240,9 +1243,6 @@ private:
     /// CMSG_CAST_SPELL from the player at a unit, at none, or at an item
     /// (0x0080ac90).
     void sendPlayerCast(uint32_t spellId, uint64_t target, uint64_t item = 0);
-    /// 0x0080ac90 before it sends: stand up, get down, leave a form the
-    /// spell may not be cast in.
-    void readyPlayerForCast(uint32_t spellId);
     /// 0x0080c790: the weapon in hand the player's spell with Attributes
     /// 0x200 puts its temporary enchantment on, 0 for none.
     uint64_t enchantWeapon(uint32_t spellId) const;

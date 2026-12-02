@@ -3016,6 +3016,21 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
 
 void InventoryHandler::sendUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t itemGuid,
                                    uint32_t spellId, uint64_t targetGuid, uint64_t itemTargetGuid) {
+    // T580: the use goes out through 0x0080ac90 as a cast does, so the player
+    // stands, gets down (autoDismount, unless the spell has Attributes
+    // 0x1000000) and leaves a form first - a hearthstone from the saddle.
+    // Mounted, only where the cast check lets it get down (autoDismount /
+    // autoDismountFlying, 0x00739650); else it goes as before and the realm
+    // refuses it.
+    bool mayReady = !owner_.isMounted();
+    if (!mayReady) {
+        const auto me = owner_.getEntityManager().getEntity(owner_.getPlayerGuid());
+        const auto* unit = me && me->isUnit() ? static_cast<const Unit*>(me.get()) : nullptr;
+        mayReady = unit && unit_target::wouldDismount(unit->getUnitFlags(), owner_.isPlayerFlying(),
+                                                      addons::storedCVarValue("autoDismount", "1") != "0",
+                                                      addons::storedCVarValue("autoDismountFlying", "0") != "0");
+    }
+    if (spellId != 0 && mayReady && owner_.getSpellHandler()) owner_.getSpellHandler()->readyPlayerForCast(spellId);
     // 0x0080b2ad: the use carries the pending cast's count, the counter the
     // spell casts step (0x00805010).
     const uint8_t castCount = owner_.getSpellHandler() ? owner_.getSpellHandler()->nextCastCount() : 0;

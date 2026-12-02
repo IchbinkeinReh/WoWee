@@ -10382,6 +10382,27 @@ TEST_CASE("using an item raises UNIT_SPELLCAST_SENT (T423)", "[replay][interface
     CHECK(ui.is("sent ~= nil and sent:sub(1, 13) == 'player/Drink/'"));
 }
 
+// T580: the use goes out through 0x0080ac90 as a cast does, which gets the
+// player down first (autoDismount) - the hearthstone from the saddle.
+TEST_CASE("using an item while mounted gets the player down first (T580)", "[replay][interface]") {
+    constexpr uint64_t kStone = 0x4000000000000B32ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100},
+                   {UF::UNIT_FIELD_MOUNTDISPLAYID, 2404}});
+    Interface ui(s);
+    s.setConnected(true);
+    auto& gh = s.handler();
+    REQUIRE(gh.isMounted());
+    carryForAuction(s, 0, kStone, 6948, 1);
+    auto& info = gh.itemInfoCacheRef()[6948];
+    info.spells[0].spellId = 8690;
+    info.spells[0].spellTrigger = 0;
+    gh.spellNameCacheRef()[8690].name = "Hearthstone";
+    ui.run("UseContainerItem(0, 1)");
+    CHECK(s.sent().of(Opcode::CMSG_CANCEL_MOUNT_AURA).size() == 1);
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).size() == 1);
+}
+
 // FIXER CL: 0x006dbd00 reads the name by its length, then the byte
 // ResurrectHasSickness answers and the byte ResurrectHasTimer answers;
 // 0x006d8680 turns a summon down at once while dead.
