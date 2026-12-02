@@ -1274,6 +1274,9 @@ EntityController::UnitFieldUpdateResult EntityController::applyUnitFieldsOnUpdat
                 if (was != now) {
                     pendingEvents_.emit(now ? "PLAYER_REGEN_DISABLED"
                                             : "PLAYER_REGEN_ENABLED", {});
+                    // 0x00524600: then the key binding mode (0x005206e0),
+                    // UPDATE_BINDINGS when it moves.
+                    if (owner_.moveBindingMode(now)) pendingEvents_.emit("UPDATE_BINDINGS", {});
                 }
             }
             // 0x0073c330: the player's pet (charmed or else summoned by the

@@ -293,6 +293,44 @@ TEST_CASE("an attack is asked for at any distance and said too far by the server
     s.handler().setAddonEventCallback({});
 }
 
+// 0x005206e0 -> 0x0055e550(1, on): the binding set's mode bit 1 follows the
+// player's swing, repeat and fight; UPDATE_BINDINGS when it moves.
+TEST_CASE("the binding mode follows the fight (0x005206e0)", "[replay][playtest]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181}, {UF::UNIT_FIELD_FLAGS, 0x8}});
+    constexpr uint64_t kBoar = 0xF130005D7C000002ull;
+    s.receive(UpdateObject().create(kBoar, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 100},
+                                     {UF::UNIT_FIELD_MAXHEALTH, 100},
+                                     {UF::UNIT_FIELD_FACTIONTEMPLATE, 14}}));
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& event, const std::vector<std::string>&) {
+        if (event == "UPDATE_BINDINGS" || event.rfind("PLAYER_REGEN", 0) == 0 || event == "PLAYER_ENTER_COMBAT" ||
+            event == "PLAYER_LEAVE_COMBAT")
+            events.push_back(event);
+    });
+    using Heard = std::vector<std::string>;
+    wowee::network::Packet start(wowee::game::wireOpcode(Opcode::SMSG_ATTACKSTART));
+    start.writeUInt64(Session::kPlayerGuid);
+    start.writeUInt64(kBoar);
+    s.receive(start);
+    CHECK(events == Heard{"PLAYER_ENTER_COMBAT", "UPDATE_BINDINGS"});
+    events.clear();
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_FLAGS, 0x80008}}));
+    CHECK(events == Heard{"PLAYER_REGEN_DISABLED"});
+    events.clear();
+    wowee::network::Packet stop(wowee::game::wireOpcode(Opcode::SMSG_ATTACKSTOP));
+    stop.writePackedGuid(Session::kPlayerGuid);
+    stop.writePackedGuid(kBoar);
+    stop.writeUInt32(0);
+    s.receive(stop);
+    CHECK(events == Heard{"PLAYER_LEAVE_COMBAT"});
+    events.clear();
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::UNIT_FIELD_FLAGS, 0x8}}));
+    CHECK(events == Heard{"PLAYER_REGEN_ENABLED", "UPDATE_BINDINGS"});
+    s.handler().setAddonEventCallback({});
+}
+
 // WoWee turned attacker and victim toward each other at ATTACKSTART and kept
 // every hostile attacker facing the player each frame.
 TEST_CASE("an attack start turns no one (0x00756800 case 0x143)", "[replay][playtest]") {

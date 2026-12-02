@@ -2274,6 +2274,8 @@ void GameHandler::stopAutoRepeat(bool tellServer) {
     autoRepeating_ = false;
     autoRepeatSpellId_ = 0;
     fireAddonEvent("STOP_AUTOREPEAT_SPELL", {});
+    // 0x006cf2a0: +0x1858's repeat bits cleared, the binding mode judged.
+    judgeBindingMode();
 }
 
 namespace {

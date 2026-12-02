@@ -4092,6 +4092,15 @@ public:
     /// player comes into the world in (0x00528010, event 0x98).
     [[nodiscard]] bool playerFights() const;
     void sayFightOnEntry();
+    /// The key binding set's mode bit 1 (0x005206e0 -> 0x0055e550(1, on)):
+    /// on while the player fights (`fights`), its Auto Shot or wand repeats
+    /// (+0x1858 & 2) or it swings at a unit (+0xa20, 0x0071af90). Whether it
+    /// changed; UPDATE_BINDINGS (0x177) is said for a change.
+    [[nodiscard]] bool moveBindingMode(bool fights);
+    /// moveBindingMode with the player's own fight flag, saying
+    /// UPDATE_BINDINGS for a change - at an attack's start or stop, a repeat's
+    /// start or stop and a world entry in a fight.
+    void judgeBindingMode();
     /// The vehicle part of the world entry list (0x00528010 -> 0x00757180):
     /// VEHICLE_ANGLE_SHOW and VEHICLE_POWER_SHOW with nothing (0x0074c5a0(0,
     /// 0)), then, while the player is itself a vehicle, PLAYER_GAINS_VEHICLE_DATA
@@ -5252,7 +5261,12 @@ public:
     void setAutoRepeating(bool on) { autoRepeating_ = on; if (!on) autoRepeatSpellId_ = 0; }
     /// The repeating spell started (0x007fe130 answers it), which
     /// IsAutoRepeatSpell compares against.
-    void startAutoRepeat(uint32_t spellId) { autoRepeating_ = true; autoRepeatSpellId_ = spellId; }
+    /// 0x006e4950 sets +0x1858 bit 2 and judges the binding mode.
+    void startAutoRepeat(uint32_t spellId) {
+        autoRepeating_ = true;
+        autoRepeatSpellId_ = spellId;
+        judgeBindingMode();
+    }
     [[nodiscard]] uint32_t autoRepeatSpellId() const { return autoRepeating_ ? autoRepeatSpellId_ : 0; }
     /// 0x00807560: a running auto-repeat spell (Auto Shot, Shoot) stopped -
     /// CMSG_CANCEL_AUTO_REPEAT_SPELL first when `tellServer`, then
@@ -7064,6 +7078,9 @@ private:
     [[nodiscard]] bool unitsCooperateGiven(uint64_t a, uint64_t b, std::optional<bool> aMayAttackB) const;
     bool autoRepeating_ = false;
     uint32_t autoRepeatSpellId_ = 0;
+    /// The binding set's mode bit 1 (+0x134 & 2), kept across world loads
+    /// as the binding set is.
+    bool bindingModeFight_ = false;
     // Dead: autoTargetAttacker moved to CombatHandler
 
     /**

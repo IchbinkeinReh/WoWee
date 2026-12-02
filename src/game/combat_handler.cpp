@@ -905,6 +905,8 @@ void CombatHandler::handleAttackStart(network::Packet& packet) {
         attack_.started(data.victimGuid);
         if (owner_.addonEventCallbackRef())
             owner_.addonEventCallbackRef()("PLAYER_ENTER_COMBAT", {});
+        // 0x00756800: then the binding mode judged (0x005206e0).
+        owner_.judgeBindingMode();
     } else if (data.victimGuid == owner_.getPlayerGuid() && data.attackerGuid != 0) {
         // The attacker is kept as a hostile one. 0x00756800 case 0x143 asks
         // nothing to be said here - a unit reaching for the player says
@@ -931,6 +933,7 @@ void CombatHandler::handleAttackStop(network::Packet& packet) {
     if (data.attackerGuid == owner_.getPlayerGuid()) {
         attack_.stopped();
         if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("PLAYER_LEAVE_COMBAT", {});
+        owner_.judgeBindingMode();
     } else if (data.victimGuid == owner_.getPlayerGuid()) {
         hostileAttackers_.erase(data.attackerGuid);
     }

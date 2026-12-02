@@ -4716,7 +4716,24 @@ bool GameHandler::playerFights() const {
 }
 
 void GameHandler::sayFightOnEntry() {
-    if (playerFights()) fireAddonEvent("PLAYER_REGEN_DISABLED", {});
+    // 0x00528010: event 0x98, then the binding mode judged (0x005206e0).
+    if (!playerFights()) return;
+    fireAddonEvent("PLAYER_REGEN_DISABLED", {});
+    judgeBindingMode();
+}
+
+bool GameHandler::moveBindingMode(bool fights) {
+    // 0x005206e0: the player's UNIT_FLAG_IN_COMBAT, its repeating shot
+    // (+0x1858 & 2) or its swing's unit (+0xa20); 0x0055e550 says 0x177
+    // only when the bit's effective state moves.
+    const bool on = fights || autoRepeatSpellId() != 0 || isAutoAttacking();
+    if (on == bindingModeFight_) return false;
+    bindingModeFight_ = on;
+    return true;
+}
+
+void GameHandler::judgeBindingMode() {
+    if (moveBindingMode(playerFights())) fireAddonEvent("UPDATE_BINDINGS", {});
 }
 
 void GameHandler::sayVehicleOnEntry() {
