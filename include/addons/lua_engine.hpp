@@ -280,6 +280,13 @@ public:
     /// a binding - which is the whole reason a dialog can be typed into. A
     /// repeat is the frame's that holds the key and runs nothing.
     bool dispatchFrameKey(int sdlKeycode, bool down, bool repeat = false);
+    /// A shift, control or alt key that reached the world frame - no edit box
+    /// and no keyboard frame took it (0x004f6ae0 / 0x004f6b70: keys 0-5,
+    /// MODIFIER_STATE_CHANGED with 1 / 0). Its release says 0 only when the
+    /// press was the world frame's (0x00494490). Not a modifier: nothing.
+    void worldFrameModifierKey(int sdlKeycode, bool down);
+    /// 'LSHIFT' .. 'RALT' for the six modifier keys (0x004f5fb0), else null.
+    [[nodiscard]] static const char* modifierKeyName(int sdlKeycode);
 
     /// A typed character, for a frame that asked for the keyboard and is not an
     /// edit box. OnChar is where a dialog reads digits: StackSplitFrame's own
@@ -487,6 +494,8 @@ private:
     [[nodiscard]] uint32_t topKeyboardFrame(const char* script, const char* orScript = nullptr);
     /// The frame that took each key now down (0x004943c0, CSimpleTop +0x80).
     std::unordered_map<int, uint32_t> frameKeysHeld_;
+    /// The modifier keys whose press the world frame took (one bit each).
+    uint8_t worldModifiersHeld_ = 0;
     /// Runs a binding command's script. False when it has none, or it failed.
     bool runBindingScript(const std::string& command, bool down);
 

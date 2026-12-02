@@ -1191,6 +1191,36 @@ TEST_CASE("a key a frame takes is nobody else's until it is let go of", "[replay
     input.update();
 }
 
+// Row 209: MODIFIER_STATE_CHANGED is the world frame's (0x004f6ae0 / 0x004f6b70). A keyboard
+// frame's OnKeyDown has the modifier as any key (0x0048fb80), and its release is that frame's.
+TEST_CASE("a modifier says its state only when the world frame has it", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("said, keys = {}, {} e = CreateFrame('Frame') e:RegisterEvent('MODIFIER_STATE_CHANGED') "
+           "e:SetScript('OnEvent', function(_, _, k, v) said[#said + 1] = k .. v end) "
+           "f = CreateFrame('Frame', 'MapFrame') f:SetAllPoints() f:EnableKeyboard(true) "
+           "f:SetScript('OnKeyDown', function(_, k) keys[#keys + 1] = k end) f:Hide()");
+    ui.layout();
+    // No frame: down and up both said.
+    CHECK_FALSE(ui.engine.dispatchFrameKey(SDLK_LSHIFT, true));
+    ui.engine.worldFrameModifierKey(SDLK_LSHIFT, true);
+    CHECK_FALSE(ui.engine.dispatchFrameKey(SDLK_LSHIFT, false));
+    ui.engine.worldFrameModifierKey(SDLK_LSHIFT, false);
+    CHECK(ui.is("#said == 2 and said[1] == 'LSHIFT1' and said[2] == 'LSHIFT0'"));
+    // A release whose press the world frame did not have says nothing; nor does a plain key.
+    ui.engine.worldFrameModifierKey(SDLK_RALT, false);
+    ui.engine.worldFrameModifierKey('w', true);
+    CHECK(ui.is("#said == 2"));
+    // Under a keyboard frame the press is the frame's, by name, and its release too.
+    ui.run("f:Show()");
+    ui.layout();
+    CHECK(ui.engine.dispatchFrameKey(SDLK_LCTRL, true));
+    CHECK(ui.engine.dispatchFrameKey(SDLK_LCTRL, false));
+    ui.engine.worldFrameModifierKey(SDLK_LCTRL, false);
+    CHECK(ui.is("#keys == 1 and keys[1] == 'LCTRL' and #said == 2"));
+}
+
 // P77: a scroll frame's range is the one it has told of (0x0096b4c0), so what scrolls by it and
 // its scroll bar go by the same one - the macro window, whose box grows with its text.
 TEST_CASE("a scroll frame answers the range it has told of", "[replay][interface]") {

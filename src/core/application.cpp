@@ -2947,49 +2947,10 @@ void Application::run() {
                     }
                 }
             }
-            // Debug controls
-            else if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) {
-                // Shift, control and alt announce themselves. The interface
-                // watches these to swap what a tooltip shows and what a
-                // click will do - item comparison appears on shift, and an
-                // action button's self-cast indicator on alt. Four frames
-                // listen and none had ever been told.
-                if (addonManager_ && addonsLoaded_) {
-                    const char* modName = nullptr;
-                    switch (event.key.key) {
-                        case SDLK_LSHIFT: modName = "LSHIFT"; break;
-                        case SDLK_RSHIFT: modName = "RSHIFT"; break;
-                        case SDLK_LCTRL:  modName = "LCTRL";  break;
-                        case SDLK_RCTRL:  modName = "RCTRL";  break;
-                        case SDLK_LALT:   modName = "LALT";   break;
-                        case SDLK_RALT:   modName = "RALT";   break;
-                        default: break;
-                    }
-                    // Repeats are not changes: holding shift sends a stream
-                    // of key-downs and the interface would rebuild every
-                    // tooltip in the game for each one.
-                    if (modName && event.key.repeat == 0) {
-                        // Said once for shift going down, upstream of any
-                        // tooltip. IsModifiedClick(COMPAREITEMS) answered false
-                        // through two runs in which the key was pressed, which
-                        // is either a key this client never sees or a question
-                        // nothing asks again once the tooltip is already up.
-                        // This separates them: a line here and no matching
-                        // true from the gate means the event arrives and
-                        // nothing acts on it.
-                        static bool saidShift = false;
-                        if (!saidShift && event.type == SDL_EVENT_KEY_DOWN &&
-                            (modName[1] == 'S')) {
-                            saidShift = true;
-                            LOG_WARNING("MODIFIER_STATE_CHANGED fired for ",
-                                        modName, " down - the client sees shift");
-                        }
-                        addonManager_->fireEvent(
-                            "MODIFIER_STATE_CHANGED",
-                            {modName, event.type == SDL_EVENT_KEY_DOWN ? "1" : "0"});
-                    }
-                }
-            }
+            // Shift, control and alt announce themselves with
+            // MODIFIER_STATE_CHANGED, but only from the world frame (0x004f6ae0
+            // / 0x004f6b70): below, once no edit box and no keyboard frame took
+            // the press - see LuaEngine::worldFrameModifierKey.
             // The release of a key that went down on a SPELL, ITEM, MACRO or
             // CLICK binding, which acts as the key comes up (0x00563150). The
             // press is what recorded it, so a release nothing pressed is
@@ -3004,6 +2965,7 @@ void Application::run() {
                     // skipped. Its own press's alone, whatever has the
                     // keyboard by then (0x00494490).
                     if (engine->dispatchFrameKey(event.key.key, false)) continue;
+                    engine->worldFrameModifierKey(event.key.key, false);
                     (void)engine->dispatchBindingKey(event.key.key, false, false, false,
                                                      false, false);
                 }
@@ -3096,6 +3058,11 @@ void Application::run() {
                             continue;
                         }
                     }
+                    // The world frame's: a modifier says MODIFIER_STATE_CHANGED
+                    // (0x004f6ae0), once per press - a repeat goes to the
+                    // frame that holds the key and runs nothing (0x00494530).
+                    if (auto* engine = addonManager_->getLuaEngine(); engine && !event.key.repeat)
+                        engine->worldFrameModifierKey(event.key.key, true);
                     // Then whatever the interface has bound to the key.
                     //
                     // Last of the three, because a focused edit box and an

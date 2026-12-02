@@ -18959,7 +18959,11 @@ void LuaEngine::dispatchFrameChar(const char* utf8) {
 bool LuaEngine::dispatchFrameKey(int sdlKeycode, bool down, bool repeat) {
     taint::Quiet quiet;   // as dispatchText
     if (!L_) return false;
-    const std::string key = wowKeyName(sdlKeycode);
+    // The modifiers too: a keyboard frame's OnKeyDown has 'LSHIFT' as any
+    // other key (0x0048fb80 names it by 0x0048ee40), and keeps it from the
+    // world frame.
+    const char* modifier = modifierKeyName(sdlKeycode);
+    const std::string key = modifier ? std::string(modifier) : wowKeyName(sdlKeycode);
     if (key.empty()) return false;
 
     // 0x00494490: the release is the frame's that took the press, with or
@@ -18989,6 +18993,37 @@ bool LuaEngine::dispatchFrameKey(int sdlKeycode, bool down, bool repeat) {
     if (taken) frameKeysHeld_[sdlKeycode] = id;
     callFrameScript(id, "OnKeyDown", key.c_str());
     return taken;
+}
+
+const char* LuaEngine::modifierKeyName(int sdlKeycode) {
+    switch (sdlKeycode) {
+        case SDLK_LSHIFT: return "LSHIFT";
+        case SDLK_RSHIFT: return "RSHIFT";
+        case SDLK_LCTRL:  return "LCTRL";
+        case SDLK_RCTRL:  return "RCTRL";
+        case SDLK_LALT:   return "LALT";
+        case SDLK_RALT:   return "RALT";
+        default:          return nullptr;
+    }
+}
+
+void LuaEngine::worldFrameModifierKey(int sdlKeycode, bool down) {
+    const char* name = modifierKeyName(sdlKeycode);
+    if (!name) return;
+    // One bit per key, by the place of its name (0x004f5fb0's order).
+    static constexpr int kKeys[] = {SDLK_LSHIFT, SDLK_RSHIFT, SDLK_LCTRL, SDLK_RCTRL, SDLK_LALT, SDLK_RALT};
+    uint8_t bit = 0;
+    for (int i = 0; i < 6; ++i)
+        if (kKeys[i] == sdlKeycode) bit = static_cast<uint8_t>(1u << i);
+    if (down) {
+        worldModifiersHeld_ |= bit;
+    } else {
+        // 0x00494490: the release goes to the frame that took the press - an
+        // edit box's or a keyboard frame's press says nothing when let go.
+        if ((worldModifiersHeld_ & bit) == 0) return;
+        worldModifiersHeld_ &= static_cast<uint8_t>(~bit);
+    }
+    fireEvent("MODIFIER_STATE_CHANGED", {name, down ? "1" : "0"});
 }
 
 void LuaEngine::walkEditHistory(bool on) {
