@@ -1613,7 +1613,15 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
         // 0x006e7f50 (ahead of PLAYER_LOGIN in 0x00528010) builds the book
         // again (0x0053ca70(1, 0, 1): SPELLS_CHANGED), sorts the companions
         // (0x0053cec0: COMPANION_UPDATE with no argument, only with some
-        // held) and sets every action slot (ACTIONBAR_SLOT_CHANGED 0).
+        // held) and sets every action slot (ACTIONBAR_SLOT_CHANGED 0). In a
+        // form (0x00721ca0: a form whose SpellShapeshiftForm row lacks flag
+        // 1) it then rescans what can be cast (0x0053cf10:
+        // UPDATE_SHAPESHIFT_USABLE - the stance states start unset -,
+        // SPELL_UPDATE_USABLE), redraws the bars (0x0053b480:
+        // ACTIONBAR_UPDATE_STATE, CURRENT_SPELL_CAST_CHANGED), takes the
+        // form's bonus bar (0x005abac0, 0x005a83c0 from offset 0:
+        // UPDATE_BONUS_ACTIONBAR for a form that has one) and says
+        // UPDATE_SHAPESHIFT_FORM (0x179).
         if (gameHandler_ && gameHandler_->getPlayerGuid() != 0) {
             addonManager_->fireEvent("SPELLS_CHANGED");
             addonManager_->fireEvent("PVPQUEUE_ANYWHERE_UPDATE_AVAILABLE");
@@ -1624,6 +1632,17 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
             if (!gameHandler_->getCompanions(true).empty() || !gameHandler_->getCompanions(false).empty())
                 addonManager_->fireEvent("COMPANION_UPDATE");
             addonManager_->fireEvent("ACTIONBAR_SLOT_CHANGED", {"0"});
+            const uint8_t form = gameHandler_->getShapeshiftFormId();
+            const auto* formRow = form != 0 ? gameHandler_->shapeshiftFormRow(form) : nullptr;
+            if (form != 0 && (!formRow || (formRow->flags & 0x1u) == 0)) {
+                addonManager_->fireEvent("UPDATE_SHAPESHIFT_USABLE");
+                addonManager_->fireEvent("SPELL_UPDATE_USABLE");
+                addonManager_->fireEvent("ACTIONBAR_UPDATE_STATE");
+                addonManager_->fireEvent("CURRENT_SPELL_CAST_CHANGED");
+                for (const char* event : game::bonusBarOffsetEvents(0, gameHandler_->getBonusActionBarOffset()))
+                    addonManager_->fireEvent(event);
+                addonManager_->fireEvent("UPDATE_SHAPESHIFT_FORM");
+            }
         }
         addonManager_->fireEvent("PLAYER_LOGIN");
         addonManager_->fireEvent("PLAYER_ENTERING_WORLD");
