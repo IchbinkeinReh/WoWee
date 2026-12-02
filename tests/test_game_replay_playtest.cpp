@@ -3271,6 +3271,12 @@ TEST_CASE("a player's aura that comes or goes names its action slots", "[replay]
     gh.setActionBarSlot(2, wowee::game::ActionBarSlot::SPELL, kSpell);
     gh.setActionBarSlot(40, wowee::game::ActionBarSlot::SPELL, kSpell);
     gh.setActionBarSlot(5, wowee::game::ActionBarSlot::SPELL, kOther);
+    // A macro showing the spell counts (0x005a89f0); one showing another, or
+    // an item slot, does not.
+    gh.setActionBarSlot(7, wowee::game::ActionBarSlot::MACRO, 21);
+    gh.setActionBarSlot(8, wowee::game::ActionBarSlot::MACRO, 22);
+    gh.setActionBarSlot(9, wowee::game::ActionBarSlot::ITEM, 6948);
+    gh.setMacroShownSpellResolver([](uint32_t macro) -> uint32_t { return macro == 21 ? kSpell : kOther; });
     std::vector<std::string> slots;
     gh.setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
         if (name == "ACTIONBAR_SLOT_CHANGED") slots.push_back(args.empty() ? "-" : args[0]);
@@ -3288,13 +3294,14 @@ TEST_CASE("a player's aura that comes or goes names its action slots", "[replay]
         s.receive(p);
     };
     aura(kSpell);
-    CHECK(slots == std::vector<std::string>{"3", "41"});
+    CHECK(slots == std::vector<std::string>{"3", "8", "41"});
     slots.clear();
     aura(kSpell);   // the same aura again: nothing came or went
     CHECK(slots.empty());
     aura(0);
-    CHECK(slots == std::vector<std::string>{"3", "41"});
+    CHECK(slots == std::vector<std::string>{"3", "8", "41"});
     gh.setAddonEventCallback({});
+    gh.setMacroShownSpellResolver({});
 }
 
 // 0x005c4ef0

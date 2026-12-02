@@ -650,6 +650,14 @@ public:
     std::string getRandomPropertyName(int32_t id) const {
         return randomPropertyNameResolver_ ? randomPropertyNameResolver_(id) : std::string{};
     }
+    /// The spell a macro shows as 0x005a89f0 answers for 0x005a8c30: none
+    /// (0) for a macro showing an item (+0x568) or a pet's spell (+0x56c).
+    /// The interface keeps what macros show, so it answers.
+    using MacroShownSpellResolver = std::function<uint32_t(uint32_t)>;
+    void setMacroShownSpellResolver(MacroShownSpellResolver r) { macroShownSpellResolver_ = std::move(r); }
+    uint32_t macroShownSpell(uint32_t macroId) const {
+        return macroShownSpellResolver_ ? macroShownSpellResolver_(macroId) : 0;
+    }
 
     /// What an item is *called* wherever a rolled property is known: the plain
     /// name with the property beside it through ITEM_SUFFIX_TEMPLATE.  The
@@ -7350,6 +7358,7 @@ private:
     ItemIconPathResolver itemIconPathResolver_;
     SpellDataResolver spellDataResolver_;
     RandomPropertyNameResolver randomPropertyNameResolver_;
+    MacroShownSpellResolver macroShownSpellResolver_;
     RandomStatResolver randomStatResolver_;
     EmoteAnimCallback emoteAnimCallback_;
     MountSpecialCallback mountSpecialCallback_;

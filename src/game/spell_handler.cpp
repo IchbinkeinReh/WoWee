@@ -6301,13 +6301,20 @@ void SpellHandler::handleAuraUpdate(network::Packet& packet, bool isAll) {
         if (!playerAuraChanges.empty() && owner_.addonEventCallbackRef()) {
             // First, for each aura spell that came or went, every action
             // slot that casts it says so (0x005aab10: ACTIONBAR_SLOT_CHANGED
-            // with the slot). Here the slots holding the spell itself; a
-            // macro or item showing it is not looked through.
+            // with the slot). The slot's spell is 0x005a8c30's: the spell
+            // itself, or what a macro shows (0x005a89f0) unless that is an
+            // item or a pet's spell; an item slot answers no spell there
+            // (0x005a89b0 gives the item, not its spell).
             const auto& bar = owner_.getActionBar();
+            const auto slotSpell = [&](const ActionBarSlot& slot) -> uint32_t {
+                if (slot.type == ActionBarSlot::SPELL) return slot.id;
+                if (slot.type == ActionBarSlot::MACRO) return owner_.macroShownSpell(slot.id);
+                return 0;
+            };
             for (const uint32_t spell : playerAuraChanges) {
                 if (spell == 0) continue;
                 for (size_t i = 0; i < bar.size() && i < 0x90; ++i)
-                    if (bar[i].type == ActionBarSlot::SPELL && bar[i].id == spell)
+                    if (slotSpell(bar[i]) == spell)
                         owner_.addonEventCallbackRef()("ACTIONBAR_SLOT_CHANGED", {std::to_string(i + 1)});
             }
             const auto forms = owner_.stanceBarSpells();

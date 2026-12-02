@@ -11997,7 +11997,10 @@ static int lua_wowee_fireOnLoad(lua_State* L) {
 LuaEngine::LuaEngine() = default;
 
 LuaEngine::~LuaEngine() {
-    if (gameHandler_) gameHandler_->setAccountDataBridge({});
+    if (gameHandler_) {
+        gameHandler_->setAccountDataBridge({});
+        gameHandler_->setMacroShownSpellResolver({});
+    }
     shutdown();
 }
 
@@ -12143,6 +12146,15 @@ void LuaEngine::setGameHandler(game::GameHandler* handler) {
             if (!L_) return;
             taint::Quiet quiet;
             clearCursor(L_);
+        });
+        // 0x005a89f0: a macro's shown spell, unless it shows an item
+        // (+0x568) or a pet's spell (+0x56c).
+        handler->setMacroShownSpellResolver([this](uint32_t macroId) -> uint32_t {
+            if (!L_ || !gameHandler_) return 0;
+            MacroShownState shown;
+            if (!macroShownState(L_, gameHandler_, macroId, shown)) return 0;
+            if (shown.item != 0 || shown.petSpell || shown.spell <= 0) return 0;
+            return static_cast<uint32_t>(shown.spell);
         });
     }
     if (L_) {
