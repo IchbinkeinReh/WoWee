@@ -6208,6 +6208,53 @@ TEST_CASE("READY_CHECK_FINISHED from the server says 0, from a group list 1 (0x0
     s.handler().setAddonEventCallback({});
 }
 
+// 0x00574880's other branch: a raid list (same leader) that takes members
+// away ends a running check when no online member is left waiting - the
+// initiator's summary and MSG_RAID_READY_CHECK_FINISHED follow (0x00573390).
+TEST_CASE("a raid list that drops the last waiting member ends the ready check (0x00574880)", "[replay][playtest]") {
+    Session s;
+    s.setConnected(true);
+    spawnPlayer(s);
+    uint32_t counter = 0;
+    const auto list = [&](const std::vector<uint64_t>& members) {
+        wowee::network::Packet group(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+        group.writeUInt8(2);
+        for (int i = 0; i < 3; ++i) group.writeUInt8(0);
+        group.writeUInt64(0x1234);
+        group.writeUInt32(++counter);
+        group.writeUInt32(static_cast<uint32_t>(members.size()));
+        for (const uint64_t guid : members) {
+            group.writeString(guid == 0x778 ? "Nahbert" : (guid == 0x779 ? "Fernbert" : "Mittbert"));
+            group.writeUInt64(guid);
+            group.writeUInt8(1);  // online
+            group.writeUInt8(0);
+            group.writeUInt8(0);
+            group.writeUInt8(0);
+        }
+        group.writeUInt64(Session::kPlayerGuid);
+        for (int i = 0; i < 12; ++i) group.writeUInt8(0);
+        s.receive(group);
+    };
+    list({0x778, 0x779, 0x77a});
+    wowee::network::Packet start(wowee::game::wireOpcode(Opcode::MSG_RAID_READY_CHECK));
+    start.writeUInt64(Session::kPlayerGuid);
+    s.receive(start);
+    wowee::network::Packet answer(wowee::game::wireOpcode(Opcode::MSG_RAID_READY_CHECK_CONFIRM));
+    answer.writeUInt64(0x778);
+    answer.writeUInt8(1);
+    s.receive(answer);
+    // 0x77a leaves while 0x779 still waits: the check runs on.
+    list({0x778, 0x779});
+    s.handler().update(0.016f);
+    CHECK(s.handler().getReadyCheckSecondsLeft() > 0);
+    CHECK(s.sent().of(Opcode::MSG_RAID_READY_CHECK_FINISHED).empty());
+    // The last waiting member leaves: it ends at once.
+    list({0x778});
+    s.handler().update(0.016f);
+    CHECK(s.handler().getReadyCheckSecondsLeft() == 0);
+    CHECK(s.sent().of(Opcode::MSG_RAID_READY_CHECK_FINISHED).size() == 1);
+}
+
 // T566: an item answered in one run is known in the next at once, nothing
 // asked (12340's itemcache.wdb, 0x0067cdd0 / 0x0066a980); a not-found answer
 // drops it from the file (0x0067cbd0), and a new cache version from the realm

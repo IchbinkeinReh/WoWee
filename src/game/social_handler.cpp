@@ -3456,6 +3456,30 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
         readyCheckInitiatorGuid_ = 0;
         if (owner_.addonEventCallbackRef())
             owner_.addonEventCallbackRef()("READY_CHECK_FINISHED", {"1"});
+    } else if (readyCheckRunning() && leadsOrAssists(partyData, owner_.getPlayerGuid())) {
+        // Its other branch (a raid kept, same leader): when this list took
+        // members away - the player's party slots shrank (the handler's own
+        // call, :7149) or rows left the raid roster (0x00574f10's) - and the
+        // player leads or assists (0x00572740), a check with no online member
+        // still waiting ends at once: the deadline a moment into the past,
+        // then 0x00573390's summary for the initiator, as the confirm handler
+        // does for the last answer.
+        bool removed = partySlotsOf(partyData, owner_.getPlayerGuid()).size() < prevSlots.size();
+        for (const auto& before : prevMembers) {
+            if (removed) break;
+            removed = std::none_of(partyData.members.begin(), partyData.members.end(),
+                                   [&before](const GroupMember& m) { return m.guid == before.guid; });
+        }
+        // The roster's rows include the player (still waiting when an
+        // assistant has not answered).
+        const auto self = readyCheckAnswers_.find(owner_.getPlayerGuid());
+        bool anyWaiting = self != readyCheckAnswers_.end() && self->second.waiting;
+        for (const auto& member : partyData.members) {
+            auto it = readyCheckAnswers_.find(member.guid);
+            if (member.isOnline && it != readyCheckAnswers_.end() && it->second.waiting) anyWaiting = true;
+        }
+        if (removed && !anyWaiting)
+            readyCheckDeadline_ = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
     }
 }
 
