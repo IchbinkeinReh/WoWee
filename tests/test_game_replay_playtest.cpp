@@ -3744,6 +3744,16 @@ TEST_CASE("a group list resent keeps its members' stats (T590)", "[replay][playt
         s.receive(group);
     };
     groupList(1);
+    {
+        // A new member's block: health and power 1 of 1 (0x0052d410).
+        REQUIRE(gh.getPartyData().members.size() == 1);
+        const auto& fresh = gh.getPartyData().members.front();
+        CHECK(fresh.curHealth == 1);
+        CHECK(fresh.maxHealth == 1);
+        CHECK(fresh.curPower == 1);
+        CHECK(fresh.maxPower == 1);
+        CHECK(fresh.level == 0);
+    }
     wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_PARTY_MEMBER_STATS));
     p.writePackedGuid(kMember);
     p.writeUInt32(0x0002 | 0x0004 | 0x0040);

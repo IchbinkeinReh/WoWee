@@ -3178,11 +3178,20 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
     if (!parsed) return;
     // The members named again keep their stats (T590): an out-of-sight
     // member read 0/0 health after every list until a stats packet came.
+    // A new member's block starts empty with health and power 1 of 1
+    // (0x0052d410 for a party slot, 0x00574f10 for a raid row), which
+    // UnitHealth and its kin read until the stats come.
     for (auto& member : partyData.members) {
+        bool listed = false;
         for (const auto& before : prevMembers) {
             if (before.guid != member.guid) continue;
             keepMemberStats(member, before);
+            listed = true;
             break;
+        }
+        if (!listed) {
+            member.curHealth = member.maxHealth = 1;
+            member.curPower = member.maxPower = 1;
         }
     }
     // 0x006d8870 empties the party slots (0x0052d6e0(0)) and fills them again

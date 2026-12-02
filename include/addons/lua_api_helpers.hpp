@@ -1590,15 +1590,6 @@ inline int pushItemCopyCooldown(lua_State* L, game::GameHandler* gh, uint32_t it
     return 3;
 }
 
-// Find GroupMember data for a GUID (for party members out of entity range)
-inline const game::GroupMember* findPartyMember(game::GameHandler* gh, uint64_t guid) {
-    if (!gh || guid == 0) return nullptr;
-    for (const auto& m : gh->getPartyData().members) {
-        if (m.guid == guid && m.hasPartyStats) return &m;
-    }
-    return nullptr;
-}
-
 /// The member whose pet this is, while the member is online - the record
 /// 0x00513cb0 (0x0052bf80) finds for a pet out of sight: slot taken, status
 /// +8 bit 1, the stats' pet guid (+0x160). Found by V in code.
@@ -1612,16 +1603,23 @@ inline const game::GroupMember* findPartyMemberPet(game::GameHandler* gh, uint64
 
 /// A group member by guid from the roster alone, stats or no stats.
 ///
-/// Who is in the group and what they are called come with SMSG_GROUP_LIST;
-/// findPartyMember waits for SMSG_PARTY_MEMBER_STATS as well, which an offline
-/// member may never get. UnitExists("party1") and UnitName("party1") read the
-/// roster, so an offline or distant member's frame shows, with their name.
+/// Who is in the group and what they are called come with SMSG_GROUP_LIST.
+/// UnitExists("party1") and UnitName("party1") read the roster, so an offline
+/// or distant member's frame shows, with their name.
 inline const game::GroupMember* findRosterMember(game::GameHandler* gh, uint64_t guid) {
     if (!gh || guid == 0) return nullptr;
     for (const auto& m : gh->getPartyData().members) {
         if (m.guid == guid) return &m;
     }
     return nullptr;
+}
+
+/// A member's stats out of sight. Every member listed has its stats block,
+/// stats packet or not: 0x00513c30 finds the party slot's (0x0052bee0) or the
+/// raid row's (0x005727b0) by guid alone, and a new one holds health and
+/// power 1 of 1 (0x0052d410) - so it is the roster's member.
+inline const game::GroupMember* findPartyMember(game::GameHandler* gh, uint64_t guid) {
+    return findRosterMember(gh, guid);
 }
 
 /// The talent at a position in the tree, by the tab and index FrameXML counts
