@@ -1090,7 +1090,9 @@ void GameHandler::answerKeptQueries() {
     if (wdbAnswers_.empty()) return;
     std::vector<network::Packet> answers;
     answers.swap(wdbAnswers_);
+    answeringFromWdb_ = true;
     for (auto& answer : answers) handlePacket(answer);
+    answeringFromWdb_ = false;
 }
 
 void GameHandler::loadItemWdb() {

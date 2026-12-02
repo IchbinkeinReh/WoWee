@@ -4426,6 +4426,9 @@ public:
     void openBook(uint32_t firstPage, uint64_t object);
     /// Turned on or back by a page (0x0058a150, 0x0058a110).
     void turnBookPage(bool on);
+    /// True while a kept (WDB) record is handled as an answer: 12340 holds
+    /// those in its cache already, so no arrival callback runs for them.
+    [[nodiscard]] bool answeringFromWdb() const { return answeringFromWdb_; }
     /// 0x00589e90 for SMSG_READ_ITEM_OK / _FAILED: only the item being read
     /// (DAT_00bfc948), only while this client holds it, and only with its
     /// page here - then the page is drawn again (ITEM_TEXT_READY, 0x116).
@@ -7509,6 +7512,7 @@ private:
     /// Queries answered from a kept record: the answer, as the server sent
     /// it, handled on the next update as if it had just come.
     std::vector<network::Packet> wdbAnswers_;
+    bool answeringFromWdb_ = false;
     std::unordered_set<uint32_t> pendingItemQueries_;
     /// The item-name cache (see getItemNameRecord) and its queries out.
     std::unordered_map<uint32_t, ItemNameRecord> itemNames_;

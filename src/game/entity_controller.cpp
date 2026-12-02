@@ -5245,7 +5245,11 @@ void EntityController::handlePageTextQueryResponse(network::Packet& packet) {
     // The server answers for the pages after it as well: each is kept, and the
     // one shown is drawn - the window opened by the first.
     if (!owner_.bookRef().arrived(data.pageId, data.text, data.nextPageId)) return;
-    if (owner_.book().page() == 0) owner_.fireAddonEvent("ITEM_TEXT_BEGIN", {});
+    // The page's arrival callback 0x0058a450 opens the held book again
+    // (0x0058a1a0(guid, 1)): ITEM_TEXT_BEGIN, then READY, on whatever page it
+    // is. A page kept in the WDB is in 12340's cache already - a turn to it
+    // only draws it (READY), the first page's open says BEGIN itself.
+    if (!owner_.answeringFromWdb() || owner_.book().page() == 0) owner_.fireAddonEvent("ITEM_TEXT_BEGIN", {});
     owner_.fireAddonEvent("ITEM_TEXT_READY", {});
 }
 

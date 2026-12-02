@@ -11484,6 +11484,35 @@ TEST_CASE("CloseItemText closes a book read from the bags", "[replay][interface]
     CHECK(ui.is("closed == 1"));
 }
 
+// 0x0058a450: a page that comes from the server opens the held book again
+// (0x0058a1a0(guid, 1)) - ITEM_TEXT_BEGIN and READY on a turned page as well.
+TEST_CASE("a turned page that has to be asked for begins the text again", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("begun, ready = 0, 0; local f = CreateFrame('Frame'); f:RegisterEvent('ITEM_TEXT_BEGIN');"
+           "f:RegisterEvent('ITEM_TEXT_READY'); f:SetScript('OnEvent', function(_, e) "
+           "if e == 'ITEM_TEXT_BEGIN' then begun = begun + 1 else ready = ready + 1 end end)");
+    const auto pageAnswer = [](uint32_t id, const char* text, uint32_t next) {
+        wowee::network::Packet page(wowee::game::wireOpcode(Opcode::SMSG_PAGE_TEXT_QUERY_RESPONSE));
+        page.writeUInt32(id);
+        page.writeString(text);
+        page.writeUInt32(next);
+        return page;
+    };
+    s.handler().openBook(77, 0x4000000000000123ull);
+    s.receive(pageAnswer(77, "Page one", 78));
+    REQUIRE(ui.is("begun == 1 and ready == 1"));
+    s.handler().turnBookPage(true);
+    CHECK(ui.is("begun == 1 and ready == 1"));  // nothing until the page comes
+    s.receive(pageAnswer(78, "Page two", 0));
+    CHECK(ui.is("ItemTextGetText() == 'Page two'"));
+    CHECK(ui.is("begun == 2 and ready == 2"));
+    // Back to a page held: drawn only.
+    s.handler().turnBookPage(false);
+    CHECK(ui.is("begun == 2 and ready == 3"));
+}
+
 namespace {
 std::vector<std::pair<std::string, std::string>>& chatWindowLines() {
     static std::vector<std::pair<std::string, std::string>> lines;
