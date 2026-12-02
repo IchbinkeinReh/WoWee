@@ -5156,6 +5156,27 @@ TEST_CASE("a mail answer asks for no list (0x005717b0)", "[replay][interface]") 
     CHECK(s.sent().of(Opcode::CMSG_GET_MAIL_LIST).size() == asked);
 }
 
+// Event review: CloseMail (0x00571a40, 0x00571730(0) inline) says MAIL_CLOSED
+// only with a mailbox held (0xbeb030) - a second CloseMail, as the frame's
+// OnHide gives after the event, says nothing.
+TEST_CASE("CloseMail says MAIL_CLOSED only with a mailbox held (0x00571730)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    ui.run("mailClosed = 0 local f = CreateFrame('Frame') f:RegisterEvent('MAIL_CLOSED') "
+           "f:SetScript('OnEvent', function() mailClosed = mailClosed + 1 end)");
+    ui.run("CloseMail()");
+    CHECK(ui.is("mailClosed == 0"));
+    wowee::network::Packet box(wowee::game::wireOpcode(Opcode::SMSG_SHOW_MAILBOX));
+    box.writeUInt64(0xF1100000000000ACull);
+    s.receive(box);
+    ui.run("CloseMail()");
+    CHECK(ui.is("mailClosed == 1"));
+    ui.run("CloseMail()");
+    CHECK(ui.is("mailClosed == 1"));
+}
+
 // FIXER S (decompile review): the unit, container and cast bindings answer a
 // missing argument with 12340's usage line (0x0060cc30, 0x0060d280,
 // 0x0060d330, 0x0060d690, 0x0060d730, 0x0060f680, 0x00610860, 0x00610a00,

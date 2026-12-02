@@ -4570,6 +4570,11 @@ std::optional<std::string> InventoryHandler::stationeryArt(uint32_t id) const {
 }
 
 void InventoryHandler::closeMailbox() {
+    // 0x00571730(0), and CloseMail (0x00571a40) inline: the letter is
+    // emptied quietly (0x0056d4d0(0)) every time, but MAIL_CLOSED and the
+    // held-over look for mail only with a mailbox held (0xbeb030) - the
+    // frame's OnHide CloseMail after the event says nothing more.
+    const bool held = mailboxGuid_ != 0;
     mailboxOpen_ = false;
     mailboxGuid_ = 0;
     mailAutoLootId_ = 0;   // 0x00571730
@@ -4586,6 +4591,7 @@ void InventoryHandler::closeMailbox() {
     sendMailCOD_ = 0;
     mailSendPending_ = false;
     inboxCheckPending_ = false;
+    if (!held) return;
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_CLOSED", {});
     // A look for mail held over while it was open goes out now, with nothing
     // known until the answer (0x00571730 -> 0x0056ff70).
