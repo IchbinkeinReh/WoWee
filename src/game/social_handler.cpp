@@ -3176,6 +3176,15 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
     }
     partyData = std::move(incoming);
     if (!parsed) return;
+    // The members named again keep their stats (T590): an out-of-sight
+    // member read 0/0 health after every list until a stats packet came.
+    for (auto& member : partyData.members) {
+        for (const auto& before : prevMembers) {
+            if (before.guid != member.guid) continue;
+            keepMemberStats(member, before);
+            break;
+        }
+    }
     // 0x006d8870 empties the party slots (0x0052d6e0(0)) and fills them again
     // from the player's subgroup (0x0052d410), each judging reactions again
     // (0x0071f8f0(1): UNIT_FACTION; for the player the quest givers asked
@@ -3257,9 +3266,11 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
     // carry it in the onlineStatus bitmask. Seed the bitmask from the roster so
     // both readers agree until the first SMSG_PARTY_MEMBER_STATS arrives -
     // partyData was just reset, so every onlineStatus is otherwise zero and
-    // every member would read as offline.
+    // every member would read as offline. A kept block (T590) takes the
+    // roster's word too: 0x0052d410 sets or clears bit 0 by it either way.
     for (auto& m : partyData.members) {
         if (m.isOnline) m.onlineStatus |= 0x0001;
+        else m.onlineStatus = static_cast<decltype(m.onlineStatus)>(m.onlineStatus & ~0x0001u);
     }
 
     const bool nowInGroup = !partyData.isEmpty();

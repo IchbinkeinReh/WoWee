@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace wowee {
@@ -52,6 +53,21 @@ struct GroupMember {
     /// full stats packet without the flag clears it.
     uint32_t vehicleSeatId = 0;
 };
+
+/// A member a new group list names again keeps the stats block it had
+/// (0x006d8870 copies each held party slot's block, 0x310 bytes, and hands
+/// it to 0x0052d410 for the same guid); only the roster's own fields - name,
+/// online, subgroup, flags, roles - are the list's (T590).
+inline void keepMemberStats(GroupMember& member, const GroupMember& before) {
+    GroupMember kept = before;
+    kept.name = std::move(member.name);
+    kept.guid = member.guid;
+    kept.isOnline = member.isOnline;
+    kept.subGroup = member.subGroup;
+    kept.flags = member.flags;
+    kept.roles = member.roles;
+    member = std::move(kept);
+}
 
 /// A group member's pet, the way 0x0052c6e0 (partypetN) and 0x00518ce0
 /// (raidpetN) answer it. When the member's player object is known, its

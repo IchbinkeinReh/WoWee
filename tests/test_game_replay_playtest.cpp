@@ -3721,6 +3721,46 @@ TEST_CASE("a full party stats packet starts from nothing (0x006cf9b0)", "[replay
     CHECK(member().level == 0);
 }
 
+// T590: 0x006d8870 hands a member the list names again its held stats block
+// (0x0052d410 with the copied 0x310 bytes); only a new member starts empty.
+TEST_CASE("a group list resent keeps its members' stats (T590)", "[replay][playtest]") {
+    constexpr uint64_t kMember = 0x1001;
+    Session s;
+    s.setConnected(true);
+    spawnPlayer(s);
+    auto& gh = s.handler();
+    const auto groupList = [&](uint32_t counter) {
+        wowee::network::Packet group(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+        group.writeUInt8(0);
+        for (int i = 0; i < 3; ++i) group.writeUInt8(0);
+        group.writeUInt64(0x1234);
+        group.writeUInt32(counter);
+        group.writeUInt32(1);
+        group.writeString("Nahbert");
+        group.writeUInt64(kMember);
+        for (int i = 0; i < 4; ++i) group.writeUInt8(i == 0 ? 1 : 0);
+        group.writeUInt64(Session::kPlayerGuid);
+        for (int i = 0; i < 12; ++i) group.writeUInt8(0);
+        s.receive(group);
+    };
+    groupList(1);
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_PARTY_MEMBER_STATS));
+    p.writePackedGuid(kMember);
+    p.writeUInt32(0x0002 | 0x0004 | 0x0040);
+    p.writeUInt32(900);
+    p.writeUInt32(1000);
+    p.writeUInt16(70);
+    s.receive(p);
+    groupList(2);
+    REQUIRE(gh.getPartyData().members.size() == 1);
+    const auto& m = gh.getPartyData().members.front();
+    CHECK(m.guid == kMember);
+    CHECK(m.name == "Nahbert");
+    CHECK(m.curHealth == 900);
+    CHECK(m.maxHealth == 1000);
+    CHECK(m.level == 70);
+}
+
 // T514 rest: 0x006d7590 without an object reads the party slot's stats record
 // (status 0x100) and then the friend row (status 0x08); 0x006d7630 answers 13
 // for an offline record and 10 for its level; SummonFriend (0x00523260)
