@@ -5100,7 +5100,11 @@ void MovementHandler::resetActiveMover() {
 
 void MovementHandler::onActivePlayerMade() {
     if (moverAnnouncedForLoad_) {
+        // CMSG_SET_ACTIVE_MOVER went out with the load's start; the new
+        // mover's events are this object's (0x00717c50 -> 0x00747f40).
         moverAnnouncedForLoad_ = false;
+        owner_.fireAddonEvent("VEHICLE_UPDATE", {});
+        owner_.announceVehicleAim();
         return;
     }
     // A battleground's end takes the control (SMSG_CLIENT_CONTROL_UPDATE 0

@@ -815,11 +815,11 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
         auto activeMoverPacket = SetActiveMoverPacket::build(playerGuid);
         socket->send(activeMoverPacket);
         LOG_INFO("Sent CMSG_SET_ACTIVE_MOVER for player 0x", std::hex, playerGuid, std::dec);
-        // Said for this load: the player object made next does not say it again.
+        // Said for this load: the player object made next does not say it
+        // again, but it says the new mover's VEHICLE_UPDATE and aim then
+        // (0x006e7f50 -> 0x00513880 -> 0x00717c50 -> 0x00747f40), just
+        // before PLAYER_ENTERING_WORLD - not here, at the load's start.
         if (movementHandler_) movementHandler_->noteMoverAnnounced();
-        // A new mover: VEHICLE_UPDATE and its aim (0x00747f40).
-        fireAddonEvent("VEHICLE_UPDATE", {});
-        announceVehicleAim();
     }
 
     // Kick the first keepalive immediately on world entry. Classic-like realms
