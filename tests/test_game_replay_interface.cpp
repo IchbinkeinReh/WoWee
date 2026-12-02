@@ -10462,6 +10462,29 @@ TEST_CASE("using an item raises UNIT_SPELLCAST_SENT (T423)", "[replay][interface
     CHECK(ui.is("sent ~= nil and sent:sub(1, 13) == 'player/Drink/'"));
 }
 
+// T583: an item that begins a quest is asked about, not used, however it is
+// used (0x00708c20 -> 0x006d4c10 before anything else) - /use and
+// UseItemByName sent CMSG_USE_ITEM, which the realm answers with nothing.
+TEST_CASE("a quest-starting item offers its quest by name too (T583)", "[replay][interface]") {
+    constexpr uint64_t kStarter = 0x4000000000000B32ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    auto& gh = s.handler();
+    carryForAuction(s, 0, kStarter, 18706, 1);
+    gh.itemInfoCacheRef()[18706].startQuestId = 7810;
+    wowee::game::ItemDef def = gh.inventoryRef().getBackpackSlot(0).item;
+    def.startQuestId = 7810;
+    REQUIRE(gh.inventoryRef().setBackpackSlot(0, def));
+    gh.useItemBySlot(0);
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).empty());
+    CHECK(s.sent().of(Opcode::CMSG_QUESTGIVER_QUERY_QUEST).size() == 1);
+    ui.run("UseItemByName('Item 18706')");
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).empty());
+    CHECK(s.sent().of(Opcode::CMSG_QUESTGIVER_QUERY_QUEST).size() == 2);
+}
+
 // T580: the use goes out through 0x0080ac90 as a cast does, which gets the
 // player down first (autoDismount) - the hearthstone from the saddle.
 TEST_CASE("using an item while mounted gets the player down first (T580)", "[replay][interface]") {

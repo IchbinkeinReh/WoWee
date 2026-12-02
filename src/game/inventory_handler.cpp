@@ -2811,6 +2811,16 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
                                        uint64_t unitTarget) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
 
+    // T583: an item that begins a quest (its record's StartQuest, +0x18c) is
+    // not used but asked about - 0x00708c20 -> 0x006d4c10, the item's guid as
+    // the giver - before CanUseItem and any spell, for every way an item is
+    // used (bag click, UseItemByName, /use, an action button). Only the bag
+    // click did it, so /use sent CMSG_USE_ITEM and the realm said nothing.
+    if (item.startQuestId != 0 && itemGuid != 0) {
+        owner_.offerQuestFromItem(itemGuid, item.startQuestId);
+        return;
+    }
+
     // T482: 0x00708c20 asks 0x006dc3f0 (CanUseItem) before anything goes out
     // - a wrapper (ItemFlags 0x200) aside - and stops with its game error:
     // level, class or race, then the proficiency (8, ERR_PROFICIENCY_NEEDED),
