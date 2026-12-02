@@ -3086,18 +3086,19 @@ static std::string raceCustomization(lua_State* L, bool facial) {
     const auto* layouts = pipeline::getActiveDBCLayout();
     const auto* rl = layouts ? layouts->getLayout("ChrRaces") : nullptr;
     if (!rl) return "NORMAL";
-    // The gender byte of UNIT_FIELD_BYTES_0, as the client reads it off the
-    // player (+0x1008, +0x1c): 1 is female, anything else the male column.
-    uint32_t bytes0 = 0;
-    if (auto e = gh->getEntityManager().getEntity(gh->getPlayerGuid()))
-        bytes0 = e->getField(game::fieldIndex(game::UF::UNIT_FIELD_BYTES_0));
-    const bool female = ((bytes0 >> 16) & 0xFFu) == 1;
+    // Both read off the player object, NORMAL without one: the race from
+    // UNIT_FIELD_BYTES_0 byte 0 (+0xd0 +0x44), the gender from PLAYER_BYTES_3
+    // byte 0 (+0x1008 +0x1c) - 1 is female, anything else the male column.
+    const auto player = gh->getEntityManager().getEntity(gh->getPlayerGuid());
+    if (!player) return "NORMAL";
+    const uint32_t race = player->getField(game::fieldIndex(game::UF::UNIT_FIELD_BYTES_0)) & 0xFFu;
+    const bool female = (player->getField(game::fieldIndex(game::UF::PLAYER_BYTES_3)) & 0xFFu) == 1;
     const uint32_t field = facial
         ? rl->tryField(female ? "FacialHairCustomization1" : "FacialHairCustomization0")
         : rl->tryField("HairCustomization");
     auto races = am->loadDBCOptional("ChrRaces.dbc");
     if (!races || !races->isLoaded() || field >= races->getFieldCount()) return "NORMAL";
-    const int32_t row = races->findRecordById(gh->getPlayerRace());
+    const int32_t row = races->findRecordById(race);
     if (row < 0) return "NORMAL";
     return races->getString(static_cast<uint32_t>(row), field);
 }
