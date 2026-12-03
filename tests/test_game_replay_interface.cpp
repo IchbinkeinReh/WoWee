@@ -3259,6 +3259,22 @@ TEST_CASE("the ignore list follows SMSG_FRIEND_STATUS (0x006b73a0)", "[replay][i
     CHECK(s.sent().of(Opcode::CMSG_DEL_FRIEND)[0].readUInt64() == kToti);
 }
 
+// 0x006df1a0: an invitation raises PARTY_INVITE_REQUEST (0x00512540) before
+// its ERR_INVITED_TO_GROUP_SS line.
+TEST_CASE("a party invitation is announced before its line (0x006df1a0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    Interface ui(s);
+    ui.run("seen = {} local f = CreateFrame('Frame') f:RegisterEvent('PARTY_INVITE_REQUEST') "
+           "f:RegisterEvent('CHAT_MSG_SYSTEM') f:SetScript('OnEvent', function(_, e) seen[#seen + 1] = e end)");
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_GROUP_INVITE));
+    p.writeUInt8(1);
+    p.writeString("Muh");
+    s.receive(p);
+    CHECK(ui.is("seen[1] == 'PARTY_INVITE_REQUEST' and seen[2] == 'CHAT_MSG_SYSTEM' and #seen == 2"));
+}
+
 // 0x006b6760 / 0x006b68b0: a result's name that comes back as nobody says
 // ERR_FRIEND_ERROR, flags the row 'deleted' (0x006b38d0 / 0x006b3ea0) and asks
 // the realm to drop it (CMSG_DEL_FRIEND / CMSG_DEL_IGNORE); the realm's

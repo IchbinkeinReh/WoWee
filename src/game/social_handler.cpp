@@ -3101,11 +3101,13 @@ void SocialHandler::handleGroupInvite(network::Packet& packet) {
 
     pendingGroupInvite = true;
     pendingInviterName = data.inviterName;
+    // The event first, then the line (0x006df1a0: 0x00512540, then
+    // 0x005216f0(0x41)).
+    if (owner_.addonEventCallbackRef())
+        owner_.addonEventCallbackRef()("PARTY_INVITE_REQUEST", {data.inviterName});
     gameError(owner_, ErrTo::Chat, "ERR_INVITED_TO_GROUP_SS",
               "|Hplayer:%s|h[%s]|h has invited you to join a group.",
               {data.inviterName, data.inviterName});
-    if (owner_.addonEventCallbackRef())
-        owner_.addonEventCallbackRef()("PARTY_INVITE_REQUEST", {data.inviterName});
 }
 
 void SocialHandler::handleGroupDecline(network::Packet& packet) {
