@@ -2319,6 +2319,7 @@ void EntityController::updateItemOnValuesUpdate(const UpdateBlock& block,
     auto it = owner_.onlineItemsRef().find(block.guid);
     bool isItemInInventory = (it != owner_.onlineItemsRef().end());
     bool enchantMoved = false;
+    bool chargesMoved = false;
 
     const uint16_t itemEntryField = fieldIndex(UF::OBJECT_FIELD_ENTRY);
     for (const auto& [key, val] : block.fields) {
@@ -2414,7 +2415,9 @@ void EntityController::updateItemOnValuesUpdate(const UpdateBlock& block,
             }
         } else if (isItemInInventory && itemChargesField != 0xFFFF && key >= itemChargesField &&
                    key < itemChargesField + 5u) {
-            it->second.spellCharges[static_cast<size_t>(key - itemChargesField)] = static_cast<int32_t>(val);
+            auto& charges = it->second.spellCharges[static_cast<size_t>(key - itemChargesField)];
+            if (charges != static_cast<int32_t>(val)) chargesMoved = true;
+            charges = static_cast<int32_t>(val);
         } else if (isItemInInventory && itemDurationField != 0xFFFF && key == itemDurationField) {
             it->second.duration = val;
         } else if (isItemInInventory && itemCreatedField != 0xFFFF && key == itemCreatedField) {
@@ -2440,6 +2443,27 @@ void EntityController::updateItemOnValuesUpdate(const UpdateBlock& block,
     // now (0x005c4ef0).
     if (enchantMoved && owner_.isSocketingOpen() && owner_.getSocketItemGuid() == block.guid)
         pendingEvents_.emit("SOCKET_INFO_UPDATE", {});
+    // The item's watch on ITEM_FIELD_SPELL_CHARGES (0x00707880, all five): an
+    // item the player owns (ITEM_FIELD_OWNER, four fields before the creator)
+    // whose charges moved has the bar's buttons holding it re-read
+    // (0x005aa5c0, ACTIONBAR_SLOT_CHANGED for each) and the bags' cooldowns
+    // said (0x005d6f10, BAG_UPDATE_COOLDOWN) - a mana gem's count on the bar.
+    if (chargesMoved && isItemInInventory && entity) {
+        const uint16_t creator = fieldIndex(UF::ITEM_FIELD_CREATOR);
+        if (creator != 0xFFFF && creator >= 4) {
+            const uint64_t itemOwner =
+                entity->getField(static_cast<uint16_t>(creator - 4u)) |
+                (static_cast<uint64_t>(entity->getField(static_cast<uint16_t>(creator - 3u))) << 32);
+            if (itemOwner != 0 && itemOwner == owner_.getPlayerGuid()) {
+                const auto& bar = owner_.getActionBar();
+                for (size_t i = 0; i < bar.size(); ++i) {
+                    if (bar[i].type == ActionBarSlot::ITEM && bar[i].id == it->second.entry)
+                        pendingEvents_.emit("ACTIONBAR_SLOT_CHANGED", {std::to_string(i + 1)});
+                }
+                pendingEvents_.emit("BAG_UPDATE_COOLDOWN", {});
+            }
+        }
+    }
     // Whether what changed touches a currency: an item of class 10, the one the
     // client's container-slot handler asks about on either side of a slot
     // change (0x005d9790, before it calls 0x005b0660).
