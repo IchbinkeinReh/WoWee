@@ -1526,6 +1526,7 @@ bool CastFailedParser::parse(network::Packet& packet, CastFailedData& data) {
     // while the packet has them: the area, focus, reagent, item class, skill
     // and rank 0x00808200 names in the line. Read only for the focus and
     // totem results, a missing reagent or too low a skill said nothing.
+    data.miscArgSent = packet.hasRemaining(4);
     data.miscArg = packet.hasRemaining(4) ? packet.readUInt32() : 0;
     data.miscArg2 = packet.hasRemaining(4) ? packet.readUInt32() : 0;
     LOG_INFO("Cast failed: spell=", data.spellId, " result=", static_cast<int>(data.result));

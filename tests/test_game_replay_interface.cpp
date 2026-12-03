@@ -14234,3 +14234,43 @@ TEST_CASE("a cooldown packet rescans what may be cast (0x00802ba0)", "[replay][i
     s.receive(cheat);
     CHECK(ui.is("seen == 'SPELL_UPDATE_COOLDOWN;BAG_UPDATE_COOLDOWN;'"));
 }
+
+// Event review row 13c: SMSG_CAST_FAILED NOT_READY (0x43) whose first
+// argument came as 0 lets a cooldown held until an event go (0x00808200 ->
+// 0x00807f10: 0x00807da0, then 0x00802970, 0x0053bac0, 0x0053cf10,
+// 0x005d6f10); without the argument (0xffffffff) it stays held.
+TEST_CASE("NOT_READY with its 0 lets a held cooldown go (0x00807f10)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    constexpr uint32_t kHeld = 5384;
+    auto& row = s.handler().spellNameCacheRef()[kHeld];
+    row.attr = 0x2000000u;
+    row.recoveryMs = 30000;
+    wowee::network::Packet cooldown(wowee::game::wireOpcode(Opcode::SMSG_SPELL_COOLDOWN));
+    cooldown.writeUInt64(Session::kPlayerGuid);
+    cooldown.writeUInt8(0);
+    cooldown.writeUInt32(kHeld);
+    cooldown.writeUInt32(0);
+    s.receive(cooldown);
+    auto* spells = s.handler().getSpellHandler();
+    REQUIRE(spells->historyHeld(kHeld, 0, 0));
+    ui.run("seen = '' local f = CreateFrame('Frame') f:RegisterEvent('SPELL_UPDATE_USABLE') "
+           "f:RegisterEvent('BAG_UPDATE_COOLDOWN') "
+           "f:SetScript('OnEvent', function(_, e) seen = seen .. e .. ';' end)");
+    const auto notReady = [](uint8_t count, bool withArg) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_CAST_FAILED));
+        p.writeUInt8(count);
+        p.writeUInt32(kHeld);
+        p.writeUInt8(0x43);
+        if (withArg) p.writeUInt32(0);
+        return p;
+    };
+    s.receive(notReady(1, false));
+    CHECK(spells->historyHeld(kHeld, 0, 0));
+    CHECK(ui.is("seen:find('BAG_UPDATE_COOLDOWN', 1, true) == nil"));
+    ui.run("seen = ''");
+    s.receive(notReady(2, true));
+    CHECK_FALSE(spells->historyHeld(kHeld, 0, 0));
+    CHECK(ui.is("seen:find('SPELL_UPDATE_USABLE;BAG_UPDATE_COOLDOWN;', 1, true) == 1"));
+}

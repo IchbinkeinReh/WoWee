@@ -5355,6 +5355,19 @@ void SpellHandler::handleCastFailed(network::Packet& packet) {
     // leaves the history, unless refused as NOT_READY (0x00802970).
     {
         const int64_t now = historyNowMs();
+        // NOT_READY whose first argument is 0 (the realm's), for a spell the
+        // history holds until an event (0x00807da0: its own entry, or its
+        // category's), lets that hold go first - 0x00808200 -> 0x00807f10
+        // case 0x43: 0x00802970, 0x0053bac0, 0x0053cf10, then 0x005d6f10.
+        // WoWee kept the button greyed until the realm's cooldown event.
+        if (data.result == kSpellFailedNotReady && data.miscArgSent && data.miscArg == 0) {
+            loadSpellNameCache();
+            const auto it = owner_.spellNameCacheRef().find(data.spellId);
+            if (it != owner_.spellNameCacheRef().end() && historyHeld(data.spellId, 0, it->second.category)) {
+                playerHistory_.event(data.spellId, now, true);
+                cooldownHistoryChanged(false, true);
+            }
+        }
         bool heldLetGo = false;
         if (data.result != kSpellFailedNotReady) {
             loadSpellNameCache();
@@ -5370,7 +5383,7 @@ void SpellHandler::handleCastFailed(network::Packet& packet) {
         // sweep, then 0x005d6f10. WoWee fired 0x0053bac0 once for every reason
         // and never had the bags' part at all.
         if (playerHistory_.dropGlobalCooldown(data.spellId, now)) playerCooldownsChanged();
-        if (heldLetGo) cooldownHistoryChanged(false);
+        if (heldLetGo) cooldownHistoryChanged(false, true);
     }
     // A failure that names an item the cache does not have - NEED_MORE_ITEMS,
     // REAGENTS, TOTEMS - waits for it: the client hands the item cache a

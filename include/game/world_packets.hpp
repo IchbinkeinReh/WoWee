@@ -2789,6 +2789,7 @@ struct CastFailedData {
     uint8_t result = 0;
     uint32_t miscArg = 0;   // first trailing id (see readCastResultArgs)
     uint32_t miscArg2 = 0;  // second trailing id (totem failures only)
+    bool miscArgSent = false;  // the first came (0x00809af0: else 0xffffffff)
 
     [[nodiscard]] bool isValid() const { return spellId != 0; }
 };
