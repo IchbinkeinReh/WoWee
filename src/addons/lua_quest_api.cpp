@@ -6352,8 +6352,11 @@ void registerQuestLuaAPI(lua_State* L) {
             const char* given = lua_tostring(L, 1);
             std::string word = given ? given : "";
             auto& window = tradeSkillWindow();
-            if (word == window.search) return 0;
+            // 0x005dcf60 keeps the word folded to lower case and compares the
+            // next one with it case-blind (0x0076ea40): 'Erz' after 'erz' is
+            // the same word, no new list and no event.
             toLowerInPlace(word);
+            if (word == window.search) return 0;
             auto* gh = getGameHandler(L);
             (void)tradeSkillList(gh);   // another line's has none
             window.search = std::move(word);

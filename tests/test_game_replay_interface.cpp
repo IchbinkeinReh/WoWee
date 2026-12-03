@@ -12135,6 +12135,28 @@ TEST_CASE("a skill-up redraws an open trade skill window (T446)", "[replay][inte
     CHECK(ui.is("updates == 2"));
 }
 
+// 0x005dcf60: the trade skill search word is kept in lower case and the next
+// one compared with it case-blind (0x0076ea40) - only a different word
+// filters again and says TRADE_SKILL_FILTER_UPDATE.
+TEST_CASE("the trade skill search word is compared case-blind (0x005dcf60)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    constexpr uint32_t kMining = 186;
+    s.handler().getSpellHandler()->openCraftingWindow(kMining, 2656);
+    REQUIRE(s.handler().isCraftingWindowOpen());
+    ui.run("filtered = 0 local f = CreateFrame('Frame') f:RegisterEvent('TRADE_SKILL_FILTER_UPDATE') "
+           "f:SetScript('OnEvent', function() filtered = filtered + 1 end)");
+    ui.run("SetTradeSkillItemNameFilter('Kupferbarren')");
+    CHECK(ui.is("filtered == 1"));
+    ui.run("SetTradeSkillItemNameFilter('kupferbarren') SetTradeSkillItemNameFilter('KUPFERBARREN')");
+    CHECK(ui.is("filtered == 1"));
+    ui.run("SetTradeSkillItemNameFilter('Zinnbarren')");
+    CHECK(ui.is("filtered == 2"));
+    ui.run("SetTradeSkillItemNameFilter('') SetTradeSkillItemNameFilter('')");
+    CHECK(ui.is("filtered == 3"));
+}
+
 // Event review 1: 0x006da4a0, a skill's value moving, raises UNIT_ATTACK,
 // UNIT_DEFENSE and UNIT_RANGED_ATTACK_POWER for the player (0x006cef40) - its
 // most alone does not, the watcher is on the value's two bytes.
