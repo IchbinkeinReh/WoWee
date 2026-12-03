@@ -3458,6 +3458,26 @@ void EntityController::onValuesUpdatePlayer(const UpdateBlock& block, std::share
             pendingEvents_.emit("HONOR_CURRENCY_UPDATE", {});
             pendingEvents_.emit("CURRENCY_DISPLAY_UPDATE", {});
         }
+        // A currency token slot (118-149) holding another item or none: the
+        // container-slot handler raises CURRENCY_DISPLAY_UPDATE for these
+        // slots whatever the items are (0x005d9790: `slot - 0x76 < 0x20` ->
+        // 0x005b0660), once per slot that moved. The bag-side check
+        // (InventoryHandler's signature) cannot see them: a token's object is
+        // destroyed or made in another packet than its slot's change (T611).
+        if (const uint16_t head = fieldIndex(UF::PLAYER_FIELD_INV_SLOT_HEAD); head != 0xFFFF) {
+            constexpr uint16_t kFirstTokenSlot = 0x76, kTokenSlots = 0x20;
+            for (uint16_t slot = kFirstTokenSlot; slot < kFirstTokenSlot + kTokenSlots; ++slot) {
+                bool moved = false;
+                for (uint16_t half = 0; half < 2; ++half) {
+                    const uint16_t idx = static_cast<uint16_t>(head + slot * 2 + half);
+                    const auto now = block.fields.find(idx);
+                    if (now == block.fields.end()) continue;
+                    const auto was = lastFields.find(idx);
+                    if ((was == lastFields.end() ? 0u : was->second) != now->second) moved = true;
+                }
+                if (moved) pendingEvents_.emit("CURRENCY_DISPLAY_UPDATE", {});
+            }
+        }
         // The two points fields, which the client puts **one** watch over
         // rather than two: 0x005e8470 registers `4, 0xda0, 8` over
         // PLAYER_CHARACTER_POINTS1 and PLAYER_CHARACTER_POINTS2 together, with

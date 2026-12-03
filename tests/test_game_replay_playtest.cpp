@@ -667,6 +667,25 @@ TEST_CASE("each currency counter says its own currency events", "[replay][playte
     s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_FIELD_HONOR_CURRENCY, 12}}));
     CHECK(honor == 3);
     CHECK(display == 3);
+    // T611: a currency token slot (118-149) that holds another item or none
+    // says CURRENCY_DISPLAY_UPDATE once, whatever the item's object is doing
+    // (0x005d9790: `slot - 0x76 < 0x20` -> 0x005b0660); nothing else moving,
+    // nothing.
+    const uint16_t token = static_cast<uint16_t>(wowee::game::fieldIndex(UF::PLAYER_FIELD_INV_SLOT_HEAD) + 2 * 0x76);
+    const auto put = [&](uint64_t guid) {
+        s.receive(UpdateObject().valuesAt(Session::kPlayerGuid,
+                                          {{token, static_cast<uint32_t>(guid)},
+                                           {static_cast<uint16_t>(token + 1), static_cast<uint32_t>(guid >> 32)}}));
+    };
+    put(0x4000000000000E01ull);
+    CHECK(display == 4);
+    put(0x4000000000000E01ull);
+    CHECK(display == 4);
+    put(0);
+    CHECK(display == 5);
+    put(0x4000000000000E02ull);
+    CHECK(display == 6);
+    CHECK(honor == 3);
     s.handler().setAddonEventCallback({});
 }
 

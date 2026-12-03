@@ -3890,11 +3890,27 @@ void InventoryHandler::announceItemChanged(uint64_t itemGuid) {
 
 uint64_t InventoryHandler::currencySignatureNow() const {
     uint64_t signature = 0;
-    for (const auto& [guid, item] : owner_.onlineItemsRef()) {
-        const auto* info = owner_.getItemInfo(item.entry);
-        if (!info || info->itemClass != 10) continue;
-        signature = signature * 1099511628211ull ^ (guid + (uint64_t(item.entry) << 32) + item.stackCount);
-    }
+    // The slots the inventory model holds (bags, backpack, keyring, worn,
+    // bank) - an item of class 10 there is what 0x005d9790 asks about. The
+    // currency token slots are not among them: their own change raises the
+    // event where the player's fields are read (EntityController, T611), and
+    // counting their objects here said it again a bag change late.
+    const Inventory& inv = owner_.inventoryRef();
+    const auto add = [&](const ItemSlot& s) {
+        const ItemDef& item = s.item;
+        if (item.itemId == 0) return;
+        const auto* info = owner_.getItemInfo(item.itemId);
+        if (!info || info->itemClass != 10) return;
+        signature = signature * 1099511628211ull ^ (item.guid + (uint64_t(item.itemId) << 32) + item.stackCount);
+    };
+    for (int i = 0; i < Inventory::BACKPACK_SLOTS; ++i) add(inv.getBackpackSlot(i));
+    for (int i = 0; i < Inventory::KEYRING_SLOTS; ++i) add(inv.getKeyringSlot(i));
+    for (int i = 0; i < Inventory::NUM_EQUIP_SLOTS; ++i) add(inv.getEquipSlot(static_cast<EquipSlot>(i)));
+    for (int b = 0; b < Inventory::NUM_BAG_SLOTS; ++b)
+        for (int i = 0; i < inv.getBagSize(b); ++i) add(inv.getBagSlot(b, i));
+    for (int i = 0; i < Inventory::BANK_SLOTS; ++i) add(inv.getBankSlot(i));
+    for (int b = 0; b < Inventory::BANK_BAG_SLOTS; ++b)
+        for (int i = 0; i < inv.getBankBagSize(b); ++i) add(inv.getBankBagSlot(b, i));
     return signature;
 }
 
