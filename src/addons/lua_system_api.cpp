@@ -320,17 +320,17 @@ static int calendarSetOpenEventFlag(lua_State* L, uint32_t flag, bool on) {
     return 0;
 }
 
-/// The row a right-click menu is about: which month, which day, which entry.
-///
-/// State because the menu needs it to be. UIDropDownMenu builds its list in
-/// one call and runs the click in another, and nothing is carried between the
-/// two - so the row is named once by CalendarContextSelectEvent and every verb
-/// on the menu reads it back.
+/// A row of a day as the interface names it: which month, which day, which entry.
 struct CalendarContextRow { int monthOffset = 0; int day = 0; int index = 0; };
 
-static CalendarContextRow& calendarContextRow() {
-    static CalendarContextRow row;
-    return row;
+/// The record a right-click menu is about (0x00c20f90, its record 0x00c207e8):
+/// kept by what it is - an event by its id, a holiday or a lockout by its day
+/// and id (0x005b97d0) - not by where it stood, so a row added or taken away
+/// before it does not move the menu onto another record. Nothing selected
+/// with neither an event id nor an id.
+static wowee::game::CalendarOpenRow& calendarContextSelection() {
+    static wowee::game::CalendarOpenRow selection;
+    return selection;
 }
 
 /// The rows of a day, for a caller that already has the handler and the day.
@@ -343,6 +343,100 @@ static std::vector<wowee::game::CalendarDayEntry> calendarRowsFor(
     if (day > info.numDays) return {};
     return wowee::game::calendarEntriesForDay(gh.getCalendarData(), info.month,
                                               day, info.year, calendarShowFilter(), calendarView(gh));
+}
+
+/// 0x005b9000: where a record kept by what it is stands now among the three
+/// months around the viewed one - its own day where it has one - or nothing.
+static std::optional<CalendarContextRow> calendarFindRow(wowee::game::GameHandler& gh,
+                                                         const wowee::game::CalendarOpenRow& open) {
+    if (open.eventId == 0 && open.id == 0) return std::nullopt;
+    const auto viewed = calendarViewedMonth();
+    for (int offset = -1; offset <= 1; ++offset) {
+        const auto info = wowee::game::calendarMonthAt(viewed.first, viewed.second, offset);
+        if (open.day != 0 && (info.month != open.month || info.year != open.year)) continue;
+        for (int day = 1; day <= info.numDays; ++day) {
+            if (open.day != 0 && day != open.day) continue;
+            const auto rows = calendarRowsFor(gh, offset, day);
+            for (size_t i = 0; i < rows.size(); ++i) {
+                if (!wowee::game::calendarIsOpenRow(gh.getCalendarData(), rows[i], open)) continue;
+                return CalendarContextRow{offset, day, static_cast<int>(i + 1)};
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+/// A day's row kept by what it is (0x005b97d0's copy of the record's id,
+/// date, +0x90, +0x94 and flags).
+static wowee::game::CalendarOpenRow calendarRowIdentity(const wowee::game::CalendarData& data,
+                                                        const wowee::game::CalendarDayEntry& row, int year,
+                                                        int month, int day) {
+    wowee::game::CalendarOpenRow id;
+    id.year = year;
+    id.month = month;
+    id.day = day;
+    id.kind = row.kind;
+    switch (row.kind) {
+    case wowee::game::CalendarEntryKind::Holiday: id.id = data.holidays[row.index].id; break;
+    case wowee::game::CalendarEntryKind::RaidLockout:
+        id.id = data.lockouts[row.index].mapId;
+        id.difficulty = data.lockouts[row.index].difficulty;
+        break;
+    case wowee::game::CalendarEntryKind::Event: id.eventId = data.events[row.index].eventId; break;
+    }
+    return id;
+}
+
+/// Whether the menu is about a record (0x00c207e8 set): one was selected, and
+/// - an event - it is still in the calendar; 0x005c0cf0 and 0x005c0ae0 let
+/// the selection go with the event they drop.
+static bool calendarContextSelected(wowee::game::GameHandler* gh) {
+    const auto& sel = calendarContextSelection();
+    if (sel.eventId == 0 && sel.id == 0) return false;
+    if (sel.kind != wowee::game::CalendarEntryKind::Event || !gh) return true;
+    const auto& events = gh->getCalendarData().events;
+    return std::any_of(events.begin(), events.end(),
+                       [&](const wowee::game::CalendarEvent& e) { return e.eventId == sel.eventId; });
+}
+
+/// The menu's record as a day's row: where it stands now, else - an event out
+/// of the three months - the event itself, which the record still is.
+static std::optional<wowee::game::CalendarDayEntry> calendarContextEntry(wowee::game::GameHandler& gh) {
+    const auto& sel = calendarContextSelection();
+    if (const auto at = calendarFindRow(gh, sel)) {
+        const auto rows = calendarRowsFor(gh, at->monthOffset, at->day);
+        return rows[static_cast<size_t>(at->index) - 1];
+    }
+    if (sel.kind != wowee::game::CalendarEntryKind::Event) return std::nullopt;
+    const auto& events = gh.getCalendarData().events;
+    for (size_t i = 0; i < events.size(); ++i) {
+        if (events[i].eventId != sel.eventId) continue;
+        wowee::game::CalendarDayEntry entry;
+        entry.kind = wowee::game::CalendarEntryKind::Event;
+        entry.index = i;
+        return entry;
+    }
+    return std::nullopt;
+}
+
+/// The row three numbers name, or - with any of them missing - the menu's
+/// record. False with neither (the verb's usage error); `out` empty where no
+/// row answers.
+static bool calendarNamedOrContextEntry(lua_State* L, std::optional<wowee::game::CalendarDayEntry>& out) {
+    out.reset();
+    auto* gh = getGameHandler(L);
+    if (lua_isnumber(L, 1) && lua_isnumber(L, 2) && lua_isnumber(L, 3)) {
+        const int offset = static_cast<int>(std::lround(lua_tonumber(L, 1)));
+        const int day = static_cast<int>(std::lround(lua_tonumber(L, 2)));
+        const int index = static_cast<int>(std::lround(lua_tonumber(L, 3)));
+        if (!gh) return true;
+        const auto rows = calendarRowsFor(*gh, offset, day);
+        if (index >= 1 && static_cast<size_t>(index) <= rows.size()) out = rows[static_cast<size_t>(index) - 1];
+        return true;
+    }
+    if (!calendarContextSelected(gh)) return false;
+    if (gh) out = calendarContextEntry(*gh);
+    return true;
 }
 
 /// Which of the kinds of row this event is, as the string the interface
@@ -377,21 +471,11 @@ static int calendarRespondToContextInvite(lua_State* L, uint64_t eventId, uint32
 /// usage error; true with an event id of 0 where the row is not an event.
 static bool calendarNamedOrContextEvent(lua_State* L, uint64_t& eventId) {
     eventId = 0;
-    CalendarContextRow row = calendarContextRow();
-    if (lua_isnumber(L, 1) && lua_isnumber(L, 2) && lua_isnumber(L, 3)) {
-        row = {.monthOffset = static_cast<int>(std::lround(lua_tonumber(L, 1))),
-               .day = static_cast<int>(std::lround(lua_tonumber(L, 2))),
-               .index = static_cast<int>(std::lround(lua_tonumber(L, 3)))};
-    } else if (row.day < 1 || row.index < 1) {
-        return false;
-    }
+    std::optional<wowee::game::CalendarDayEntry> entry;
+    if (!calendarNamedOrContextEntry(L, entry)) return false;
     auto* gh = getGameHandler(L);
-    if (!gh) return true;
-    const auto rows = calendarRowsFor(*gh, row.monthOffset, row.day);
-    if (row.index < 1 || static_cast<size_t>(row.index) > rows.size()) return true;
-    const auto& entry = rows[static_cast<size_t>(row.index) - 1];
-    if (entry.kind == wowee::game::CalendarEntryKind::Event)
-        eventId = gh->getCalendarData().events[entry.index].eventId;
+    if (gh && entry && entry->kind == wowee::game::CalendarEntryKind::Event)
+        eventId = gh->getCalendarData().events[entry->index].eventId;
     return true;
 }
 
@@ -411,20 +495,12 @@ struct CalendarRecord {
 /// where no record answers.
 static bool calendarRecordArg(lua_State* L, std::optional<CalendarRecord>& out) {
     out.reset();
-    CalendarContextRow row = calendarContextRow();
-    if (lua_isnumber(L, 1) && lua_isnumber(L, 2) && lua_isnumber(L, 3)) {
-        row = {.monthOffset = static_cast<int>(lua_tonumber(L, 1)),
-               .day = static_cast<int>(std::lround(lua_tonumber(L, 2))),
-               .index = static_cast<int>(std::lround(lua_tonumber(L, 3)))};
-    } else if (row.day < 1 || row.index < 1) {
-        return false;
-    }
+    std::optional<wowee::game::CalendarDayEntry> entry;
+    if (!calendarNamedOrContextEntry(L, entry)) return false;
     auto* gh = getGameHandler(L);
-    if (!gh) return true;
-    const auto rows = calendarRowsFor(*gh, row.monthOffset, row.day);
-    if (row.index < 1 || static_cast<size_t>(row.index) > rows.size()) return true;
+    if (!gh || !entry) return true;
     CalendarRecord rec;
-    rec.entry = rows[static_cast<size_t>(row.index) - 1];
+    rec.entry = *entry;
     const auto& cal = gh->getCalendarData();
     namespace cf = wowee::game::calendar_flag;
     switch (rec.entry.kind) {
@@ -13006,22 +13082,35 @@ void registerSystemLuaAPI(lua_State* L) {
             // 0x005ba5b0
             if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2) || !lua_isnumber(L, 3))
                 return luaL_error(L, "Usage: CalendarContextSelectEvent([-1.0.1], monthDay, index)");
-            calendarContextRow() = {
-                .monthOffset = static_cast<int>(luaL_optnumber(L, 1, 0)),
-                .day = static_cast<int>(luaL_optnumber(L, 2, 0)),
-                .index = static_cast<int>(luaL_optnumber(L, 3, 0))};
+            // 0x005b97d0: the record the row holds now is kept by what it
+            // is; a row that holds none leaves the selection as it was.
+            auto* gh = getGameHandler(L);
+            if (!gh) return 0;
+            const int offset = static_cast<int>(luaL_optnumber(L, 1, 0));
+            const int day = static_cast<int>(std::lround(luaL_optnumber(L, 2, 0)));
+            const int index = static_cast<int>(std::lround(luaL_optnumber(L, 3, 0)));
+            const auto rows = calendarRowsFor(*gh, offset, day);
+            if (index < 1 || static_cast<size_t>(index) > rows.size()) return 0;
+            const auto viewed = calendarViewedMonth();
+            const auto info = wowee::game::calendarMonthAt(viewed.first, viewed.second, offset);
+            calendarContextSelection() = calendarRowIdentity(gh->getCalendarData(),
+                                                             rows[static_cast<size_t>(index) - 1], info.year,
+                                                             info.month, day);
             return 0;
         }},
                 {"CalendarContextGetEventIndex", [](lua_State* L) -> int {
-            const auto& row = calendarContextRow();
-            if (row.day < 1 || row.index < 1) {
-                // 0, 0, 0 with none (0x005ba680).
+            // 0x005ba680: where the record is now (0x005b9000), 0, 0, 0
+            // with none or none found.
+            auto* gh = getGameHandler(L);
+            std::optional<CalendarContextRow> row;
+            if (gh && calendarContextSelected(gh)) row = calendarFindRow(*gh, calendarContextSelection());
+            if (!row) {
                 lua_pushinteger(L, 0); lua_pushinteger(L, 0); lua_pushinteger(L, 0);
                 return 3;
             }
-            lua_pushnumber(L, row.monthOffset);
-            lua_pushnumber(L, row.day);
-            lua_pushnumber(L, row.index);
+            lua_pushnumber(L, row->monthOffset);
+            lua_pushnumber(L, row->day);
+            lua_pushnumber(L, row->index);
             return 3;
         }},
                 // Answering an invitation, which is the one calendar action
@@ -13244,7 +13333,7 @@ void registerSystemLuaAPI(lua_State* L) {
                 // CalendarContextDeselectEvent() (0x005b8510): the menu is
                 // about no event any more.
                 {"CalendarContextDeselectEvent", [](lua_State*) -> int {
-            calendarContextRow() = {};
+            calendarContextSelection() = {};
             return 0;
         }},
                 // CalendarGetMonthNames() / CalendarGetWeekdayNames()
@@ -13300,21 +13389,22 @@ void registerSystemLuaAPI(lua_State* L) {
                 {"CalendarContextEventCopy", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!gh) return 0;
-            CalendarContextRow row = calendarContextRow();
             const bool named = !lua_isnoneornil(L, 1) && !lua_isnoneornil(L, 2) &&
                                !lua_isnoneornil(L, 3);
+            std::optional<wowee::game::CalendarDayEntry> entry;
             if (named) {
-                row = {.monthOffset = static_cast<int>(std::lround(lua_tonumber(L, 1))),
-                       .day = static_cast<int>(std::lround(lua_tonumber(L, 2))),
-                       .index = static_cast<int>(std::lround(lua_tonumber(L, 3)))};
-            } else if (row.day < 1 || row.index < 1) {
+                const auto rows = calendarRowsFor(*gh, static_cast<int>(std::lround(lua_tonumber(L, 1))),
+                                                  static_cast<int>(std::lround(lua_tonumber(L, 2))));
+                const int index = static_cast<int>(std::lround(lua_tonumber(L, 3)));
+                if (index >= 1 && static_cast<size_t>(index) <= rows.size())
+                    entry = rows[static_cast<size_t>(index) - 1];
+            } else if (!calendarContextSelected(gh)) {
                 return luaL_error(L, "Usage: Script_CalendarContextEventCopy([-1.0.1], monthDay, index)");
+            } else {
+                entry = calendarContextEntry(*gh);
             }
-            const auto rows = calendarRowsFor(*gh, row.monthOffset, row.day);
-            if (row.index < 1 || static_cast<size_t>(row.index) > rows.size()) return 0;
-            const auto& entry = rows[static_cast<size_t>(row.index) - 1];
-            if (entry.kind != wowee::game::CalendarEntryKind::Event) return 0;
-            gh->calendarCopyEvent(gh->getCalendarData().events[entry.index].eventId);
+            if (!entry || entry->kind != wowee::game::CalendarEntryKind::Event) return 0;
+            gh->calendarCopyEvent(gh->getCalendarData().events[entry->index].eventId);
             return 0;
         }},
                 // CalendarContextEventPaste(monthOffset, day) - the copied

@@ -14427,3 +14427,58 @@ TEST_CASE("an event removed takes its copied event with it (0x005c0cf0)", "[repl
     s.receive(removed(77));
     CHECK_FALSE(s.handler().calendarHasCopiedEvent());
 }
+
+// 0x005b97d0 keeps the menu's record by its id (0x00c20f90): another row
+// taken away before it leaves the menu on the same event at its new index
+// (0x005b9000), and the event's own removal lets the selection go
+// (0x005c0cf0) - a verb without a row is the usage error again.
+TEST_CASE("the calendar menu's event is kept by its id (0x00c20f90)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    const uint32_t november22 = (10u << 24) | (10u << 20) | (21u << 14);
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_CALENDAR_SEND_CALENDAR));
+    p.writeUInt32(2);  // invites: the player's own, answered
+    for (uint64_t id : {77ull, 78ull}) {
+        p.writeUInt64(id);
+        p.writeUInt64(id + 400);
+        p.writeUInt8(1);  // status
+        p.writeUInt8(2);  // rank
+        p.writeUInt8(0);
+        p.writePackedGuid(Session::kPlayerGuid);
+    }
+    p.writeUInt32(2);  // events: 'Late' at 20:00, 'Early' at 10:00
+    for (const auto& [id, title, hour] : {std::tuple{77ull, "Late", 20u}, std::tuple{78ull, "Early", 10u}}) {
+        p.writeUInt64(id);
+        p.writeString(title);
+        for (uint32_t v : {0u, november22 | (hour << 6), 0u, 0xFFFFFFFFu}) p.writeUInt32(v);
+        p.writePackedGuid(Session::kPlayerGuid);
+    }
+    for (uint32_t v : {1290000000u, november22, 0u, 0u, 0u, 0u}) p.writeUInt32(v);
+    s.receive(p);
+    REQUIRE(s.handler().getCalendarData().events.size() == 2);
+    ui.run("CalendarSetAbsMonth(11, 2010) early, late = nil, nil "
+           "for i = 1, CalendarGetNumDayEvents(0, 22) do local t = CalendarGetDayEvent(0, 22, i) "
+           "  if t == 'Early' then early = i elseif t == 'Late' then late = i end end "
+           "CalendarContextSelectEvent(0, 22, late or 0)");
+    REQUIRE(ui.is("early ~= nil and late ~= nil and early < late"));
+    CHECK(ui.is("(function() local o, d, i = CalendarContextGetEventIndex() "
+                "return o == 0 and d == 22 and i == late end)()"));
+    const auto removed = [](uint64_t id) {
+        wowee::network::Packet r(wowee::game::wireOpcode(Opcode::SMSG_CALENDAR_EVENT_REMOVED_ALERT));
+        r.writeUInt8(1);
+        r.writeUInt64(id);
+        r.writeUInt32(0);
+        return r;
+    };
+    s.receive(removed(78));
+    REQUIRE(s.handler().getCalendarData().events.size() == 1);
+    CHECK(ui.is("(function() local o, d, i = CalendarContextGetEventIndex() "
+                "return o == 0 and d == 22 and i == late - 1 end)()"));
+    CHECK(ui.is("pcall(CalendarContextEventCanEdit)"));
+    s.receive(removed(77));
+    CHECK(ui.is("(function() local o, d, i = CalendarContextGetEventIndex() "
+                "return o == 0 and d == 0 and i == 0 end)()"));
+    CHECK_FALSE(ui.is("pcall(CalendarContextEventCanEdit)"));
+    ui.run("CalendarContextDeselectEvent()");
+}
