@@ -63,7 +63,8 @@ enum Binding : uint32_t {
     kSceneGbuf1 = 14,
     kGiAtlas = 15,      // the probe atlas, for the probes' visibility (rt_trace.comp)
     kEdge = 16,         // per scene pixel, its samples hold more than one surface (MSAA)
-    kBindingCount = 17,
+    kEdgeRead = 17,     // the same image, sampled, for the apply pass (rt_apply.glsli)
+    kBindingCount = 18,
 };
 
 constexpr VkFormat kFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -483,10 +484,19 @@ bool RtLighting::createGbuffer(VkExtent2D extent, VkSampleCountFlagBits samples)
     const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     gbuf0_ = createImage(dev, alloc, extent.width, extent.height, VkContext::kGbufferFormat, usage, samples);
     gbuf1_ = createImage(dev, alloc, extent.width, extent.height, VkContext::kGbufferFormat, usage, samples);
-    // One texel when single-sampled: only the MSAA passes read it.
+    // One texel when single-sampled: only the MSAA passes read it. One byte a
+    // pixel where the device stores to R8_UINT: rt_prepare writes it without a
+    // format and rt_apply samples it, so neither shader names one; R32_UINT
+    // (always a storage format) otherwise.
     const bool msaa = samples > VK_SAMPLE_COUNT_1_BIT;
-    edge_ = createImage(dev, alloc, msaa ? extent.width : 1, msaa ? extent.height : 1, VK_FORMAT_R32_UINT,
-                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    VkFormatProperties r8{};
+    vkGetPhysicalDeviceFormatProperties(ctx_->getPhysicalDevice(), VK_FORMAT_R8_UINT, &r8);
+    const VkFormatFeatureFlags edgeNeeds = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                           VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    const VkFormat edgeFormat =
+        (r8.optimalTilingFeatures & edgeNeeds) == edgeNeeds ? VK_FORMAT_R8_UINT : VK_FORMAT_R32_UINT;
+    edge_ = createImage(dev, alloc, msaa ? extent.width : 1, msaa ? extent.height : 1, edgeFormat,
+                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     if (edge_.image) {
         ctx_->immediateSubmit([&](VkCommandBuffer cmd) {
             VkClearColorValue zero{};
@@ -756,6 +766,7 @@ void RtLighting::writeSlotSets(uint32_t slotIndex) {
         s.giView = giViewForSlot(slotIndex);
         img[kGiAtlas] = VkDescriptorImageInfo{linearSampler_, s.giView, VK_IMAGE_LAYOUT_GENERAL};
         img[kEdge] = VkDescriptorImageInfo{VK_NULL_HANDLE, edge_.imageView, VK_IMAGE_LAYOUT_GENERAL};
+        img[kEdgeRead] = VkDescriptorImageInfo{pointSampler_, edge_.imageView, VK_IMAGE_LAYOUT_GENERAL};
 
         std::array<VkWriteDescriptorSet, kBindingCount> w{};
         for (uint32_t i = 0; i < kBindingCount; ++i) {

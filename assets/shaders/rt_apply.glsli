@@ -32,8 +32,9 @@ layout(set = 0, binding = 14) uniform sampler2DMS uSceneGbuf1;
 // do not, its one result covering every sample; without, once per sample and
 // only the edges. Within one surface the samples differ only in where they
 // fall in the pixel, and the traced result they look up is at half the
-// screen's resolution or the same.
-layout(set = 0, binding = 16, r32ui) uniform readonly uimage2D uEdge;
+// screen's resolution or the same. Sampled, so no format is named here: the
+// image is R8_UINT or R32_UINT (RtLighting::createGbuffer).
+layout(set = 0, binding = 17) uniform usampler2D uEdge;
 #else
 layout(set = 0, binding = 1) uniform sampler2D uSceneDepth;
 layout(set = 0, binding = 13) uniform sampler2D uSceneGbuf0;
@@ -221,10 +222,10 @@ float edgeOnLift(vec3 n, vec3 toLight) {
 void main() {
     ivec2 pix = ivec2(gl_FragCoord.xy);
 #if defined(RT_MSAA) && defined(RT_MSAA_PIXEL)
-    if (imageLoad(uEdge, pix).r != 0u) discard;
+    if (texelFetch(uEdge, pix, 0).r != 0u) discard;
     int s = 0;
 #elif defined(RT_MSAA)
-    if (imageLoad(uEdge, pix).r == 0u) discard;
+    if (texelFetch(uEdge, pix, 0).r == 0u) discard;
     int s = gl_SampleID;
 #else
     int s = 0;

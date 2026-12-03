@@ -34,8 +34,11 @@ layout(set = 0, binding = 14) uniform sampler2D uSceneGbuf1;
 layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D uGbuf;
 #ifdef RT_MSAA
 // Per scene pixel, whether its samples hold more than one surface (rt_apply:
-// an edge is applied per sample, the rest once per pixel).
-layout(set = 0, binding = 16, r32ui) uniform writeonly uimage2D uEdge;
+// an edge is applied per sample, the rest once per pixel). Written without a
+// format (shaderStorageImageWriteWithoutFormat, enabled for FSR2), so the
+// image can be R8_UINT where the device stores to it, else R32_UINT
+// (RtLighting::createGbuffer); rt_apply reads it sampled (binding 17).
+layout(set = 0, binding = 16) uniform writeonly uimage2D uEdge;
 
 // Two samples of one surface carry the same G-buffer: its attributes are the
 // pixel's, interpolated once, whatever sample they cover.
