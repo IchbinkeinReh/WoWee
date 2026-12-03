@@ -4032,21 +4032,11 @@ void InventoryHandler::swapBagSlots(int srcBagIndex, int dstBagIndex) {
     owner_.inventoryRef().setEquipSlot(dstEquip, srcItem);
     owner_.inventoryRef().swapBagContents(srcBagIndex, dstBagIndex);
 
-    // A bag that moved takes its window with it, which is what the real client
-    // does and what ContainerFrame_OnEvent is written for: BAG_CLOSED carrying
-    // the bag's number hides that frame. Nothing was said here at all, so a bag
-    // rearranged on the bar while its window was open left the window standing
-    // over contents that had moved to the other bag - and clicking a slot in it
-    // acted on the container the frame still named. Closing both and reopening
-    // was the only way to move anything again.
+    // A bag that moved takes its window with it: BAG_CLOSED for each slot
+    // whose bag left comes from the slots' fields as the realm moves them
+    // (applyInventoryFields, 0x005d9960), not from here.
     //
-    // The interface numbers a worn bag from one; these indices count from zero.
-    auto& fire = owner_.addonEventCallbackRef();
-    if (fire) {
-        fire("BAG_CLOSED", {std::to_string(srcBagIndex + 1)});
-        fire("BAG_CLOSED", {std::to_string(dstBagIndex + 1)});
-    }
-    // And the bar itself, plus every frame that draws from a bag: the two have
+    // The bar itself, plus every frame that draws from a bag: the two have
     // exchanged contents whether or not either was open.
     fireBagUpdates();
 
@@ -8310,6 +8300,14 @@ bool InventoryHandler::applyInventoryFields(const FlatFieldMap& fields, bool ini
     // interface uses: the wire order is the order the paperdoll's slot buttons
     // are numbered in, so the Lua slot number is this index plus one.
     std::set<int> changedEquipSlots;
+    // The eleven bag slots as they were (four worn, seven in the bank): a bag
+    // that leaves its slot closes its window (0x005d9960, below).
+    std::array<uint64_t, game::Inventory::NUM_BAG_SLOTS + 7> bagsBefore{};
+    for (int i = 0; i < game::Inventory::NUM_BAG_SLOTS; ++i)
+        bagsBefore[static_cast<size_t>(i)] =
+            owner_.equipSlotGuidsRef()[static_cast<size_t>(game::Inventory::FIRST_BAG_EQUIP_SLOT + i)];
+    for (size_t i = 0; i < bankBagSlotGuids_.size(); ++i)
+        bagsBefore[game::Inventory::NUM_BAG_SLOTS + i] = bankBagSlotGuids_[i];
     for (const auto& [key, val] : fields) {
         if (key >= equipBase && key <= equipBase + (game::Inventory::NUM_EQUIP_SLOTS * 2 - 1)) {
             int slotIndex = (key - equipBase) / 2;
@@ -8415,6 +8413,20 @@ bool InventoryHandler::applyInventoryFields(const FlatFieldMap& fields, bool ini
     }
 
     if (buybackSlotsChanged) reconcileBuybackSlots();
+    // 0x005d9960, run by each bag slot field's callback (0x005d9b40): a slot
+    // whose bag is not the one it held says BAG_CLOSED with the bag's number
+    // (worn bags 1-4, bank bags 5-11) for the bag that left - taken off, put
+    // into the bank, swapped - so its window closes. The start-up walk
+    // (0x005d9c20) begins from nothing and closes none.
+    if (!initial && owner_.addonEventCallbackRef()) {
+        for (size_t i = 0; i < bagsBefore.size(); ++i) {
+            const uint64_t now = i < static_cast<size_t>(game::Inventory::NUM_BAG_SLOTS)
+                ? owner_.equipSlotGuidsRef()[game::Inventory::FIRST_BAG_EQUIP_SLOT + i]
+                : bankBagSlotGuids_[i - game::Inventory::NUM_BAG_SLOTS];
+            if (now != bagsBefore[i] && bagsBefore[i] != 0)
+                owner_.addonEventCallbackRef()("BAG_CLOSED", {std::to_string(i + 1)});
+        }
+    }
     // Held rather than announced. The bank frame redraws a slot by asking what
     // that slot holds, and what it holds is written by rebuildOnlineInventory,
     // which runs after this returns - so announcing here redrew the slot from

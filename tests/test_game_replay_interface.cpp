@@ -12865,6 +12865,29 @@ TEST_CASE("a right-click offers a bag item to the trade, a bound one is refused 
     CHECK(offers().size() == 1);
 }
 
+// 0x005d9960: a bag slot whose bag leaves says BAG_CLOSED with its number;
+// a bag put into an empty slot closes nothing.
+TEST_CASE("a bag leaving its slot says BAG_CLOSED (0x005d9960)", "[replay][interface]") {
+    constexpr uint64_t kBag = 0x4000000000000F01ull, kOther = 0x4000000000000F02ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("closed = {} local f = CreateFrame('Frame') f:RegisterEvent('BAG_CLOSED') "
+           "f:SetScript('OnEvent', function(_, e, n) closed[#closed + 1] = n end)");
+    const uint16_t bag2 = static_cast<uint16_t>(wowee::game::fieldIndex(UF::PLAYER_FIELD_INV_SLOT_HEAD) + 2 * 20);
+    const auto put = [&](uint64_t guid) {
+        s.receive(UpdateObject().valuesAt(Session::kPlayerGuid,
+                                          {{bag2, static_cast<uint32_t>(guid)},
+                                           {static_cast<uint16_t>(bag2 + 1), static_cast<uint32_t>(guid >> 32)}}));
+    };
+    put(kBag);
+    CHECK(ui.is("#closed == 0"));
+    put(kOther);
+    CHECK(ui.is("#closed == 1 and tostring(closed[1]) == '2'"));
+    put(0);
+    CHECK(ui.is("#closed == 2 and tostring(closed[2]) == '2'"));
+}
+
 // T605: GetInventoryItemsForSlot (0x005e95c0) offers only what fits the slot
 // and the player could put on (0x005e9250): proficiency, required level;
 // a carried item's location has the player bit (0x300000 | slot).
