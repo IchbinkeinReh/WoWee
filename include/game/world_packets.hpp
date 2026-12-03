@@ -3158,6 +3158,12 @@ public:
                                  uint64_t targetGuid = 0, uint64_t itemTargetGuid = 0,
                                  uint64_t gameObjectGuid = 0, uint32_t glyphIndex = 0,
                                  uint32_t noTargetFlags = 0, uint8_t castCount = 0);
+    /// The use of an item whose spell wants a place on the ground
+    /// (0x0080ac90 for a held cast with its item): the targets are
+    /// TARGET_FLAG_DEST_LOCATION as CMSG_CAST_SPELL writes them.
+    static network::Packet buildDestination(uint8_t bagIndex, uint8_t slotIndex, uint64_t itemGuid,
+                                            uint32_t spellId, float x, float y, float z, uint8_t castCount,
+                                            uint64_t transportGuid = 0);
 };
 
 /** CMSG_OPEN_ITEM packet builder (for locked containers / lockboxes) */

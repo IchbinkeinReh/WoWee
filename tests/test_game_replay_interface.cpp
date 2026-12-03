@@ -7470,6 +7470,42 @@ TEST_CASE("a spell held for its place redraws the bars' state as it is held and 
     s.handler().setAddonEventCallback({});
 }
 
+// T622: an item whose spell wants a place (Raw Dynamite, spell 4054) is held
+// by the cursor with its item (0x00708c20 -> 0x0080cce0 -> 0x0080c790), and
+// the click sends CMSG_USE_ITEM at that place - not at once with none.
+TEST_CASE("an item whose spell wants a place waits for the ground click (T622)", "[replay][interface]") {
+    constexpr uint32_t kDynamite = 4358, kThrow = 4054;
+    constexpr uint64_t kGuid = 0x4000000000000910ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    auto& spell = s.handler().spellNameCacheRef()[kThrow];
+    spell.name = "Dynamite";
+    spell.targetFlags = 0x40;
+    carryForAuction(s, 0, kGuid, kDynamite, 5);
+    auto& info = s.handler().itemInfoCacheRef()[kDynamite];
+    info.spells[0].spellId = kThrow;
+    info.spells[0].spellTrigger = 0;
+    ui.run("UseContainerItem(0, 1)");
+    REQUIRE(s.handler().isGroundTargeting());
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).empty());
+    s.handler().placeGroundTarget(wowee::game::ground_target::Place{});
+    REQUIRE_FALSE(s.handler().isGroundTargeting());
+    CHECK(s.sent().of(Opcode::CMSG_CAST_SPELL).empty());
+    const auto uses = s.sent().of(Opcode::CMSG_USE_ITEM);
+    REQUIRE(uses.size() == 1);
+    auto use = uses[0];
+    CHECK(use.readUInt8() == 0xFF);   // the backpack
+    CHECK(use.readUInt8() == 23);     // its first slot
+    use.readUInt8();                  // cast count
+    CHECK(use.readUInt32() == kThrow);
+    CHECK(use.readUInt64() == kGuid);
+    CHECK(use.readUInt32() == 0);     // glyph socket
+    CHECK(use.readUInt8() == 0);      // cast flags
+    CHECK(use.readUInt32() == 0x40);  // TARGET_FLAG_DEST_LOCATION
+}
+
 // A cast the client turns down itself ('no target', out of reach) ends
 // through 0x00808200 like any: 0x007fecc0's event, then 0x008054f0 frees the
 // cast and redraws the bars' state (0x0053b480). Nothing goes out.

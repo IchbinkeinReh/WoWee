@@ -4368,10 +4368,49 @@ void SpellHandler::placeGroundTarget(const ground_target::Place& place) {
     const uint32_t spellId = groundTarget_.spellId;
     const uint64_t caster = groundTarget_.caster;
     const uint8_t castCount = groundTarget_.castCount;
+    const uint64_t itemGuid = groundTarget_.itemGuid;
+    const uint8_t itemBag = groundTarget_.itemBag;
+    const uint8_t itemSlot = groundTarget_.itemSlot;
     groundTarget_ = GroundTarget{};
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("CURSOR_UPDATE", {});
     reuseHeldCastCount(castCount);
+    if (itemGuid != 0) {
+        useItemAtLocation(spellId, place, itemBag, itemSlot, itemGuid);
+        return;
+    }
     castAtLocation(spellId, place, caster);
+}
+
+bool SpellHandler::armGroundTargetForItem(uint32_t spellId, uint8_t bag, uint8_t slot, uint64_t itemGuid) {
+    // Before WotLK there is no place to write into the use.
+    if (isPreWotlk() || itemGuid == 0) return false;
+    if (!armGroundTarget(spellId, 0)) return false;
+    groundTarget_.itemGuid = itemGuid;
+    groundTarget_.itemBag = bag;
+    groundTarget_.itemSlot = slot;
+    return true;
+}
+
+void SpellHandler::useItemAtLocation(uint32_t spellId, const ground_target::Place& place, uint8_t bag,
+                                     uint8_t slot, uint64_t itemGuid) {
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    // 0x0080ac90 for the held cast with its item (+0x8): CMSG_USE_ITEM with
+    // the place as its target, on a transport in its frame (0x009ab8b0).
+    const bool onTransport = place.transportGuid != 0;
+    const glm::vec3 wire = onTransport ? place.transportOffset : core::coords::canonicalToServer(place.canonical);
+    const uint8_t count = nextCastCount();
+    owner_.getSocket()->send(UseItemPacket::buildDestination(bag, slot, itemGuid, spellId, wire.x, wire.y, wire.z,
+                                                             count, onTransport ? place.transportGuid : 0));
+    LOG_INFO("Using item 0x", std::hex, itemGuid, std::dec, " (spell ", spellId, ") at (", wire.x, ", ", wire.y,
+             ", ", wire.z, ")");
+    // As every use: a pending cast with its item, UNIT_SPELLCAST_SENT naming
+    // no unit, then 0x00805330's close (0x0053b480).
+    itemUseSent(count, spellId, 0, itemGuid);
+    if (owner_.addonEventCallbackRef()) {
+        owner_.addonEventCallbackRef()("UNIT_SPELLCAST_SENT",
+            {"player", owner_.getSpellName(spellId), owner_.getSpellRank(spellId), std::string()});
+    }
+    sayCurrentCastChanged(owner_.getPlayerGuid(), count);
 }
 
 float SpellHandler::groundTargetSpellArea() const {

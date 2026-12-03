@@ -3030,6 +3030,17 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
         return;
     }
 
+    // T622: a spell that wants a place on the ground (Raw Dynamite, spell
+    // 4054) goes through the cast routine as a spell's does (0x00708c20 ->
+    // 0x0080cce0 -> 0x0080c790): the cursor holds the cast with its item
+    // until the world is clicked, and only then is CMSG_USE_ITEM sent, at
+    // that place. It went at once with no place and was used up for nothing.
+    if (useSpellId != 0 && owner_.getSpellHandler() &&
+        owner_.getSpellHandler()->armGroundTargetForItem(useSpellId, wowBag, wowSlot, itemGuid)) {
+        pendingUnitTarget_.reset();
+        return;
+    }
+
     // A spell that must land on a unit, with nothing selected: WoW gives the
     // player a targeting cursor rather than refusing. The use is parked until
     // they click someone, which is what "right-click the treat, then click the

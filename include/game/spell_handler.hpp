@@ -215,6 +215,11 @@ public:
     /// A click on the world at this place, canonical: fills the location the
     /// spell wants (0x0080c340) and casts once nothing more is wanted.
     void placeGroundTarget(const ground_target::Place& place);
+    /// The use of an item whose spell wants a place (0x00708c20 ->
+    /// 0x0080cce0 -> 0x0080c790): the cursor holds the cast with its item,
+    /// and the click sends CMSG_USE_ITEM at that place. False where the
+    /// spell wants none.
+    bool armGroundTargetForItem(uint32_t spellId, uint8_t bag, uint8_t slot, uint64_t itemGuid);
     /// The ground under the cursor this frame, canonical, or none - where a
     /// click would land. Set by the world view, read by
     /// CameraOrSelectOrMoveStop.
@@ -1120,6 +1125,9 @@ private:
         bool objectFixedFacing = false;
         float objectFacing = 0.0f;  // 0x00d3f4dc for effect 81, from 0
         uint8_t castCount = 0;      ///< taken as the cast was made (0x00805010(1))
+        uint64_t itemGuid = 0;      ///< the item used, its record's +0x8; 0 a spell
+        uint8_t itemBag = 0;
+        uint8_t itemSlot = 0;
     };
     GroundTarget groundTarget_;
     /// The spell the cursor holds for a unit, its caster and what it still
@@ -1393,6 +1401,9 @@ private:
     mutable uint8_t classSpellFamilyFor_ = 0xFF;
     /// Send the cast at the destination the targeting gathered.
     void castAtLocation(uint32_t spellId, const ground_target::Place& place, uint64_t caster);
+    /// Send the held item use at the destination the targeting gathered.
+    void useItemAtLocation(uint32_t spellId, const ground_target::Place& place, uint8_t bag, uint8_t slot,
+                           uint64_t itemGuid);
     /// 0x0080c790: arms the cursor for a spell that wants a place; false
     /// where it wants none.
     bool armGroundTarget(uint32_t spellId, uint64_t caster);
