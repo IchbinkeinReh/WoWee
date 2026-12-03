@@ -2963,17 +2963,33 @@ bool SpellHandler::castAtGameObject(uint32_t spellId, uint64_t gameObjectGuid, u
     // T550: sent through 0x0080ac90 as any cast, so the player stands, gets
     // down and leaves a form first (a node mined from the mount).
     readyPlayerForCast(spellId);
+    // The record's own count (0x00805010 via 0x0080cce0, never 0), written
+    // by 0x0080ac90 for the spell's cast as for an item's use (T621: the
+    // spell went with 0 and was kept nowhere).
+    const uint8_t castCount = nextCastCount();
     if (itemGuid != 0) {
-        const uint8_t castCount = nextCastCount();
         owner_.getSocket()->send(UseItemPacket::build(bag, slot, itemGuid, spellId, 0, 0, gameObjectGuid, 0, 0,
                                                       castCount));
         itemUseSent(castCount, spellId, 0, itemGuid);  // 0x0080ac90, Spell_C +0x8
-        sayCurrentCastChanged(owner_.getPlayerGuid(), castCount);  // 0x0053b480
     } else {
         owner_.getSocket()->send(owner_.getPacketParsers()
-                                     ? owner_.getPacketParsers()->buildCastGameObjectSpell(spellId, gameObjectGuid, 0)
-                                     : CastSpellPacket::buildGameObjectTarget(spellId, gameObjectGuid, 0));
+                                     ? owner_.getPacketParsers()->buildCastGameObjectSpell(spellId, gameObjectGuid, castCount)
+                                     : CastSpellPacket::buildGameObjectTarget(spellId, gameObjectGuid, castCount));
+        castSent(spellId, owner_.getPlayerGuid(), gameObjectGuid);
     }
+    // 0x0080ac90's UNIT_SPELLCAST_SENT (0x143): the target object (+0x30) is
+    // the game object, named by 0x0074d750 (hi 0xf010: the game object
+    // cache's name), UNKNOWNOBJECT when it has none.
+    if (spellId != 0 && owner_.addonEventCallbackRef()) {
+        std::string targetName;
+        if (auto e = owner_.getEntityManager().getEntity(gameObjectGuid);
+            e && e->getType() == ObjectType::GAMEOBJECT)
+            targetName = static_cast<const GameObject*>(e.get())->getName();
+        if (targetName.empty()) targetName = interfaceString("UNKNOWNOBJECT", "Unknown");
+        owner_.addonEventCallbackRef()("UNIT_SPELLCAST_SENT",
+            {"player", owner_.getSpellName(spellId), owner_.getSpellRank(spellId), targetName});
+    }
+    sayCurrentCastChanged(owner_.getPlayerGuid(), castCount);  // 0x0053b480
     return true;
 }
 

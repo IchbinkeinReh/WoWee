@@ -8519,12 +8519,23 @@ TEST_CASE("a cast at a game object gets the player down first (T550, 0x0080ac90)
     s.setConnected(true);
     s.handler().spellNameCacheRef()[kMining].name = "Mining";
     REQUIRE(s.handler().isMounted());
+    Interface ui(s);
+    ui.run("sent = {} local f = CreateFrame('Frame') f:RegisterEvent('UNIT_SPELLCAST_SENT') "
+           "f:SetScript('OnEvent', function(self, e, u, name, rank, target) "
+           "sent[#sent + 1] = u .. '/' .. name .. '/' .. tostring(target) end)");
     REQUIRE(s.handler().getSpellHandler()->castAtGameObject(kMining, kNode));
     const auto& sent = s.sent();
     const auto down = sent.of(Opcode::CMSG_CANCEL_MOUNT_AURA);
     const auto casts = sent.of(Opcode::CMSG_CAST_SPELL);
     CHECK(down.size() == 1);
-    CHECK(casts.size() == 1);
+    REQUIRE(casts.size() == 1);
+    // T621: the cast's own count (never 0) and UNIT_SPELLCAST_SENT naming
+    // the object (0x0074d750; an unknown one is UNKNOWNOBJECT, not empty).
+    auto p = casts.front();
+    p.setReadPos(0);
+    CHECK(p.readUInt8() != 0);
+    CHECK(p.readUInt32() == kMining);
+    CHECK(ui.is("#sent == 1 and sent[1]:match('^player/Mining/') ~= nil and not sent[1]:match('/$')"));
 }
 
 // ClosePetitionVendor (0x005a24f0) shuts the arena registrar only, with
