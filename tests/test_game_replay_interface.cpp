@@ -903,6 +903,50 @@ TEST_CASE("GetItemCount with the charges counts charges and reagent casts", "[re
     CHECK(ui.is("GetItemCount(90001, nil, true) == 2"));
 }
 
+// T608: a bar slot with an item counts as 0x005a8a60 does - the charges left
+// where the template's use spell has them below nought (a mana gem shows its
+// charges, not 1), else the casts its reagents pay for, else how many are held.
+TEST_CASE("GetActionCount of a charged item counts its charges (0x005a8a60)", "[replay][interface]") {
+    using wowee::game::ActionBarSlot;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    constexpr uint32_t kGem = 90011, kDust = 90012, kSpell = 90013;
+    answerItem(s, kGem, "Gem");
+    answerItem(s, kDust, "Dust");
+    auto& gem = s.handler().itemInfoCacheRef()[kGem];
+    gem.maxStack = 1;
+    gem.spells[0].spellId = kSpell;
+    gem.spells[0].spellTrigger = 0;
+    gem.spells[0].charges = -4;
+    wowee::game::ItemDef item;
+    item.guid = 0x4000000000000920ull;
+    item.itemId = kGem;
+    item.stackCount = 1;
+    s.handler().getInventory().setBackpackSlot(0, item);
+    s.handler().onlineItemsRef()[item.guid].entry = kGem;
+    s.handler().onlineItemsRef()[item.guid].spellCharges[0] = -4;
+    s.handler().setActionBarSlot(0, ActionBarSlot::ITEM, kGem);
+    CHECK(ui.is("GetActionCount(1) == 4"));
+    s.handler().onlineItemsRef()[item.guid].spellCharges[0] = -3;
+    CHECK(ui.is("GetActionCount(1) == 3"));
+    // Charges that are not spent (above nought): how many are held.
+    gem.spells[0].charges = 3;
+    CHECK(ui.is("GetActionCount(1) == 1"));
+    // ... unless the spell takes reagents: the casts they pay for, none too.
+    s.handler().spellNameCacheRef()[kSpell].reagents[0] = {kDust, 2};
+    CHECK(ui.is("GetActionCount(1) == 0"));
+    wowee::game::ItemDef dust;
+    dust.guid = 0x4000000000000921ull;
+    dust.itemId = kDust;
+    dust.stackCount = 5;
+    s.handler().getInventory().setBackpackSlot(5, dust);
+    CHECK(ui.is("GetActionCount(1) == 2"));
+    // A stacking item: its stack count.
+    s.handler().setActionBarSlot(1, ActionBarSlot::ITEM, kDust);
+    CHECK(ui.is("GetActionCount(2) == 5"));
+}
+
 // T161: 0x006277f0, +0x480: what the item that is not traded would be enchanted with.
 TEST_CASE("an item in a trade says what it would be enchanted with", "[replay][interface]") {
     Session s;

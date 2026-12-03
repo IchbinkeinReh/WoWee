@@ -1553,6 +1553,48 @@ static int lua_GetActionInfo(lua_State* L) {
     }
 }
 
+// 0x005a8a60: the count a bar slot using an item shows. How many are carried
+// (0x00754d00 with 0x80: worn, bags, keyring, a broken one too); for one
+// that does not stack (template +0x5c under 2) whose use spell - else an
+// on-use enchantment's (0x005a86b0 -> 0x00706f40) - has charges below nought,
+// the charges left on every one held (0x00754d50 over 0x00753f60, T608: a
+// mana gem / spellstone shows 3 -> 2 -> 1); else, where that spell takes
+// reagents, the casts they pay for (0x007ffa30).
+static uint32_t actionItemCount(game::GameHandler* gh, uint32_t itemId) {
+    const auto& inv = gh->getInventory();
+    const uint32_t held = inv.countCarried(itemId);
+    const auto* info = held != 0 ? gh->getItemInfo(itemId) : nullptr;
+    if (!info || info->maxStack >= 2) return held;
+    int useIndex = -1;
+    for (int k = 0; k < 5 && useIndex < 0; ++k) {
+        const auto& s = info->spells[static_cast<size_t>(k)];
+        if (s.spellId != 0 && s.spellTrigger == 0) useIndex = k;
+    }
+    int32_t useCharges = 0;
+    uint32_t useSpell = 0;
+    if (useIndex >= 0) {
+        useCharges = info->spells[static_cast<size_t>(useIndex)].charges;
+        useSpell = info->spells[static_cast<size_t>(useIndex)].spellId;
+    } else if (const auto e = itemEnchantUse(gh, itemId); e.found) {
+        useCharges = e.charges;
+        useSpell = e.spellId;
+    }
+    if (useCharges < 0) {
+        uint32_t left = 0;
+        inv.forEachCarried([&](const game::ItemDef& d) {
+            if (d.itemId != itemId || (d.maxDurability != 0 && d.curDurability == 0)) return;
+            // The use spell's own charges (0x00707dc0); an enchantment's
+            // slot charges are not tracked.
+            const int32_t c = useIndex >= 0 ? gh->getItemSpellCharges(d.guid, useIndex) : 0;
+            left += static_cast<uint32_t>(c < 0 ? -c : c);
+        });
+        return left;
+    }
+    if (useSpell != 0 && spellHasReagents(gh, useSpell))
+        return static_cast<uint32_t>(spellReagentCasts(gh, useSpell));
+    return held;
+}
+
 // GetActionCount(slot) → count (item stack count or 0)
 static int lua_GetActionCount(lua_State* L) {
     // 0x005a7d10
@@ -1571,7 +1613,7 @@ static int lua_GetActionCount(lua_State* L) {
     // the carried reagents pay for (0x007ffa30) - a spell with a shard as its
     // reagent shows the shards left.
     if (const uint32_t item = actionSlotItem(L, gh, slot)) {
-        lua_pushnumber(L, gh->getInventory().countItem(item));
+        lua_pushnumber(L, actionItemCount(gh, item));
     } else if (const uint32_t spell = actionSlotSpell(L, gh, slot)) {
         lua_pushnumber(L, spellReagentCasts(gh, spell));
     } else {
