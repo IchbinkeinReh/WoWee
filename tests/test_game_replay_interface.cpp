@@ -12978,6 +12978,32 @@ TEST_CASE("each moved half of a skill makes the skill list again (0x005cd9b0)", 
     CHECK(ui.is("lines == 4 and ranged == 2"));
 }
 
+// Event review 208: the combat ratings, PLAYER_SHIELD_BLOCK and
+// PLAYER_FIELD_MOD_TARGET_RESISTANCE are each one range for 0x006cddf0:
+// COMBAT_RATING_UPDATE, then the skill list made again (SKILL_LINES_CHANGED),
+// once per range that moved.
+TEST_CASE("each watched rating range says COMBAT_RATING_UPDATE and the list (0x006cddf0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("ratings = 0 lines = 0 local f = CreateFrame('Frame') "
+           "f:RegisterEvent('COMBAT_RATING_UPDATE') f:RegisterEvent('SKILL_LINES_CHANGED') "
+           "f:SetScript('OnEvent', function(self, event) "
+           "if event == 'COMBAT_RATING_UPDATE' then ratings = ratings + 1 else lines = lines + 1 end end)");
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_SHIELD_BLOCK, 30}}));
+    CHECK(ui.is("ratings == 1 and lines == 1"));
+    const auto rating = static_cast<uint16_t>(wowee::game::fieldIndex(UF::PLAYER_FIELD_COMBAT_RATING_1));
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid,
+                                      {{static_cast<uint16_t>(rating + 5), 10},
+                                       {static_cast<uint16_t>(rating + 6), 12}}));  // one range
+    CHECK(ui.is("ratings == 2 and lines == 2"));
+    s.receive(UpdateObject().values(Session::kPlayerGuid,
+                                    {{UF::PLAYER_FIELD_MOD_TARGET_RESISTANCE, 5}, {UF::PLAYER_SHIELD_BLOCK, 31}}));
+    CHECK(ui.is("ratings == 4 and lines == 4"));
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_SHIELD_BLOCK, 31}}));  // nothing moved
+    CHECK(ui.is("ratings == 4 and lines == 4"));
+}
+
 // Event review 1: PLAYER_XP and PLAYER_NEXT_LEVEL_XP are both watched by
 // 0x006cddd0 with PLAYER_XP_UPDATE and the unit "player" (0x006e5180) - not
 // the value - and only a value that moved raises it.

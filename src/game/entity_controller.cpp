@@ -1638,7 +1638,6 @@ bool EntityController::applyPlayerStatFields(const FlatFieldMap& fields,
     // happens to redraw it.
     // (The unit fields among these - stats, resistances, attack powers - raise
     // their events from the field table, unitEventRuns.)
-    bool ratingsChanged = false;
     bool spellBonusChanged = false;
     for (const auto& [key, val] : fields) {
         // The extra action bars, which the realm keeps for the character in
@@ -2036,9 +2035,8 @@ bool EntityController::applyPlayerStatFields(const FlatFieldMap& fields,
             owner_.playerSpellCritPctArr()[key - pfi.sCrit1] = bitsToFloat(val);
         }
         else if (pfi.rating1  != 0xFFFF && key >= pfi.rating1 && key < pfi.rating1 + 25) {
-            const int32_t r = static_cast<int32_t>(val);
-            if (owner_.playerCombatRatingsRef()[key - pfi.rating1] != r) ratingsChanged = true;
-            owner_.playerCombatRatingsRef()[key - pfi.rating1] = r;
+            // COMBAT_RATING_UPDATE is onValuesUpdatePlayer's (0x006cddf0).
+            owner_.playerCombatRatingsRef()[key - pfi.rating1] = static_cast<int32_t>(val);
         }
         else {
             for (int si = 0; si < 5; ++si) {
@@ -2059,7 +2057,6 @@ bool EntityController::applyPlayerStatFields(const FlatFieldMap& fields,
     // (UNIT_STATS, UNIT_ATTACK_POWER, UNIT_RANGED_ATTACK_POWER and
     // UNIT_RESISTANCES for "player" are the field table's, onValuesUpdate.)
     if (!isCreate) {
-        if (ratingsChanged) pendingEvents_.emit("COMBAT_RATING_UPDATE", {});
         if (spellBonusChanged)  pendingEvents_.emit("PLAYER_DAMAGE_DONE_MODS", {"player"});
     }
     return slotsChanged;
@@ -3787,6 +3784,32 @@ void EntityController::onValuesUpdatePlayer(const UpdateBlock& block, std::share
             for (int i = 0; i < moved; ++i)
                 pendingEvents_.emit("BARBER_SHOP_APPEARANCE_APPLIED", {});
             appearanceMoved = moved > 0 || movedBytes(UF::PLAYER_BYTES, {1}) > 0;
+        }
+
+        // The combat ratings (+0x10ec, 25 dwords), PLAYER_SHIELD_BLOCK
+        // (+0xdec) and PLAYER_FIELD_MOD_TARGET_RESISTANCE (+0x105c) are each
+        // watched as one range by 0x006cddf0 (0x006e5180): COMBAT_RATING_UPDATE
+        // (0x208, no arguments), then the skill list made again (0x005cd9b0:
+        // SKILL_LINES_CHANGED) - once for each range that moved. Only the
+        // ratings were heard, and without the list.
+        {
+            const auto& last = owner_.lastPlayerFieldsRef();
+            auto rangeMoved = [&](UF first, uint16_t count) {
+                const uint16_t idx = fieldIndex(first);
+                if (idx == 0xFFFF) return 0;
+                return std::any_of(block.fields.begin(), block.fields.end(), [&](const auto& f) {
+                    if (f.first < idx || f.first >= idx + count) return false;
+                    const auto was = last.find(f.first);
+                    return (was == last.end() ? 0u : was->second) != f.second;
+                }) ? 1 : 0;
+            };
+            const int moved = rangeMoved(UF::PLAYER_FIELD_COMBAT_RATING_1, 25) +
+                              rangeMoved(UF::PLAYER_SHIELD_BLOCK, 1) +
+                              rangeMoved(UF::PLAYER_FIELD_MOD_TARGET_RESISTANCE, 1);
+            for (int i = 0; i < moved; ++i) {
+                pendingEvents_.emit("COMBAT_RATING_UPDATE", {});
+                pendingEvents_.emit("SKILL_LINES_CHANGED", {});
+            }
         }
 
         // Merge block fields into the persistent snapshot. Both are sorted, so
