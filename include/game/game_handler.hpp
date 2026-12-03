@@ -135,6 +135,12 @@ struct ContactEntry {
     uint32_t    areaId   = 0;
     uint32_t    level    = 0;
     uint32_t    classId  = 0;
+    /// The row's 'deleted' bit per list (0x1 friend, 0x2 ignore, 0x4 mute):
+    /// set when a name asked for the row's guid came back as nobody, the
+    /// client then asking the realm to drop the row (0x006b6760 / 0x006b68b0
+    /// -> 0x006b38d0 / 0x006b3ea0). The realm's removal of such a row says
+    /// ERR_FRIEND_DELETED / ERR_IGNORE_DELETED at once (0x006b73a0 5 / 0x10).
+    uint8_t     deleted  = 0;
 
     [[nodiscard]] bool isFriend() const { return (flags & 0x1) != 0; }
     [[nodiscard]] bool isIgnored() const { return (flags & 0x2) != 0; }

@@ -3259,6 +3259,65 @@ TEST_CASE("the ignore list follows SMSG_FRIEND_STATUS (0x006b73a0)", "[replay][i
     CHECK(s.sent().of(Opcode::CMSG_DEL_FRIEND)[0].readUInt64() == kToti);
 }
 
+// 0x006b6760 / 0x006b68b0: a result's name that comes back as nobody says
+// ERR_FRIEND_ERROR, flags the row 'deleted' (0x006b38d0 / 0x006b3ea0) and asks
+// the realm to drop it (CMSG_DEL_FRIEND / CMSG_DEL_IGNORE); the realm's
+// removal of that row says ERR_FRIEND_DELETED / ERR_IGNORE_DELETED at once
+// (0x006b73a0 cases 5 / 0x10) without asking for the name again.
+TEST_CASE("a contact row whose name is nobody is dropped as deleted (0x006b73a0)", "[replay][interface]") {
+    constexpr uint64_t kGone = 0xA, kLost = 0xB;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    Interface ui(s);
+    const auto nobody = [&](uint64_t guid) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_NAME_QUERY_RESPONSE));
+        p.writePackedGuid(guid);
+        p.writeUInt8(1);
+        s.receive(p);
+    };
+    const auto status = [&](uint8_t result, uint64_t guid) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_FRIEND_STATUS));
+        p.writeUInt8(result);
+        p.writeUInt64(guid);
+        if (result == 7) p.writeString("");
+        s.receive(p);
+    };
+    const auto lastLine = [&]() {
+        const auto& h = s.handler().getChatHistory();
+        return h.empty() ? std::string() : h.back().message;
+    };
+    const auto says = [&](const char* english, const char* german) {
+        const std::string line = lastLine();
+        return line == english || line == german;
+    };
+    status(0x0F, kGone);
+    CHECK(ui.is("GetNumIgnores() == 1"));
+    nobody(kGone);
+    CHECK(says("Unknown friend response from server.", "Antwort eines unbekannten Freundes vom Server."));
+    REQUIRE(s.sent().of(Opcode::CMSG_DEL_IGNORE).size() == 1);
+    CHECK(s.sent().of(Opcode::CMSG_DEL_IGNORE)[0].readUInt64() == kGone);
+    CHECK(ui.is("GetNumIgnores() == 1"));      // until the realm says so
+    const size_t asked = s.sent().of(Opcode::CMSG_NAME_QUERY).size();
+    status(0x10, kGone);
+    CHECK(ui.is("GetNumIgnores() == 0"));
+    CHECK(says("A character no longer exists and has been removed from your ignore list.",
+               "Ein Charakter existiert nicht l\xC3\xA4nger und wurde aus der Ignorierliste entfernt."));
+    CHECK(s.sent().of(Opcode::CMSG_NAME_QUERY).size() == asked);
+    CHECK(s.sent().of(Opcode::CMSG_DEL_IGNORE).size() == 1);
+    // The friend list the same way.
+    status(7, kLost);
+    nobody(kLost);
+    REQUIRE(s.sent().of(Opcode::CMSG_DEL_FRIEND).size() == 1);
+    CHECK(s.sent().of(Opcode::CMSG_DEL_FRIEND)[0].readUInt64() == kLost);
+    CHECK(ui.is("GetNumFriends() == 1"));
+    status(5, kLost);
+    CHECK(ui.is("GetNumFriends() == 0"));
+    CHECK(says("A character no longer exists and has been removed from your friends list.",
+               "Ein Charakter existiert nicht l\xC3\xA4nger und wurde aus der Kontaktliste entfernt."));
+    CHECK(s.sent().of(Opcode::CMSG_DEL_FRIEND).size() == 1);
+}
+
 // 0x006b73a0: a friend result raises FRIENDLIST_UPDATE, an ignore result
 // IGNORELIST_UPDATE - the ignore list's own add (0x006b7200) and removal
 // (0x006b6490) once more first - and an error result neither.

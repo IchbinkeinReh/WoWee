@@ -5125,6 +5125,13 @@ void SocialHandler::handleFriendStatus(network::Packet& packet) {
         if (listEvent && owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()(listEvent, {});
     };
     const bool wasIgnored = owner_.ignoreListGuidsRef().count(data.guid) != 0;
+    // 0x006b73a0 cases 5 / 0x10: a row whose 'deleted' bit is set (its name
+    // came back as nobody, 0x006b3880 / 0x006b3e50) is let go and the line is
+    // ERR_FRIEND_DELETED / ERR_IGNORE_DELETED at once - no name asked for and
+    // no list event of the result's own.
+    const bool rowDeleted = cit != owner_.contactsRef().end() &&
+        ((data.status == kRemoved && (cit->deleted & 0x1)) ||
+         (data.status == kIgnoreRemoved && (cit->deleted & 0x2)));
     if (data.status == kIgnoreAdded) {
         owner_.ignoreListGuidsRef().insert(data.guid);
         if (!playerName.empty()) owner_.ignoreCacheRef()[playerName] = data.guid;
@@ -5141,6 +5148,7 @@ void SocialHandler::handleFriendStatus(network::Packet& packet) {
             it = it->second == data.guid ? owner_.ignoreCacheRef().erase(it) : std::next(it);
         if (cit != owner_.contactsRef().end()) {
             cit->flags &= ~0x2u;
+            cit->deleted &= ~0x2u;
             if (cit->flags == 0) owner_.contactsRef().erase(cit);
         }
     }
@@ -5186,6 +5194,15 @@ void SocialHandler::handleFriendStatus(network::Packet& packet) {
             owner_.contactsRef().push_back(std::move(entry));
         }
     }
+    if (rowDeleted) {
+        if (data.status == kRemoved)
+            gameError(owner_, ErrTo::Chat, "ERR_FRIEND_DELETED",
+                      "A character no longer exists and has been removed from your friends list.");
+        else
+            gameError(owner_, ErrTo::Chat, "ERR_IGNORE_DELETED",
+                      "A character no longer exists and has been removed from your ignore list.");
+        return;
+    }
     // Each result as 0x006b73a0 words it, system lines all: the friend
     // list's ERR_FRIEND_* - a database error reads as ERR_FRIEND_NOT_FOUND
     // there too, and the online notice links the name - and the ignore
@@ -5195,8 +5212,13 @@ void SocialHandler::handleFriendStatus(network::Packet& packet) {
     // A line that names a player and has no name yet asks for it, and the
     // answer prints it (0x006b6760 / 0x006b68b0 / 0x006b6630): with the
     // realm as "Name-Realm" when there is one, and the name written into the
-    // list's row. An answer that found nobody prints ERR_FRIEND_ERROR and
-    // takes the row off the list instead.
+    // list's row. An answer that found nobody prints ERR_FRIEND_ERROR, flags
+    // the row 'deleted' and asks the realm to drop it (0x006b6760: 0x006b38d0
+    // + CMSG_DEL_FRIEND by 0x006b54c0; 0x006b68b0: 0x006b3ea0 + CMSG_DEL_IGNORE
+    // by 0x006b60b0); the realm's answer then says ERR_*_DELETED (above). The
+    // row stays until that answer - this took it off at once. WoWee asks only
+    // for a row still on that list (12340 asks for a row already let go too,
+    // which against a realm answering every removal would repeat).
     const uint8_t status = data.status;
     const auto emit = [this, status](const std::string& playerName) {
     const std::vector<std::string> who = {playerName};
@@ -5235,13 +5257,21 @@ void SocialHandler::handleFriendStatus(network::Packet& packet) {
     } else {
         const uint64_t guid = data.guid;
         owner_.askNameThen(guid, "friend status " + std::to_string(status),
-                           [this, guid, emit, raiseList](bool found, const std::string& name) {
+                           [this, guid, status, emit, raiseList](bool found, const std::string& name) {
             auto& contacts = owner_.contactsRef();
             const auto row = std::find_if(contacts.begin(), contacts.end(),
                                           [guid](const ContactEntry& e) { return e.guid == guid; });
             if (!found || name.empty()) {
                 gameError(owner_, ErrTo::Chat, "ERR_FRIEND_ERROR", "Unknown friend response from server.");
-                if (row != contacts.end()) contacts.erase(row);
+                const bool ignoreResult = status == 0x0E || status == 0x0F || status == 0x10;
+                const uint8_t bit = ignoreResult ? 0x2 : 0x1;
+                if (row != contacts.end() && (row->flags & bit)) {
+                    row->deleted |= bit;
+                    if (owner_.getSocket()) {
+                        auto packet = ignoreResult ? DelIgnorePacket::build(guid) : DelFriendPacket::build(guid);
+                        owner_.getSocket()->send(packet);
+                    }
+                }
                 raiseList();
             } else {
                 const std::string& realm = owner_.getCachedPlayerRealm(guid);
