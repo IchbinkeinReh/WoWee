@@ -133,9 +133,18 @@ TEST_CASE("the pet's spells tell UNIT_PET only for another pet", "[replay][pet]"
     heard.events.clear();
     s.receive(petSpells(0));
     CHECK(heard.count("UNIT_PET player") == 1);
+    // The pet gone empties its combo points first (0x005d34b0(0, 0, 0)):
+    // the rescan, then PET_BAR_UPDATE_USABLE, before UNIT_PET.
+    CHECK(heard.count("PET_BAR_UPDATE_USABLE") == 1);
+    const auto at = [&](const std::string& what) {
+        return std::find(heard.events.begin(), heard.events.end(), what) - heard.events.begin();
+    };
+    CHECK(at("SPELL_UPDATE_USABLE") < at("PET_BAR_UPDATE_USABLE"));
+    CHECK(at("PET_BAR_UPDATE_USABLE") < at("UNIT_PET player"));
     heard.events.clear();
     s.receive(petSpells(0));
     CHECK(heard.count("UNIT_PET player") == 0);
+    CHECK(heard.count("PET_BAR_UPDATE_USABLE") == 0);
 }
 
 // UNIT_FLAG_IN_COMBAT, whoever is seen swinging (0x0060f860): set while only

@@ -7074,8 +7074,15 @@ void SpellHandler::handlePetSpells(network::Packet& packet) {
         LOG_INFO("SMSG_PET_SPELLS: pet cleared");
         // UNIT_PET 'player' only for a pet that changed (0x005d6900's
         // local_8); PET_UI_UPDATE is the pet number's watcher's alone
-        // (0x0072cff0).
-        if (petBefore != 0) owner_.fireAddonEvent("UNIT_PET", {"player"});
+        // (0x0072cff0). Before it, a pet gone (0x005d6900 -> 0x005d34b0(0,
+        // 0, 0)): its combo points' store emptied, the rescan 0x0053cf10,
+        // UNIT_COMBO_POINTS to the tokens of no unit (none) and
+        // PET_BAR_UPDATE_USABLE (0x15e) - the numbers went unsaid.
+        if (petBefore != 0) {
+            owner_.castCheckRescan();
+            owner_.fireAddonEvent("PET_BAR_UPDATE_USABLE", {});
+            owner_.fireAddonEvent("UNIT_PET", {"player"});
+        }
         owner_.updatePetActionBar();  // 0x005d4ad0
         petChangedWhileDead(petBefore);
         return;
@@ -7095,7 +7102,11 @@ void SpellHandler::handlePetSpells(network::Packet& packet) {
         owner_.petAutocastableSpellsRef().clear();
         memset(owner_.petActionSlotsRef(), 0, sizeof(owner_.petActionSlotsRef()));
         LOG_INFO("SMSG_PET_SPELLS: pet cleared (guid=0)");
-        if (petBefore != 0) owner_.fireAddonEvent("UNIT_PET", {"player"});
+        if (petBefore != 0) {
+            owner_.castCheckRescan();  // 0x005d34b0(0, 0, 0), as above
+            owner_.fireAddonEvent("PET_BAR_UPDATE_USABLE", {});
+            owner_.fireAddonEvent("UNIT_PET", {"player"});
+        }
         owner_.updatePetActionBar();  // 0x005d4ad0
         petChangedWhileDead(petBefore);
         return;
