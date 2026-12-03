@@ -226,6 +226,10 @@ public:
     /// be clicked or named (SpellTargetUnit 0x0080dc00), which sends
     /// CMSG_USE_ITEM at it (0x0080ac90). False where the spell wants no unit.
     bool armUnitTargetForItem(uint32_t spellId, uint8_t bag, uint8_t slot, uint64_t itemGuid, uint32_t itemId);
+    /// Whether the player's spell would take the unit as 0x0080bc80 does,
+    /// within its reach - e.g. the player for autoSelfCast (0x0080c790).
+    /// False for a spell that wants no unit or is not in Spell.dbc.
+    [[nodiscard]] bool itemSpellTakesUnit(uint32_t spellId, uint64_t unit) const;
     /// The cast routine's checks for an item's use (0x0080cce0 with the
     /// item): tools and reagents, the unit's reach (0x00809610), then
     /// 0x00739650's item leg (moving, form, ...). False, said, where refused.

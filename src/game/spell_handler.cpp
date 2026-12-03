@@ -4406,6 +4406,17 @@ bool SpellHandler::armGroundTargetForItem(uint32_t spellId, uint8_t bag, uint8_t
     return true;
 }
 
+bool SpellHandler::itemSpellTakesUnit(uint32_t spellId, uint64_t unit) const {
+    if (spellId == 0 || unit == 0) return false;
+    loadSpellNameCache();
+    const auto it = owner_.spellNameCacheRef().find(spellId);
+    if (it == owner_.spellNameCacheRef().end()) return false;
+    const uint32_t required =
+        requiredTargetsOf(it->second.targetFlags, it->second.implicitTargetsA[0], it->second.spellMissileId);
+    if (required == 0) return false;
+    return takeUnit(spellId, owner_.getPlayerGuid(), unit, required, false).taken;
+}
+
 bool SpellHandler::armUnitTargetForItem(uint32_t spellId, uint8_t bag, uint8_t slot, uint64_t itemGuid,
                                         uint32_t itemId) {
     if (spellId == 0 || itemGuid == 0) return false;

@@ -3086,19 +3086,26 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
         }
         const uint64_t chosen = unitTarget != 0
             ? unitTarget : targetGuidForUseItem(owner_, itemInfo, useSpellId);
-        // Bandages and scrolls. Using either with nothing selected puts it on
-        // you: a Scroll of Protection buffs whoever read it, and asking them to
-        // click somebody first is a cursor over a decision that has already
-        // been made. Food, drink and potions never reach here at all - their
-        // spells aim at the caster, so spellNeedsAUnit is already false for
-        // them - so naming the whole consumable class here would have caught
-        // nothing but treats and the other items that do need somebody picked.
+        // With no unit asked and nothing targeted, 0x0080c790 takes the player
+        // only with autoSelfCast on, and only where the spell takes the
+        // player (0x0080bc80) - a bandage or a scroll does, a treat for a
+        // beast does not; otherwise 0x0080cce0's cursor (V877 (b): a bandage
+        // went on the player with autoSelfCast 0). A spell Spell.dbc does not
+        // give is told by the item: bandages and scrolls go on the player.
+        // Food, drink and potions never reach here - their spells aim at the
+        // caster, so spellNeedsAUnit is already false for them.
         const bool selfIsImplicit =
             isBandageItem(itemInfo) ||
             (itemInfo && itemInfo->valid &&
              itemInfo->itemClass == ITEM_CLASS_CONSUMABLE &&
              itemInfo->subClass == ITEM_SUBCLASS_SCROLL);
-        if (wantsUnit && !selfIsImplicit && chosen == owner_.getPlayerGuid() &&
+        const auto* spells = owner_.getSpellHandler();
+        const bool selfTaken =
+            owner_.isAutoSelfCast() &&
+            (spells && owner_.isSpellKnownToClient(useSpellId)
+                 ? spells->itemSpellTakesUnit(useSpellId, owner_.getPlayerGuid())
+                 : selfIsImplicit);
+        if (wantsUnit && !selfTaken && chosen == owner_.getPlayerGuid() &&
             owner_.getTargetGuid() == 0) {
             // The targeting cursor, without words - as for the item target.
             holdForUnit();

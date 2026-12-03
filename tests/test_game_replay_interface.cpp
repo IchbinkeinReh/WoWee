@@ -7554,6 +7554,42 @@ TEST_CASE("an item used at 'none' waits on the spell cursor for a unit (T625)", 
     s.handler().setAddonEventCallback({});
 }
 
+// V877 (b): an item whose spell wants a unit, used with none asked and
+// nothing targeted, goes on the player only with autoSelfCast on (0x0080c790
+// takes the player where the spell takes it); with it off, the cursor.
+TEST_CASE("an item with nothing targeted goes on the player only with autoSelfCast (0x0080c790)",
+          "[replay][interface]") {
+    constexpr uint32_t kBandage = 1251, kFirstAid = 746;
+    constexpr uint64_t kGuid = 0x4000000000000913ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    auto& spell = s.handler().spellNameCacheRef()[kFirstAid];
+    spell.name = "First Aid";
+    spell.implicitTargetA = 21;
+    spell.implicitTargetsA[0] = 21;
+    carryForAuction(s, 0, kGuid, kBandage, 5);
+    auto& info = s.handler().itemInfoCacheRef()[kBandage];
+    info.spells[0].spellId = kFirstAid;
+    info.spells[0].spellTrigger = 0;
+    s.handler().setAutoSelfCast(false);
+    ui.run("UseContainerItem(0, 1)");
+    CHECK(s.handler().isUnitTargeting());
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).empty());
+    ui.run("SpellStopTargeting()");
+    s.handler().setAutoSelfCast(true);
+    ui.run("UseContainerItem(0, 1)");
+    CHECK_FALSE(s.handler().isUnitTargeting());
+    const auto uses = s.sent().of(Opcode::CMSG_USE_ITEM);
+    REQUIRE(uses.size() == 1);
+    auto use = uses[0];
+    use.readUInt8();
+    use.readUInt8();
+    use.readUInt8();
+    CHECK(use.readUInt32() == kFirstAid);
+}
+
 // A cast the client turns down itself ('no target', out of reach) ends
 // through 0x00808200 like any: 0x007fecc0's event, then 0x008054f0 frees the
 // cast and redraws the bars' state (0x0053b480). Nothing goes out.
