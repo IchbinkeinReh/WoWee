@@ -14702,3 +14702,51 @@ TEST_CASE("the calendar menu's event is kept by its id (0x00c20f90)", "[replay][
     CHECK_FALSE(ui.is("pcall(CalendarContextEventCanEdit)"));
     ui.run("CalendarContextDeselectEvent()");
 }
+
+// 0x005bc9d0 / 0x005bca50: a calendar complaint names the row's sender
+// (+0xb8, the invite's sender from 0x005c29c0), not the event's maker; a row
+// the player sent cannot be complained about.
+TEST_CASE("a calendar complaint names the row's sender (0x005bca50)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    constexpr uint64_t kSender = 0x777, kMaker = 0x888;
+    const uint32_t november22 = (10u << 24) | (10u << 20) | (21u << 14);
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_CALENDAR_SEND_CALENDAR));
+    p.writeUInt32(2);  // invites: 77 sent by another, 78 by the player
+    for (const auto& [id, sender] : {std::pair{77ull, kSender}, std::pair{78ull, Session::kPlayerGuid}}) {
+        p.writeUInt64(id);
+        p.writeUInt64(id + 400);
+        p.writeUInt8(1);  // status
+        p.writeUInt8(0);  // rank
+        p.writeUInt8(0);
+        p.writePackedGuid(sender);
+    }
+    p.writeUInt32(2);  // events, both made by another
+    for (const auto& [id, title, hour] : {std::tuple{77ull, "Late", 20u}, std::tuple{78ull, "Early", 10u}}) {
+        p.writeUInt64(id);
+        p.writeString(title);
+        for (uint32_t v : {0u, november22 | (hour << 6), 0u, 0xFFFFFFFFu}) p.writeUInt32(v);
+        p.writePackedGuid(kMaker);
+    }
+    for (uint32_t v : {1290000000u, november22, 0u, 0u, 0u, 0u}) p.writeUInt32(v);
+    s.receive(p);
+    REQUIRE(s.handler().getCalendarData().events.size() == 2);
+    wowee::network::Packet status(wowee::game::wireOpcode(Opcode::SMSG_FEATURE_SYSTEM_STATUS));
+    status.writeUInt8(2);
+    status.writeUInt8(0);
+    s.receive(status);
+    ui.run("CalendarSetAbsMonth(11, 2010) early, late = nil, nil "
+           "for i = 1, CalendarGetNumDayEvents(0, 22) do local t = CalendarGetDayEvent(0, 22, i) "
+           "  if t == 'Early' then early = i elseif t == 'Late' then late = i end end");
+    REQUIRE(ui.is("early ~= nil and late ~= nil"));
+    CHECK_FALSE(ui.is("CalendarContextEventCanComplain(0, 22, early)"));
+    REQUIRE(ui.is("CalendarContextEventCanComplain(0, 22, late)"));
+    ui.run("CalendarContextEventComplain(0, 22, late)");
+    const auto sent = s.sent().of(Opcode::CMSG_CALENDAR_COMPLAIN);
+    REQUIRE(sent.size() == 1);
+    wowee::network::Packet c = sent[0];
+    CHECK(c.readUInt64() == kSender);
+    CHECK(c.readUInt64() == 77ull);
+    CHECK(c.readUInt64() == 477ull);
+}

@@ -5243,13 +5243,25 @@ bool GameHandler::reportedBeforeOrNote(uint64_t guid) {
     return false;
 }
 
+namespace {
+/// Who a calendar row says sent it (the record's +0xb8, 0x005c29c0): the
+/// invite's sender where the row has an invite, else the event's maker.
+uint64_t calendarRowSenderOf(const CalendarData& cal, const CalendarEvent& ev) {
+    for (const auto& inv : cal.invites)
+        if (inv.eventId == ev.eventId) return inv.creatorGuid;
+    return ev.creatorGuid;
+}
+}  // namespace
+
 bool GameHandler::calendarCanComplain(uint64_t eventId) const {
+    // 0x005bc9d0: the row's sender (+0xb8) - who invited the player, not
+    // necessarily the event's maker - is not the player and not ignored.
     if (calendarActionPending_ || complaintSystemStatus_ == 0) return false;
     if (!entityController_->getEntityManager().getEntity(playerGuid)) return false;
     for (const auto& ev : calendarData_.events) {
         if (ev.eventId != eventId) continue;
-        return (ev.flags & 0x6cc) == 0 && ev.creatorGuid != playerGuid &&
-               ignoreListGuids_.count(ev.creatorGuid) == 0;
+        const uint64_t sender = calendarRowSenderOf(calendarData_, ev);
+        return (ev.flags & 0x6cc) == 0 && sender != playerGuid && ignoreListGuids_.count(sender) == 0;
     }
     return false;
 }
@@ -5263,19 +5275,20 @@ void GameHandler::calendarComplain(uint64_t eventId) {
     uint64_t ownInviteId = 0;
     for (const auto& invite : calendarData_.invites)
         if (invite.eventId == eventId) ownInviteId = invite.inviteId;
-    const uint64_t maker = event->creatorGuid;
-    if (!reportedBeforeOrNote(maker)) {
-        // CMSG_CALENDAR_COMPLAIN: the maker, the event, the player's invite.
+    // 0x005bca50: the one complained about is the row's sender (+0xb8).
+    const uint64_t sender = calendarRowSenderOf(calendarData_, *event);
+    if (!reportedBeforeOrNote(sender)) {
+        // CMSG_CALENDAR_COMPLAIN: the sender, the event, the player's invite.
         network::Packet packet(wireOpcode(Opcode::CMSG_CALENDAR_COMPLAIN));
-        packet.writeUInt64(maker);
+        packet.writeUInt64(sender);
         packet.writeUInt64(eventId);
         packet.writeUInt64(ownInviteId);
         socket->send(packet);
     } else {
-        // Already reported: said so in the calendar's dialog (0x005b9960),
-        // and the player's own invitation is taken off the event.
-        fireAddonEvent("CALENDAR_UPDATE_ERROR",
-                       {interfaceString("COMPLAINT_ADDED", "Complaint Registered.")});
+        // Already reported: said so in the calendar's dialog (0x005b9960,
+        // which also says CALENDAR_ACTION_PENDING false), and the player's
+        // own invitation is taken off the event.
+        calendarErrorDialog("COMPLAINT_ADDED", "Complaint Registered.");
         network::Packet packet(wireOpcode(Opcode::CMSG_CALENDAR_EVENT_REMOVE_INVITE));
         packet.writePackedGuid(playerGuid);
         packet.writeUInt64(ownInviteId);
