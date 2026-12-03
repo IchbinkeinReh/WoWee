@@ -210,6 +210,11 @@ TEST_CASE("an emote's voice line by emote text, race and sex", "[unit_model_even
     // An emote the table says nothing about, and a table not read at all.
     CHECK(ue::emoteSoundId(rows, 7, 1, 0) == 0);
     CHECK(ue::emoteSoundId({}, 19, 1, 0) == 0);
+    // 0x00746d60's first test: a dead player says no emote line; a creature
+    // at 0 health is not asked.
+    CHECK(ue::emoteLineSilent(true, 0));
+    CHECK_FALSE(ue::emoteLineSilent(true, 1));
+    CHECK_FALSE(ue::emoteLineSilent(false, 0));
     // The columns are the five the client insists the table has.
     static_assert(ue::kEmoteSoundColumnEmotesText == 1 && ue::kEmoteSoundColumnSound == 4);
     static_assert(ue::kEmoteSoundColumnCount == 5);

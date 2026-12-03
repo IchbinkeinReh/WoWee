@@ -411,6 +411,13 @@ inline uint32_t emoteSoundId(const std::vector<EmoteSoundRow>& rows, uint32_t em
     return 0;
 }
 
+/// 0x00746d60's first test, before either emote gate: a player whose
+/// UNIT_FIELD_HEALTH (unit fields +0x48) is below 1 says no emote line - a
+/// text emote's clip or its model's $CSD alike. A creature is not asked.
+constexpr bool emoteLineSilent(bool isPlayer, uint32_t health) {
+    return isPlayer && static_cast<int32_t>(health) < 1;
+}
+
 /// $DTH, a dying unit's body meeting the ground (0x00756240 -> 0x00746610):
 /// DeathThudLookups by the unit's size class (CreatureDisplayInfo SizeClass,
 /// else its model's) and the TerrainType sound of the ground under it - the

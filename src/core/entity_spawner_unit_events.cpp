@@ -467,6 +467,7 @@ void EntitySpawner::playUnitEmoteSound(const game::Unit& unit, uint32_t emotesTe
     // is its sound component's owner link (+0x114); who summoned the unit is
     // the same question asked of the fields.
     if (!renderer_ || !gameHandler_ || !assetManager_) return;
+    if (ue::emoteLineSilent(unit.getType() == game::ObjectType::PLAYER, unit.getHealth())) return;
     if (addons::storedCVarValue("Sound_EnableEmoteSounds", "1") == "0") return;
     const uint64_t guid = unit.getGuid();
     if (!petVoiceAllowed(unit)) return;
@@ -688,6 +689,7 @@ void EntitySpawner::playUnitModelEvents(uint32_t localPlayerInstance) {
             // it, with no party gate (that one is 0x00747000's, a text
             // emote's ask) (T616).
             if (event.data == 0) break;
+            if (ue::emoteLineSilent(unit.getType() == game::ObjectType::PLAYER, unit.getHealth())) break;
             if (addons::storedCVarValue("Sound_EnableEmoteSounds", "1") == "0") break;
             if (!petVoiceAllowed(unit)) break;
             freeTrackerSlot(unitVoiceLines_, guid);
