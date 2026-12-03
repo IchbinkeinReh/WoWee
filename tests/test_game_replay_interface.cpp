@@ -14750,3 +14750,44 @@ TEST_CASE("a calendar complaint names the row's sender (0x005bca50)", "[replay][
     CHECK(c.readUInt64() == 77ull);
     CHECK(c.readUInt64() == 477ull);
 }
+
+// 0x005c1070 / 0x005b78d0: CalendarGetDayEvent's invitedBy is the row's
+// sender, asked for while unknown; its arrival says
+// CALENDAR_UPDATE_EVENT_LIST (0x00615020(0x23f)).
+TEST_CASE("a calendar row's unknown sender is asked for and said on arrival (0x005b78d0)",
+          "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    constexpr uint64_t kSender = 0x777, kMaker = 0x888;
+    const uint32_t november22 = (10u << 24) | (10u << 20) | (21u << 14);
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_CALENDAR_SEND_CALENDAR));
+    p.writeUInt32(1);
+    p.writeUInt64(77);
+    p.writeUInt64(477);
+    p.writeUInt8(1);  // status
+    p.writeUInt8(0);  // rank
+    p.writeUInt8(0);
+    p.writePackedGuid(kSender);
+    p.writeUInt32(1);
+    p.writeUInt64(77);
+    p.writeString("Late");
+    for (uint32_t v : {0u, november22 | (20u << 6), 0u, 0xFFFFFFFFu}) p.writeUInt32(v);
+    p.writePackedGuid(kMaker);
+    for (uint32_t v : {1290000000u, november22, 0u, 0u, 0u, 0u}) p.writeUInt32(v);
+    s.receive(p);
+    REQUIRE(s.handler().getCalendarData().events.size() == 1);
+    ui.run("heard = 0 local f = CreateFrame('Frame') f:RegisterEvent('CALENDAR_UPDATE_EVENT_LIST') "
+           "f:SetScript('OnEvent', function() heard = heard + 1 end) CalendarSetAbsMonth(11, 2010)");
+    CHECK(ui.is("select(10, CalendarGetDayEvent(0, 22, 1)) == ''"));
+    ui.run("heard = 0");
+    wowee::network::Packet answer(wowee::game::wireOpcode(Opcode::SMSG_NAME_QUERY_RESPONSE));
+    answer.writePackedGuid(kSender);
+    answer.writeUInt8(0);
+    answer.writeString("Palala");
+    answer.writeString("");
+    for (int i = 0; i < 4; ++i) answer.writeUInt8(i == 0 ? 2 : 0);
+    s.receive(answer);
+    CHECK(ui.is("heard == 1"));
+    CHECK(ui.is("select(10, CalendarGetDayEvent(0, 22, 1)) == 'Palala'"));
+}

@@ -1279,6 +1279,14 @@ public:
     /// A player's name has arrived: an open event may have been waiting on
     /// it (0x005f1b10).
     void onCalendarNameKnown(uint64_t guid);
+    /// A name the calendar's lists show (CalendarGetDayEvent's invitedBy,
+    /// CalendarGetEventInfo's creator): known, or "" and asked for, its
+    /// arrival then queueing CALENDAR_UPDATE_EVENT_LIST (0x0067d770 with the
+    /// callback 0x005b78d0 -> 0x00615020(0x23f)).
+    const std::string& calendarListName(uint64_t guid);
+    /// Who a calendar row says sent it (the record's +0xb8, 0x005c29c0):
+    /// the invite's sender where the row has an invite, else the maker.
+    uint64_t calendarRowSender(uint64_t eventId) const;
     /// CalendarOpenEvent (0x005b9310) of a row the server is not asked about:
     /// the open one from now on, and said so; nothing while a request is out.
     void openCalendarRow(const CalendarOpenRow& row, const char* type);
@@ -8674,6 +8682,9 @@ private:
     uint32_t lastCalendarAddMs_ = 0;
     /// Whether the open event (0x00c207ec) is a new one, not yet made.
     bool calendarDraftOpen_ = false;
+    /// Names the calendar's lists asked for (0x0067d770 with 0x005b78d0):
+    /// each one's arrival queues CALENDAR_UPDATE_EVENT_LIST.
+    std::unordered_set<uint64_t> calendarListNamesAwaited_;
     bool petAttacking_ = false;
     /// The event CalendarContextEventCopy kept (0x00ad0350): its id, the
     /// invite id it had (+0xb0) and its time (+0x88). Id 0 for none.

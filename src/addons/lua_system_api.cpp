@@ -12281,7 +12281,9 @@ void registerSystemLuaAPI(lua_State* L) {
             lua_pushstring(L, texture(ev.flags, ev.dungeonId, {}).c_str());
             lua_pushstring(L, calendarModeratorText(rec.invite.flags));
             lua_pushnumber(L, rec.invite.status + 1);
-            lua_pushstring(L, gh->lookupName(ev.creatorGuid).c_str());   // invitedBy (0x0067d770)
+            // invitedBy: the row's sender (+0xb8), asked for when unknown
+            // (0x0067d770 with 0x005b78d0).
+            lua_pushstring(L, gh->calendarListName(gh->calendarRowSender(ev.eventId)).c_str());
             lua_pushnumber(L, 0);                  // difficulty
             lua_pushnumber(L, calendarInviteType(rec));
             lua_pushnumber(L, row.sequenceIndex + 1);
@@ -12468,7 +12470,9 @@ void registerSystemLuaAPI(lua_State* L) {
             const int32_t dungeonId = d.dungeonId;
             lua_pushstring(L, title.c_str());
             lua_pushstring(L, description.c_str());
-            lua_pushstring(L, gh->lookupName(ev.creatorGuid).c_str());
+            // The creator, asked for when unknown (0x005bd8a0: 0x0067d770
+            // with 0x005b78d0).
+            lua_pushstring(L, gh->calendarListName(ev.creatorGuid).c_str());
             lua_pushnumber(L, type + 1);          // wire counts from zero
             lua_pushnumber(L, repeatOption + 1);  // and so does this
             lua_pushnumber(L, maxInvites);

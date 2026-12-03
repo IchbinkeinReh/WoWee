@@ -7636,6 +7636,10 @@ void GameHandler::onCalendarNameKnown(uint64_t guid) {
                             calendarSortKeys(*this));
     }
     for (const auto& signal : said) fireAddonEvent(signal.event, signal.args);
+    // A name a calendar list asked for (0x005b78d0): known now, the list is
+    // said again through the event queue (0x00615020(0x23f)).
+    if (calendarListNamesAwaited_.erase(guid) != 0 && !lookupName(guid).empty())
+        queueAddonEvent("CALENDAR_UPDATE_EVENT_LIST");
 }
 
 bool GameHandler::wouldAutoUnshift() const {

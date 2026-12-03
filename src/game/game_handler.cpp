@@ -5253,6 +5253,21 @@ uint64_t calendarRowSenderOf(const CalendarData& cal, const CalendarEvent& ev) {
 }
 }  // namespace
 
+uint64_t GameHandler::calendarRowSender(uint64_t eventId) const {
+    for (const auto& ev : calendarData_.events)
+        if (ev.eventId == eventId) return calendarRowSenderOf(calendarData_, ev);
+    return 0;
+}
+
+const std::string& GameHandler::calendarListName(uint64_t guid) {
+    const std::string& known = lookupName(guid);
+    if (known.empty() && guid != 0) {
+        calendarListNamesAwaited_.insert(guid);
+        queryPlayerName(guid);
+    }
+    return known;
+}
+
 bool GameHandler::calendarCanComplain(uint64_t eventId) const {
     // 0x005bc9d0: the row's sender (+0xb8) - who invited the player, not
     // necessarily the event's maker - is not the player and not ignored.
