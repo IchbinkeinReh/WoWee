@@ -4299,9 +4299,13 @@ bool GameHandler::isCurrentSpell(uint32_t spellId) const {
         return spellHandler_ && spellHandler_->isCraftingWindowOpen() && !spellHandler_->getCraftingLink() &&
                spellHandler_->getCraftingSpellId() == spellId;
     }
-    // A mount (effect 0's aura 78, 0x008009b0) or a shapeshift (any aura 36,
-    // 0x007fde50(.., 0x24)): while its aura is on the player (0x00802cb0).
-    if (spell.effectAuraIds[0] == 78 || spellAppliesAura(spellId, kAuraModShapeshift))
+    // A companion - a mount (effect 0's aura 78) or a critter (effect 0
+    // SUMMON whose first EffectMiscValueB row has Slot 5), 0x008009b0 - or a
+    // shapeshift (any aura 36, 0x007fde50(.., 0x24)): while it is in effect
+    // for the player (0x00802cb0: the mount's aura, the critter's entry in
+    // UNIT_FIELD_CRITTER).
+    if (pet::companionKind(spell.effectIds[0], spell.summonSlot0, spell.effectAuraIds[0]) != pet::CompanionKind::None ||
+        spellAppliesAura(spellId, kAuraModShapeshift))
         return formSpellInEffect(spellId);
     return false;
 }

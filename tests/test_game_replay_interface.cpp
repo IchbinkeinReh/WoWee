@@ -2923,6 +2923,10 @@ TEST_CASE("a companion is filed, shown out and sent away as 12340 does", "[repla
     CHECK(ui.is("select(5, GetCompanionInfo('CRITTER', 1)) == 1 and not select(5, GetCompanionInfo('CRITTER', 2))"));
     CHECK(ui.is("#heard == 1 and heard[1] == 'CRITTER'"));
     CHECK(ui.is("slots == '5;'"));
+    // 0x00806030 -> 0x008009b0 / 0x00802cb0: the critter's button is current
+    // while it is out, the other critter's not (V858 (c)).
+    CHECK(ui.is("IsCurrentAction(5) == 1"));
+    CHECK_FALSE(ui.is("IsCurrentAction(10)"));
 
     ui.run("DismissCompanion('MOUNT')");
     CHECK(s.sent().of(Opcode::CMSG_DISMISS_CRITTER).empty());
@@ -2953,6 +2957,7 @@ TEST_CASE("a companion is filed, shown out and sent away as 12340 does", "[repla
     s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{critter, 0u}, {static_cast<uint16_t>(critter + 1), 0u}}));
     CHECK(ui.is("#heard == 1 and heard[1] == 'CRITTER'"));
     CHECK(ui.is("slots == '5;'"));
+    CHECK_FALSE(ui.is("IsCurrentAction(5)"));
 }
 
 // T298: GetRepairAllCost as 0x00585990: 0 alone without a merchant that
