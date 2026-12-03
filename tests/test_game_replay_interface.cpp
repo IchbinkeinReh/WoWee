@@ -7313,6 +7313,42 @@ TEST_CASE("a player's cast redraws the bars' state as it is sent, starts and end
     s.handler().setAddonEventCallback({});
 }
 
+// 0x0080c6f0: a spell the cursor takes for its place says CURSOR_UPDATE and
+// then 0x0053b480's pair; put down (0x00809a60 -> 0x00806200 -> 0x007fecc0,
+// 0x008054f0) the cursor goes and the pair comes again.
+TEST_CASE("a spell held for its place redraws the bars' state as it is held and put down (0x0080c6f0)",
+          "[replay][interface]") {
+    constexpr uint32_t kRain = 5740;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    Interface ui(s);
+    auto& rain = s.handler().spellNameCacheRef()[kRain];
+    rain.name = "Rain";
+    rain.targetFlags = 0x40;
+    wowee::network::Packet known(wowee::game::wireOpcode(Opcode::SMSG_INITIAL_SPELLS));
+    known.writeUInt8(0);
+    known.writeUInt16(1);
+    known.writeUInt32(kRain);
+    known.writeUInt16(0);
+    known.writeUInt16(0);
+    s.receive(known);
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& e, const std::vector<std::string>&) {
+        if (e == "ACTIONBAR_UPDATE_STATE" || e == "CURRENT_SPELL_CAST_CHANGED" || e == "CURSOR_UPDATE")
+            events.push_back(e);
+    });
+    const std::vector<std::string> held{"CURSOR_UPDATE", "ACTIONBAR_UPDATE_STATE", "CURRENT_SPELL_CAST_CHANGED"};
+    s.handler().castSpell(kRain, 0);
+    REQUIRE(s.handler().isGroundTargeting());
+    CHECK(s.sent().of(Opcode::CMSG_CAST_SPELL).empty());
+    CHECK(events == held);
+    events.clear();
+    CHECK(s.handler().cancelGroundTargeting());
+    CHECK(events == held);
+    s.handler().setAddonEventCallback({});
+}
+
 // UnitIsPVP 0x0060ce20 / UnitIsPVPFreeForAll 0x0060cfb0: a unit's PvP byte of
 // UNIT_FIELD_BYTES_2 (0x01 flagged, 0x04 free-for-all), not UNIT_FIELD_FLAGS.
 TEST_CASE("UnitIsPVP reads the PvP byte of UNIT_FIELD_BYTES_2 (0x0060ce20)", "[replay][interface]") {

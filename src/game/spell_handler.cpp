@@ -1167,6 +1167,17 @@ bool SpellHandler::isTargetCastInterruptible() const {
     return !castNotInterruptible(owner_.getTargetGuid());
 }
 
+namespace {
+/// 0x0053b480 for a cast the cursor holds or lets go (the player's when no
+/// caster is named). The held cast was made with a count (0x00805010(1) at
+/// 0x0080cce0) that WoWee gives only as it is sent; any nonzero one says
+/// the same.
+void sayHeldCastChanged(SpellHandler& h, uint64_t player, uint64_t caster) {
+    constexpr uint8_t kHeldCastCount = 1;
+    h.sayCurrentCastChanged(caster != 0 ? caster : player, kHeldCastCount);
+}
+}  // namespace
+
 bool SpellHandler::armGroundTarget(uint32_t spellId, uint64_t caster) {
     // A spell that wants a place on the ground (Spell.dbc Targets 0x20/0x40,
     // 0x0080c790) is not sent: the cursor holds it until the world is
@@ -1199,6 +1210,9 @@ bool SpellHandler::armGroundTarget(uint32_t spellId, uint64_t caster) {
     LOG_INFO("Ground targeting: spell ", spellId, " waits for a place (targets 0x",
              std::hex, it->second.targetFlags, std::dec, ")");
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("CURSOR_UPDATE", {});
+    // 0x0080cce0 -> 0x0080c6f0: the cursor takes the held cast (0x00616800,
+    // CURSOR_UPDATE), then the bars' state is redrawn (0x0053b480).
+    sayHeldCastChanged(*this, owner_.getPlayerGuid(), caster);
     return true;
 }
 
@@ -1636,6 +1650,7 @@ void SpellHandler::armUnitTarget(uint32_t spellId, uint64_t caster, uint32_t req
     unitTarget_ = UnitTarget{spellId, caster, required};
     LOG_INFO("Unit targeting: spell ", spellId, " waits for a unit (wants 0x", std::hex, required, std::dec, ")");
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("CURSOR_UPDATE", {});
+    sayHeldCastChanged(*this, owner_.getPlayerGuid(), caster);  // 0x0080c6f0 -> 0x0053b480
 }
 
 void SpellHandler::spellTargetUnit(uint64_t unitGuid) {
@@ -4216,9 +4231,13 @@ void SpellHandler::castAtUnits(uint32_t spellId, uint64_t caster, uint64_t targe
 bool SpellHandler::cancelGroundTargeting() {
     if (groundTarget_.spellId == 0 && unitTarget_.spellId == 0) return false;
     LOG_INFO("Targeting: spell ", groundTarget_.spellId | unitTarget_.spellId, " put down");
+    const uint64_t caster = groundTarget_.spellId != 0 ? groundTarget_.caster : unitTarget_.caster;
     groundTarget_ = GroundTarget{};
     unitTarget_ = UnitTarget{};
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("CURSOR_UPDATE", {});
+    // 0x00809a60 -> 0x00806200: the held cast ends - the cursor let go in
+    // 0x007fecc0, then 0x008054f0's 0x0053b480.
+    sayHeldCastChanged(*this, owner_.getPlayerGuid(), caster);
     return true;
 }
 
