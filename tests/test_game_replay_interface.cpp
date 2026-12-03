@@ -7346,6 +7346,9 @@ TEST_CASE("a spell held for its place redraws the bars' state as it is held and 
     REQUIRE(s.handler().isGroundTargeting());
     CHECK(s.sent().of(Opcode::CMSG_CAST_SPELL).empty());
     CHECK(events == held);
+    // T610: the held cast is in the pending list, so the spell is current
+    // (0x00805f30) and its button lit while the cursor holds it.
+    CHECK(s.handler().isCurrentSpell(kRain));
     events.clear();
     // Put down: 0x007fecc0 with 0x1b says FAILED_QUIET for the player with
     // the count the held cast was made with (the first, 1), then lets the
@@ -7357,6 +7360,7 @@ TEST_CASE("a spell held for its place redraws the bars' state as it is held and 
     REQUIRE(quietArgs.size() == 4);
     CHECK(quietArgs[0] == "player");
     CHECK(quietArgs[3] == "1");
+    CHECK_FALSE(s.handler().isCurrentSpell(kRain));
     // Held again: a count of its own (2), sent with it when a place is
     // clicked - not a third one taken at the send.
     s.handler().castSpell(kRain, 0);

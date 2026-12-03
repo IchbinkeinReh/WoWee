@@ -4280,6 +4280,12 @@ bool GameHandler::isCurrentSpell(uint32_t spellId) const {
     if ((isCasting() && getCurrentCastSpellId() == spellId) || autoRepeatSpellId() == spellId) return true;
     // A spell waiting on the next swing is in that list until it goes off.
     if (spellHandler_ && spellHandler_->pendingSwingSpellId() == spellId) return true;
+    // So is the one the cursor holds for a place or a unit (T610): 0x0080cce0
+    // made it (0x00805010 puts it in the list) and only its send, its
+    // failure or its put-down (0x00806200) takes it out again.
+    if (spellHandler_ &&
+        (spellHandler_->groundTargetSpellId() == spellId || spellHandler_->unitTargetSpellId() == spellId))
+        return true;
     // Effect 0 ATTACK (0x4e): while the player swings (Player_C +0xa20/+0xa24,
     // the auto-attack target).
     // The target is set when the swing is asked for, ahead of the server's
