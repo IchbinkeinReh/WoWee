@@ -11007,6 +11007,13 @@ TEST_CASE("a pending set swap leaves the sets' buttons unusable until it is answ
     ui.run("UseEquipmentSet('Tank')");
     CHECK(ui.is("CanUseEquipmentSets() == 0"));
     answer();
+    // CanUseEquipmentSets' own change of answer (0x005ad880 -> 0x005aa470):
+    // ACTIONBAR_UPDATE_USABLE only where a button's answer moved.
+    ui.run("CanUseEquipmentSets() seen = {} SetCVar('equipmentManager', '0') CanUseEquipmentSets()");
+    CHECK(ui.is("#seen == 1 and seen[1] == 'ACTIONBAR_UPDATE_USABLE nil'"));
+    gh.setActionBarSlot(3, ActionBarSlot::EMPTY, 0);
+    ui.run("seen = {} SetCVar('equipmentManager', '1') CanUseEquipmentSets()");
+    CHECK(ui.is("#seen == 0"));
 }
 
 // AB's open item (FIXER AC): an item put down by a move 12340 sends stays

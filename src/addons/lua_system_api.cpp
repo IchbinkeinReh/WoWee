@@ -11426,7 +11426,10 @@ void registerSystemLuaAPI(lua_State* L) {
             static bool s_last = false;
             if (on != s_last) {
                 s_last = on;
-                if (auto* gh = getGameHandler(L)) gh->fireAddonEvent("ACTIONBAR_UPDATE_USABLE", {});
+                // 0x005aa470: the bars' answers rewritten, and
+                // ACTIONBAR_UPDATE_USABLE only where one of them moved.
+                if (auto* gh = getGameHandler(L); gh && gh->isInWorld() && rescanActionUsability(L))
+                    gh->fireAddonEvent("ACTIONBAR_UPDATE_USABLE", {});
             }
             lua_pushnumber(L, on ? 1 : 0);
             return 1;
