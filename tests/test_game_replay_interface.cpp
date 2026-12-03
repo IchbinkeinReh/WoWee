@@ -11293,6 +11293,14 @@ TEST_CASE("INIT_WORLD_STATES keeps the values it does not name (0x00549440)", "[
     CHECK(ui.is("n == 8"));
     s.handler().sayWorldStatesUnheard();
     CHECK(ui.is("n == 8"));
+    // Row 163: each first draws the map's areas again for its view
+    // (0x0050f490 -> 0x00546310), which says WORLD_MAP_UPDATE.
+    ui.run("seq = {} local g = CreateFrame('Frame') g:RegisterEvent('WORLD_MAP_UPDATE') "
+           "g:RegisterEvent('UPDATE_WORLD_STATES') g:SetScript('OnEvent', function(self, e) seq[#seq + 1] = e end)");
+    s.receive(init(571, 4395, {{4001, 2}}));
+    CHECK(ui.is("#seq == 2 and seq[1] == 'WORLD_MAP_UPDATE' and seq[2] == 'UPDATE_WORLD_STATES'"));
+    s.receive(single);
+    CHECK(ui.is("#seq == 4 and seq[3] == 'WORLD_MAP_UPDATE' and seq[4] == 'UPDATE_WORLD_STATES'"));
 }
 
 // FIXER CJ: SMSG_SPIRIT_HEALER_CONFIRM (0x006db010) asks only a ghost, and

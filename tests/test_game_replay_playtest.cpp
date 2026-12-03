@@ -2419,14 +2419,30 @@ TEST_CASE("a quest's places are kept over a change of map", "[replay][playtest]"
     point.writeUInt32(7);
     point.writeUInt32(743);
     point.writeString("The bank");
+    // Row 163: the point taken draws the map's areas again (0x007f4870 ->
+    // 0x00546310, WORLD_MAP_UPDATE), and so does the point reached
+    // (0x007f5ba0), once.
+    int mapUpdates = 0;
+    s.handler().setAddonEventCallback([&mapUpdates](const std::string& e, const std::vector<std::string>&) {
+        if (e == "WORLD_MAP_UPDATE") ++mapUpdates;
+    });
     s.receive(point);
     REQUIRE(s.handler().gossipPoint());
+    CHECK(mapUpdates == 1);
     // FIXER CL: one gossip point, the next takes its place (0x007f4870 slot 1).
     s.receive(point);
+    CHECK(mapUpdates == 2);
     CHECK(places() == 3);
     answer();
     CHECK(places() == 3);
     CHECK(s.handler().gossipPoint());
+    const int before = mapUpdates;
+    s.handler().dropGossipPoint();
+    CHECK_FALSE(s.handler().gossipPoint());
+    CHECK(mapUpdates == before + 1);
+    s.handler().dropGossipPoint();
+    CHECK(mapUpdates == before + 1);
+    s.handler().setAddonEventCallback({});
 
     s.handler().setWorldEntryCallback([](uint32_t, float, float, float, bool) {});
     wowee::network::Packet world(wowee::game::wireOpcode(Opcode::SMSG_NEW_WORLD));

@@ -129,6 +129,9 @@ public:
     [[nodiscard]] const std::vector<GossipPoi>& getGossipPois() const { return gossipPois_; }
     [[nodiscard]] const GossipPoi* gossipPoint() const;
     void dropGossipPoint();
+    /// The gossip point let go once its 480 s have run out, the map's areas
+    /// drawn again (0x007f5ba0 -> 0x0050f490, WORLD_MAP_UPDATE).
+    void lapseGossipPoint();
     /// The gossip's point goes with the map; the quests' places, each with its own map, stay.
     void clearGossipPois() {
         std::erase_if(gossipPois_, [](const GossipPoi& p) { return p.questObjectiveIndex == -2; });

@@ -512,6 +512,9 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
         if (gossipPois_.size() >= 200) gossipPois_.erase(gossipPois_.begin());
         gossipPois_.push_back(std::move(poi));
         LOG_DEBUG("SMSG_GOSSIP_POI: x=", poiX, " y=", poiY, " icon=", icon);
+        // 0x007f4870 then draws the map's areas again for its view
+        // (0x00546310), which says WORLD_MAP_UPDATE.
+        owner_.fireAddonEvent("WORLD_MAP_UPDATE", {});
     };
 
     // ---- SMSG_QUESTGIVER_QUEST_DETAILS ----
@@ -1507,7 +1510,24 @@ const GossipPoi* QuestHandler::gossipPoint() const {
 }
 
 void QuestHandler::dropGossipPoint() {
-    if (const GossipPoi* p = gossipPoint()) gossipPointDropped_ = p->receivedMs;
+    // Reached (within 10 yards): let go, and the map's areas drawn again
+    // (0x007f5ba0 -> 0x00546310, WORLD_MAP_UPDATE).
+    const GossipPoi* p = gossipPoint();
+    if (!p) return;
+    gossipPointDropped_ = p->receivedMs;
+    owner_.fireAddonEvent("WORLD_MAP_UPDATE", {});
+}
+
+void QuestHandler::lapseGossipPoint() {
+    const uint64_t nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+    for (auto it = gossipPois_.rbegin(); it != gossipPois_.rend(); ++it) {
+        if (it->questObjectiveIndex != -2) continue;
+        if (it->receivedMs == gossipPointDropped_ || nowMs - it->receivedMs < 480000u) return;
+        gossipPointDropped_ = it->receivedMs;
+        owner_.fireAddonEvent("WORLD_MAP_UPDATE", {});
+        return;
+    }
 }
 
 void QuestHandler::closeGossip() {

@@ -15,12 +15,15 @@ namespace wowee::game {
 
 void GameHandler::registerWorldStateUiOpcodes() {
     // 0x00526530 case 0x47c: the player's phases (0x00513960), the lines
-    // chosen again and UPDATE_WORLD_STATES (event 0x1d0) when they moved.
+    // chosen again and UPDATE_WORLD_STATES (event 0x1d0) when they moved -
+    // without the map's refresh the world states' own paths have.
     dispatchTable_[Opcode::SMSG_SET_PHASE_SHIFT] = [this](network::Packet& packet) {
         if (!packet.hasRemaining(4)) return;
         world_state_ui::Place place = worldStateUiPlace_;
         place.phaseMask = packet.readUInt32();
-        if (setWorldStateUiPlace(place)) sayWorldStates();
+        if (!setWorldStateUiPlace(place)) return;
+        oweToInterface("UPDATE_WORLD_STATES");
+        fireAddonEvent("UPDATE_WORLD_STATES", {});
     };
 }
 
@@ -31,6 +34,13 @@ void GameHandler::sayWorldStates() {
     // the event went to no one (V829 (c)). Owed, to be said as often once
     // the interface is there (sayWorldStatesUnheard): 12340 hears one per
     // packet - the login's INIT and each single update after it.
+    //
+    // Each of these paths (0x00526530 cases 0x2c2 / 0x2c3, the capture
+    // point's 0x005285f0) first draws the map's areas again for the view
+    // it shows (0x0050f490 -> 0x00546310), which ends in WORLD_MAP_UPDATE
+    // (0x163) whatever it found.
+    oweToInterface("WORLD_MAP_UPDATE");
+    fireAddonEvent("WORLD_MAP_UPDATE", {});
     oweToInterface("UPDATE_WORLD_STATES");
     fireAddonEvent("UPDATE_WORLD_STATES", {});
 }

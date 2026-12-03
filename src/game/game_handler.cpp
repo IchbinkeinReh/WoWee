@@ -810,6 +810,8 @@ void GameHandler::updateTimers(float deltaTime) {
 
     // The quests asked about this frame, their POIs in one query (T491).
     if (questHandler_) questHandler_->flushQuestPoiQueries();
+    // The gossip point's 480 s run out (0x007f5ba0).
+    if (questHandler_) questHandler_->lapseGossipPoint();
 
     if (pendingLoginQuestResync_) {
         pendingLoginQuestResyncTimeout_ -= deltaTime;
