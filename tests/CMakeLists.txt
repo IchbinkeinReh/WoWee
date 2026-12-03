@@ -2643,6 +2643,11 @@ wowee_add_test(test_touch_zones SOURCES test_touch_zones.cpp)
 # click alone). TouchControls applies it to SDL's events, ImGui and core::Input.
 wowee_add_test(test_touch_press SOURCES test_touch_press.cpp)
 
+# ── test_client_ui_press ─────────────────────────────────────
+# Header-only (T630): a press that went down over one of the client's own
+# ImGui windows stays hidden from the FrameXML interface until it comes up.
+wowee_add_test(test_client_ui_press SOURCES test_client_ui_press.cpp)
+
 # ── test_camera_pivot ────────────────────────────────────────
 # Header-only: the pivot arithmetic is a static member, so this needs SDL3's
 # headers (camera_controller.hpp includes them) but none of its symbols.

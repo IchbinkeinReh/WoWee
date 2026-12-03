@@ -7996,8 +7996,25 @@ void Application::render() {
             // live on the release path and the release is never seen. That is
             // the whole of "cannot drag a spell to the action bar"; every link
             // in the chain below this one was already correct.
-            const bool overClientUi = ImGui::IsWindowHovered(ImGuiHoveredFlags_AnyWindow) &&
-                                      !engine->holdsMousePress();
+            //
+            // Hovered even while one of the windows' own items is held: without
+            // AllowWhenBlockedByActiveItem a pressed ImGui button made this
+            // false for as long as it was held, so the press and the release
+            // went to whatever FrameXML button lay behind it (T630: the
+            // settings window's 'Back to Game' cast the pet's Phase Shift).
+            const bool overClientUi =
+                ImGui::IsWindowHovered(ImGuiHoveredFlags_AnyWindow |
+                                       ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+                !engine->holdsMousePress();
+            // And a press that went down over one of those windows is the
+            // window's to the release, wherever the cursor goes and whether
+            // the window is still there when it comes up (T630).
+            const bool leftDown   = clientUiPresses_.interfaceSeesDown(0, ImGui::IsMouseDown(ImGuiMouseButton_Left), overClientUi);
+            const bool rightDown  = clientUiPresses_.interfaceSeesDown(1, ImGui::IsMouseDown(ImGuiMouseButton_Right), overClientUi);
+            const bool middleDown = clientUiPresses_.interfaceSeesDown(2, ImGui::IsMouseDown(ImGuiMouseButton_Middle), overClientUi);
+            // ImGui's SDL3 backend numbers the side buttons 3 and 4.
+            const bool button4Down = clientUiPresses_.interfaceSeesDown(3, ImGui::IsMouseDown(3), overClientUi);
+            const bool button5Down = clientUiPresses_.interfaceSeesDown(4, ImGui::IsMouseDown(4), overClientUi);
 
             // The keys that open what FrameXML now owns.
             //
@@ -8112,12 +8129,11 @@ void Application::render() {
                 engine->releaseMouseHover();
             } else {
                 addons::LuaEngine::MouseButtons buttons;
-                buttons.left   = ImGui::IsMouseDown(ImGuiMouseButton_Left);
-                buttons.right  = ImGui::IsMouseDown(ImGuiMouseButton_Right);
-                buttons.middle = ImGui::IsMouseDown(ImGuiMouseButton_Middle);
-                // ImGui's SDL3 backend numbers the side buttons 3 and 4.
-                buttons.button4 = ImGui::IsMouseDown(3);
-                buttons.button5 = ImGui::IsMouseDown(4);
+                buttons.left    = leftDown;
+                buttons.right   = rightDown;
+                buttons.middle  = middleDown;
+                buttons.button4 = button4Down;
+                buttons.button5 = button5Down;
                 engine->dispatchMouse(io.MousePos.x, io.MousePos.y,
                                       io.DisplaySize.y, buttons);
             }

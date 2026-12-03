@@ -9,6 +9,7 @@
 #include "core/gamepad.hpp"
 #include "ui/portrait_claims.hpp"
 #include "ui/unit_portrait.hpp"
+#include "ui/client_ui_press.hpp"
 
 namespace wowee::rendering { class ModelFrameView; }
 #include "ui/widget_renderer.hpp"
@@ -472,6 +473,9 @@ private:
     /// Draws the widget tree addons build through CreateFrame/CreateTexture.
     /// Holds the texture cache for Interface\ art, so it lives as long as the app.
     ui::WidgetRenderer widgetRenderer_;
+    /// Presses that went down over this client's own windows, kept from the
+    /// interface behind them until they come up (T630).
+    ui::ClientUiPresses clientUiPresses_;
     /// The live head-and-shoulders view the interface's portrait draws.
     ui::UnitPortrait unitPortrait_;
     /// Where the portrait's widget was found last time. Ids are stable, so
