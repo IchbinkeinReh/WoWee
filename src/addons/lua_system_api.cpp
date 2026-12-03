@@ -2245,7 +2245,10 @@ static int lua_GetCVar(lua_State* L) {
             return 1;
         }
     }
-    if (n == "uiscale") {
+    // While useUiScale is off the stored value, as 12340 reads the CVar: the
+    // scale in use is then the screen's, and the slider shows what ticking
+    // the box will apply (T619). uidropdownmenu asks only with it on.
+    if (n == "uiscale" && cvarValueOr(L, "useuiscale", "0") != "0") {
         // From the tree, above the store. The tree clamps to the range the
         // slider offers, so a stored value would report back what was asked for
         // rather than what was applied - which is how a control comes to show a

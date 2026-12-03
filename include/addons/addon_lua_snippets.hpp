@@ -438,7 +438,12 @@ local function addSlider(layout, panel, setting)
             slider:SetValue(value)
             reading = false
             showValue(value)
-            setEnabled(slider, valueText, isEnabled(setting))
+            local enabled = isEnabled(setting)
+            setEnabled(slider, valueText, enabled)
+            -- Its range greys with it, as BlizzardOptionsPanel_Slider_Disable
+            -- greys the template's Low and High.
+            setEnabled(low, low, enabled)
+            setEnabled(high, high, enabled)
         end,
         write = function(value) WoweeSetSetting(setting.key, value) end,
     }
