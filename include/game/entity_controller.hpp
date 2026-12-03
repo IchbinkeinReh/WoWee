@@ -12,6 +12,8 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 #include <glm/vec3.hpp>
 
 namespace wowee {
@@ -391,10 +393,13 @@ private:
         void clear() { events.clear(); }
     };
     PendingEvents pendingEvents_;
-    /// The player's critter changed in the update being applied: whether
-    /// one is out is read from that field, so the companion tab hears of it
-    /// (COMPANION_UPDATE) once the batch's fields are in.
-    bool critterChanged_ = false;
+    /// The player's critter changes in the update being applied, as the
+    /// entries (guid bits 24..51) before and after: the watcher 0x006cf6c0
+    /// says each once the batch's fields are in.
+    std::vector<std::pair<uint32_t, uint32_t>> critterChanges_;
+    /// 0x006cf6c0: 0x005aac00 for the old entry and the new one, then
+    /// COMPANION_UPDATE 'CRITTER' (0x0053b440(0)).
+    void announceCritterChange(uint32_t oldEntry, uint32_t newEntry);
     void flushPendingEvents();
 
     // The player's UNIT_DYNFLAG_DEAD is Feign Death, not a death.

@@ -8308,7 +8308,6 @@ private:
     mutable std::vector<Companion> critterSpells_;
     mutable size_t companionsBuiltFromSpellCount_ = static_cast<size_t>(-1);
     uint32_t activeMountSpell_ = 0;
-    uint32_t activeCritterSpell_ = 0;
     void rebuildCompanions() const;
     mutable bool lfgDungeonNameCacheLoaded_ = false;
     void loadLfgDungeonDbc() const;

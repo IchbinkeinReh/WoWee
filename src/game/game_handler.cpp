@@ -4920,17 +4920,17 @@ void GameHandler::updateOverrideSpellBar() {
 }
 
 void GameHandler::announceCompanionChange() {
+    // The mount's, by its aura. A critter's COMPANION_UPDATE is the
+    // UNIT_FIELD_CRITTER watcher's alone (0x006cf6c0, EntityController::
+    // announceCritterChange): a critter leaves no aura.
     if (!addonEventCallback_) return;
-    for (bool mounts : {true, false}) {
-        uint32_t active = 0;
-        for (const auto& c : getCompanions(mounts)) {
-            if (companionInEffect(c.spellId)) { active = c.spellId; break; }
-        }
-        uint32_t& remembered = mounts ? activeMountSpell_ : activeCritterSpell_;
-        if (remembered == active) continue;
-        remembered = active;
-        addonEventCallback_("COMPANION_UPDATE", {mounts ? "MOUNT" : "CRITTER"});
+    uint32_t active = 0;
+    for (const auto& c : getCompanions(true)) {
+        if (companionInEffect(c.spellId)) { active = c.spellId; break; }
     }
+    if (activeMountSpell_ == active) return;
+    activeMountSpell_ = active;
+    addonEventCallback_("COMPANION_UPDATE", {"MOUNT"});
 }
 
 const std::vector<Companion>& GameHandler::getCompanions(bool mounts) const {

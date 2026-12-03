@@ -2903,8 +2903,18 @@ TEST_CASE("a companion is filed, shown out and sent away as 12340 does", "[repla
     CHECK(ui.is("select('#', GetCompanionInfo('MOUNT', 2)) == 0"));
     CHECK(ui.is("select('#', GetCompanionInfo('CRITTER', -1)) == 0"));
 
-    ui.run("heard = {} local f = CreateFrame('Frame') f:RegisterEvent('COMPANION_UPDATE') "
-           "f:SetScript('OnEvent', function(self, event, kind) heard[#heard + 1] = kind end)");
+    // Row b0 (0x006cf6c0 -> 0x005aac00): the slots that summon the critter
+    // gone or come are said, the others not.
+    s.handler().actionBarRef()[4].type = wowee::game::ActionBarSlot::SPELL;
+    s.handler().actionBarRef()[4].id = kSquire;
+    s.handler().actionBarRef()[9].type = wowee::game::ActionBarSlot::SPELL;
+    s.handler().actionBarRef()[9].id = kCub;
+    s.handler().actionBarRef()[11].type = wowee::game::ActionBarSlot::SPELL;
+    s.handler().actionBarRef()[11].id = kGuardian;
+    ui.run("heard = {} slots = '' local f = CreateFrame('Frame') f:RegisterEvent('COMPANION_UPDATE') "
+           "f:RegisterEvent('ACTIONBAR_SLOT_CHANGED') "
+           "f:SetScript('OnEvent', function(self, event, kind) "
+           "  if event == 'COMPANION_UPDATE' then heard[#heard + 1] = kind else slots = slots .. kind .. ';' end end)");
     constexpr uint64_t kSquireGuid = 0xF130000000000000ull | (uint64_t{kSquireEntry} << 24) | 0x1234u;
     const auto critter = static_cast<uint16_t>(wowee::game::fieldIndex(UF::UNIT_FIELD_CRITTER));
     s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{critter, static_cast<uint32_t>(kSquireGuid)},
@@ -2912,6 +2922,7 @@ TEST_CASE("a companion is filed, shown out and sent away as 12340 does", "[repla
                                                               static_cast<uint32_t>(kSquireGuid >> 32)}}));
     CHECK(ui.is("select(5, GetCompanionInfo('CRITTER', 1)) == 1 and not select(5, GetCompanionInfo('CRITTER', 2))"));
     CHECK(ui.is("#heard == 1 and heard[1] == 'CRITTER'"));
+    CHECK(ui.is("slots == '5;'"));
 
     ui.run("DismissCompanion('MOUNT')");
     CHECK(s.sent().of(Opcode::CMSG_DISMISS_CRITTER).empty());
@@ -2936,6 +2947,12 @@ TEST_CASE("a companion is filed, shown out and sent away as 12340 does", "[repla
     s.handler().useSpell(kSquire, 0);
     ui.run("DismissCompanion('CRITTER')");
     CHECK(s.sent().of(Opcode::CMSG_DISMISS_CRITTER).size() == 2);
+
+    // Gone: its slot again, and COMPANION_UPDATE 'CRITTER' (0x006cf6c0).
+    ui.run("heard = {} slots = ''");
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid, {{critter, 0u}, {static_cast<uint16_t>(critter + 1), 0u}}));
+    CHECK(ui.is("#heard == 1 and heard[1] == 'CRITTER'"));
+    CHECK(ui.is("slots == '5;'"));
 }
 
 // T298: GetRepairAllCost as 0x00585990: 0 alone without a merchant that

@@ -29,6 +29,8 @@
 #include "core/coordinates.hpp"
 #include "network/world_socket.hpp"
 #include "rendering/animation_controller.hpp"
+#include "pipeline/asset_manager.hpp"
+#include "pipeline/dbc_loader.hpp"
 #include <algorithm>
 #include <bit>
 #include <optional>
@@ -3970,7 +3972,8 @@ void EntityController::trackActiveCritter(const UpdateBlock& block) {
                             : static_cast<uint32_t>(owner_.getActiveCritterGuid() >> 32);
     const uint64_t critterGuid = (static_cast<uint64_t>(hi) << 32) | lo;
     if (critterGuid == owner_.getActiveCritterGuid()) return;
-    critterChanged_ = true;
+    const auto entryOf = [](uint64_t guid) { return static_cast<uint32_t>((guid >> 24) & 0xFFFFFFFu); };
+    critterChanges_.emplace_back(entryOf(owner_.getActiveCritterGuid()), entryOf(critterGuid));
 
     if (critterGuid == 0) {
         LOG_INFO("Companion dismissed: was guid=0x", std::hex,
@@ -3986,6 +3989,43 @@ void EntityController::trackActiveCritter(const UpdateBlock& block) {
     owner_.setActiveCritter(critterGuid, summonedBy);
     LOG_INFO("Companion summoned: guid=0x", std::hex, critterGuid, std::dec,
              " by spell=", summonedBy);
+}
+
+void EntityController::announceCritterChange(uint32_t oldEntry, uint32_t newEntry) {
+    // 0x006cf6c0, the player's UNIT_FIELD_CRITTER watcher: 0x005aac00 for the
+    // entry it had and the one it has, then COMPANION_UPDATE 'CRITTER'
+    // (0x0053b440(0)) whatever changed. 0x005aac00 (an entry of 0 says
+    // nothing): ACTIONBAR_SLOT_CHANGED for each action slot whose spell
+    // (0x005a8c30 - its own, or what its macro shows) summons that creature -
+    // an effect SUMMON (28) whose EffectMiscValue is the entry, with a
+    // SummonProperties row in the first EffectMiscValueB.
+    const auto& bar = owner_.getActionBar();
+    std::shared_ptr<pipeline::DBCFile> props;
+    if (auto* am = owner_.services().assetManager) props = am->loadDBCOptional("SummonProperties.dbc");
+    for (const uint32_t entry : {oldEntry, newEntry}) {
+        if (entry == 0) continue;
+        for (size_t slot = 0; slot < bar.size() && slot < 0x90; ++slot) {
+            const ActionBarSlot& s = bar[slot];
+            const uint32_t spell = s.type == ActionBarSlot::SPELL   ? s.id
+                                   : s.type == ActionBarSlot::MACRO ? owner_.macroShownSpell(s.id)
+                                                                    : 0u;
+            if (spell == 0) continue;
+            owner_.getSpellName(spell);  // the cache, loaded
+            const auto it = owner_.spellNameCacheRef().find(spell);
+            if (it == owner_.spellNameCacheRef().end()) continue;
+            const auto& e = it->second;
+            // Without the table (tests), the cached Slot stands for the row.
+            const bool row = props ? props->findRecordById(e.effectMiscValuesB[0]) >= 0 : e.summonSlot0 != 0;
+            if (!row) continue;
+            for (int k = 0; k < 3; ++k) {
+                if (e.effectIds[k] == 28 && e.effectMiscValues[k] == entry) {
+                    owner_.fireAddonEvent("ACTIONBAR_SLOT_CHANGED", {std::to_string(slot + 1)});
+                    break;
+                }
+            }
+        }
+    }
+    owner_.fireAddonEvent("COMPANION_UPDATE", {"CRITTER"});
 }
 
 int64_t EntityController::currentUpdateSampleSteadyMs() const {
@@ -4678,9 +4718,10 @@ void EntityController::handleMovementUpdate(const UpdateBlock& block) {
 
 void EntityController::finalizeUpdateObjectBatch(bool newItemCreated) {
     owner_.tabCycleStaleRef() = true;
-    if (critterChanged_) {
-        critterChanged_ = false;
-        owner_.announceCompanionChange();
+    if (!critterChanges_.empty()) {
+        const auto changes = std::move(critterChanges_);
+        critterChanges_.clear();
+        for (const auto& [oldEntry, newEntry] : changes) announceCritterChange(oldEntry, newEntry);
     }
     // Entity count logging disabled
 
