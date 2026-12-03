@@ -7244,6 +7244,75 @@ TEST_CASE("SpellStopCasting stops nothing while charmed (0x00809ea0)", "[replay]
     CHECK_FALSE(s.handler().getSpellHandler()->hasOwnCast());
 }
 
+// 0x00805330 (the cast sent; a start not pending) and 0x008054f0 (the pending
+// cast ended) close with 0x0053b480 - ACTIONBAR_UPDATE_STATE, then
+// CURRENT_SPELL_CAST_CHANGED - for the player's cast with a cast count: after
+// UNIT_SPELLCAST_SENT and after UNIT_SPELLCAST_START. Another unit's: nothing.
+TEST_CASE("a player's cast redraws the bars' state as it is sent, starts and ends (0x0053b480)", "[replay][interface]") {
+    constexpr uint32_t kBolt = 686;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    Interface ui(s);
+    s.handler().spellNameCacheRef()[kBolt].name = "Bolt";
+    wowee::network::Packet known(wowee::game::wireOpcode(Opcode::SMSG_INITIAL_SPELLS));
+    known.writeUInt8(0);
+    known.writeUInt16(1);
+    known.writeUInt32(kBolt);
+    known.writeUInt16(0);
+    known.writeUInt16(0);
+    s.receive(known);
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& e, const std::vector<std::string>&) {
+        if (e == "ACTIONBAR_UPDATE_STATE" || e == "CURRENT_SPELL_CAST_CHANGED" || e == "UNIT_SPELLCAST_SENT" ||
+            e == "UNIT_SPELLCAST_START")
+            events.push_back(e);
+    });
+    const std::vector<std::string> pair{"ACTIONBAR_UPDATE_STATE", "CURRENT_SPELL_CAST_CHANGED"};
+    const auto endsWithPair = [&] {
+        return events.size() >= 2 && std::vector<std::string>(events.end() - 2, events.end()) == pair;
+    };
+    s.handler().castSpell(kBolt, 0);
+    REQUIRE(s.sent().of(Opcode::CMSG_CAST_SPELL).size() == 1);
+    CHECK(events == std::vector<std::string>{"UNIT_SPELLCAST_SENT", "ACTIONBAR_UPDATE_STATE",
+                                             "CURRENT_SPELL_CAST_CHANGED"});
+    const auto start = [&](uint64_t caster) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_SPELL_START));
+        p.writePackedGuid(caster);
+        p.writePackedGuid(caster);
+        p.writeUInt8(1);
+        p.writeUInt32(kBolt);
+        p.writeUInt32(0);
+        p.writeUInt32(3000);
+        p.writeUInt32(0);
+        s.receive(p);
+    };
+    events.clear();
+    start(Session::kPlayerGuid);
+    CHECK(endsWithPair());
+    CHECK(std::count(events.begin(), events.end(), "CURRENT_SPELL_CAST_CHANGED") == 1);
+    // Another unit's start: nothing of the pair.
+    events.clear();
+    start(0xF130000000000077ull);
+    CHECK(std::count(events.begin(), events.end(), "ACTIONBAR_UPDATE_STATE") == 0);
+    // The cast going off ends the pending cast: the pair once more.
+    events.clear();
+    wowee::network::Packet go(wowee::game::wireOpcode(Opcode::SMSG_SPELL_GO));
+    go.writePackedGuid(Session::kPlayerGuid);
+    go.writePackedGuid(Session::kPlayerGuid);
+    go.writeUInt8(1);
+    go.writeUInt32(kBolt);
+    go.writeUInt32(0);
+    go.writeUInt32(0);
+    go.writeUInt8(0);
+    go.writeUInt8(0);
+    go.writeUInt32(0);
+    s.receive(go);
+    CHECK(endsWithPair());
+    CHECK(std::count(events.begin(), events.end(), "ACTIONBAR_UPDATE_STATE") == 1);
+    s.handler().setAddonEventCallback({});
+}
+
 // UnitIsPVP 0x0060ce20 / UnitIsPVPFreeForAll 0x0060cfb0: a unit's PvP byte of
 // UNIT_FIELD_BYTES_2 (0x01 flagged, 0x04 free-for-all), not UNIT_FIELD_FLAGS.
 TEST_CASE("UnitIsPVP reads the PvP byte of UNIT_FIELD_BYTES_2 (0x0060ce20)", "[replay][interface]") {

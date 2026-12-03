@@ -3138,6 +3138,10 @@ void InventoryHandler::sendUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t ite
         owner_.addonEventCallbackRef()("UNIT_SPELLCAST_SENT",
             {"player", owner_.getSpellName(spellId), owner_.getSpellRank(spellId), targetName});
     }
+    // Then 0x00805330's close (0x0053b480): ACTIONBAR_UPDATE_STATE,
+    // CURRENT_SPELL_CAST_CHANGED.
+    if (auto* spells = owner_.getSpellHandler(); spells && spellId != 0)
+        spells->sayCurrentCastChanged(owner_.getPlayerGuid(), castCount);
 }
 
 bool InventoryHandler::isAwaitingUnitTarget() const {
@@ -3260,6 +3264,7 @@ bool InventoryHandler::castPendingAtTradeSlot() {
         owner_.getSocket()->send(packet);
         // A pending cast with its item (0x0080ac90, Spell_C +0x8), as sendUseItem.
         if (spells) spells->itemUseSent(castCount, pending.spellId, 0, pending.itemGuid);
+        if (spells) spells->sayCurrentCastChanged(owner_.getPlayerGuid(), castCount);  // 0x0053b480
     }
     LOG_INFO("Casting ", pending.itemName, " (spell ", pending.spellId,
              ") at the trade window's untraded slot");
@@ -3637,6 +3642,7 @@ bool InventoryHandler::placePendingGlyph(uint32_t socketIndex) {
     owner_.getSocket()->send(packet);
     // A pending cast with its item (0x0080ac90, Spell_C +0x8), as sendUseItem.
     if (spells) spells->itemUseSent(castCount, pending.spellId, 0, pending.itemGuid);
+    if (spells) spells->sayCurrentCastChanged(owner_.getPlayerGuid(), castCount);  // 0x0053b480
     return true;
 }
 

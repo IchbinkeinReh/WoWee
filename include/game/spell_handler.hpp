@@ -54,6 +54,12 @@ public:
     /// The count the next CMSG_CAST_SPELL or CMSG_USE_ITEM carries
     /// (0x00805010: 1..255, never 0, one counter for both).
     uint8_t nextCastCount() { return cast_check::nextCastCount(castCount_); }
+    /// 0x0053b480 at the end of 0x00805330 (a cast sent, a start not
+    /// pending) and of 0x008054f0 (a pending cast ended):
+    /// ACTIONBAR_UPDATE_STATE, then CURRENT_SPELL_CAST_CHANGED - for a cast
+    /// of the player's or of its charm's, else its summon's (0x007fe8d0),
+    /// that has a cast count.
+    void sayCurrentCastChanged(uint64_t caster, uint8_t castCount);
     /// 0x0080ac90 before it sends (a cast or an item's use): stand up, get
     /// down, leave a form the spell may not be cast in.
     void readyPlayerForCast(uint32_t spellId);
@@ -1040,8 +1046,8 @@ private:
         uint8_t castCount = 0;
     };
     PendingSwing pendingSwing_;
-    /// The pending swing set or gone: 0x00805330 and 0x008054f0 each end
-    /// with 0x0053b480 (ACTIONBAR_UPDATE_STATE, CURRENT_SPELL_CAST_CHANGED).
+    /// The pending swing set or gone; the events 0x00805330 and 0x008054f0
+    /// end with are every cast's (sayCurrentCastChanged).
     void setPendingSwing(const PendingSwing& swing);
     void forgetPendingSwing(uint32_t spellId) {
         if (pendingSwing_.spellId != 0 && pendingSwing_.spellId == spellId) setPendingSwing(PendingSwing{});

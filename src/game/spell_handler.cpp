@@ -2198,6 +2198,8 @@ void SpellHandler::sendPetCast(uint32_t spellId, uint64_t caster, uint64_t targe
     owner_.getSocket()->send(CastSpellPacket::asPetCast(caster, cast));
     LOG_INFO("Pet 0x", std::hex, caster, " casting spell: ", std::dec, spellId, " on 0x", std::hex, target, std::dec);
     castSent(spellId, caster);
+    // 0x00805330's close (0x0053b480): the player's charm or summon (0x007fe8d0).
+    sayCurrentCastChanged(caster, castCount_);
 }
 
 void SpellHandler::castPetSpell(uint64_t caster, uint32_t spellId, uint64_t targetGuid) {
@@ -2564,6 +2566,12 @@ void SpellHandler::pendingCastEnded(uint8_t castCount) {
     if (sent == sentCasts_.end()) return;
     const SentCast cast = sent->second;
     sentCasts_.erase(sent);
+    // And it closes (after the next spell below) with 0x0053b480 for the
+    // player's cast: ACTIONBAR_UPDATE_STATE, CURRENT_SPELL_CAST_CHANGED.
+    struct SayAtEnd {
+        SpellHandler& h; uint64_t me; uint8_t count;
+        ~SayAtEnd() { h.sayCurrentCastChanged(me, count); }
+    } sayAtEnd{*this, owner_.getPlayerGuid(), castCount};
     loadSpellNameCache();
     const auto it = owner_.spellNameCacheRef().find(cast.spellId);
     if (it == owner_.spellNameCacheRef().end()) return;
@@ -2888,6 +2896,7 @@ bool SpellHandler::castAtGameObject(uint32_t spellId, uint64_t gameObjectGuid, u
         owner_.getSocket()->send(UseItemPacket::build(bag, slot, itemGuid, spellId, 0, 0, gameObjectGuid, 0, 0,
                                                       castCount));
         itemUseSent(castCount, spellId, 0, itemGuid);  // 0x0080ac90, Spell_C +0x8
+        sayCurrentCastChanged(owner_.getPlayerGuid(), castCount);  // 0x0053b480
     } else {
         owner_.getSocket()->send(owner_.getPacketParsers()
                                      ? owner_.getPacketParsers()->buildCastGameObjectSpell(spellId, gameObjectGuid, 0)
@@ -3139,6 +3148,8 @@ void SpellHandler::sendPlayerCast(uint32_t spellId, uint64_t target, uint64_t it
     // checks (no wand, no or a dead unit: T591) starts no repeat. The repeat
     // spell set (0x00800a00) says START_AUTOREPEAT_SPELL when it changes.
     if ((owner_.getSpellAttributesEx2(spellId) & 0x20u) != 0) owner_.startAutoRepeat(spellId);
+    // And 0x00805330's close: the bars' state and the current cast (0x0053b480).
+    sayCurrentCastChanged(owner_.getPlayerGuid(), castCount_);
 }
 
 bool SpellHandler::castChecksPass(uint32_t spellId, uint64_t targetGuid, uint64_t itemGuid) {
@@ -4320,6 +4331,8 @@ void SpellHandler::castAtLocation(uint32_t spellId, const ground_target::Place& 
         owner_.addonEventCallbackRef()("UNIT_SPELLCAST_SENT",
             {"player", owner_.getSpellName(spellId), owner_.getSpellRank(spellId), std::string()});
     }
+    // 0x00805330's close (0x0053b480), the pet's cast too (0x007fe8d0).
+    sayCurrentCastChanged(caster != 0 ? caster : owner_.getPlayerGuid(), castCount_);
 }
 
 void SpellHandler::cancelChannelOnMove() {
@@ -4385,14 +4398,22 @@ void SpellHandler::cancelCast(uint8_t reason) {
 }
 
 void SpellHandler::setPendingSwing(const PendingSwing& swing) {
+    // How the button of a spell on the next swing lights and goes out
+    // (IsCurrentSpell, 0x00805f30); the events are the send's and the end's
+    // (sayCurrentCastChanged), as for every cast.
     pendingSwing_ = swing;
+}
+
+void SpellHandler::sayCurrentCastChanged(uint64_t caster, uint8_t castCount) {
     // 0x0053b480: ACTIONBAR_UPDATE_STATE (0xb1), CURRENT_SPELL_CAST_CHANGED
-    // (0xf3) - how the button of a spell on the next swing lights and goes
-    // out (IsCurrentSpell, 0x00805f30).
-    if (owner_.addonEventCallbackRef()) {
-        owner_.addonEventCallbackRef()("ACTIONBAR_UPDATE_STATE", {});
-        owner_.addonEventCallbackRef()("CURRENT_SPELL_CAST_CHANGED", {});
-    }
+    // (0xf3) - for the player's cast or its charm's / summon's (0x007fe8d0)
+    // with a cast count (+0x24). WoWee said them for a spell on the next
+    // swing only, and CURRENT_SPELL_CAST_CHANGED alone at a timed start, so
+    // a button's IsCurrentSpell light was not redrawn as a cast was sent.
+    if (caster == 0 || castCount == 0 || !owner_.addonEventCallbackRef()) return;
+    if (caster != owner_.getPlayerGuid() && caster != owner_.petUnitGuid()) return;
+    owner_.addonEventCallbackRef()("ACTIONBAR_UPDATE_STATE", {});
+    owner_.addonEventCallbackRef()("CURRENT_SPELL_CAST_CHANGED", {});
 }
 
 void SpellHandler::cancelCastsOfItem(uint64_t itemGuid) {
@@ -5461,7 +5482,6 @@ void SpellHandler::handleSpellStart(network::Packet& packet) {
         castTargetGuid_ = data.targetGuid;
         castTimeTotal_ = data.castTime / 1000.0f;
         castTimeRemaining_ = castTimeTotal_;
-        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("CURRENT_SPELL_CAST_CHANGED", {});
 
         if (owner_.spellCastAnimCallbackRef()) {
             owner_.spellCastAnimCallbackRef()(owner_.getPlayerGuid(), true, false, castType);
@@ -5485,6 +5505,10 @@ void SpellHandler::handleSpellStart(network::Packet& packet) {
     if (shown)
         for (const auto& unitId : owner_.unitTokensForGuid(data.casterUnit))
             owner_.fireAddonEvent("UNIT_SPELLCAST_START", spellcastArgs(unitId, data.spellId, data.castCount));
+    // 0x00805330's close for every start not pending, an instant's too:
+    // ACTIONBAR_UPDATE_STATE, CURRENT_SPELL_CAST_CHANGED for the player's or
+    // its pet's cast (0x0053b480).
+    if ((data.castFlags & 0x1u) == 0) sayCurrentCastChanged(data.casterUnit, data.castCount);
 
     // 0x00806700, for a caster in sight that is not the player and a spell
     // the client has: a cast at a unit (target flag 0x2) that is the player,
