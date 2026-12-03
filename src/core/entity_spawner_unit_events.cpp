@@ -54,6 +54,22 @@ constexpr uint32_t kModelSoundColumn = 13;
 constexpr uint32_t kModelFoleyMaterialColumn = 10;
 constexpr uint32_t kMaterialFoleySoundColumn = 2;
 
+/// What a unit's tracker slot (+0x24d) holds while an emote's line plays: no
+/// voice kind, so any kind outranks it.
+constexpr int32_t kEmoteLineKind = -1;
+using VoiceLines = std::unordered_map<uint64_t, std::pair<uint32_t, int32_t>>;
+/// 0x00746d60 plays into the unit's tracker slot, and 0x004c6a40 first
+/// stops what that slot is playing (0x004c6390): a unit says one emote line
+/// at a time, the later one cutting off the earlier - /train's text-emote
+/// clip and its model's $CSD clip of the same row are one clip (V857 (a)).
+void freeTrackerSlot(VoiceLines& lines, uint64_t guid) {
+    const auto playing = lines.find(guid);
+    if (playing == lines.end()) return;
+    if (audio::AudioEngine::instance().isSoundPlaying(playing->second.first))
+        audio::AudioEngine::instance().stopSound(playing->second.first);
+    lines.erase(playing);
+}
+
 /// The SoundEntries id of a unit's armour foley: its display's model's
 /// FoleyMaterialID, then that Material's FoleySoundID (0x007464d0 ->
 /// 0x004cfc10); 0 for none.
@@ -469,8 +485,12 @@ void EntitySpawner::playUnitEmoteSound(const game::Unit& unit, uint32_t emotesTe
     }
     const uint32_t sound = ue::emoteSoundId(emoteSoundRows(), emotesTextId, race, gender);
     if (sound == 0) return;
-    // Heard by the same rule as every other line a unit says.
-    playUnitVoiceLine(unit, sound);
+    // Heard by the same rule as every other line a unit says, in its tracker
+    // slot (0x00746d60 -> 0x004c6a40).
+    freeTrackerSlot(unitVoiceLines_, guid);
+    uint32_t handle = 0;
+    playUnitVoiceLine(unit, sound, &handle);
+    if (handle != 0) unitVoiceLines_[guid] = {handle, kEmoteLineKind};
 }
 
 void EntitySpawner::playUnitModelEvents(uint32_t localPlayerInstance) {
@@ -670,7 +690,10 @@ void EntitySpawner::playUnitModelEvents(uint32_t localPlayerInstance) {
             if (event.data == 0) break;
             if (addons::storedCVarValue("Sound_EnableEmoteSounds", "1") == "0") break;
             if (!petVoiceAllowed(unit)) break;
-            playUnitVoiceLine(unit, event.data);
+            freeTrackerSlot(unitVoiceLines_, guid);
+            uint32_t handle = 0;
+            playUnitVoiceLine(unit, event.data, &handle);
+            if (handle != 0) unitVoiceLines_[guid] = {handle, kEmoteLineKind};
             break;
         }
         case ue::Kind::DeathThud: {
