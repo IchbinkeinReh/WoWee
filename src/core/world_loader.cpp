@@ -1675,6 +1675,12 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
         // (0x005831c0 -> 0x007f6730): both levels from the CVars and
         // MINIMAP_UPDATE_ZOOM.
         app_.takeMinimapZoomOnEntry();
+        // Then 0x005b0660: the currency list rebuilt (0x005b0030) and
+        // CURRENCY_DISPLAY_UPDATE (605). The login's own, said by
+        // handleLoginVerifyWorld, went to no interface here, so the main bar
+        // never ran TokenFrame_Update and the character frame's currency tab
+        // stayed hidden after a login with currencies held (T606).
+        addonManager_->fireEvent("CURRENCY_DISPLAY_UPDATE");
         // Further down the list the vehicle frame's events (0x00757180), and
         // near its end a fight the player is in (0x98).
         if (gameHandler_) gameHandler_->sayVehicleOnEntry();
