@@ -45,9 +45,6 @@ public:
     /// What draws the quests' areas in their frame (a QuestPOIFrame's, which the interface
     /// keeps under the quests' buttons: worldmapframe.lua 1417).
     void setQuestAreaDrawer(std::function<void(ImDrawList*)> drawer) { questAreaDrawer_ = std::move(drawer); }
-    /// What draws the minimap's map in the Minimap frame, at that frame's place
-    /// in the interface's order (T603).
-    void setMinimapDrawer(std::function<void(ImDrawList*)> drawer) { minimapDrawer_ = std::move(drawer); }
 
     /// Lay the tree out for this screen and draw it. Safe to call with no
     /// device or assets - it simply does nothing, which is what the headless
@@ -118,7 +115,6 @@ private:
     void sizeFontStringWidget(Widget* w, ImFont* font);
     void sizeTooltipWidget(Widget* w, ImFont* font, WidgetTree& tree);
     std::function<void(ImDrawList*)> questAreaDrawer_;
-    std::function<void(ImDrawList*)> minimapDrawer_;
     std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
     /// How big the picture is, without uploading it. No Vulkan context needed:
     /// asking a file its dimensions does not require a GPU, and requiring one

@@ -2,8 +2,6 @@
 
 #include "rendering/liquid_query.hpp"
 #include "rendering/swim_wave.hpp"
-
-struct ImDrawList;
 #include "rendering/wave_surface.hpp"
 #include "audio/sound_listener.hpp"
 #include "rendering/water_unit_share.hpp"
@@ -284,10 +282,6 @@ public:
         return {waterRenderer.get(), wmoRenderer.get(), terrainManager.get()};
     }
     Minimap* getMinimap() const { return minimap.get(); }
-    /// T603: the minimap's map recorded at this point of the interface's draw
-    /// list - the Minimap frame's place in its strata and level - instead of
-    /// under the whole interface. Only where the map draws in the overlay pass.
-    void drawMinimapInInterface(ImDrawList* list);
     WorldMap* getWorldMap() const { return worldMap.get(); }
     /// The world map set to the player's zone now, open or not
     /// (SetMapToCurrentZone, 0x00547170).
@@ -535,9 +529,6 @@ private:
     /// reason the spray does - see syncSwimEffectsTargetPass.
     bool minimapDrawsWithWater_ = false;
     bool minimapDrawsInOverlay_ = false;  // in the pass after the water's capture
-    /// The interface's draw list holds the minimap this frame (T603): it is
-    /// not drawn under the interface as well.
-    bool minimapQueuedInInterface_ = false;
     /// Whether the sun's and the White Lady's glare follows water out of the
     /// scene pass: the client draws it after all of the world, water too
     /// (0x004f8ea0 calls 0x007f0870 after 0x0077f980 and the rest).
