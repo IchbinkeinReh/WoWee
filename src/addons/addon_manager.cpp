@@ -531,6 +531,10 @@ void AddonManager::loadAllAddons() {
         if (!luaEngine_.executeString(kOptionRangeFixesLua)) {
             LOG_WARNING("Option range fixes did not apply: ", luaEngine_.lastError());
         }
+        // The original graphics page out of the Video list (user, 2026-12-03).
+        if (!luaEngine_.executeString(kRetiredVideoPagesLua)) {
+            LOG_WARNING("The original graphics page did not leave the Video list: ", luaEngine_.lastError());
+        }
         if (!luaEngine_.executeString(kUiScaleConfirmLua)) {
             LOG_WARNING("UI scale confirmation did not apply: ",
                         luaEngine_.lastError());

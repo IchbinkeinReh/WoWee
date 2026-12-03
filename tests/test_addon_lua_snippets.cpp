@@ -620,3 +620,27 @@ TEST_CASE("the pet bar comes back after a vehicle", "[addonlua]") {
         )LUA", "check"}});
     CHECK(got == "false/hide false/hide false/hide false/hide true/show false/show top 1");
 }
+
+// User 2026-12-03: the original graphics page (VideoOptionsEffectsPanel) is out
+// of the Video list, given nothing to commit, and the list redrawn; the
+// Resolution page stays.
+TEST_CASE("the original graphics page leaves the Video options", "[addonlua]") {
+    const std::string got = runChunks({
+        {R"LUA(
+            written = 0
+            VideoOptionsEffectsPanel = { shown = true, Hide = function(self) self.shown = false end,
+                okay = function() written = written + 1 end, cancel = function() written = written + 1 end,
+                default = function() written = written + 1 end, refresh = function() written = written + 1 end }
+            VideoOptionsResolutionPanel = { shown = true }
+            VideoOptionsFrame = { categoryFrame = { update = function(self) redrawn = (redrawn or 0) + 1 end } }
+        )LUA", "Stubs"},
+        {wowee::addons::kRetiredVideoPagesLua, "RetiredVideoPages"},
+        {R"LUA(
+            local p = VideoOptionsEffectsPanel
+            p.okay() p.cancel() p.default() p.refresh()
+            return tostring(p.hidden) .. " " .. tostring(p.shown) .. " " .. written .. " " ..
+                   tostring(VideoOptionsResolutionPanel.hidden) .. " " .. tostring(redrawn)
+        )LUA", "Check"},
+    });
+    CHECK(got == "true false 0 nil 1");
+}

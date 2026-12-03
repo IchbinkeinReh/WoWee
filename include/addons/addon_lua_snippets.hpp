@@ -1408,6 +1408,36 @@ if EffectsPanelOptions and EffectsPanelOptions.extShadowQuality then
 end
 )LUA";
 
+/// The original client's graphics page out of the Video options (user,
+/// 2026-12-03): VideoOptionsEffectsPanel ('Effects', EFFECTS_LABEL) sat in
+/// the same list as this client's own Graphics, Shadows, Detail and Display
+/// pages, two sets of graphics controls for the same settings. Every option
+/// on it is a row on one of those pages, on the same CVar: quality preset,
+/// farclip, particle and environment detail, ground clutter and its radius,
+/// texture filtering, weather, specular and full-screen glow already were;
+/// shadow quality, death effect, terrain and texture detail, player texture
+/// detail and projected textures since 48820d6b2.
+///
+/// Out of the list is not out of the frame: Okay, Cancel and Defaults still
+/// run every registered page, and this one would write its controls' values
+/// back over what the rows set - so it is given nothing to do. A departure
+/// from 12340, the user's.
+inline constexpr const char* kRetiredVideoPagesLua = R"LUA(
+local panel = VideoOptionsEffectsPanel
+if panel then
+    local function nothing() end
+    panel.hidden = true
+    if panel.Hide then panel:Hide() end
+    panel.okay, panel.cancel, panel.default, panel.refresh = nothing, nothing, nothing, nothing
+end
+local list = VideoOptionsFrame and VideoOptionsFrame.categoryFrame or VideoOptionsFrameCategoryFrame
+if list and list.update then
+    list:update()
+elseif list and OptionsCategoryFrame_Update then
+    OptionsCategoryFrame_Update(list)
+end
+)LUA";
+
 inline constexpr const char* kUiScaleConfirmLua = R"LUA(
 local kRevertSeconds = 15
 
