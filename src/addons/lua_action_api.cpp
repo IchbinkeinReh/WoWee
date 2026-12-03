@@ -5191,10 +5191,21 @@ void registerActionLuaAPI(lua_State* L) {
             return 1;
         }},
                 {"ChangeActionBarPage", [](lua_State* L) -> int {
-            int page = static_cast<int>(luaL_checknumber(L, 1));
-            if (!taint::allowed(L, 0xe)) return 0;   // 0x005a7f60
-            if (page < 1) page = 1;
-            if (page > 6) page = 6;
+            // 0x005a7f60: the page as the client's integer (lua_tonumber,
+            // 0x0088b9c0); outside 1-6 the usage error - it does not clamp -,
+            // then the protection (0x005191c0(0xe)), and the page already
+            // shown changes nothing and says nothing (DAT_00c1e598).
+            const int page = luaToClientInt(L, 1);
+            if (page < 1 || page > 6)
+                return luaL_error(L, "ChangeActionBarPage() needs a page in the range 1 to %d", 6);
+            if (!taint::allowed(L, 0xe)) return 0;
+            {
+                taint::Quiet quiet;
+                lua_getglobal(L, "__WoweeActionBarPage");
+                const int shown = lua_isnumber(L, -1) ? static_cast<int>(lua_tonumber(L, -1)) : 1;
+                lua_pop(L, 1);
+                if (shown == page) return 0;
+            }
             lua_pushnumber(L, page);
             lua_setglobal(L, "__WoweeActionBarPage");
             // The number keys are handled client-side against a page of their
