@@ -1025,9 +1025,10 @@ InterfaceOptions_AddCategory(root)
 if VideoOptionsFrame then
     addHostHeading(VideoOptionsFrame,
         say("This client's own graphics settings, under the headings below. "
-        .. "The game's own Resolution panel is above.",
+        .. "The window size is in this client's settings window, on its Video tab.",
         "Die eigenen Grafikeinstellungen dieses Clients, unter den Überschriften "
-        .. "unten. Das Fenster des Spiels für die Auflösung steht darüber."))
+        .. "unten. Die Fenstergröße steht im Einstellungsfenster dieses Clients, "
+        .. "auf seinem Reiter Video."))
 end
 if AudioOptionsFrame then
     addHostHeading(AudioOptionsFrame,
