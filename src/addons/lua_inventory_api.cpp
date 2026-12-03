@@ -3082,6 +3082,29 @@ static int lua_GetInventoryItemsForSlot(lua_State* L) {
             offer(location, sl.item.itemId);
         }
     }
+    // With a banker open (DAT_00beb9a0) the bank too: its own slots by their
+    // inventory index (0x400000 + 40..67), its bags as bank bags one to seven
+    // (0x600000 | bag << 8 | slot), which EquipmentManager_UnpackLocation
+    // turns back into containers 5-11.
+    if (gh->isBankOpen()) {
+        constexpr uint32_t kLocationBank = 0x00400000;
+        constexpr uint32_t kFirstBankInvSlot = 40;
+        for (int i = 0; i < game::Inventory::BANK_SLOTS; ++i) {
+            const auto& sl = inv.getBankSlot(i);
+            if (sl.empty() || !fits(slotId, sl.item.itemId)) continue;
+            offer(kLocationBank + kFirstBankInvSlot + static_cast<uint32_t>(i), sl.item.itemId);
+        }
+        for (int bag = 0; bag < game::Inventory::BANK_BAG_SLOTS; ++bag) {
+            for (int i = 0; i < inv.getBankBagSize(bag); ++i) {
+                const auto& sl = inv.getBankBagSlot(bag, i);
+                if (sl.empty() || !fits(slotId, sl.item.itemId)) continue;
+                const uint32_t location = kLocationBank | kLocationBags |
+                    (static_cast<uint32_t>(bag + 1) << kBagBitOffset) |
+                    static_cast<uint32_t>(i + 1);
+                offer(location, sl.item.itemId);
+            }
+        }
+    }
     return 1;
 }
 
