@@ -12945,6 +12945,39 @@ TEST_CASE("a skill's value moving redraws the player's combat numbers (0x006da4a
     CHECK(ui.is("#seen == 3"));
 }
 
+// Event review f7: each of a skill's watched halves that moves makes the
+// skill list again (0x005cd9b0: SKILL_LINES_CHANGED) - the value (0x006da4a0),
+// the most and the permanent bonus (0x006cddb0), the temporary bonus
+// (0x006d1bc0, after UNIT_ATTACK / UNIT_DEFENSE / UNIT_RANGED_ATTACK_POWER).
+TEST_CASE("each moved half of a skill makes the skill list again (0x005cd9b0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    const auto skill = static_cast<uint16_t>(wowee::game::fieldIndex(UF::PLAYER_SKILL_INFO_START));
+    constexpr uint32_t kDefense = 95;
+    const auto send = [&](uint32_t value, uint32_t max, uint32_t temp, uint32_t perm) {
+        s.receive(UpdateObject().valuesAt(Session::kPlayerGuid,
+                                          {{skill, kDefense},
+                                           {static_cast<uint16_t>(skill + 1), value | (max << 16)},
+                                           {static_cast<uint16_t>(skill + 2), temp | (perm << 16)}}));
+    };
+    send(5, 75, 0, 0);
+    ui.run("lines = 0 ranged = 0 local f = CreateFrame('Frame') "
+           "f:RegisterEvent('SKILL_LINES_CHANGED') f:RegisterEvent('UNIT_RANGED_ATTACK_POWER') "
+           "f:SetScript('OnEvent', function(self, event) "
+           "if event == 'SKILL_LINES_CHANGED' then lines = lines + 1 else ranged = ranged + 1 end end)");
+    send(5, 150, 0, 0);  // the most
+    CHECK(ui.is("lines == 1 and ranged == 0"));
+    send(5, 150, 3, 0);  // the temporary bonus
+    CHECK(ui.is("lines == 2 and ranged == 1"));
+    send(5, 150, 3, 2);  // the permanent bonus
+    CHECK(ui.is("lines == 3 and ranged == 1"));
+    send(6, 150, 3, 2);  // the value
+    CHECK(ui.is("lines == 4 and ranged == 2"));
+    send(6, 150, 3, 2);  // nothing moved
+    CHECK(ui.is("lines == 4 and ranged == 2"));
+}
+
 // Event review 1: PLAYER_XP and PLAYER_NEXT_LEVEL_XP are both watched by
 // 0x006cddd0 with PLAYER_XP_UPDATE and the unit "player" (0x006e5180) - not
 // the value - and only a value that moved raises it.
