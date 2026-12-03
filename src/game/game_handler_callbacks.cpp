@@ -3706,6 +3706,9 @@ void GameHandler::runWorldEntryList() {
     // 0x0054ca50: CMSG_BATTLEFIELD_STATUS; 0x00557240: CMSG_LFG_GET_STATUS
     // (0x00555920) and the player's lock list (0x00555990).
     requestEntryQueueStatus();
+    // 0x0059dfb0: the auction sell box let go - its item unlocked
+    // (0x00513770) and NEW_AUCTION_UPDATE when it held one.
+    if (inventoryHandler_) inventoryHandler_->releaseAuctionSellSlot();
     // 0x00572e40: a raid roster taken before the player existed gets its
     // row filled and says RAID_ROSTER_UPDATE.
     if (socialHandler_) socialHandler_->fillRaidPlayerRow();

@@ -5423,6 +5423,29 @@ TEST_CASE("an auction hello or close lets the sell box go (0x0059f000, 0x0059a56
     ui.run("ClearCursor()");
 }
 
+// Row 1a1: the world entry list (0x00528010 -> 0x0059dfb0) lets a filled
+// sell box go with NEW_AUCTION_UPDATE; an empty one says nothing.
+TEST_CASE("the world entry lets the auction sell box go (0x0059dfb0)", "[replay][interface][auction]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    s.handler().getInventoryHandler()->openAuctionHouse(0x77);
+    carryForAuction(s, 0, 0x4000000000000A21ull, 2589, 5);
+    ui.run("ups = 0 local f = CreateFrame('Frame') f:RegisterEvent('NEW_AUCTION_UPDATE') "
+           "f:SetScript('OnEvent', function() ups = ups + 1 end) "
+           "ClearCursor() PickupContainerItem(0, 1) ClickAuctionSellItemButton() ups = 0");
+    REQUIRE(ui.is("GetAuctionSellItemInfo() == 'Item 2589'"));
+    s.handler().forgetWorldEntryList();
+    s.handler().setInterfaceLoaded(true);
+    REQUIRE(s.handler().worldEntryListRun());
+    CHECK(ui.is("ups == 1 and GetAuctionSellItemInfo() == nil"));
+    s.handler().forgetWorldEntryList();
+    s.handler().setInterfaceLoaded(true);
+    CHECK(ui.is("ups == 1"));
+    ui.run("ClearCursor()");
+}
+
 // FIXER S: StartAuction (0x0059f990) - the first three arguments are required;
 // a buyout under the bid is raised to it; a runTime outside 1..3 is 24 hours;
 // one auction the boxed stack covers goes out from that stack alone.
