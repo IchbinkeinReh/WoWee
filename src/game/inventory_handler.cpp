@@ -3195,6 +3195,11 @@ void InventoryHandler::completeItemUseOnUnit(uint64_t targetUnitGuid) {
     pendingUnitTarget_.reset();
     if (targetUnitGuid == 0) return;
 
+    // T623: the unit clicked goes through the cast routine's checks as the
+    // use does (0x0080cce0 with the item: the reach 0x00809610, 0x00739650).
+    if (pending.spellId != 0 && owner_.getSpellHandler() &&
+        !owner_.getSpellHandler()->itemUseChecksPass(pending.spellId, targetUnitGuid, pending.itemGuid))
+        return;
     const auto* itemInfo = owner_.getItemInfo(pending.itemId);
     if (isBandageItem(itemInfo)) synchronizeStationaryBandageCast(owner_);
     sendUseItem(pending.bag, pending.slot, pending.itemGuid, pending.spellId,
