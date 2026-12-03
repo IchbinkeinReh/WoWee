@@ -23,6 +23,7 @@
 #include "pipeline/dbc_loader.hpp"
 #include "rendering/animation/emote_registry.hpp"
 #include "ui/framexml_emitter.hpp"
+#include "ui/framexml_takeover.hpp"
 #include "ui/window_manager.hpp"
 #include "ui/widget_tree.hpp"
 #include "ui/xml_parser.hpp"
@@ -1388,6 +1389,59 @@ TEST_CASE("a press in an edit box puts the caret there", "[replay][interface]") 
     // A press lets it go and begins anew.
     mouse(left + 10.5f, second, held);
     CHECK_FALSE(tree.get(id)->hasSelection);
+}
+
+// T633: a click-through chat window's link takes the click (OnHyperlinkClick,
+// 0x009784e0) - the interface owns the mouse there, and the world frame hears
+// no press, so nothing in the world behind the chat is selected.
+TEST_CASE("a link in a click-through chat window keeps its click from the world", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("clicked, worldDown = nil, 0 "
+           "WorldFrame:SetScript('OnMouseDown', function() worldDown = worldDown + 1 end) "
+           "chat = CreateFrame('ScrollingMessageFrame', 'PlayLinkChat', UIParent) chat:SetWidth(300) "
+           "chat:SetHeight(100) chat:SetPoint('BOTTOMLEFT') chat:EnableMouse(false) "
+           "chat:SetHyperlinksEnabled(true) "
+           "chat:SetScript('OnHyperlinkClick', function(_, link, _, button) clicked = link .. button end)");
+    ui.layout();
+    auto& tree = ui.engine.widgets();
+    const auto* chat = tree.findByName("PlayLinkChat");
+    REQUIRE(chat != nullptr);
+    wowee::ui::LinkRect r;
+    r.widget = chat->id;
+    r.link = "player:Nerona";
+    r.text = "[Nerona]";
+    r.x0 = chat->left + 10.0f;
+    r.x1 = chat->left + 60.0f;
+    r.y0 = chat->bottom + 10.0f;
+    r.y1 = chat->bottom + 24.0f;
+    tree.addLinkRect(r);
+    const float uiScale = tree.uiScale() > 0.0f ? tree.uiScale() : 1.0f;
+    const auto mouse = [&](float x, float y, bool left) {
+        wowee::addons::LuaEngine::MouseButtons buttons;
+        buttons.left = left;
+        ui.engine.dispatchMouse(x * uiScale, 768.0f - y * uiScale, 768.0f, buttons);
+    };
+    const float lx = chat->left + 30.0f, ly = chat->bottom + 17.0f;
+    // The chat text beside the link is click-through: the world has it.
+    mouse(chat->left + 200.0f, ly, false);
+    CHECK_FALSE(wowee::ui::frameXmlOwnsMouse());
+    mouse(chat->left + 200.0f, ly, true);
+    mouse(chat->left + 200.0f, ly, false);
+    CHECK(ui.is("worldDown == 1 and clicked == nil"));
+    // On the link the interface has it, the press and its release.
+    mouse(lx, ly, false);
+    CHECK(wowee::ui::frameXmlOwnsMouse());
+    mouse(lx, ly, true);
+    CHECK(wowee::ui::frameXmlOwnsMouse());
+    mouse(lx, ly, false);
+    CHECK(ui.is("worldDown == 1 and clicked == 'player:NeronaLeftButton'"));
+    // A frame with its links turned off (FCF_SetUninteractable) lets it through.
+    ui.run("chat:SetHyperlinksEnabled(false)");
+    mouse(lx, ly, false);
+    CHECK_FALSE(wowee::ui::frameXmlOwnsMouse());
+    wowee::ui::frameXmlNoteMouseOwned(false);
 }
 
 namespace {

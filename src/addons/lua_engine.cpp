@@ -19929,8 +19929,17 @@ void LuaEngine::dispatchMouse(float x, float y, float screenH, MouseButtons butt
     // it owned even once the cursor has left the frame, because letting go of
     // the interface halfway through a drag would hand the rest of the drag to
     // the camera.
-    ui::frameXmlNoteMouseOwned(hit != 0 || std::any_of(std::begin(pressedWid_), std::end(pressedWid_),
-                                                       [](uint32_t wid) { return wid != 0; }));
+    //
+    // A link of a frame that hears it is the interface's too, though the frame
+    // does not take the mouse (T633). A chat window is click-through
+    // (FloatingChatFrameTemplate enableMouse="false"), so over its text the hit
+    // is nothing - but over a name or item link the click is the window's
+    // OnHyperlinkClick (0x009784e0) and is consumed there: no world selection,
+    // no WorldFrame press, no camera turn under it.
+    const bool overLink = linkUnder(x, y, hit, "OnHyperlinkClick", "OnHyperlinkEnter").owner != 0;
+    ui::frameXmlNoteMouseOwned(hit != 0 || overLink ||
+                               std::any_of(std::begin(pressedWid_), std::end(pressedWid_),
+                                           [](uint32_t wid) { return wid != 0; }));
 
     // Hover first, so a frame that appears under a stationary cursor still gets
     // its OnEnter rather than waiting for the mouse to move.
@@ -20251,8 +20260,9 @@ void LuaEngine::dispatchMouse(float x, float y, float screenH, MouseButtons butt
                     heldByTitle = true;
                 }
             }
-            // The world's own frame, under all of the interface.
-            if (worldPresses_.down(static_cast<size_t>(i), hit))
+            // The world's own frame, under all of the interface - not under a
+            // link, whose frame has the press (T633).
+            if (worldPresses_.down(static_cast<size_t>(i), overLink ? 1u : hit))
                 if (const auto* world = widgets_.findByName("WorldFrame"); world && world->visible)
                     callFrameScript(world->id, "OnMouseDown", b.name);
             if (!heldByTitle && pressedWid_[i] != 0) {
