@@ -1365,8 +1365,9 @@ end
 /// it is what makes the control usable at all. It also means a scale you
 /// cannot read is applied before you can decide whether you want it, and the
 /// way out of that is the options frame you have just made unreadable.
-/// WidgetTree::kMaxUserScale keeps it from ever reaching that, and this is the
-/// second line of defence: fifteen seconds to say keep, or it goes back.
+/// Up to WidgetTree::kFitUserScale the frames still fit; past it, up to the
+/// user's ceiling of 2.0 (kMaxUserScale), they may not, and this is the
+/// defence: fifteen seconds to say keep, or it goes back.
 ///
 /// StaticPopup already implements exactly this - StaticPopup_OnUpdate calls
 /// OnCancel with the reason "timeout" when timeleft runs out - so the dialog

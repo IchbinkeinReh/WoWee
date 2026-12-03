@@ -3705,11 +3705,11 @@ TEST_CASE("With no scale chosen, a phone starts at the largest the frames fit at
           "[widget][scale]") {
     // A whole 2400x1080 screen: the height decides, 768 / 600.
     REQUIRE(WidgetTree::fitUserScale(2400.0f, 1080.0f, 0, 0, 0, 0) ==
-            Catch::Approx(WidgetTree::kMaxUserScale));
+            Catch::Approx(WidgetTree::kFitUserScale));
     // A safe area taking 80 pixels off the bottom takes that share off the scale,
     // so UIParent still holds 600 units.
     const float s = WidgetTree::fitUserScale(2400.0f, 1080.0f, 140, 140, 0, 80);
-    REQUIRE(s == Catch::Approx(WidgetTree::kMaxUserScale * 1000.0f / 1080.0f));
+    REQUIRE(s == Catch::Approx(WidgetTree::kFitUserScale * 1000.0f / 1080.0f));
     REQUIRE((1080.0f - 80.0f) / (1080.0f / WidgetTree::kInterfaceHeight * s) ==
             Catch::Approx(WidgetTree::kMinLayoutHeight));
     // A 4:3 tablet less wide insets: the width decides, 800 units across.
@@ -3728,7 +3728,7 @@ TEST_CASE("With no scale chosen, a phone starts at the largest the frames fit at
     // The safe area changing is followed at the next layout.
     tree.setSafeArea(0, 0, 0, 0);
     tree.layout(2400.0f, 1080.0f);
-    REQUIRE(tree.userScale() == Catch::Approx(WidgetTree::kMaxUserScale));
+    REQUIRE(tree.userScale() == Catch::Approx(WidgetTree::kFitUserScale));
 
     // A scale the player chose wins, and stays through a layout.
     tree.setUserScale(1.0f);
@@ -3737,7 +3737,28 @@ TEST_CASE("With no scale chosen, a phone starts at the largest the frames fit at
     // "Use UI Scale" off again: back to the largest that fits.
     tree.useDefaultUserScale();
     tree.layout(2400.0f, 1080.0f);
-    REQUIRE(tree.userScale() == Catch::Approx(WidgetTree::kMaxUserScale));
+    REQUIRE(tree.userScale() == Catch::Approx(WidgetTree::kFitUserScale));
+}
+
+TEST_CASE("The interface scale a player chooses reaches 2.0 and no further (user 2026-12-03)",
+          "[widget][scale]") {
+    REQUIRE(WidgetTree::kMaxUserScale == Catch::Approx(2.0f));
+    WidgetTree tree;
+    tree.layout(1920.0f, 1080.0f);
+    tree.setUserScale(2.0f);
+    tree.layout(1920.0f, 1080.0f);
+    REQUIRE(tree.userScale() == Catch::Approx(2.0f));
+    // Past the frames' fit, which was the old ceiling.
+    tree.setUserScale(1.5f);
+    REQUIRE(tree.userScale() == Catch::Approx(1.5f));
+    tree.setUserScale(2.5f);
+    REQUIRE(tree.userScale() == Catch::Approx(2.0f));
+    tree.layout(1920.0f, 1080.0f);
+    REQUIRE(tree.userScale() == Catch::Approx(2.0f));
+    // A screen narrower than 4:3 still holds it to three quarters of its aspect.
+    tree.setUserScale(2.0f);
+    tree.layout(1280.0f, 1024.0f);
+    REQUIRE(tree.userScale() == Catch::Approx(0.9375f));
 }
 
 TEST_CASE("On a desktop the default scale is the client's for the screen", "[widget][scale]") {

@@ -1552,18 +1552,12 @@ public:
     /// interface is smaller and there is more room, which is what the slider
     /// was originally for.
     ///
-    /// The ceiling was Blizzard's own 1.0 and a screen across a room wants more
-    /// than that, but 2 was too far and the reason is arithmetic rather than
-    /// taste. The interface lays out in a canvas kInterfaceHeight tall, so the
-    /// height actually available to it is kInterfaceHeight / userScale_: at 2
-    /// that is 384, and the frames are authored to fit the 600 of an 800x600
-    /// screen. The options frame is very nearly that tall, so its own buttons
-    /// went off the bottom - a scale that cannot be undone from inside the
-    /// game, which is what Blizzard's ceiling was really guarding against.
-    ///
-    /// So the ceiling is that constraint stated directly rather than a number
-    /// chosen to feel safe. kCVarRanges gives the slider the same value, and
-    /// the confirmation dialog is the second line of defence.
+    /// The ceiling is 2.0, a user decision (2026-12-03) beyond Blizzard's own
+    /// 1.0. Above kFitUserScale the interface's canvas (kInterfaceHeight /
+    /// userScale_, 384 units at 2) is shorter than the 600 the shipped frames
+    /// are authored for, so tall FrameXML frames may reach past the screen;
+    /// WoWee's own settings window is drawn apart from this scale and stays
+    /// usable to set it back.
     ///
     /// On a screen narrower than 4:3 the chosen scale is held to three
     /// quarters of the screen's aspect (0x00518b60 as uiScale is set,
@@ -1663,7 +1657,7 @@ public:
     /// Whether the default scale is the largest the frames fit at rather than
     /// 1. A phone shows the interface's 768 units in a few inches of height,
     /// where 1 reads small, so a phone or tablet starts at the ceiling the
-    /// frames allow: kMaxUserScale on a whole screen, less where the safe area
+    /// frames allow: kFitUserScale on a whole screen, less where the safe area
     /// takes height or width away. A UI Scale the player saved still wins.
     void setFitScaleByDefault(bool fit) {
         if (fitScaleByDefault_ == fit) return;
@@ -1689,7 +1683,7 @@ public:
         const float byHeight = kInterfaceHeight * usableH / (pixelH * kMinLayoutHeight);
         const float byWidth = kInterfaceHeight * usableW / (pixelH * kMinLayoutWidth);
         float s = byHeight < byWidth ? byHeight : byWidth;
-        if (s > kMaxUserScale) s = kMaxUserScale;
+        if (s > kFitUserScale) s = kFitUserScale;
         if (s < kMinUserScale) s = kMinUserScale;
         return s;
     }
@@ -1705,8 +1699,10 @@ public:
     /// The slider's floor, Blizzard's own.
     static constexpr float kMinUserScale = 0.64f;
     /// How far up the interface can be scaled before its own frames stop
-    /// fitting on screen. See setUserScale.
-    static constexpr float kMaxUserScale = kInterfaceHeight / kMinLayoutHeight;
+    /// fitting on a whole screen (768 / 600): the most a phone starts at.
+    static constexpr float kFitUserScale = kInterfaceHeight / kMinLayoutHeight;
+    /// The slider's ceiling, the user's (2026-12-03). See setUserScale.
+    static constexpr float kMaxUserScale = 2.0f;
 
     /// The screen-filling frame everything else hangs off.
     [[nodiscard]] uint32_t rootId() const { return rootId_; }
