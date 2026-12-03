@@ -11409,9 +11409,9 @@ void registerSystemLuaAPI(lua_State* L) {
                 // the rest of its API are bound - so the panel's checkbox is
                 // offering something real.
                 // CanUseEquipmentSets() (0x005ad880): 1 with the
-                // equipmentManager CVar on, else 0; a change of answer
-                // redraws the bars' usability (0x005aa470,
-                // ACTIONBAR_UPDATE_USABLE).
+                // equipmentManager CVar on and no set's swap pending
+                // (0x00c1e956), else 0; a change of answer redraws the
+                // bars' usability (0x005aa470, ACTIONBAR_UPDATE_USABLE).
                 {"CanUseEquipmentSets",         [](lua_State* L) -> int {
             bool on = false;
             lua_getglobal(L, "GetCVarBool");
@@ -11420,6 +11420,9 @@ void registerSystemLuaAPI(lua_State* L) {
                 if (lua_pcall(L, 1, 1, 0) == 0) on = lua_toboolean(L, -1) != 0;
             }
             lua_pop(L, 1);
+            if (auto* gh = getGameHandler(L)) {
+                if (const auto* inv = gh->getInventoryHandler(); inv && inv->equipmentSwapPending()) on = false;
+            }
             static bool s_last = false;
             if (on != s_last) {
                 s_last = on;

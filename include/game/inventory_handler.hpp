@@ -610,6 +610,8 @@ public:
     void itemStackChanged(uint64_t guid, uint32_t entry, bool stackable);
     void forgetItemsAwaitingRealm() { awaitingRealm_.clear(); }
     bool equipmentSetListReceived() const { return equipmentSetListReceived_; }
+    /// A set's swap asked for and not answered yet (0x00c1e956).
+    bool equipmentSwapPending() const { return equipmentSwapPending_; }
     /// A character entered: no set list yet and no swap waiting (0x005ae1b0
     /// zeroes 0x00c1e955 and 0x00c1e956).
     void forgetEquipmentSetList() {

@@ -1203,11 +1203,14 @@ bool itemObjectLocked(game::GameHandler* gh, uint64_t guid) {
 }
 
 /// 0x005a9e20's tests of an equipment set slot before the control: the
-/// manager on (0x005ad6b0), the set there (0x005ae5c0), none of its items
-/// locked (0x005ad940; one sold back does not count) and no locked item worn
-/// in a slot the set does not leave alone (0x005ae040, a set's slot of one).
+/// manager on (0x005ad6b0: the equipmentManager CVar, and no swap pending -
+/// 0x00c1e956, set by 0x005ada20 until 0x005af710's answer), the set there
+/// (0x005ae5c0), none of its items locked (0x005ad940; one sold back does
+/// not count) and no locked item worn in a slot the set does not leave alone
+/// (0x005ae040, a set's slot of one).
 static bool equipmentSetUsable(game::GameHandler* gh, uint32_t setId) {
     if (!gh || storedCVarValue("equipmentManager", "0") == "0") return false;
+    if (const auto* inv = gh->getInventoryHandler(); inv && inv->equipmentSwapPending()) return false;
     if (!equipmentSetById(gh, setId)) return false;
     const auto* items = gh->getEquipmentSetItems(setId);
     if (!items) return false;

@@ -10933,6 +10933,57 @@ TEST_CASE("a lock that changes an action's use announces it at once (0x005aa470)
     ui.run("ClearCursor()");
 }
 
+// Row 27e: 0x005ada20 sets the swap pending (0x00c1e956), says
+// EQUIPMENT_SWAP_PENDING and rewrites the bars' usability at once
+// (0x005aa470); while it is pending the manager is off for the sets'
+// buttons and CanUseEquipmentSets (0x005ad6b0 / 0x005ad880). The answer
+// (0x005af710) says EQUIPMENT_SWAP_FINISHED and rewrites them again.
+TEST_CASE("a pending set swap leaves the sets' buttons unusable until it is answered (0x005ada20)",
+          "[replay][interface]") {
+    using wowee::game::ActionBarSlot;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    auto& gh = s.handler();
+    wowee::network::Packet list(wowee::game::wireOpcode(Opcode::SMSG_EQUIPMENT_SET_LIST));
+    list.writeUInt32(1);
+    list.writePackedGuid(0x70);
+    list.writeUInt32(0);
+    list.writeString("Tank");
+    list.writeString("INV_Shield_06");
+    for (int slot = 0; slot < 19; ++slot) list.writePackedGuid(0);
+    s.receive(list);
+    gh.setActionBarSlot(3, ActionBarSlot::EQUIPMENT_SET, 0);
+    ui.run("SetCVar('equipmentManager', '1')");
+    REQUIRE(ui.is("IsUsableAction(4) == 1"));
+    const auto answer = [&] {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_EQUIPMENT_SET_USE_RESULT));
+        p.writeUInt8(0);
+        s.receive(p);
+    };
+    // Once round, so the remembered answers are this session's.
+    ui.run("UseEquipmentSet('Tank')");
+    answer();
+    ui.run("seen = {} local f = CreateFrame('Frame') "
+           "for _, e in ipairs({'EQUIPMENT_SWAP_PENDING', 'EQUIPMENT_SWAP_FINISHED', 'ACTIONBAR_UPDATE_USABLE'}) do "
+           "f:RegisterEvent(e) end "
+           "f:SetScript('OnEvent', function(self, e) seen[#seen + 1] = e .. ' ' .. tostring(IsUsableAction(4)) end)");
+    ui.run("UseEquipmentSet('Tank')");
+    CHECK(ui.is("seen[1] == 'EQUIPMENT_SWAP_PENDING nil'"));
+    CHECK(ui.is("seen[2] == 'ACTIONBAR_UPDATE_USABLE nil'"));
+    CHECK(ui.is("#seen == 2"));
+    ui.run("seen = {}");
+    answer();
+    CHECK(ui.is("seen[1] == 'EQUIPMENT_SWAP_FINISHED 1'"));
+    CHECK(ui.is("seen[2] == 'ACTIONBAR_UPDATE_USABLE 1'"));
+    CHECK(ui.is("#seen == 2"));
+    CHECK(ui.is("CanUseEquipmentSets() == 1"));
+    ui.run("UseEquipmentSet('Tank')");
+    CHECK(ui.is("CanUseEquipmentSets() == 0"));
+    answer();
+}
+
 // AB's open item (FIXER AC): an item put down by a move 12340 sends stays
 // locked - 0x006df890 drops the cursor with ClearCursor(0, 1), no unlock -
 // until the realm answers: the slot field that now holds it (0x006dedd0 ->

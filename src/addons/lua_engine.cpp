@@ -17309,6 +17309,22 @@ void LuaEngine::fireEventWith(const std::string& eventName, int nargs,
     } lockdownAfter{eventName == "PLAYER_REGEN_DISABLED"};
     if (eventName == "PLAYER_REGEN_ENABLED") taint::setCombatLockdown(false);
 
+    // A set's swap asked for (0x005ada20, right after EQUIPMENT_SWAP_PENDING)
+    // and its answer (0x005af710, after EQUIPMENT_SWAP_FINISHED) rewrite the
+    // action bars' usability at once (0x005aa470) - a set's button is not
+    // usable while the swap is pending (0x005ad6b0) - and say
+    // ACTIONBAR_UPDATE_USABLE where an answer moved, not at the next rescan.
+    struct UsableAfter {
+        LuaEngine* engine;
+        lua_State* L;
+        game::GameHandler* gh;
+        ~UsableAfter() {
+            if (engine && L && gh && gh->isInWorld() && wowee::addons::rescanActionUsability(L))
+                engine->fireEvent("ACTIONBAR_UPDATE_USABLE", {});
+        }
+    } usableAfter{eventName == "EQUIPMENT_SWAP_PENDING" || eventName == "EQUIPMENT_SWAP_FINISHED" ? this : nullptr,
+                  L_, gameHandler_};
+
     // The event and its payload go out secure, and finding who is listening
     // taints nothing (0x0081ac90): each handler is run tainted by whoever set
     // it, by pcallScript and pcallHandler.
