@@ -535,10 +535,6 @@ void AddonManager::loadAllAddons() {
         if (!luaEngine_.executeString(kRetiredVideoPagesLua)) {
             LOG_WARNING("The original graphics page did not leave the Video list: ", luaEngine_.lastError());
         }
-        if (!luaEngine_.executeString(kUiScaleConfirmLua)) {
-            LOG_WARNING("UI scale confirmation did not apply: ",
-                        luaEngine_.lastError());
-        }
         // Said once, after the interface is up: anything neither handed over
         // nor hidden is about to be on screen twice.
         ui::frameXmlReportUnaccountedElements();
