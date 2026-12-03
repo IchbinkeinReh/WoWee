@@ -7590,6 +7590,24 @@ TEST_CASE("an item with nothing targeted goes on the player only with autoSelfCa
     CHECK(use.readUInt32() == kFirstAid);
 }
 
+// T627: the interface scale is stored as applied, 0.64 to 2.0, and
+// CVAR_UPDATE says that value, not the one asked for.
+TEST_CASE("SetCVar holds the interface scale to 0.64 - 2.0 before it is told (T627)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("said = nil local f = CreateFrame('Frame') f:RegisterEvent('CVAR_UPDATE') "
+           "f:SetScript('OnEvent', function(self, e, name, value) said = value end)");
+    ui.run("SetCVar('useUiScale', '0') SetCVar('uiScale', '2.5', 'UI_SCALE')");
+    CHECK(ui.is("said ~= nil and tonumber(said) == 2"));
+    CHECK(ui.is("tonumber(GetCVar('uiScale')) == 2"));
+    ui.run("SetCVar('uiScale', '0.3', 'UI_SCALE')");
+    CHECK(ui.is("math.abs(tonumber(said) - 0.64) < 0.001"));
+    ui.run("SetCVar('uiScale', '1.5', 'UI_SCALE')");
+    CHECK(ui.is("tonumber(said) == 1.5"));
+    ui.run("SetCVar('uiScale', '1', 'UI_SCALE')");
+}
+
 // A cast the client turns down itself ('no target', out of reach) ends
 // through 0x00808200 like any: 0x007fecc0's event, then 0x008054f0 frees the
 // cast and redraws the bars' state (0x0053b480). Nothing goes out.

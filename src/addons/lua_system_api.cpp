@@ -3128,6 +3128,17 @@ static int lua_SetCVar(lua_State* L) {
     // would be invisible to a read of "uiscale".
     std::string key(name);
     toLowerInPlace(key);
+    // T627: the interface scale is held to the slider's 0.64 to 2.0 (the
+    // user's ceiling, WidgetTree::kMaxUserScale) as it is stored, so the
+    // store, CVAR_UPDATE and the settings window's label say what is applied.
+    if (key == "uiscale") {
+        const char* text = value.c_str();
+        char* end = nullptr;
+        const double v = std::strtod(text, &end);
+        if (end != text)
+            value = ui::settingNumberText(std::clamp(v, static_cast<double>(ui::WidgetTree::kMinUserScale),
+                                                     static_cast<double>(ui::WidgetTree::kMaxUserScale)));
+    }
     // A camera CVar refuses a value outside its range and keeps the one it
     // had (0x007668c0 asks the CVar's check first); CVAR_UPDATE below goes
     // out all the same, as 0x00514c10 raises it whatever the write did.
