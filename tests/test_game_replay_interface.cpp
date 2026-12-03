@@ -6426,6 +6426,11 @@ TEST_CASE("the dungeon reward carries the strangers' share (0x00557e40)", "[repl
     CHECK(ui.is("select(7, GetLFGCompletionReward()) == 20"));
     CHECK(ui.is("select(8, GetLFGCompletionReward()) == 2"));
     CHECK(ui.is("select(9, GetLFGCompletionReward()) == 0"));
+    // T607: the group size is MapDifficulty.dbc's for the row's map and
+    // difficulty (0x005553f0 -> 0x00634950); with no such row, nil - not a
+    // size made up from the type.
+    CHECK(ui.is("select('#', GetLFGDungeonInfo(205)) == 14"));
+    CHECK(ui.is("(select(12, GetLFGDungeonInfo(205))) == nil"));
 }
 
 // T463: the giver's quest list is a quest page (0x006d0240 -> 0x0058c5a0 with

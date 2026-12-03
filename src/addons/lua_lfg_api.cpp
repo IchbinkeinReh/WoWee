@@ -41,10 +41,13 @@
 #include "game/lfg_roles.hpp"
 #include "game/interface_text.hpp"
 #include "core/app_clock.hpp"
+#include "pipeline/asset_manager.hpp"
+#include "pipeline/dbc_loader.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -78,14 +81,26 @@ const char* groupName(game::GameHandler* gh, uint32_t groupId) {
     return gh ? gh->lfgGroupName(groupId).c_str() : "";
 }
 
-/// How many the group is built for. The file does not say, so it comes from
-/// what the group is: five for a dungeon, and the two Wrath raid groups are
-/// split ten from twenty-five, which is the whole reason they are two groups.
-int maxPlayersFor(const game::LfgDungeon& d) {
-    if (d.typeId == static_cast<uint32_t>(game::LfgTypeId::Raid)) {
-        return d.groupId == 9 ? 25 : 10;
+/// How many the group is built for (T607): the MaxPlayers of the
+/// MapDifficulty.dbc row for the dungeon's map and difficulty (0x00634950,
+/// +0x14), as 0x005553f0 and 0x00554e60 push it - nil where the file has no
+/// such row (a random dungeon's map). Molten Core is 40, Zul'Gurub 20, the
+/// Black Temple 25; this made every raid outside group 9 a ten.
+std::optional<uint32_t> maxPlayersFor(game::GameHandler* gh, const game::LfgDungeon& d) {
+    auto* am = gh ? gh->services().assetManager : nullptr;
+    if (!am || !am->isInitialized()) return std::nullopt;
+    auto md = am->loadDBCOptional("MapDifficulty.dbc");
+    // Fields: 1 MapID, 2 Difficulty, 21 MaxPlayers.
+    if (!md || !md->isLoaded() || md->getFieldCount() <= 21) return std::nullopt;
+    for (uint32_t i = 0; i < md->getRecordCount(); ++i) {
+        if (md->getUInt32(i, 1) == d.mapId && md->getUInt32(i, 2) == d.difficulty) return md->getUInt32(i, 21);
     }
-    return 5;
+    return std::nullopt;
+}
+
+void pushMaxPlayers(lua_State* L, const std::optional<uint32_t>& n) {
+    if (n) lua_pushinteger(L, static_cast<lua_Integer>(*n));
+    else lua_pushnil(L);
 }
 
 /// The dungeon the raid browser's rows belong to: the list held with its type
@@ -132,7 +147,7 @@ int pushLfgDungeonInfo(lua_State* L, game::GameHandler* gh, uint32_t id) {
     lua_pushinteger(L, headerIdFor(d.groupId));
     lua_pushstring(L, d.texture.c_str());
     lua_pushinteger(L, static_cast<lua_Integer>(d.difficulty));
-    lua_pushinteger(L, maxPlayersFor(d));
+    pushMaxPlayers(L, maxPlayersFor(gh, d));
     // Fourteen, not twelve. LFG_RETURN_VALUES names the first dozen and
     // stops, but LFDQueueFrameRandom_UpdateFrame reads two more off the
     // end - and it is the last of them that decides whether a dungeon
@@ -274,7 +289,7 @@ void pushChoiceOrder(lua_State* L, game::GameHandler* gh, bool dungeonSide) {
 void pushInfoRow(lua_State* L, const char* name, int typeId, int minLevel,
                  int maxLevel, int recLevel, int minRecLevel, int maxRecLevel,
                  int expansion, int groupId, const char* texture,
-                 int difficulty, int maxPlayers) {
+                 int difficulty, std::optional<uint32_t> maxPlayers) {
     lua_newtable(L);
     auto set = [&](int idx, auto push) { push(); lua_rawseti(L, -2, idx); };
     set(1,  [&]{ lua_pushstring(L, name); });
@@ -288,7 +303,7 @@ void pushInfoRow(lua_State* L, const char* name, int typeId, int minLevel,
     set(9,  [&]{ lua_pushinteger(L, groupId); });
     set(10, [&]{ lua_pushstring(L, texture); });
     set(11, [&]{ lua_pushinteger(L, difficulty); });
-    set(12, [&]{ lua_pushinteger(L, maxPlayers); });
+    set(12, [&]{ pushMaxPlayers(L, maxPlayers); });
 }
 
 }  // namespace
@@ -341,7 +356,7 @@ void registerLfgLuaAPI(lua_State* L) {
                         static_cast<int>(d.recLevel), static_cast<int>(lv.minRecLevel),
                         static_cast<int>(lv.maxRecLevel), static_cast<int>(d.expansion),
                         headerIdFor(d.groupId), d.texture.c_str(),
-                        static_cast<int>(d.difficulty), maxPlayersFor(d));
+                        static_cast<int>(d.difficulty), maxPlayersFor(gh, d));
             lua_rawseti(L, -2, static_cast<lua_Integer>(d.id));
         }
         // A header for every group the order lists, rows or no rows.
