@@ -892,6 +892,26 @@ static void publishObject(lua_State* L, const std::string& name) {
                 lua_rawget(L, -2);
                 free = lua_rawequal(L, -1, top + 1) != 0;
             }
+            // A frame made in place of the interface's (UIParent, WorldFrame,
+            // GameTooltip ...) leaves the frame list as the interface's own
+            // takes its name: 12340 has only the one, and EnumerateFrames
+            // (0x0081b9c0) handed out both (T614).
+            if (free && lua_istable(L, top + 1) && lua_istable(L, top)) {
+                lua_pushliteral(L, "__wid");
+                lua_rawget(L, top + 1);
+                const auto standIn = static_cast<lua_Integer>(lua_tointeger(L, -1));
+                lua_pushliteral(L, "__wid");
+                lua_rawget(L, top);
+                const auto made = static_cast<lua_Integer>(lua_tointeger(L, -1));
+                if (standIn != 0 && made != 0 && standIn != made) {
+                    lua_getglobal(L, "__WoweeFramesByWid");
+                    if (lua_istable(L, -1)) {
+                        lua_pushinteger(L, standIn);
+                        lua_pushnil(L);
+                        lua_rawset(L, -3);
+                    }
+                }
+            }
         }
         lua_settop(L, top);
         if (!free) return;
@@ -9701,6 +9721,8 @@ static uint32_t nextFrameWid(lua_State* L, wowee::ui::WidgetTree& tree, uint32_t
     for (uint32_t id = after + 1; haveRegistry && id < tree.size(); ++id) {
         const auto* w = tree.get(id);
         if (!w || w->kind != wowee::ui::WidgetKind::Frame) continue;
+        // WoWee's own helper frames (__WoweeTimerFrame ...) are none of 12340's.
+        if (w->name.rfind("__Wowee", 0) == 0) continue;
         lua_pushinteger(L, static_cast<lua_Integer>(id));
         lua_rawget(L, -2);
         const bool hasTable = lua_istable(L, -1);

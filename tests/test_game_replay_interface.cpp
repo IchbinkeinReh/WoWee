@@ -14288,3 +14288,29 @@ TEST_CASE("NOT_READY with its 0 lets a held cooldown go (0x00807f10)", "[replay]
     CHECK_FALSE(spells->historyHeld(kHeld, 0, 0));
     CHECK(ui.is("seen:find('SPELL_UPDATE_USABLE;BAG_UPDATE_COOLDOWN;', 1, true) == 1"));
 }
+
+// T614: EnumerateFrames (0x0081b9c0) hands out each of the interface's frames
+// once - the stand-ins made before it (UIParent, WorldFrame) leave the list
+// as its own take their names, and WoWee's helper frames are never in it.
+TEST_CASE("EnumerateFrames lists the interface's UIParent and WorldFrame once (T614)", "[replay][interface]") {
+    Session s;
+    Interface ui(s);
+    ui.engine.noteGlobalsBefore();
+    ui.run("standIn = UIParent "
+           "local u = CreateFrame('Frame', 'UIParent') "
+           "local w = CreateFrame('WorldFrame', 'WorldFrame') "
+           "count = {} helper = false "
+           "local f = EnumerateFrames() "
+           "while f do local n = f:GetName() "
+           "  if n then count[n] = (count[n] or 0) + 1 "
+           "    if n:find('__Wowee', 1, true) == 1 then helper = true end end "
+           "  f = EnumerateFrames(f) end "
+           "fine = UIParent == u and WorldFrame == w and UIParent ~= standIn");
+    CHECK(ui.is("fine"));
+    CHECK(ui.is("count.UIParent == 1"));
+    CHECK(ui.is("count.WorldFrame == 1"));
+    CHECK(ui.is("count.GameTooltip == 1"));
+    CHECK_FALSE(ui.is("helper"));
+    CHECK(ui.is("(function() local n = 0 local f = EnumerateFrames() "
+                "while f do n = n + 1 f = EnumerateFrames(f) end return n == GetNumFrames() end)()"));
+}
