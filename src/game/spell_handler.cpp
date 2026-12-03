@@ -4532,6 +4532,29 @@ void SpellHandler::cancelCastsOfItem(uint64_t itemGuid) {
     if (ended) cancelCraftQueue();
 }
 
+void SpellHandler::cancelCastsAtTarget(uint64_t target, uint8_t reason) {
+    // 0x008063e0: the pending casts whose target (+0x30) is this unit go
+    // through 0x00806200(cast, 1, 1, reason) - told to the server where it
+    // sends that, FAILED / FAILED_QUIET / INTERRUPTED by the reason and STOP
+    // for the shown cast (0x007fecc0), the trade skill repeat with them.
+    if (target == 0) return;
+    std::vector<std::pair<uint8_t, uint32_t>> pending;
+    for (const auto& [count, cast] : sentCasts_)
+        if (cast.target == target) pending.emplace_back(count, cast.spellId);
+    bool ended = false;
+    bool running = false;
+    for (const auto& [count, spellId] : pending) {
+        if (casting_ && runningCastCount_ == count) { running = true; continue; }  // below
+        endOwnCast(count, spellId, reason);
+        ended = true;
+    }
+    if (running && !castIsChannel_) {
+        cancelCast(reason);
+        ended = true;
+    }
+    if (ended) cancelCraftQueue();
+}
+
 void SpellHandler::cancelOwnCasts() {
     // 0x00806390 with the player's guid: a cast without an item keeps its
     // caster at +0x8 (0x0080cce0), so every one of the player's own goes

@@ -11705,6 +11705,41 @@ TEST_CASE("an item gone cancels its not started use (0x0070afc0)", "[replay][int
     CHECK(ui.is("#quiet == 1 and quiet[1] == 'player/Drink'"));
 }
 
+// A unit's death (0x00729220 -> 0x008063e0(guid, 0x6d)) fails the player's
+// pending casts aimed at it, TARGETS_DEAD -> UNIT_SPELLCAST_FAILED; another
+// unit's death leaves them.
+TEST_CASE("a unit's death fails the casts aimed at it (0x008063e0)", "[replay][interface]") {
+    constexpr uint32_t kBolt = 686;
+    constexpr uint64_t kWolf = 0xF130000BEC001601ull, kBoar = 0xF130000BEC001602ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::UNIT_FIELD_LEVEL, 80},
+                   {UF::UNIT_FIELD_FLAGS, 0x8}});
+    s.setConnected(true);
+    Interface ui(s);
+    s.handler().spellNameCacheRef()[kBolt].name = "Bolt";
+    s.handler().spellNameCacheRef()[kBolt].implicitTargetsA[0] = 6;  // the enemy targeted
+    wowee::network::Packet known(wowee::game::wireOpcode(Opcode::SMSG_INITIAL_SPELLS));
+    known.writeUInt8(0);
+    known.writeUInt16(1);
+    known.writeUInt32(kBolt);
+    known.writeUInt16(0);
+    known.writeUInt16(0);
+    s.receive(known);
+    for (uint64_t guid : {kWolf, kBoar})
+        s.receive(UpdateObject().create(guid, wowee::game::ObjectType::UNIT,
+                                        {{UF::UNIT_FIELD_HEALTH, 50}, {UF::UNIT_FIELD_MAXHEALTH, 50},
+                                         {UF::UNIT_FIELD_FACTIONTEMPLATE, 14}}));
+    REQUIRE(s.handler().unitMayAttack(Session::kPlayerGuid, kWolf));
+    ui.run("failed = {} local f = CreateFrame('Frame') f:RegisterEvent('UNIT_SPELLCAST_FAILED') "
+           "f:SetScript('OnEvent', function(self, e, u, name) failed[#failed + 1] = u .. '/' .. name end)");
+    s.handler().castSpell(kBolt, kWolf);
+    REQUIRE(s.sent().of(Opcode::CMSG_CAST_SPELL).size() == 1);
+    s.receive(UpdateObject().values(kBoar, {{UF::UNIT_FIELD_HEALTH, 0}}));
+    CHECK(ui.is("#failed == 0"));
+    s.receive(UpdateObject().values(kWolf, {{UF::UNIT_FIELD_HEALTH, 0}}));
+    CHECK(ui.is("#failed == 1 and failed[1] == 'player/Bolt'"));
+}
+
 // T482: 0x00708c20 asks 0x006dc3f0 first; an unmet requirement is the
 // client's game error (0xa9 ERR_CANT_USE_ITEM), nothing sent.
 TEST_CASE("an item whose requirements are not met is not used (T482)", "[replay][interface]") {

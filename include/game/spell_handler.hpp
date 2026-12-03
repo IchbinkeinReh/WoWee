@@ -1011,6 +1011,10 @@ public:
     /// (the cast's item guid, Spell_C +0x8) is cancelled (0x00806200 with
     /// 0x1b) - an inventory refusal naming the item, the item gone.
     void cancelCastsOfItem(uint64_t itemGuid);
+    /// 0x008063e0: each of the player's pending casts aimed at this unit
+    /// (Spell_C +0x30) is cancelled through 0x00806200(cast, 1, 1, reason) -
+    /// a unit's death (0x00729220) with 0x6d, TARGETS_DEAD.
+    void cancelCastsAtTarget(uint64_t target, uint8_t reason);
     /// 0x00809ac0 -> 0x00806390(player guid): each pending cast the player
     /// began without an item (Spell_C +0x8 is the caster then, 0x0080cce0) is
     /// cancelled the same way, a trade skill repeat with it (0x005d9ff0) -

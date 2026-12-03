@@ -1199,6 +1199,19 @@ EntityController::UnitFieldUpdateResult EntityController::applyUnitFieldsOnUpdat
             // (0x00729220 -> 0x0071ee70 -> 0x00807560(1)).
             if (val == 0 && oldHealth != 0 && block.guid == owner_.getTargetGuid())
                 owner_.stopAutoRepeat(true);
+            // And the player's pending casts at it fail TARGETS_DEAD
+            // (0x00729220 -> 0x008063e0(guid, 0x6d)) - not for a group member
+            // flagged dead (dynamic 0x20, 0x00512a30): a resurrection on the
+            // way stays.
+            if (val == 0 && oldHealth != 0) {
+                const auto dyn = block.fields.find(ufi.dynFlags);
+                const uint32_t dynFlags = dyn != block.fields.end() ? dyn->second : unit->getDynamicFlags();
+                const auto& party = owner_.getPartyData();
+                const bool grouped = std::any_of(party.members.begin(), party.members.end(),
+                    [&](const GroupMember& m) { return m.guid == block.guid; });
+                if (!((dynFlags & 0x20u) != 0 && grouped))
+                    if (auto* spells = owner_.getSpellHandler()) spells->cancelCastsAtTarget(block.guid, 0x6d);
+            }
             // A party member dying is said: ERR_PLAYER_DIED_S with the name,
             // a system line (0x00729220 -> 0x006dc0f0) - another player in
             // one of the party's slots (0x0052c680: the player's own
