@@ -3991,6 +3991,15 @@ void SocialHandler::handleGuildRoster(network::Packet& packet) {
     // guild tab stayed empty for a player who had just accepted an invite, and
     // stayed empty until the next login.
     inGuild_ = true;
+    // T609: the client reads its guild's name, ranks and emblem from the
+    // guild's cache entry by the player's guild id (0x0067d930) - so a query
+    // answered before the world entry (the character list's, or the last
+    // login's) serves this one too. WoWee took the answer only while it was
+    // already known as the own guild's, and a relog's world entry emptied it:
+    // every rank name '' until the next query, which nothing sent.
+    if (const uint32_t id = ownGuildId(); id != 0 && guildRankNames_.empty()) {
+        if (const auto a = guildAnswers_.find(id); a != guildAnswers_.end()) takeOwnGuildAnswer(a->second);
+    }
     if (guildName_.empty() && !joinedGuildName_.empty()) {
         guildName_ = joinedGuildName_;
     }
@@ -4054,6 +4063,12 @@ uint32_t SocialHandler::getPlayerGuildRankRights() const {
     return row ? row->rights : 0;
 }
 
+void SocialHandler::takeOwnGuildAnswer(const GuildQueryResponseData& data) {
+    guildName_ = data.guildName;
+    guildQueryData_ = data;
+    guildRankNames_.assign(std::begin(data.rankNames), std::end(data.rankNames));
+}
+
 void SocialHandler::handleGuildQueryResponse(network::Packet& packet) {
     GuildQueryResponseData data;
     if (!owner_.getPacketParsers()->parseGuildQueryResponse(packet, data)) return;
@@ -4064,6 +4079,7 @@ void SocialHandler::handleGuildQueryResponse(network::Packet& packet) {
         pendingGuildNameQueries_.erase(data.guildId);
         if (guildNameCache_.erase(data.guildId) != 0) saveGuildNameCache();
         guildRankNamesById_.erase(data.guildId);
+        guildAnswers_.erase(data.guildId);
         if (guildEmblems_.erase(data.guildId) != 0) ++guildEmblemGeneration_;
         // GetGuildInfo's callbacks (0x005e7760) are told 'not found': nothing.
         guildInfoWaits_.erase(data.guildId);
@@ -4077,6 +4093,7 @@ void SocialHandler::handleGuildQueryResponse(network::Packet& packet) {
         // The rank names too: the client's guild cache answers them for any
         // player's guild (0x005eaaf0 reads +100 + rank * 0x40).
         guildRankNamesById_[data.guildId].assign(std::begin(data.rankNames), std::end(data.rankNames));
+        guildAnswers_[data.guildId] = data;
         const GuildEmblem emblem{.emblemStyle = data.emblemStyle,
                                  .emblemColor = data.emblemColor,
                                  .borderStyle = data.borderStyle,
@@ -4093,10 +4110,7 @@ void SocialHandler::handleGuildQueryResponse(network::Packet& packet) {
     // list's copy from login.
     const bool isLocalGuild = (ownGuildId() != 0 && ownGuildId() == data.guildId);
     if (isLocalGuild) {
-        guildName_ = data.guildName;
-        guildQueryData_ = data;
-        guildRankNames_.clear();
-        for (const auto& rankName : data.rankNames) guildRankNames_.push_back(rankName);
+        takeOwnGuildAnswer(data);
         // The name arriving is news for the interface and not for chat: the
         // original's query answer (0x006359e0) prints nothing. This said
         // "Guild: <Name>".
@@ -4264,6 +4278,11 @@ void SocialHandler::handleGuildEvent(network::Packet& packet) {
                     if (static_cast<size_t>(rank) < guildRankNames_.size()) guildRankNames_[rank] = name;
                 }
                 guildQueryData_.rankCount = static_cast<uint32_t>(std::strtoul(data.strings[2].c_str(), nullptr, 10));
+                // The cache entry itself, which a later world entry reads.
+                if (const auto a = guildAnswers_.find(guildQueryData_.guildId); a != guildAnswers_.end())
+                    a->second = guildQueryData_;
+                if (const auto r = guildRankNamesById_.find(guildQueryData_.guildId); r != guildRankNamesById_.end())
+                    r->second.assign(std::begin(guildQueryData_.rankNames), std::end(guildQueryData_.rankNames));
             }
             // 0x006d92d0 case 10: when the rank changed is the player's own
             // (PLAYER_GUILDRANK against the first string), its rights are asked
@@ -4301,8 +4320,11 @@ void SocialHandler::handleGuildEvent(network::Packet& packet) {
         case GuildEvent::RANK_DELETED:
             // Case 0xb: the rank count from string 0 into the guild's cache
             // entry (+0x2f8), then as case 10.
-            if (data.numStrings >= 1 && !guildName_.empty())
+            if (data.numStrings >= 1 && !guildName_.empty()) {
                 guildQueryData_.rankCount = static_cast<uint32_t>(std::strtoul(data.strings[0].c_str(), nullptr, 10));
+                if (const auto a = guildAnswers_.find(guildQueryData_.guildId); a != guildAnswers_.end())
+                    a->second.rankCount = guildQueryData_.rankCount;
+            }
             break;
         case GuildEvent::BANK_TEXT_CHANGED:
             // Silent here; the interface events it means are fired below.

@@ -9790,6 +9790,41 @@ TEST_CASE("a guild query answer with no name drops the cached guild (0x006359e0)
     CHECK(gh.lookupGuildName(917).empty());
 }
 
+// T609: the guild's query answered before the player's guild was known (the
+// character list's query, a relog) - the roster then takes the names from the
+// guild's cache entry by the player's guild id (0x0067d930), as 12340 reads
+// them; every rank name was ''.
+TEST_CASE("the own guild's ranks come from its cached answer (T609)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    auto& gh = s.handler();
+    wowee::network::Packet query(wowee::game::wireOpcode(Opcode::SMSG_GUILD_QUERY_RESPONSE));
+    query.writeUInt32(6);
+    query.writeString("Testgilde");
+    const char* ranks[10] = {"Meister", "Offizier", "Mitglied", "", "", "", "", "", "", ""};
+    for (const char* r : ranks) query.writeString(r);
+    for (int i = 0; i < 5; ++i) query.writeUInt32(0);
+    query.writeUInt32(3);
+    s.receive(query);
+    CHECK(ui.is("GuildControlGetRankName(1) == ''"));
+    wowee::game::Character self;
+    self.guid = Session::kPlayerGuid;
+    self.guildId = 6;
+    gh.charactersRef().push_back(self);
+    gh.setActiveCharacterGuid(self.guid);
+    wowee::network::Packet roster(wowee::game::wireOpcode(Opcode::SMSG_GUILD_ROSTER));
+    roster.writeUInt32(0);
+    roster.writeString("");
+    roster.writeString("");
+    roster.writeUInt32(3);
+    for (int r = 0; r < 3; ++r)
+        for (int i = 0; i < 14; ++i) roster.writeUInt32(0);
+    s.receive(roster);
+    CHECK(ui.is("GuildControlGetRankName(1) == 'Meister'"));
+    CHECK(ui.is("GuildControlGetRankName(3) == 'Mitglied'"));
+}
+
 // T433: 0x006d92d0 case 10 writes the event's rank name (string 1) at its
 // rank (string 0) into the guild's cache entry, and the rank count
 // (string 2); the roster carries no names, so an added or renamed rank kept

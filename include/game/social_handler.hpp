@@ -1161,6 +1161,11 @@ private:
     bool hasGuildRoster_ = false;
     std::unordered_map<uint32_t, std::string> guildNameCache_;
     std::unordered_map<uint32_t, std::vector<std::string>> guildRankNamesById_;
+    /// Each guild's last query answer - the client's guild cache entry
+    /// (0x0067d930), which its readers take by the player's guild id.
+    std::unordered_map<uint32_t, GuildQueryResponseData> guildAnswers_;
+    /// The own guild's answer taken as ours: its name, ranks and emblem.
+    void takeOwnGuildAnswer(const GuildQueryResponseData& data);
     std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> pendingGuildNameQueries_;
     /// askGuildInfoFor's callbacks still waiting: the player of each, per guild.
     std::unordered_map<uint32_t, std::vector<uint64_t>> guildInfoWaits_;
