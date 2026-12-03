@@ -4856,6 +4856,14 @@ void Application::fireInterfaceLeaving() {
         // the fight for an interface on its way out, so an addon that locked
         // itself on PLAYER_REGEN_DISABLED saved its state still locked.
         if (gameHandler && gameHandler->playerFights()) addonManager_->fireEvent("PLAYER_REGEN_ENABLED");
+        // 0x00528c30's first block: a cinematic still playing (DAT_00bd07fc)
+        // ends - CINEMATIC_STOP (0x169), its camera and sounds let go, the
+        // flag cleared, nothing sent. The logout let it go unsaid, before
+        // the interface was told anything.
+        if (gameHandler && gameHandler->inCinematic()) {
+            addonManager_->fireEvent("CINEMATIC_STOP");
+            if (cinematicPlayer_) cinematicPlayer_->abandon();
+        }
         // 0x00528c30 ends with INSTANCE_LOCK_STOP (0x279), which closes a
         // pending instance-bind prompt, then PLAYER_LEAVING_WORLD (0x100).
         addonManager_->fireEvent("INSTANCE_LOCK_STOP");
@@ -4893,7 +4901,6 @@ void Application::unloadInterface() {
 
 void Application::performLeaveWorld(LeaveTo to) {
     LOG_INFO("Logout requested, to the ", to == LeaveTo::Login ? "login screen" : "character selection");
-    if (cinematicPlayer_) cinematicPlayer_->abandon();
 
     // The interface leaves the world with the character that was wearing it.
     //
@@ -4906,6 +4913,8 @@ void Application::performLeaveWorld(LeaveTo to) {
     // while there is still a world for them to ask about, which is what the
     // event is for.
     unloadInterface();
+    // A cinematic the interface's leaving did not end (none loaded).
+    if (cinematicPlayer_) cinematicPlayer_->abandon();
 
     // Disconnect TransportManager from WMORenderer before tearing down
     if (gameHandler && gameHandler->getTransportManager()) {
