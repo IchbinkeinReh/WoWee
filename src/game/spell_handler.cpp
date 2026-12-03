@@ -9232,47 +9232,41 @@ void SpellHandler::extractSkillFields(const FlatFieldMap& fields) {
         }
     }
 
-    // Each skill's four halves after its id are watched one by one
-    // (0x006e5180, two bytes each from +0x7a4 + 12 * slot), and each that
-    // moves makes the skill list again (0x005cd9b0 -> 0x005cd5e0), which says
-    // SKILL_LINES_CHANGED:
-    //  - the value, 0x006da4a0: UNIT_ATTACK, UNIT_DEFENSE and
-    //    UNIT_RANGED_ATTACK_POWER for the player first (0x006cef40) - a weapon
-    //    skill or Defense rising redraws the character sheet's numbers - and
-    //    at its end MERCHANT_UPDATE while a merchant is open (0x005840c0),
-    //    whose red rows hang on the skills;
-    //  - the most and the permanent bonus, 0x006cddb0 (0x00596b00,
-    //    0x005dd5a0(0), then the list);
-    //  - the temporary bonus (what gear and buffs add to a weapon skill or
-    //    Defense), 0x006d1bc0: the same three unit events, then the list.
-    // Once for each half that moved, a skill gained or lost included. Only
-    // the list was said, and only for a value that moved.
+    // 0x006d1bc0, each skill's temporary bonus moving (what gear and buffs
+    // add to a weapon skill or Defense): UNIT_ATTACK and UNIT_DEFENSE for the
+    // player, whose sheet reads its hit and defense numbers off them.
+    if (!firstRead) {
+        bool bonusMoved = false;
+        for (const auto& [skillId, skill] : newSkills) {
+            auto oldIt = owner_.playerSkillsRef().find(skillId);
+            const uint16_t was = oldIt != owner_.playerSkillsRef().end() ? oldIt->second.bonusTemp : 0;
+            if (skill.bonusTemp != was) { bonusMoved = true; break; }
+        }
+        if (bonusMoved) {
+            owner_.fireAddonEvent("UNIT_ATTACK", {"player"});
+            owner_.fireAddonEvent("UNIT_DEFENSE", {"player"});
+        }
+    }
+    // 0x006da4a0 is the watcher of each skill's value (two bytes at
+    // 0x7a4 + 12 * slot): for a value that moved it first raises UNIT_ATTACK,
+    // UNIT_DEFENSE and UNIT_RANGED_ATTACK_POWER for the player (0x006cef40) -
+    // a weapon skill or Defense rising redraws the character sheet's numbers -
+    // and it ends in MERCHANT_UPDATE while a merchant is open (0x005840c0),
+    // whose red rows hang on the skills. Once for each skill whose value moved,
+    // one gained or lost included.
     int valuesMoved = 0;
     if (!firstRead) {
-        const PlayerSkill none{};
-        auto watch = [&](const PlayerSkill& was, const PlayerSkill& now) {
-            if (now.value != was.value) {
-                ++valuesMoved;
-                owner_.fireAddonEvent("UNIT_ATTACK", {"player"});
-                owner_.fireAddonEvent("UNIT_DEFENSE", {"player"});
-                owner_.fireAddonEvent("UNIT_RANGED_ATTACK_POWER", {"player"});
-                owner_.fireAddonEvent("SKILL_LINES_CHANGED", {});
-            }
-            if (now.maxValue != was.maxValue) owner_.fireAddonEvent("SKILL_LINES_CHANGED", {});
-            if (now.bonusTemp != was.bonusTemp) {
-                owner_.fireAddonEvent("UNIT_ATTACK", {"player"});
-                owner_.fireAddonEvent("UNIT_DEFENSE", {"player"});
-                owner_.fireAddonEvent("UNIT_RANGED_ATTACK_POWER", {"player"});
-                owner_.fireAddonEvent("SKILL_LINES_CHANGED", {});
-            }
-            if (now.bonusPerm != was.bonusPerm) owner_.fireAddonEvent("SKILL_LINES_CHANGED", {});
-        };
         for (const auto& [skillId, skill] : newSkills) {
             const auto oldIt = owner_.playerSkillsRef().find(skillId);
-            watch(oldIt != owner_.playerSkillsRef().end() ? oldIt->second : none, skill);
+            if (skill.value != (oldIt != owner_.playerSkillsRef().end() ? oldIt->second.value : 0)) ++valuesMoved;
         }
         for (const auto& [skillId, skill] : owner_.playerSkillsRef())
-            if (newSkills.find(skillId) == newSkills.end()) watch(skill, none);
+            if (skill.value != 0 && newSkills.find(skillId) == newSkills.end()) ++valuesMoved;
+        for (int i = 0; i < valuesMoved; ++i) {
+            owner_.fireAddonEvent("UNIT_ATTACK", {"player"});
+            owner_.fireAddonEvent("UNIT_DEFENSE", {"player"});
+            owner_.fireAddonEvent("UNIT_RANGED_ATTACK_POWER", {"player"});
+        }
     }
 
     bool skillsChanged = (newSkills.size() != owner_.playerSkillsRef().size());
@@ -9297,8 +9291,7 @@ void SpellHandler::extractSkillFields(const FlatFieldMap& fields) {
                       it->second.bonusTemp != sk.bonusTemp || it->second.bonusPerm != sk.bonusPerm;
     }
     owner_.playerSkillsRef() = std::move(newSkills);
-    // The first read is the player arriving: the list is made once.
-    if (skillsChanged && firstRead)
+    if (skillsChanged)
         owner_.fireAddonEvent("SKILL_LINES_CHANGED", {});
     if (fieldsMoved && !firstRead) tradeSkillsChanged();
     if (valuesMoved > 0 && owner_.isVendorWindowOpen())
