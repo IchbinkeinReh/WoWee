@@ -1575,6 +1575,16 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
     // Only enter IN_GAME when this is the final map (no deferred entry pending).
     app_.setState(AppState::IN_GAME);
 
+    // 0x00528010, with every entry: on a map whose Map.dbc InstanceType (+8)
+    // is 3, a battleground, or 4, an arena, PLAYER_ENTERING_BATTLEGROUND -
+    // the battleground frame's chat filter is installed by it. Said at the
+    // login's verify only, it went to no interface and never on a transfer.
+    const auto sayBattlegroundEntry = [this]() {
+        if (!gameHandler_ || !addonManager_) return;
+        const int type = gameHandler_->currentMapInstanceType();
+        if (type == 3 || type == 4) addonManager_->fireEvent("PLAYER_ENTERING_BATTLEGROUND");
+    };
+
     // After the entry list's PLAYER_ENTERING_WORLD, 0x006e7f50 asks the
     // player's health (0x00520f70): below one PLAYER_DEAD (the interface's
     // DEATH dialog; the cursor put down, 0x00519280(1, 1)), else PLAYER_ALIVE
@@ -1691,6 +1701,7 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
         // near its end a fight the player is in (0x98).
         if (gameHandler_) gameHandler_->sayVehicleOnEntry();
         if (gameHandler_) gameHandler_->sayFightOnEntry();
+        sayBattlegroundEntry();
         // Then the player's life (0x00520f70). The login's own PLAYER_DEAD
         // went to nobody here, so a character logged out as a corpse came
         // back with no release dialog. The release countdown is decided
@@ -1713,6 +1724,7 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
         app_.takeMinimapZoomOnEntry();  // 0x005831c0 -> 0x007f6730
         if (gameHandler_) gameHandler_->sayVehicleOnEntry();  // 0x00757180
         if (gameHandler_) gameHandler_->sayFightOnEntry();
+        sayBattlegroundEntry();
         // Then the player's life (0x00520f70), as at the login: alive
         // PLAYER_ALIVE, a corpse carried to another map PLAYER_DEAD with the
         // countdown its death decided.
