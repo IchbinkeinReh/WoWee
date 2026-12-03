@@ -1036,6 +1036,12 @@ void GameHandler::update(float deltaTime) {
         timeSinceLastPing += deltaTime;
         // The mover's pitch over time and a full-speed pitcher's held start.
         if (movementHandler_) movementHandler_->updateMoverPitch(deltaTime);
+        // The world frame's update (0x004fa040 -> 0x005fab70): while the mover
+        // pitches (movement flags 0x40 / 0x80), VEHICLE_ANGLE_UPDATE with its
+        // pitch every frame - by its vehicle row (0x005fa910), none without.
+        if (movementHandler_ && (movementInfo.hasFlag(MovementFlags::PITCH_UP) ||
+                                 movementInfo.hasFlag(MovementFlags::PITCH_DOWN)))
+            fireVehicleAngleUpdate(movementInfo.pitch);
         // The mover's server-driven spline run out (0x006eae70).
         if (movementHandler_) movementHandler_->updateMoverSplineDone();
         // NPC dialog emotes as they come due (0x0073adc0).
