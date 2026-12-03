@@ -1275,6 +1275,7 @@ set(WOWEE_SOURCES
     src/ui/game_screen_hud.cpp
     src/ui/game_screen_names.cpp
     src/ui/game_screen_minimap.cpp
+    src/ui/draw_list_append.cpp
     src/ui/chat_panel.cpp
     src/ui/macro_text.cpp
     src/ui/chat/chat_settings.cpp

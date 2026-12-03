@@ -17,6 +17,7 @@
 #include "ui/ui_colors.hpp"
 #include "ui/ui_helpers.hpp"
 #include "ui/minimap_projection.hpp"
+#include "ui/draw_list_append.hpp"
 #include "ui/ui_texture_load.hpp"
 #include "rendering/minimap_blips.hpp"
 #include "game/minimap_tracking.hpp"
@@ -1751,7 +1752,26 @@ void GameScreen::renderMinimapMarkers(game::GameHandler& gameHandler) {
     // Safe because nothing draws the minimap in a window: the ring and border
     // are FrameXML's, and the map surface itself comes from the 3D renderer,
     // which is beneath all of ImGui either way.
+    //
+    // With FrameXML's Minimap frame the map is drawn at that frame's place
+    // among the interface's frames (T603), which is later in the background
+    // list than this pass - so the blips go into a list of their own here and
+    // the frame's drawer puts them right after the map (drawMinimapBlips):
+    // 0x005832c0 -> 0x00581e80 draws the map and its blips together, under
+    // the frame's children (the ring, the buttons).
     auto* drawList = ImGui::GetBackgroundDrawList();
+    if (frameXmlOwns(UiElement::Minimap)) {
+        if (!minimapBlipList_) minimapBlipList_.reset(new ImDrawList(ImGui::GetDrawListSharedData()));
+        ImDrawList& own = *minimapBlipList_;
+        own._ResetForNewFrame();
+        own.Flags = drawList->Flags;
+        own.PushTexture(ImGui::GetIO().Fonts->TexRef);
+        const ImGuiViewport* viewport = ImGui::GetMainViewport();
+        own.PushClipRect(viewport->Pos, ImVec2(viewport->Pos.x + viewport->Size.x, viewport->Pos.y + viewport->Size.y),
+                         false);
+        minimapBlipFrame_ = ImGui::GetFrameCount();
+        drawList = &own;
+    }
 
     // Partition the entity map once. Marker categories below can traverse their
     // compact type-specific lists instead of rescanning every entity 4-5 times.
@@ -1824,6 +1844,18 @@ void GameScreen::renderMinimapMarkers(game::GameHandler& gameHandler) {
     if (!frameXmlOwns(UiElement::Minimap)) {
         renderMinimapChrome(gameHandler, centerX, centerY, mapRadius);
     }
+}
+void GameScreen::drawMinimapBlips(ImDrawList* list) {
+    // Only what this frame's marker pass recorded - never an older frame's.
+    if (!list || !minimapBlipList_ || minimapBlipFrame_ != ImGui::GetFrameCount()) return;
+    appendDrawList(*list, *minimapBlipList_);
+    // Once: a second Minimap frame does not get the same blips again.
+    minimapBlipFrame_ = -1;
+}
+void GameScreen::MinimapBlipListDrop::operator()(ImDrawList* list) const {
+    // Its destructor leaves the shared data it was made with; when that
+    // context is gone, the list is left alone (the process is ending).
+    if (list && ImGui::GetCurrentContext() && list->_Data == ImGui::GetDrawListSharedData()) delete list;
 }
 void GameScreen::showMinimapHover() {
     // 0x0057c720: one GameTooltip, at the cursor against the Minimap, with

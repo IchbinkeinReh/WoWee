@@ -4786,6 +4786,21 @@ target_link_libraries(test_paper_ui_tab PRIVATE catch2_main imgui)
 add_test(NAME paper_ui_tab COMMAND test_paper_ui_tab)
 register_test_target(test_paper_ui_tab)
 
+# ── test_draw_list_append ────────────────────────────────────
+# The minimap's blips put after the map at the Minimap frame's place (T603).
+add_executable(test_draw_list_append
+    test_draw_list_append.cpp
+    ${CMAKE_SOURCE_DIR}/src/ui/draw_list_append.cpp
+)
+target_include_directories(test_draw_list_append PRIVATE ${TEST_INCLUDE_DIRS})
+target_include_directories(test_draw_list_append SYSTEM PRIVATE
+    ${TEST_SYSTEM_INCLUDE_DIRS}
+    ${CMAKE_SOURCE_DIR}/extern/imgui
+)
+target_link_libraries(test_draw_list_append PRIVATE catch2_main imgui)
+add_test(NAME draw_list_append COMMAND test_draw_list_append)
+register_test_target(test_draw_list_append)
+
 # ── test_mpq_archive_set ──────────────────────────────────────────────
 # The original client's archives read in place: load order, zlib sectors,
 # single units, deletion markers, listfiles.

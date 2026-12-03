@@ -117,6 +117,11 @@ public:
     /// The saved surface bumps and depth of buildings, handed to the renderer
     /// before the first world load builds a single building.
     void applySavedSurfaceDetail(rendering::Renderer* renderer);
+    /// This frame's minimap blips and arrow, put into the interface's list
+    /// right after the map at the Minimap frame's place (T603; 0x00581e80
+    /// draws the map and its blips together). Nothing when the marker pass did
+    /// not record them this frame.
+    void drawMinimapBlips(ImDrawList* list);
     /// The saved ground clutter density and distance, at startup (Renderer holds them for the first world).
     void applySavedGroundClutter(rendering::Renderer* renderer);
     /// Every saved graphics setting, handed again to a renderer rebuilt after
@@ -285,6 +290,17 @@ private:
 
 
     void renderMinimapMarkers(game::GameHandler& gameHandler);
+    /// Where the blips are recorded while FrameXML's Minimap frame draws the
+    /// map (drawMinimapBlips puts them after it), and the ImGui frame they
+    /// were recorded in.
+    /// Deleted only while the ImGui context it was made in still exists - its
+    /// destructor unregisters from that context's shared data, and the
+    /// interface's context is destroyed before this screen.
+    struct MinimapBlipListDrop {
+        void operator()(ImDrawList* list) const;
+    };
+    std::unique_ptr<ImDrawList, MinimapBlipListDrop> minimapBlipList_;
+    int minimapBlipFrame_ = -1;
 
     /// The furniture around the minimap - mute, friends and zoom buttons, the
     /// clock, and the stack of indicators below it. Separate from the marker

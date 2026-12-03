@@ -644,6 +644,7 @@ struct Widget {
     /// A MovieFrame: draws its movie (WidgetRenderer::drawMovie).
     bool  isMovieFrame = false;
     bool  isQuestAreas = false;   ///< a QuestPOIFrame: the quests' areas are drawn in it
+    bool  isMinimap = false;      ///< a Minimap frame: the map is drawn at its strata and level (T603)
     /// Its time and its star's (ui/cooldown_sweep.hpp).
     cooldown_sweep::State cooldown;
     /// The shade grows instead of shrinking. An ability's cooldown shrinks as
