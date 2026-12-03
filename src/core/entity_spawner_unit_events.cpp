@@ -457,9 +457,17 @@ void EntitySpawner::playUnitEmoteSound(const game::Unit& unit, uint32_t emotesTe
     // The line is the speaker's race's and sex's, which only a player has -
     // and only once its name has been answered, so a first emote from someone
     // out of sight stays unheard rather than guessed at.
-    const uint32_t sound = ue::emoteSoundId(emoteSoundRows(), emotesTextId,
-                                            gameHandler_->lookupPlayerRace(guid),
-                                            gameHandler_->lookupPlayerGender(guid));
+    // The player's own race and sex are its fields' (UNIT_FIELD_BYTES_0
+    // bytes 0 and 2), its name answer or not (T613).
+    uint8_t race = gameHandler_->lookupPlayerRace(guid);
+    uint8_t gender = gameHandler_->lookupPlayerGender(guid);
+    if (guid == gameHandler_->getPlayerGuid()) {
+        if (const uint16_t bytes0 = game::fieldIndex(game::UF::UNIT_FIELD_BYTES_0); bytes0 != 0xFFFF) {
+            race = static_cast<uint8_t>(unit.getField(bytes0) & 0xFFu);
+            gender = static_cast<uint8_t>((unit.getField(bytes0) >> 16) & 0xFFu);
+        }
+    }
+    const uint32_t sound = ue::emoteSoundId(emoteSoundRows(), emotesTextId, race, gender);
     if (sound == 0) return;
     // Heard by the same rule as every other line a unit says.
     playUnitVoiceLine(unit, sound);

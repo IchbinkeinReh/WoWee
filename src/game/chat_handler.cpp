@@ -1697,18 +1697,32 @@ void ChatHandler::handleTextEmote(network::Packet& packet) {
         }
         return gender == 1;
     };
+    // The sender's voice line (0x00747000): asked of the player and of its
+    // party slots only (0x005129f0 -> 0x0052c680: the player or one of the
+    // four 0x00bd1948 guids) - anyone else's emote is heard silent.
+    const auto askVoice = [this, data]() {
+        if (!owner_.emoteSoundCallbackRef() || data.senderGuid == 0) return;
+        bool heard = data.senderGuid == owner_.getPlayerGuid();
+        for (int slot = 1; slot <= 4 && !heard && owner_.isInGroup(); ++slot)
+            heard = partySlotGuid(owner_.getPartyData(), owner_.getPlayerGuid(), slot) == data.senderGuid;
+        if (heard) owner_.emoteSoundCallbackRef()(data.senderGuid, data.textEmoteId);
+    };
     if (data.senderGuid == owner_.getPlayerGuid() && data.senderGuid != 0) {
         std::string text = rendering::AnimationController::getEmoteLineByDbcId(
             data.textEmoteId, true, playerName, data.targetName, playerName,
             femaleSender(data.senderGuid));
-        if (text.empty()) return;
-        MessageChatData chatMsg;
-        chatMsg.type = ChatType::TEXT_EMOTE;
-        chatMsg.language = ChatLanguage::UNIVERSAL;
-        chatMsg.senderGuid = data.senderGuid;
-        chatMsg.senderName = ac ? ac->name : std::string{};
-        chatMsg.message = std::move(text);
-        addLocalChatMessage(chatMsg);
+        if (!text.empty()) {
+            MessageChatData chatMsg;
+            chatMsg.type = ChatType::TEXT_EMOTE;
+            chatMsg.language = ChatLanguage::UNIVERSAL;
+            chatMsg.senderGuid = data.senderGuid;
+            chatMsg.senderName = ac ? ac->name : std::string{};
+            chatMsg.message = std::move(text);
+            addLocalChatMessage(chatMsg);
+        }
+        // Its voice line as anyone's (0x00503660 -> 0x00747000, the line or
+        // none): the player's own emote is heard too (T613).
+        askVoice();
         return;
     }
 
@@ -1738,7 +1752,7 @@ void ChatHandler::handleTextEmote(network::Packet& packet) {
     // The narration, once there is a name to put in it.
     // The gender is read as the line is made: for a sender not yet named the
     // name query that names it brings it too.
-    const auto narrate = [this, data, playerName, femaleSender](const std::string& senderName) {
+    const auto narrate = [this, data, playerName, femaleSender, askVoice](const std::string& senderName) {
         std::string emoteText = rendering::AnimationController::getEmoteLineByDbcId(
             data.textEmoteId, false, senderName, data.targetName, playerName,
             femaleSender(data.senderGuid));
@@ -1746,7 +1760,7 @@ void ChatHandler::handleTextEmote(network::Packet& packet) {
         // the chat line when every slot it tries is empty, T453); its voice
         // line below still plays.
         if (emoteText.empty()) {
-            if (owner_.emoteSoundCallbackRef()) owner_.emoteSoundCallbackRef()(data.senderGuid, data.textEmoteId);
+            askVoice();
             return;
         }
 
@@ -1764,8 +1778,9 @@ void ChatHandler::handleTextEmote(network::Packet& packet) {
         // And the emote's own voice line, which the client asks of the sender at
         // the same moment it narrates it: EmotesTextSound picks the clip by the
         // emote text and the sender's race and sex, and the sender's own sound
-        // path plays it - gates for emote and pet sounds included.
-        if (owner_.emoteSoundCallbackRef()) owner_.emoteSoundCallbackRef()(data.senderGuid, data.textEmoteId);
+        // path plays it - gates for emote and pet sounds included; only the
+        // player's and its party's (askVoice).
+        askVoice();
 
         LOG_INFO("TEXT_EMOTE from ", senderName, " (emoteId=", data.textEmoteId, ")");
     };

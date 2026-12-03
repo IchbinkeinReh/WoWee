@@ -4255,6 +4255,47 @@ TEST_CASE("the mouseover is said only for a unit under the pointer (0x0051f790)"
     gh.setAddonEventCallback({});
 }
 
+// T613: 0x00503660 asks the sender's voice line (0x00747000) whoever sent the
+// emote - the player's own echo too, with or without a line.
+TEST_CASE("the player's own text emote asks its voice line (T613)", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    auto& gh = s.handler();
+    std::vector<std::pair<uint64_t, uint32_t>> asked;
+    gh.setEmoteSoundCallback([&](uint64_t guid, uint32_t id) { asked.emplace_back(guid, id); });
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_TEXT_EMOTE));
+    p.writeUInt64(Session::kPlayerGuid);
+    p.writeUInt32(60);
+    p.writeUInt32(0);
+    p.writeUInt32(0);
+    s.receive(p);
+    REQUIRE(asked.size() == 1);
+    CHECK(asked[0] == std::make_pair(Session::kPlayerGuid, 60u));
+    // A party member's is asked as well (0x0052c680's party slots).
+    constexpr uint64_t kMember = 0x1001;
+    wowee::network::Packet group(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+    group.writeUInt8(0);
+    for (int i = 0; i < 3; ++i) group.writeUInt8(0);
+    group.writeUInt64(0x1234);
+    group.writeUInt32(1);
+    group.writeUInt32(1);
+    group.writeString("Nahbert");
+    group.writeUInt64(kMember);
+    for (int i = 0; i < 4; ++i) group.writeUInt8(i == 0 ? 1 : 0);
+    group.writeUInt64(Session::kPlayerGuid);
+    for (int i = 0; i < 12; ++i) group.writeUInt8(0);
+    s.receive(group);
+    wowee::network::Packet q(wowee::game::wireOpcode(Opcode::SMSG_TEXT_EMOTE));
+    q.writeUInt64(kMember);
+    q.writeUInt32(60);
+    q.writeUInt32(0);
+    q.writeUInt32(0);
+    s.receive(q);
+    REQUIRE(asked.size() == 2);
+    CHECK(asked[1] == std::make_pair(kMember, 60u));
+    gh.setEmoteSoundCallback({});
+}
+
 // 0x006cf9b0: the full packet (0x2f2) reads into a zeroed block - what it
 // does not carry is nought; the other keeps it.
 TEST_CASE("a full party stats packet starts from nothing (0x006cf9b0)", "[replay][playtest]") {
