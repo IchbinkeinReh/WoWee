@@ -1026,6 +1026,8 @@ namespace {
 /// Null is the glove.
 VkDescriptorSet cursorDrawnThisFrame = VK_NULL_HANDLE;
 VkDescriptorSet cursorDrawnLastFrame = VK_NULL_HANDLE;
+/// Which kind of held cast the cursor had last frame (1 place, 2 unit, 0 none).
+int cursorHeldLastFrame = 0;
 }  // namespace
 
 /// Draw one in place of the pointer. The tip sits at the mouse position, the
@@ -1919,6 +1921,24 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
     // SetCursor/ResetCursor all go through them. WoWee raised it only for what
     // the cursor carries; the picture here is settled anew each frame, so the
     // change is found by comparing it with the last frame's.
+    //
+    // A held cast's start and end already said it where they happened: taking
+    // it sets UnableCast (0x0080c6f0 -> 0x00616800(0x1c)), letting it go the
+    // glove (0x007fecc0 / the send -> 0x00616800(1)). So the picture they set
+    // is what this frame is compared with - only a move on to Cast over an
+    // acceptable place or unit (0x004f66c0 / 0x004f8190 -> 0x00616800(2)), or
+    // on to another hover cursor after the end, says it again. While held and
+    // nothing here drew one (the pointer over a frame), the kind set last stays.
+    {
+        const int held = gameHandler.isGroundTargeting() ? 1 : gameHandler.isUnitTargeting() ? 2 : 0;
+        if (held != cursorHeldLastFrame) {
+            cursorHeldLastFrame = held;
+            cursorDrawnLastFrame = held != 0 ? cursorTexture(services_.assetManager, services_.window,
+                                                             game::ground_target::kUnableCastCursor)
+                                             : VK_NULL_HANDLE;
+        }
+        if (held != 0 && cursorDrawnThisFrame == VK_NULL_HANDLE) cursorDrawnThisFrame = cursorDrawnLastFrame;
+    }
     if (cursorDrawnThisFrame != cursorDrawnLastFrame) {
         cursorDrawnLastFrame = cursorDrawnThisFrame;
         if (auto& fire = gameHandler.addonEventCallbackRef()) fire("CURSOR_UPDATE", {});
