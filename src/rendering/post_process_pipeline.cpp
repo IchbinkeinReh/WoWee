@@ -920,9 +920,16 @@ bool PostProcessPipeline::initFSR2Resources() {
             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         if (!fsr2_.history[i].image) { LOG_ERROR("FSR2: failed to create history buffer ", i); destroyFSR2Resources(); return false; }
     }
-    fsr2_.framegenOutput = createImage(device, alloc, swapExtent.width, swapExtent.height,
-        VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-    if (!fsr2_.framegenOutput.image) { LOG_ERROR("FSR2: failed to create framegen output"); destroyFSR2Resources(); return false; }
+    // The generated frame's target only while frame generation is on (user
+    // decision 2026-12-03, memory item (8)): a display-size RGBA16F image
+    // nothing reads otherwise. Turning it on or off remakes these resources
+    // (setAmdFsr3FramegenEnabled -> needsRecreate), and every use asks
+    // framegenOutput.image first.
+    if (fsr2_.amdFsr3FramegenEnabled) {
+        fsr2_.framegenOutput = createImage(device, alloc, swapExtent.width, swapExtent.height,
+            VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        if (!fsr2_.framegenOutput.image) { LOG_ERROR("FSR2: failed to create framegen output"); destroyFSR2Resources(); return false; }
+    }
 
     // Scene framebuffer, in the scene render pass's own attachment order:
     //   1x:    [color, depth]
