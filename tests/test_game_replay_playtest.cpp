@@ -4230,6 +4230,31 @@ TEST_CASE("a member made in sight off a vehicle its record names leaves it (0x00
     gh.setAddonEventCallback({});
 }
 
+// 0x0051f790: UPDATE_MOUSEOVER_UNIT only for a unit or player now under the
+// pointer - not when it leaves one, nor for what is no unit.
+TEST_CASE("the mouseover is said only for a unit under the pointer (0x0051f790)", "[replay][playtest]") {
+    constexpr uint64_t kMob = 0xF1300003D70037DAull, kOther = 0x1001, kNothing = 0xF1100000000000AAull;
+    Session s;
+    spawnPlayer(s);
+    auto& gh = s.handler();
+    s.receive(UpdateObject().create(kMob, wowee::game::ObjectType::UNIT, {{UF::UNIT_FIELD_HEALTH, 10}}));
+    s.receive(UpdateObject().create(kOther, wowee::game::ObjectType::PLAYER, {{UF::UNIT_FIELD_HEALTH, 50}}));
+    int said = 0;
+    gh.setAddonEventCallback([&](const std::string& name, const std::vector<std::string>&) {
+        if (name == "UPDATE_MOUSEOVER_UNIT") ++said;
+    });
+    gh.setMouseoverGuid(kMob);
+    CHECK(said == 1);
+    gh.setMouseoverGuid(0);
+    CHECK(said == 1);
+    gh.setMouseoverGuid(kNothing);
+    CHECK(said == 1);
+    gh.setMouseoverGuid(kOther);
+    CHECK(said == 2);
+    CHECK(gh.getMouseoverGuid() == kOther);
+    gh.setAddonEventCallback({});
+}
+
 // 0x006cf9b0: the full packet (0x2f2) reads into a zeroed block - what it
 // does not carry is nought; the other keeps it.
 TEST_CASE("a full party stats packet starts from nothing (0x006cf9b0)", "[replay][playtest]") {

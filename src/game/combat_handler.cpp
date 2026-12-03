@@ -2029,7 +2029,12 @@ std::shared_ptr<Entity> CombatHandler::getFocus() const {
 void CombatHandler::setMouseoverGuid(uint64_t guid) {
     if (owner_.mouseoverGuidRef() != guid) {
         owner_.mouseoverGuidRef() = guid;
-        owner_.fireAddonEvent("UPDATE_MOUSEOVER_UNIT", {});
+        // 0x0051f790: said only for a unit or a player now under the
+        // pointer (object type 9 / 0x19) - not when the pointer leaves one,
+        // nor for a game object or a corpse.
+        const auto entity = guid != 0 ? owner_.getEntityManager().getEntity(guid) : nullptr;
+        if (entity && (entity->getType() == ObjectType::UNIT || entity->getType() == ObjectType::PLAYER))
+            owner_.fireAddonEvent("UPDATE_MOUSEOVER_UNIT", {});
     }
 }
 
