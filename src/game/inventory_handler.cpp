@@ -3877,6 +3877,16 @@ void InventoryHandler::announceItemChanged(uint64_t itemGuid) {
     if (change.any()) announceInventoryChange(change);
 }
 
+uint64_t InventoryHandler::currencySignatureNow() const {
+    uint64_t signature = 0;
+    for (const auto& [guid, item] : owner_.onlineItemsRef()) {
+        const auto* info = owner_.getItemInfo(item.entry);
+        if (!info || info->itemClass != 10) continue;
+        signature = signature * 1099511628211ull ^ (guid + (uint64_t(item.entry) << 32) + item.stackCount);
+    }
+    return signature;
+}
+
 void InventoryHandler::announceInventoryChange(const InventoryChange& change) {
     auto& fire = owner_.addonEventCallbackRef();
     if (!fire) return;
@@ -3899,12 +3909,7 @@ void InventoryHandler::announceInventoryChange(const InventoryChange& change) {
     // raising it rebuilt the currency list several times over for a potion
     // drunk. What the player holds of class-10 items is summed into one
     // signature, and the event goes out when that changes.
-    uint64_t signature = 0;
-    for (const auto& [guid, item] : owner_.onlineItemsRef()) {
-        const auto* info = owner_.getItemInfo(item.entry);
-        if (!info || info->itemClass != 10) continue;
-        signature = signature * 1099511628211ull ^ (guid + (uint64_t(item.entry) << 32) + item.stackCount);
-    }
+    const uint64_t signature = currencySignatureNow();
     if (signature != currencySignature_) {
         currencySignature_ = signature;
         fire("CURRENCY_DISPLAY_UPDATE", {});

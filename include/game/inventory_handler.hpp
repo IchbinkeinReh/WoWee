@@ -1121,7 +1121,13 @@ public:
     /// The family a bag in inventory slot `slot` holds, by name, for
     /// ERR_WRONG_BAG_TYPE_SUBCLASS (0x006d6720); empty for none.
     std::string wrongBagFamilyName(uint8_t slot) const;
+    /// The currencies held now taken as told, when the world entry's
+    /// CURRENCY_DISPLAY_UPDATE (0x005b0660) goes out: the next bag change says
+    /// it again only if a currency moved (0x005d9790).
+    void takeCurrencySignature() { currencySignature_ = currencySignatureNow(); }
 private:
+    /// What the currency items (class 10) the player holds sum to.
+    uint64_t currencySignatureNow() const;
     /// The inventory as the interface was last told of it (fireBagUpdates).
     Inventory announcedInventory_;
     void announceInventoryChange(const InventoryChange& change);

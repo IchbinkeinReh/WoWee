@@ -43,6 +43,7 @@
 #include "pipeline/wmo_group_path.hpp"
 #include "pipeline/wdt_loader.hpp"
 #include "game/game_handler.hpp"
+#include "game/inventory_handler.hpp"
 #include "game/transport_manager.hpp"
 #include "game/world.hpp"
 
@@ -1681,6 +1682,11 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
         // never ran TokenFrame_Update and the character frame's currency tab
         // stayed hidden after a login with currencies held (T606).
         addonManager_->fireEvent("CURRENCY_DISPLAY_UPDATE");
+        // What it told is taken as told: the next bag change says it again
+        // only when a currency moved (0x005d9790), not for the first loot.
+        if (gameHandler_) {
+            if (auto* inventory = gameHandler_->getInventoryHandler()) inventory->takeCurrencySignature();
+        }
         // Further down the list the vehicle frame's events (0x00757180), and
         // near its end a fight the player is in (0x98).
         if (gameHandler_) gameHandler_->sayVehicleOnEntry();
