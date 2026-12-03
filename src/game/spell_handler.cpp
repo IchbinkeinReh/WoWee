@@ -2891,6 +2891,17 @@ void SpellHandler::castSpell(uint32_t spellId, uint64_t targetGuid) {
         // 0x200) goes on the weapon in hand without asking; with none in the
         // main hand to fall back on, MAINHAND_EMPTY (0x0080cce0).
         if (const uint64_t weapon = enchantWeapon(spellId); weapon != 0) {
+            // A weapon bound but still tradeable (0x00708520 without
+            // 0x00708b40) asks first, unless this is the answer: the item and
+            // spell kept (0x00513a10, 0x00513a00), the cast dropped (0x00805100)
+            // and END_BOUND_TRADEABLE 'spellenchant'.
+            const uint32_t flags = owner_.getItemFieldFlags(weapon);
+            if (!boundTradeableConfirmed_ && (flags & 0x1u) != 0 && (flags & 0x100u) != 0) {
+                boundTradeableSpell_ = spellId;
+                if (owner_.addonEventCallbackRef())
+                    owner_.addonEventCallbackRef()("END_BOUND_TRADEABLE", {"spellenchant"});
+                return;
+            }
             sendPlayerCast(spellId, 0, weapon);
             return;
         }
@@ -2991,6 +3002,18 @@ bool SpellHandler::castAtGameObject(uint32_t spellId, uint64_t gameObjectGuid, u
     }
     sayCurrentCastChanged(owner_.getPlayerGuid(), castCount);  // 0x0053b480
     return true;
+}
+
+void SpellHandler::endBoundTradeableSpell() {
+    // 0x005233d0 'spellenchant': only with a spell held (0xbd08e0), cast
+    // again with the question answered (0x0080da40(spell, 0, item, 1)) and
+    // let go.
+    const uint32_t spellId = boundTradeableSpell_;
+    if (spellId == 0) return;
+    boundTradeableSpell_ = 0;
+    boundTradeableConfirmed_ = true;
+    castSpell(spellId, 0);
+    boundTradeableConfirmed_ = false;
 }
 
 uint64_t SpellHandler::enchantWeapon(uint32_t spellId) const {

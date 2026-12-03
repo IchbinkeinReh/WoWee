@@ -93,6 +93,9 @@ public:
 
     // --- Public API (delegated from GameHandler) ---
     void castSpell(uint32_t spellId, uint64_t targetGuid = 0);
+    /// EndBoundTradeable("spellenchant") (0x005233d0): the held spell cast
+    /// again, the question answered (0x0080da40(spell, 0, item, 1)).
+    void endBoundTradeableSpell();
     /// 0x0080da40 then 0x0080bc80: the spell cast at a game object, through
     /// the cast entry's own checks (0x0080cce0) - from the item in (bag,
     /// slot) where `itemGuid` names one. False where a check refused it.
@@ -1315,6 +1318,10 @@ private:
     /// 0x0080c790: the weapon in hand the player's spell with Attributes
     /// 0x200 puts its temporary enchantment on, 0 for none.
     uint64_t enchantWeapon(uint32_t spellId) const;
+    /// The spell END_BOUND_TRADEABLE 'spellenchant' asks about (0xbd08e0),
+    /// and whether the cast running now is the one that answered it.
+    uint32_t boundTradeableSpell_ = 0;
+    bool boundTradeableConfirmed_ = false;
     /// The player's cast or a pet's, by the caster.
     void sendCastBy(uint32_t spellId, uint64_t caster, uint64_t target);
     /// 0x0080c790 -> 0x0080cce0: the unit the spell goes at, or the cursor

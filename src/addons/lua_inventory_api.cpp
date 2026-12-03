@@ -7519,7 +7519,9 @@ void registerInventoryLuaAPI(lua_State* L) {
             if (!gh) return 0;
             // "itemenchant" is 0x005210d0(item, 1) as BindEnchant.
             if (type == "itemenchant") gh->bindEnchant();
-            else if (type == "spellenchant") gh->replaceEnchant();
+            // "spellenchant" casts the held weapon spell again, answered
+            // (0x0080da40(spell, 0, item, 1)), and only with one held.
+            else if (type == "spellenchant") gh->endBoundTradeableSpell();
             else if (type == "gem") gh->acceptSockets();
             return 0;
         }},

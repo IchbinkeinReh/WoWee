@@ -13840,6 +13840,49 @@ TEST_CASE("a trade offer of another trade id cancels the trade (0x00704680)", "[
     CHECK(s.handler().getPeerTradeSlots()[0].itemId == 6948);
 }
 
+// 0x0080c790: a temporary enchant that picks the weapon in hand itself asks
+// END_BOUND_TRADEABLE 'spellenchant' for a weapon bound but still tradeable
+// and sends nothing; EndBoundTradeable('spellenchant') (0x005233d0) casts it
+// again answered (0x0080da40(spell, 0, item, 1)) and lets the spell go.
+TEST_CASE("a weapon's temporary enchant asks first on a bound tradeable weapon (0x0080c790)",
+          "[replay][interface]") {
+    constexpr uint32_t kOil = 77003;
+    constexpr uint64_t kSword = 0x4000000000000103ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    Interface ui(s);
+    auto& gh = s.handler();
+    auto& oil = gh.spellNameCacheRef()[kOil];
+    oil.name = "Oil";
+    oil.attr = 0x200u;
+    oil.targetFlags = 0x10u;
+    oil.effectIds[0] = 54;
+    wowee::network::Packet known(wowee::game::wireOpcode(Opcode::SMSG_INITIAL_SPELLS));
+    known.writeUInt8(0);
+    known.writeUInt16(1);
+    known.writeUInt32(kOil);
+    known.writeUInt16(0);
+    known.writeUInt16(0);
+    s.receive(known);
+    gh.equipSlotGuidsRef()[15] = kSword;
+    gh.onlineItemsRef()[kSword].entry = 25;
+    gh.onlineItemsRef()[kSword].flags = 0x101u;   // bound, still tradeable
+    std::vector<std::string> asked;
+    gh.setAddonEventCallback([&](const std::string& e, const std::vector<std::string>& args) {
+        if (e == "END_BOUND_TRADEABLE") asked.push_back(args.empty() ? std::string() : args[0]);
+    });
+    gh.castSpell(kOil, 0);
+    CHECK(s.sent().of(Opcode::CMSG_CAST_SPELL).empty());
+    REQUIRE(asked == std::vector<std::string>{"spellenchant"});
+    ui.run("EndBoundTradeable('spellenchant')");
+    CHECK(s.sent().of(Opcode::CMSG_CAST_SPELL).size() == 1);
+    CHECK(asked.size() == 1);
+    // Answered once: nothing is held any more.
+    ui.run("EndBoundTradeable('spellenchant')");
+    CHECK(s.sent().of(Opcode::CMSG_CAST_SPELL).size() == 1);
+}
+
 // CalendarUpdateEvent (0x005bc310 -> 0x005f1ef0) sends the invite id the
 // event keeps for the player (+0x28: their own row's, with a rank), and for an
 // event whose date is now or gone by the game clock says

@@ -6043,6 +6043,10 @@ void GameHandler::bindEnchant() {
     if (inventoryHandler_) inventoryHandler_->replaceEnchant(true);
 }
 
+void GameHandler::endBoundTradeableSpell() {
+    if (spellHandler_) spellHandler_->endBoundTradeableSpell();
+}
+
 void GameHandler::openItemBySlot(int backpackIndex) {
     if (inventoryHandler_) inventoryHandler_->openItemBySlot(backpackIndex);
 }

@@ -5432,6 +5432,9 @@ public:
     /// BindEnchant / EndRefund(1) / EndBoundTradeable("itemenchant"):
     /// 0x005210d0(item, 1), REPLACE_ENCHANT still asked.
     void bindEnchant();
+    /// EndBoundTradeable("spellenchant"): the weapon spell that asked, cast
+    /// again answered (0x005233d0 -> 0x0080da40).
+    void endBoundTradeableSpell();
 
     /// Seconds until the server teleports the player out of an instance they
     /// are not valid for, or 0 when no such timer is running. The server sends
