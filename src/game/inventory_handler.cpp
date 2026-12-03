@@ -3863,6 +3863,16 @@ void InventoryHandler::fireBagUpdates() {
 }
 
 void InventoryHandler::announceItemChanged(uint64_t itemGuid) {
+    // 0x00707f50 / 0x00707720 -> 0x005863c0: an item of the player's that is
+    // in one of the trade window's own slots says TRADE_PLAYER_ITEM_CHANGED
+    // with that slot + 1, before the bags hear of it.
+    if (itemGuid != 0 && owner_.addonEventCallbackRef()) {
+        for (size_t slot = 0; slot < myTradeItemGuids_.size(); ++slot) {
+            if (myTradeItemGuids_[slot] != itemGuid) continue;
+            owner_.addonEventCallbackRef()("TRADE_PLAYER_ITEM_CHANGED", {std::to_string(slot + 1)});
+            break;
+        }
+    }
     const InventoryChange change = placeOfItem(owner_.inventoryRef(), itemGuid);
     if (change.any()) announceInventoryChange(change);
 }

@@ -12888,6 +12888,41 @@ TEST_CASE("a bag leaving its slot says BAG_CLOSED (0x005d9960)", "[replay][inter
     CHECK(ui.is("#closed == 2 and tostring(closed[2]) == '2'"));
 }
 
+// 0x00707720 / 0x00707f50 -> 0x005863c0: an own item in the trade window
+// whose fields change says TRADE_PLAYER_ITEM_CHANGED with its trade slot.
+TEST_CASE("an own trade item that changes says TRADE_PLAYER_ITEM_CHANGED (0x005863c0)", "[replay][interface]") {
+    constexpr uint64_t kItem = 0x4000000000000F11ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    ui.run("ClearCursor()");
+    auto& info = s.handler().itemInfoCacheRef()[2589];
+    info.entry = 2589;
+    info.valid = true;
+    info.name = "Item 2589";
+    info.maxStack = 20;
+    s.receive(UpdateObject().create(kItem, wowee::game::ObjectType::ITEM,
+                                    {{UF::OBJECT_FIELD_ENTRY, 2589}, {UF::ITEM_FIELD_STACK_COUNT, 5}}));
+    const uint16_t pack = wowee::game::fieldIndex(UF::PLAYER_FIELD_PACK_SLOT_1);
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid,
+                                      {{pack, static_cast<uint32_t>(kItem)},
+                                       {static_cast<uint16_t>(pack + 1), static_cast<uint32_t>(kItem >> 32)}}));
+    wowee::network::Packet open(wowee::game::wireOpcode(Opcode::SMSG_TRADE_STATUS));
+    open.writeUInt32(2);
+    open.writeUInt32(0);
+    s.receive(open);
+    REQUIRE(s.handler().isTradeOpen());
+    ui.run("seen = {} local f = CreateFrame('Frame') f:RegisterEvent('TRADE_PLAYER_ITEM_CHANGED') "
+           "f:SetScript('OnEvent', function(self, event, a) seen[#seen + 1] = tostring(a) end)");
+    ui.run("PickupContainerItem(0, 1)");
+    REQUIRE(ui.is("CursorHasItem()"));
+    ui.run("ClickTradeButton(3)");
+    REQUIRE(ui.is("#seen == 1 and seen[1] == '3'"));
+    s.receive(UpdateObject().values(kItem, {{UF::ITEM_FIELD_STACK_COUNT, 4}}));
+    CHECK(ui.is("#seen == 2 and seen[2] == '3'"));
+}
+
 // T605: GetInventoryItemsForSlot (0x005e95c0) offers only what fits the slot
 // and the player could put on (0x005e9250): proficiency, required level;
 // a carried item's location has the player bit (0x300000 | slot).
