@@ -5017,9 +5017,13 @@ void SocialHandler::handleContactList(network::Packet& packet) {
             const bool slotFree = owner_.ignoreListGuidsRef().size() < kIgnoreSlots;
             owner_.ignoreListGuidsRef().insert(guid);
             if (!name.empty()) owner_.ignoreCacheRef()[name] = guid;
-            if (slotFree && owner_.addonEventCallbackRef()) {
-                owner_.addonEventCallbackRef()("CALENDAR_UPDATE_EVENT_LIST", {});
-                owner_.addonEventCallbackRef()("CALENDAR_UPDATE_PENDING_INVITES", {});
+            // The login's list comes before WoWee's interface; 12340's hears
+            // it (FrameXML loaded before the world entry), so it is owed.
+            if (slotFree) {
+                for (const char* event : {"CALENDAR_UPDATE_EVENT_LIST", "CALENDAR_UPDATE_PENDING_INVITES"}) {
+                    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()(event, {});
+                    owner_.oweToInterface(event);
+                }
             }
         }
         // One row per player: a list this packet did not name may still
@@ -5046,11 +5050,14 @@ void SocialHandler::handleContactList(network::Packet& packet) {
     // (0x156, 0x157, 0x158 at 0x006b7dd0's end), and skips the raise for a list
     // whose rows still had a name query outstanding - the row's own query
     // callback raises it once the word arrives instead.
-    if (owner_.addonEventCallbackRef()) {
-        if (mask & 0x1) owner_.addonEventCallbackRef()("FRIENDLIST_UPDATE", {});
-        if (owner_.lastContactListMaskRef() & 0x2) owner_.addonEventCallbackRef()("IGNORELIST_UPDATE", {});
-        if (owner_.lastContactListMaskRef() & 0x4) owner_.addonEventCallbackRef()("MUTELIST_UPDATE", {});
-    }
+    // Owed as the pair above when no interface hears them.
+    const auto sayList = [this](const char* event) {
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()(event, {});
+        owner_.oweToInterface(event);
+    };
+    if (mask & 0x1) sayList("FRIENDLIST_UPDATE");
+    if (mask & 0x2) sayList("IGNORELIST_UPDATE");
+    if (mask & 0x4) sayList("MUTELIST_UPDATE");
 }
 
 void SocialHandler::handleFriendStatus(network::Packet& packet) {

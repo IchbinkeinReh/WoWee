@@ -1649,7 +1649,9 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
             // The login's SMSG_INIT_WORLD_STATES comes after the player's
             // creation and before the world entry list: its
             // UPDATE_WORLD_STATES, lost to no interface, said now - once per
-            // world state packet that raised one, as 12340 hears them.
+            // world state packet that raised one, as 12340 hears them - and
+            // with them, in the order they came, the login's contact list's
+            // calendar pairs and list events (0x006b7dd0, V840).
             gameHandler_->sayWorldStatesUnheard();
             addonManager_->fireEvent("SPELLS_CHANGED");
             if (!gameHandler_->getCompanions(true).empty() || !gameHandler_->getCompanions(false).empty())

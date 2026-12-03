@@ -3401,6 +3401,24 @@ TEST_CASE("A contact list's ignore rows rebuild the calendar (0x006b7dd0)", "[re
     ui.run("cal = {}");
     list(1, {{0xA, 0x1}, {0xB, 0x2}});
     CHECK(ui.is("#cal == 0"));
+    // V840: said with no interface loaded (WoWee loads it after the login's
+    // list; 12340's is there before the world entry), the pairs and the list
+    // events are owed and said again once, in the order they came.
+    ui.run("cal = {} local l = CreateFrame('Frame') l:RegisterEvent('FRIENDLIST_UPDATE') "
+           "l:RegisterEvent('IGNORELIST_UPDATE') l:SetScript('OnEvent', function(_, e) cal[#cal + 1] = e end)");
+    s.handler().sayWorldStatesUnheard();
+    CHECK(ui.is("#cal == 7 and cal[1] == 'CALENDAR_UPDATE_EVENT_LIST' and "
+                "cal[4] == 'CALENDAR_UPDATE_PENDING_INVITES' and cal[5] == 'FRIENDLIST_UPDATE' and "
+                "cal[6] == 'IGNORELIST_UPDATE' and cal[7] == 'FRIENDLIST_UPDATE'"));
+    s.handler().sayWorldStatesUnheard();
+    CHECK(ui.is("#cal == 7"));
+    // Heard at once: nothing owed.
+    s.handler().setInterfaceLoaded(true);
+    ui.run("cal = {}");
+    list(2, {{0xD, 0x2}});
+    CHECK(ui.is("#cal == 3 and cal[3] == 'IGNORELIST_UPDATE'"));
+    s.handler().sayWorldStatesUnheard();
+    CHECK(ui.is("#cal == 3"));
 }
 
 // AddChatWindowChannel (0x00501db0) reads two arguments; a name with no

@@ -28,16 +28,22 @@ void GameHandler::sayWorldStates() {
     // 12340 has FrameXML loaded before the world entry, so the login's
     // SMSG_INIT_WORLD_STATES (0x00526530 case 0x2c2) is heard; here the
     // interface is loaded after it at every login (a relog unloads it), and
-    // the event went to no one (V829 (c)). Counted, to be said as often once
+    // the event went to no one (V829 (c)). Owed, to be said as often once
     // the interface is there (sayWorldStatesUnheard): 12340 hears one per
     // packet - the login's INIT and each single update after it.
-    if (!interfaceLoaded_) ++worldStatesUnheard_;
+    oweToInterface("UPDATE_WORLD_STATES");
     fireAddonEvent("UPDATE_WORLD_STATES", {});
 }
 
+void GameHandler::oweToInterface(const char* event) {
+    // Bounded: a client that never loads an interface keeps no endless list.
+    constexpr size_t kMostOwed = 1024;
+    if (!interfaceLoaded_ && unheardEvents_.size() < kMostOwed) unheardEvents_.emplace_back(event);
+}
+
 void GameHandler::sayWorldStatesUnheard() {
-    const uint32_t owed = std::exchange(worldStatesUnheard_, 0u);
-    for (uint32_t i = 0; i < owed; ++i) fireAddonEvent("UPDATE_WORLD_STATES", {});
+    const std::vector<std::string> owed = std::exchange(unheardEvents_, {});
+    for (const std::string& event : owed) fireAddonEvent(event, {});
 }
 
 void GameHandler::loadWorldStateUi() {
