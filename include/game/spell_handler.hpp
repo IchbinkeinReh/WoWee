@@ -102,6 +102,12 @@ public:
     bool playerAuraAffects(uint32_t auraType, uint32_t spellId) const;
     /// The player's cast of a spell at an item (CMSG_CAST_SPELL, item target).
     void castSpellAtItem(uint32_t spellId, uint64_t itemGuid) { sendPlayerCast(spellId, 0, itemGuid); }
+    /// The player's waiting spell sent at the trade window's untraded slot
+    /// (0x0080ac90 with targets 0x1000 / slot 6) - a cast like any other:
+    /// its own cast count (0x00805010), pending, UNIT_SPELLCAST_SENT.
+    void castSpellAtTradeSlot(uint32_t spellId) { sendPlayerCast(spellId, 0, 0, true); }
+    /// The cast count of the player's last cast sent.
+    uint8_t lastCastCount() const { return castCount_; }
     /// A pet's spell cast by the pet itself (0x005d4210 -> 0x0080cce0,
     /// CMSG_PET_CAST_SPELL): at a place it waits for one, as the player's do.
     void castPetSpell(uint64_t caster, uint32_t spellId, uint64_t targetGuid);
@@ -1304,8 +1310,8 @@ private:
     /// CMSG_PET_CAST_SPELL at a unit or at none (0x0080ac90).
     void sendPetCast(uint32_t spellId, uint64_t caster, uint64_t target);
     /// CMSG_CAST_SPELL from the player at a unit, at none, or at an item
-    /// (0x0080ac90).
-    void sendPlayerCast(uint32_t spellId, uint64_t target, uint64_t item = 0);
+    /// (0x0080ac90), or at the trade window's untraded slot.
+    void sendPlayerCast(uint32_t spellId, uint64_t target, uint64_t item = 0, bool atTradeSlot = false);
     /// 0x0080c790: the weapon in hand the player's spell with Attributes
     /// 0x200 puts its temporary enchantment on, 0 for none.
     uint64_t enchantWeapon(uint32_t spellId) const;

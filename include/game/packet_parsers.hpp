@@ -100,8 +100,8 @@ public:
 
     /** Build CMSG_CAST_SPELL with SpellCastTargets targeting an item - Disenchant,
      *  Prospecting, Milling and the enchant formulas. */
-    virtual network::Packet buildCastSpellOnItem(uint32_t spellId, uint64_t itemGuid) {
-        return CastSpellPacket::buildItemTarget(spellId, itemGuid, 0);
+    virtual network::Packet buildCastSpellOnItem(uint32_t spellId, uint64_t itemGuid, uint8_t castCount) {
+        return CastSpellPacket::buildItemTarget(spellId, itemGuid, castCount);
     }
 
     /** Build CMSG_USE_ITEM (WotLK default: bag + slot + castCount + spellId + itemGuid + glyphIndex + castFlags + targets)

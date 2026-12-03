@@ -3257,7 +3257,15 @@ bool InventoryHandler::castPendingAtTradeSlot(bool endOnceSent) {
     auto* spells = owner_.getSpellHandler();
     uint8_t castCount = 0;
     if (pending.fromSpell) {
-        owner_.getSocket()->send(CastSpellPacket::buildTradeItemTarget(pending.spellId, 0));
+        // The waiting spell's record (0x00d3f4e4) is sent by 0x0080ac90 as any
+        // cast: its own count, pending, UNIT_SPELLCAST_SENT (was count 0 and
+        // nothing kept, so the realm's answer matched no pending cast).
+        if (spells) {
+            spells->castSpellAtTradeSlot(pending.spellId);
+            castCount = spells->lastCastCount();
+        } else {
+            owner_.getSocket()->send(CastSpellPacket::buildTradeItemTarget(pending.spellId, 0));
+        }
     } else {
         // An item's use carries the same targets after its own header; the
         // builder writes the mask alone when nothing else is named, and the
@@ -3528,10 +3536,13 @@ void InventoryHandler::completeItemUseOnItem(uint64_t targetItemGuid, bool confi
     pendingItemTarget_.reset();
 
     if (pending.fromSpell) {
-        auto packet = owner_.getPacketParsers()
-            ? owner_.getPacketParsers()->buildCastSpellOnItem(pending.spellId, targetItemGuid)
-            : CastSpellPacket::buildItemTarget(pending.spellId, targetItemGuid, 0);
-        owner_.getSocket()->send(packet);
+        // 0x0080ac90 as for any cast: the record's own count, pending,
+        // UNIT_SPELLCAST_SENT, the global cooldown (was count 0, nothing kept).
+        if (auto* spells = owner_.getSpellHandler()) {
+            spells->castSpellAtItem(pending.spellId, targetItemGuid);
+        } else {
+            owner_.getSocket()->send(CastSpellPacket::buildItemTarget(pending.spellId, targetItemGuid, 0));
+        }
         LOG_INFO("Casting ", pending.itemName, " (spell ", pending.spellId, ") on item 0x",
                  std::hex, targetItemGuid, std::dec);
         return;

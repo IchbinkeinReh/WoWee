@@ -3130,7 +3130,7 @@ void SpellHandler::readyPlayerForCast(uint32_t spellId) {
     }
 }
 
-void SpellHandler::sendPlayerCast(uint32_t spellId, uint64_t target, uint64_t item) {
+void SpellHandler::sendPlayerCast(uint32_t spellId, uint64_t target, uint64_t item, bool atTradeSlot) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     // 0x0080ac90 -> 0x00803500: nothing to dispel or steal, said through
     // 0x00808200 and not sent.
@@ -3172,13 +3172,17 @@ void SpellHandler::sendPlayerCast(uint32_t spellId, uint64_t target, uint64_t it
     }
 
     network::Packet aimed;
-    const TrajectoryCast how =
-        item == 0 ? buildTrajectoryCast(spellId, owner_.getPlayerGuid(), target, aimed) : TrajectoryCast::NotAimed;
+    const TrajectoryCast how = item == 0 && !atTradeSlot
+        ? buildTrajectoryCast(spellId, owner_.getPlayerGuid(), target, aimed) : TrajectoryCast::NotAimed;
     // Parked: sent when its held missile is let go (0x0080de60).
     if (how == TrajectoryCast::Refused || how == TrajectoryCast::Parked) return;
+    // Every cast record has its count from the moment it is made (0x00805010
+    // through 0x0080cce0), and 0x0080ac90 writes it whatever the targets - an
+    // item, or the trade slot (0x1000, slot 6), too.
     auto packet = how == TrajectoryCast::Built ? aimed
+        : atTradeSlot ? CastSpellPacket::buildTradeItemTarget(spellId, nextCastCount())
         : item != 0
-        ? (owner_.getPacketParsers() ? owner_.getPacketParsers()->buildCastSpellOnItem(spellId, item)
+        ? (owner_.getPacketParsers() ? owner_.getPacketParsers()->buildCastSpellOnItem(spellId, item, nextCastCount())
                                      : CastSpellPacket::buildItemTarget(spellId, item, nextCastCount()))
         : owner_.getPacketParsers()
         ? owner_.getPacketParsers()->buildCastSpell(spellId, target, nextCastCount())

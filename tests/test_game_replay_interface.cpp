@@ -8981,13 +8981,24 @@ TEST_CASE("ReplaceTradeEnchant ends the cast it sent (0x0080c5f0)", "[replay][in
     constexpr uint32_t kEnchant = 13890;
     gh.spellNameCacheRef()[kEnchant].name = "Enchant";
     Interface ui(s);
-    ui.run("quiet = {} local f = CreateFrame('Frame') f:RegisterEvent('UNIT_SPELLCAST_FAILED_QUIET') "
-           "f:SetScript('OnEvent', function(self, e, u, name) quiet[#quiet + 1] = u .. '/' .. name end)");
+    ui.run("quiet = {} sent = 0 local f = CreateFrame('Frame') f:RegisterEvent('UNIT_SPELLCAST_FAILED_QUIET') "
+           "f:RegisterEvent('UNIT_SPELLCAST_SENT') "
+           "f:SetScript('OnEvent', function(self, e, u, name) "
+           "if e == 'UNIT_SPELLCAST_SENT' then sent = sent + 1 else quiet[#quiet + 1] = u .. '/' .. name end end)");
     gh.beginSpellItemTargeting(kEnchant, "Enchant");
     ui.run("ReplaceTradeEnchant()");
-    CHECK(s.sent().of(Opcode::CMSG_CAST_SPELL).size() == 1);
+    REQUIRE(s.sent().of(Opcode::CMSG_CAST_SPELL).size() == 1);
     CHECK(s.sent().of(Opcode::CMSG_CANCEL_CAST).empty());
     CHECK(ui.is("#quiet == 1 and quiet[1] == 'player/Enchant'"));
+    // Sent by 0x0080ac90 as any cast: the record's own count (0x00805010
+    // never hands out 0), UNIT_SPELLCAST_SENT, then the trade slot targets.
+    auto p = s.sent().of(Opcode::CMSG_CAST_SPELL).front();
+    p.setReadPos(0);
+    CHECK(p.readUInt8() != 0);
+    CHECK(p.readUInt32() == kEnchant);
+    CHECK(p.readUInt8() == 0);
+    CHECK(p.readUInt32() == 0x1000u);
+    CHECK(ui.is("sent == 1"));
     // Nothing waits any more: a second Yes sends nothing.
     ui.run("ReplaceTradeEnchant()");
     CHECK(s.sent().of(Opcode::CMSG_CAST_SPELL).size() == 1);
