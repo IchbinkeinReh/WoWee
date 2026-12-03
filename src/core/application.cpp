@@ -2926,9 +2926,15 @@ void Application::run() {
                     if (renderer && renderer->getCamera() && newHeight > 0) {
                         renderer->getCamera()->setAspectRatio(static_cast<float>(newWidth) / newHeight);
                     }
-                    // Notify addons so UI layouts can adapt to the new size
-                    if (addonManager_)
-                        addonManager_->fireEvent("DISPLAY_SIZE_CHANGED");
+                    // The client says the new size (0x005240e0) unless "Use UI
+                    // Scale" is on: then it only sets the scale again.
+                    if (addonManager_) {
+                        auto* engine = addonManager_->getLuaEngine();
+                        if (!engine || engine->widgets().screenChangeSaysDisplaySize(
+                                           static_cast<float>(newWidth), static_cast<float>(newHeight))) {
+                            addonManager_->fireEvent("DISPLAY_SIZE_CHANGED");
+                        }
+                    }
                 }
             }
             // Typed text, when an edit box is listening for it - or, when none

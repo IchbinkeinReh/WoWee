@@ -1644,6 +1644,14 @@ public:
         return s;
     }
 
+    /// Whether a new screen size raises DISPLAY_SIZE_CHANGED (0x005240e0, its
+    /// only raise): not while "Use UI Scale" is on and the chosen scale,
+    /// capped for that screen, is at least 0.64 - then the client only sets
+    /// the scale again (0x00513240) and returns.
+    [[nodiscard]] bool screenChangeSaysDisplaySize(float pixelW, float pixelH) const {
+        return userScaleIsDefault_ || narrowAspectCap(chosenUserScale_, pixelW, pixelH) < 0.64f;
+    }
+
     /// Whether UPDATE_FLOATING_CHAT_WINDOWS is due: the scale was set, or the
     /// screen changed size (0x00513240, 0x0051fb80). Taken once.
     bool takeFloatingChatUpdateDue() {

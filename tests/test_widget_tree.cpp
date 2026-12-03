@@ -3797,6 +3797,22 @@ TEST_CASE("Setting the scale or resizing asks for the floating chat windows", "[
     REQUIRE(tree.takeFloatingChatUpdateDue());
 }
 
+TEST_CASE("A new screen size says DISPLAY_SIZE_CHANGED only without a chosen UI scale", "[widget][scale]") {
+    // 0x005240e0: with useUiScale on and the (capped) scale at least 0.64 the
+    // scale is set again and no event follows.
+    WidgetTree tree;
+    tree.setFitScaleByDefault(false);
+    tree.layout(kScreenW, kScreenH);
+    REQUIRE(tree.screenChangeSaysDisplaySize(1920.0f, 1080.0f));
+    tree.setUserScale(0.8f);
+    REQUIRE_FALSE(tree.screenChangeSaysDisplaySize(1920.0f, 1080.0f));
+    REQUIRE_FALSE(tree.screenChangeSaysDisplaySize(1280.0f, 1024.0f));
+    // Capped below 0.64 on a very narrow screen: the event path.
+    REQUIRE(tree.screenChangeSaysDisplaySize(600.0f, 800.0f));
+    tree.useDefaultUserScale();
+    REQUIRE(tree.screenChangeSaysDisplaySize(1920.0f, 1080.0f));
+}
+
 // MIRROR_TIMER_STOP hides MirrorTimer1 and lets its timer go in one breath;
 // its OnUpdate ran once more that frame, on the visibility the last layout
 // left, and raised.
