@@ -3246,7 +3246,7 @@ void InventoryHandler::clickPartnerNonTradedSlot() {
     castPendingAtTradeSlot();
 }
 
-bool InventoryHandler::castPendingAtTradeSlot() {
+bool InventoryHandler::castPendingAtTradeSlot(bool endOnceSent) {
     if (!isAwaitingItemTarget() || !owner_.getSocket()) return false;
     const PendingItemTarget pending = *pendingItemTarget_;
     pendingItemTarget_.reset();
@@ -3254,14 +3254,15 @@ bool InventoryHandler::castPendingAtTradeSlot() {
     // is the trade slot rather than an item - TrinityCore and its kin look the
     // item up in the partner's half by that number.
     constexpr uint32_t kTargetFlagTradeItem = 0x1000;
+    auto* spells = owner_.getSpellHandler();
+    uint8_t castCount = 0;
     if (pending.fromSpell) {
         owner_.getSocket()->send(CastSpellPacket::buildTradeItemTarget(pending.spellId, 0));
     } else {
         // An item's use carries the same targets after its own header; the
         // builder writes the mask alone when nothing else is named, and the
         // slot follows it.
-        auto* spells = owner_.getSpellHandler();
-        const uint8_t castCount = spells ? spells->nextCastCount() : 0;
+        castCount = spells ? spells->nextCastCount() : 0;
         network::Packet packet = UseItemPacket::build(pending.bag, pending.slot, pending.itemGuid,
                                                       pending.spellId, 0, 0, 0, 0,
                                                       kTargetFlagTradeItem, castCount);
@@ -3273,6 +3274,14 @@ bool InventoryHandler::castPendingAtTradeSlot() {
     }
     LOG_INFO("Casting ", pending.itemName, " (spell ", pending.spellId,
              ") at the trade window's untraded slot");
+    // ReplaceTradeEnchant's 0x0080c5f0 then ends the cast it sent:
+    // 0x00806200(cast, 0, 0, 0x1b) - no CMSG_CANCEL_CAST, the trade skill
+    // repeat left alone, UNIT_SPELLCAST_FAILED_QUIET for the player
+    // (0x007fecc0) and the pending cast gone (0x008054f0).
+    if (endOnceSent && spells) {
+        spells->raiseCastEnd(owner_.getPlayerGuid(), castCount, pending.spellId, 0x1b);
+        spells->pendingCastEnded(castCount);
+    }
     return true;
 }
 

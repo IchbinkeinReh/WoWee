@@ -8970,6 +8970,29 @@ TEST_CASE("the auto-repeat stop ends its spell's pending cast (0x00806440)", "[r
     CHECK(ui.is("#quiet == 1"));
 }
 
+// ReplaceTradeEnchant (0x00510b80 -> 0x0080c5f0) sends the waiting spell at
+// the trade slot, then ends it on the client's side: 0x00806200(cast, 0, 0,
+// 0x1b) - FAILED_QUIET for the player, no CMSG_CANCEL_CAST.
+TEST_CASE("ReplaceTradeEnchant ends the cast it sent (0x0080c5f0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    auto& gh = s.handler();
+    constexpr uint32_t kEnchant = 13890;
+    gh.spellNameCacheRef()[kEnchant].name = "Enchant";
+    Interface ui(s);
+    ui.run("quiet = {} local f = CreateFrame('Frame') f:RegisterEvent('UNIT_SPELLCAST_FAILED_QUIET') "
+           "f:SetScript('OnEvent', function(self, e, u, name) quiet[#quiet + 1] = u .. '/' .. name end)");
+    gh.beginSpellItemTargeting(kEnchant, "Enchant");
+    ui.run("ReplaceTradeEnchant()");
+    CHECK(s.sent().of(Opcode::CMSG_CAST_SPELL).size() == 1);
+    CHECK(s.sent().of(Opcode::CMSG_CANCEL_CAST).empty());
+    CHECK(ui.is("#quiet == 1 and quiet[1] == 'player/Enchant'"));
+    // Nothing waits any more: a second Yes sends nothing.
+    ui.run("ReplaceTradeEnchant()");
+    CHECK(s.sent().of(Opcode::CMSG_CAST_SPELL).size() == 1);
+}
+
 // ResetChatWindows (0x00501f00): the colour table back to its defaults, then
 // UPDATE_CHAT_WINDOWS and after it every type's UPDATE_CHAT_COLOR and
 // UPDATE_CHAT_COLOR_NAME_BY_CLASS - no UPDATE_FLOATING_CHAT_WINDOWS (that is

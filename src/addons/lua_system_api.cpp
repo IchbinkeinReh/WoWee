@@ -10767,10 +10767,11 @@ void registerSystemLuaAPI(lua_State* L) {
         }},
                 // ReplaceTradeEnchant() (0x00510b80 -> 0x0080c5f0): the Yes
                 // on TRADE_REPLACE_ENCHANT. The spell is still waiting for its
-                // item, and goes at the trade window's untraded slot now.
+                // item, and goes at the trade window's untraded slot now -
+                // then ends on the client's side (0x00806200(cast, 0, 0, 0x1b)).
                 {"ReplaceTradeEnchant", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            if (auto* inv = gh ? gh->getInventoryHandler() : nullptr) inv->castPendingAtTradeSlot();
+            if (auto* inv = gh ? gh->getInventoryHandler() : nullptr) inv->castPendingAtTradeSlot(true);
             return 0;
         }},
                 // IsPartyLeader() - whether *this* player leads the group.

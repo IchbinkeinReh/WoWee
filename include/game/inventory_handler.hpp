@@ -431,8 +431,10 @@ public:
     /// 0x0080c5f0, which ReplaceTradeEnchant also runs: the waiting spell sent
     /// at the trade window's slot 6 (TARGET_FLAG_TRADE_ITEM 0x1000, the slot
     /// number where the item's guid would go), the server finding the item in
-    /// the partner's half. False with nothing waiting.
-    bool castPendingAtTradeSlot();
+    /// the partner's half. False with nothing waiting. `endOnceSent` is
+    /// ReplaceTradeEnchant's (0x0080c5f0): the cast it sent then ends through
+    /// 0x00806200(cast, 0, 0, 0x1b), UNIT_SPELLCAST_FAILED_QUIET untold.
+    bool castPendingAtTradeSlot(bool endOnceSent = false);
 
     /// EquipPendingItem / CancelPendingEquip (0x006e01a0): the queue entry at
     /// `index`, replayed confirmed or let go, and then emptied.
