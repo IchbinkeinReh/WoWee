@@ -2249,11 +2249,13 @@ void GameHandler::registerCoreOpcodes() {
         // unknown guid and the line is simply never made, so nothing is printed
         // here either. The marked unit's name is what the client reads off its
         // own handle for that guid, UNKNOWNOBJECT where there is none.
+        // No line at all for a marked unit this client holds no object for
+        // (0x0050b0f0 asks 0x004d4db0(target, unit) first and returns).
         if (rtu.fullList || rtu.whoGuid == 0) return;
         const std::string setter = lookupName(rtu.whoGuid);
         if (setter.empty()) return;
         for (const auto& [icon, guid] : rtu.marks) {
-            if (guid == 0) continue;
+            if (guid == 0 || !getEntityManager().getEntity(guid)) continue;
             std::string target = lookupName(guid);
             if (target.empty()) target = interfaceString("UNKNOWNOBJECT", "Unknown");
             addLocalChatLine(ChatType::TARGETICONS,
