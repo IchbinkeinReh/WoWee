@@ -834,6 +834,16 @@ constexpr SettingDesc kSchema[] = {
      "steps away. Costs a little on close-up surfaces. The Low preset\n"
      "and phones always draw Bilinear.",
      "Bilinear|Smooth", 1},
+    // The interface scale off the original client's Resolution page, now
+    // that the page is not offered (user, 2026-12-03). Kept as its CVars:
+    // SetCVar applies them to the interface (useUiScale off is the client's
+    // own scale for the screen), and the page's range was 0.64 to 1.
+    {"useuiscale", "Use interface scale", SettingKind::Bool, 0, 0, 0, "Display", "Interface scale",
+     "Scale the game's interface by the value below. Off, it takes\n"
+     "the size the game picks for the screen.", "", 0, "", "cvar:useUiScale"},
+    {"uiscale", "Interface scale", SettingKind::Float, 0.64f, 1.0f, 0.01f, "Display", "",
+     "How large the game's interface is drawn, as the original\n"
+     "client's interface scale (uiscale).", "", 1, "useuiscale", "cvar:uiscale"},
 
     // ------------------------------------------------------------------ Camera
     // Vertical, as the projection takes it. The client's is fixed: its camera

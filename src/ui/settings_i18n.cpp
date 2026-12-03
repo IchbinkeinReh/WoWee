@@ -695,6 +695,16 @@ constexpr SettingGerman kGerman[] = {
      "ist die des ursprünglichen Spiels; Weich rundet die kantigen Stufen ab. Kostet auf nahen "
      "Flächen etwas. Die Stufe Niedrig und Telefone zeichnen immer Bilinear.",
      "Bilinear|Weich", nullptr, nullptr},
+    {"useuiscale",
+     "UI-Skalierung verwenden",
+     "Die Oberfläche des Spiels um den Wert darunter skalieren. Aus nimmt sie die Größe, die das "
+     "Spiel für den Bildschirm wählt.",
+     nullptr, nullptr, nullptr},
+    {"uiscale",
+     "UI-Skalierung",
+     "Wie groß die Oberfläche des Spiels gezeichnet wird, wie die UI-Skalierung des "
+     "ursprünglichen Clients (uiscale).",
+     nullptr, nullptr, nullptr},
     {"fov",
      "Sichtfeld",
      "Wie hoch das Bild ist, das die Kamera erfasst, in Grad. 54 zeigt der ursprüngliche Client; "
@@ -1467,6 +1477,7 @@ constexpr Pair kSections[] = {
     {"Health and power numbers", "Zahlen zu Gesundheit und Macht"},
     {"Input", "Eingabe"},
     {"Intensity and reach", "Stärke und Reichweite"},
+    {"Interface scale", "UI-Skalierung"},
     {"Interiors, ray traced", "Innenräume, Raytracing"},
     {"Light", "Licht"},
     {"Lighting", "Beleuchtung"},

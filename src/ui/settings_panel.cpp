@@ -796,9 +796,12 @@ std::vector<std::string> storeValues(const SettingDesc& d) {
     }
 }
 
-/// The row's value as the settings read it: the index for an Enum.
+/// The row's value as the settings read it: the index for an Enum, the
+/// number itself for a Float.
 std::string graphicsCVarValue(const SettingDesc& d) {
     const std::string cvar = std::string(d.store).substr(5);
+    if (d.kind == SettingKind::Float)
+        return addons::storedCVarValue(cvar, settingNumberText(d.defaultValue));
     const auto values = storeValues(d);
     const int byDefault = static_cast<int>(std::lround(d.defaultValue));
     const std::string fallback = values.empty() || byDefault < 0 || byDefault >= static_cast<int>(values.size())
@@ -810,14 +813,24 @@ std::string graphicsCVarValue(const SettingDesc& d) {
     return std::to_string(std::atoi(raw.c_str()));
 }
 
-/// Written to the store as the interface's control wrote it.
-void setGraphicsCVarValue(const SettingDesc& d, double v) {
-    const int index = static_cast<int>(std::lround(v));
-    const auto values = storeValues(d);
-    const std::string out = index >= 0 && index < static_cast<int>(values.size())
-                                ? values[static_cast<std::size_t>(index)]
-                                : std::to_string(index);
-    addons::setStoredCVar(std::string(d.store).substr(5), out);
+/// Written as the interface's control wrote it: through the interface's own
+/// SetCVar while it is up, so what that CVar does on a write happens here too
+/// (the interface scale applies at once), and to the store either way.
+void setGraphicsCVarValue(const SettingDesc& d, double v, addons::AddonManager* interface) {
+    std::string out;
+    if (d.kind == SettingKind::Float) {
+        out = settingNumberText(v);
+    } else {
+        const int index = static_cast<int>(std::lround(v));
+        const auto values = storeValues(d);
+        out = index >= 0 && index < static_cast<int>(values.size())
+                  ? values[static_cast<std::size_t>(index)]
+                  : std::to_string(index);
+    }
+    const std::string cvar = std::string(d.store).substr(5);
+    if (interface && interface->isInitialized())
+        interface->runInterfaceCommand("SetCVar(\"" + cvar + "\", \"" + out + "\")");
+    addons::setStoredCVar(cvar, out);
 }
 
 }  // namespace
@@ -2059,7 +2072,7 @@ bool SettingsPanel::setSettingValue(const std::string& key, const std::string& v
         return true;
     }
     if (const SettingDesc* d = graphicsCVarRow(key)) {
-        setGraphicsCVarValue(*d, clampedToSchema(key, v));
+        setGraphicsCVarValue(*d, clampedToSchema(key, v), services_.addonManager);
         return true;
     }
     if (const ChatFieldBinding* c = findChatFieldBinding(key)) {
