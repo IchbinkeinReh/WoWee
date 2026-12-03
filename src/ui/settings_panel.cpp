@@ -895,8 +895,6 @@ void SettingsPanel::drawSchemaCategory(const char* category,
                 int v = std::atoi(current.c_str());
                 if (ImGui::SliderInt(label.c_str(), &v, static_cast<int>(d.minValue),
                                      static_cast<int>(d.maxValue))) {
-                    // Held: the value is kept, the trace waits for the release.
-                    if (std::string(d.key) == "rttracescale") rtTraceScaleEditing_ = ImGui::IsItemActive();
                     changed = setSettingValue(d.key, std::to_string(v));
                 }
                 break;
@@ -947,13 +945,6 @@ void SettingsPanel::drawSchemaCategory(const char* category,
         if (std::string(d.key) == "windowuiscale") {
             if (ImGui::IsItemActive()) windowUiScaleEditing_ = true;
             if (ImGui::IsItemDeactivatedAfterEdit()) windowUiScaleEditing_ = false;
-        }
-        // The trace resolution remakes the trace's images: once, as the
-        // slider is let go.
-        if (std::string(d.key) == "rttracescale" && ImGui::IsItemDeactivated() && rtTraceScaleEditing_) {
-            rtTraceScaleEditing_ = false;
-            if (services_.renderer)
-                services_.renderer->setRtTraceScale(wowee::rendering::rt_trace::scaleOf(pendingRtTraceScale));
         }
         if (unavailable && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
             // The reason first: it is why the control will not move.
@@ -1023,6 +1014,15 @@ void SettingsPanel::restoreSchemaDefaults(const char* category) {
         if (d.store[0] != '\0') continue;
         setSettingValue(d.key, settingNumberText(d.defaultValue));
     }
+}
+
+void SettingsPanel::applyPendingRtTraceScale() {
+    if (!rtTraceScaleDue_ || !services_.renderer) return;
+    // A slider still held - ImGui's own or the interface options' (FrameXML
+    // is fed the same mouse) - keeps it waiting.
+    if (ImGui::GetCurrentContext() && (ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::IsAnyItemActive())) return;
+    rtTraceScaleDue_ = false;
+    services_.renderer->setRtTraceScale(wowee::rendering::rt_trace::scaleOf(pendingRtTraceScale));
 }
 
 void SettingsPanel::applyWindowUiScale() {
@@ -1838,11 +1838,11 @@ void SettingsPanel::applySettingSideEffects(const std::string& key) {
     } else if (key == "raytracedlighting") {
         if (renderer) renderer->setRtLightingMode(pendingRtLighting);
     } else if (key == "rttracescale") {
-        // While the slider is held only the value moves; the trace follows
-        // as it is let go (renderSettingRows), so its images are made once.
+        // Only the value moves here; the trace follows once no mouse button
+        // holds a slider (applyPendingRtTraceScale), so a drag on either
+        // settings page makes its images once.
         pendingRtTraceScale = wowee::rendering::rt_trace::clampPercent(pendingRtTraceScale);
-        if (renderer && !rtTraceScaleEditing_)
-            renderer->setRtTraceScale(wowee::rendering::rt_trace::scaleOf(pendingRtTraceScale));
+        rtTraceScaleDue_ = true;
     } else if (key == "rtsoftlamps") {
         if (renderer) renderer->setRtSoftLamps(pendingRtSoftLamps);
     } else if (key == "rtrealisticfalloff") {

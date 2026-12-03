@@ -480,6 +480,9 @@ public:
 
     /// Apply the persisted global ImGui window scale without compounding ratios.
     void applyWindowUiScale();
+    /// Once a frame: a trace resolution set since, given to the renderer
+    /// when no mouse button holds a slider any more.
+    void applyPendingRtTraceScale();
 
     /// Return the platform-specific settings file path
     static std::string getSettingsPath();
@@ -496,9 +499,11 @@ private:
     ChatSettings* chatSettings_ = nullptr;      // Owned by ChatPanel, not by this
     float appliedWindowUiScale_ = 1.0f;
     bool windowUiScaleEditing_ = false;
-    /// The trace resolution slider held: its images are made again once,
-    /// when it is let go, not at every step of the drag.
-    bool rtTraceScaleEditing_ = false;
+    /// A trace resolution set and not yet given to the renderer: it goes
+    /// once the mouse button is up (applyPendingRtTraceScale), so a slider
+    /// drag - in this window or on the interface options' WoWee page - makes
+    /// the trace images again once, at the release, not at every step.
+    bool rtTraceScaleDue_ = false;
 
     // Keybinding customization (private - only used in Controls tab)
     int pendingRebindAction_ = -1;  // -1 = not rebinding, otherwise action index
