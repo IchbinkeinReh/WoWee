@@ -249,11 +249,12 @@ constexpr SettingGerman kGerman[] = {
      "der Grafikkarte, wo sie es hat, und sonst einen Rechenweg; jede Stufe kostet Bildrate, der "
      "Rechenweg mehr. Charaktere werfen ihre Schatten weiter aus der Schattenkarte.",
      "Aus|Sonnenschatten|Schatten und Verdeckung|Schatten, Verdeckung und indirektes Licht", nullptr, nullptr},
-    {"rtfullres",
-     "Volle Auflösung (RT)",
-     "Jedes Pixel verfolgen statt eines von vieren. Etwa das Vierfache der Kosten. Dünne Blätter, "
-     "Gras, Pfähle und die Kanten der Dinge bekommen dann ihr eigenes verfolgtes Licht und ihren "
-     "eigenen Schatten, statt des Aussehens ohne Raytracing, wo die halbe Auflösung sie verfehlte.",
+    {"rttracescale",
+     "Verfolgungsauflösung (%)",
+     "Wie fein das Licht verfolgt wird, in Prozent der Bildgröße je Achse. 50 verfolgt einen Punkt "
+     "von vieren (Standard), 100 jedes Pixel bei etwa vierfachen Kosten; kleinere Werte kosten "
+     "weniger und machen verfolgtes Licht und Schatten weicher. Dünne Blätter, Gras, Pfähle und "
+     "Kanten bekommen ihr eigenes verfolgtes Licht, je höher der Wert.",
      nullptr, nullptr, nullptr},
     {"rtroomsun",
      "Sonne in Räumen",

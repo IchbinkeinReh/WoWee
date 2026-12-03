@@ -4,6 +4,7 @@
 // graphics preset logic.
 // ============================================================
 #include "rendering/rt_rays.hpp"
+#include "rendering/rt_trace_scale.hpp"
 #include "rendering/water_tessellation.hpp"
 #include "addons/addon_lua_snippets.hpp"
 #include "ui/graphics_choices.hpp"
@@ -894,6 +895,8 @@ void SettingsPanel::drawSchemaCategory(const char* category,
                 int v = std::atoi(current.c_str());
                 if (ImGui::SliderInt(label.c_str(), &v, static_cast<int>(d.minValue),
                                      static_cast<int>(d.maxValue))) {
+                    // Held: the value is kept, the trace waits for the release.
+                    if (std::string(d.key) == "rttracescale") rtTraceScaleEditing_ = ImGui::IsItemActive();
                     changed = setSettingValue(d.key, std::to_string(v));
                 }
                 break;
@@ -944,6 +947,13 @@ void SettingsPanel::drawSchemaCategory(const char* category,
         if (std::string(d.key) == "windowuiscale") {
             if (ImGui::IsItemActive()) windowUiScaleEditing_ = true;
             if (ImGui::IsItemDeactivatedAfterEdit()) windowUiScaleEditing_ = false;
+        }
+        // The trace resolution remakes the trace's images: once, as the
+        // slider is let go.
+        if (std::string(d.key) == "rttracescale" && ImGui::IsItemDeactivated() && rtTraceScaleEditing_) {
+            rtTraceScaleEditing_ = false;
+            if (services_.renderer)
+                services_.renderer->setRtTraceScale(wowee::rendering::rt_trace::scaleOf(pendingRtTraceScale));
         }
         if (unavailable && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
             // The reason first: it is why the control will not move.
@@ -1063,7 +1073,7 @@ constexpr const char* kGraphicsApplyKeys[] = {
     "animatedportraits",
     "fogskyblend", "fogstrength", "sharpstars", "lightshafts", "mistdensity", "sunshafts", "volumetriclight",
     "lensflare",
-    "screenglow", "raytracedlighting", "rtfullres", "rtsoftlamps", "rtrealisticfalloff", "rtpointselfshadow", "rtunitselfshadow", "rtroomsun", "rtminbrightness", "rtlightreach", "rtwater", "rtswimwaves", "interactivewater", "rtwaveamp", "rtwavefreq", "physwaves", "physwind", "weatherwaves", "watertess", "watertessdensity", "shorewaves", "ridewaves", "rtnormalkeep", "rtnormalface", "rteyebrighten", "rteyeseconds",
+    "screenglow", "raytracedlighting", "rttracescale", "rtsoftlamps", "rtrealisticfalloff", "rtpointselfshadow", "rtunitselfshadow", "rtroomsun", "rtminbrightness", "rtlightreach", "rtwater", "rtswimwaves", "interactivewater", "rtwaveamp", "rtwavefreq", "physwaves", "physwind", "weatherwaves", "watertess", "watertessdensity", "shorewaves", "ridewaves", "rtnormalkeep", "rtnormalface", "rteyebrighten", "rteyeseconds",
     "rteyesensitivity",
     "rtsunrays", "rtaorays", "rtpointrays", "rtbouncerays",
     // The Debug Graphics settings: each applies all of them.
@@ -1300,7 +1310,7 @@ constexpr FieldBinding kFieldBindings[] = {
     {.key = "lightshafts",    .asInt   = &SettingsPanel::pendingVolumetricFog},
     {.key = "volumetriclight", .asInt  = &SettingsPanel::pendingVolumetricLight},
     {.key = "raytracedlighting", .asInt = &SettingsPanel::pendingRtLighting},
-    {.key = "rtfullres", .asBool = &SettingsPanel::pendingRtFullRes},
+    {.key = "rttracescale", .asInt = &SettingsPanel::pendingRtTraceScale},
     {.key = "rtsoftlamps", .asBool = &SettingsPanel::pendingRtSoftLamps},
     {.key = "rtrealisticfalloff", .asBool = &SettingsPanel::pendingRtRealisticFalloff},
     {.key = "rtpointselfshadow", .asBool = &SettingsPanel::pendingRtPointSelfShadow},
@@ -1827,8 +1837,12 @@ void SettingsPanel::applySettingSideEffects(const std::string& key) {
         if (renderer) renderer->setVolumetricLightQuality(pendingVolumetricLight);
     } else if (key == "raytracedlighting") {
         if (renderer) renderer->setRtLightingMode(pendingRtLighting);
-    } else if (key == "rtfullres") {
-        if (renderer) renderer->setRtFullResolution(pendingRtFullRes);
+    } else if (key == "rttracescale") {
+        // While the slider is held only the value moves; the trace follows
+        // as it is let go (renderSettingRows), so its images are made once.
+        pendingRtTraceScale = wowee::rendering::rt_trace::clampPercent(pendingRtTraceScale);
+        if (renderer && !rtTraceScaleEditing_)
+            renderer->setRtTraceScale(wowee::rendering::rt_trace::scaleOf(pendingRtTraceScale));
     } else if (key == "rtsoftlamps") {
         if (renderer) renderer->setRtSoftLamps(pendingRtSoftLamps);
     } else if (key == "rtrealisticfalloff") {

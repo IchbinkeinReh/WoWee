@@ -2,18 +2,66 @@
 #include <catch_amalgamated.hpp>
 
 #include "rendering/rt_memory_guard.hpp"
+#include "rendering/rt_trace_scale.hpp"
 
 using namespace wowee::rendering::rt_memory;
 
 TEST_CASE("the estimate matches what /mem measured", "[rt_memory]") {
     // Orgrimmar at 1080p, 8x MSAA, Full mode, hardware tracer: 5.75 million
     // triangles, and /mem said 1122 MB on the GPU.
-    const Need n = estimate(5'750'000, 1920, 1080, 8, true, true, true);
+    const Need n = estimate(5'750'000, 1920, 1080, 8, 1.0f, true, true);
     CHECK(n.gpu / kMiB > 1050);
     CHECK(n.gpu / kMiB < 1200);
     // Half resolution, no MSAA, no probes: a phone's settings take far less.
-    const Need phone = estimate(5'750'000, 1280, 720, 1, false, false, false);
+    const Need phone = estimate(5'750'000, 1280, 720, 1, 0.5f, false, false);
     CHECK(phone.gpu < n.gpu * 6 / 10);
+}
+
+TEST_CASE("the trace images' share of the estimate goes with the trace scale squared", "[rt_memory]") {
+    const uint64_t pixels = 1920ull * 1080ull;
+    const uint64_t full = estimate(0, 1920, 1080, 1, 1.0f, false, false).gpu;
+    const uint64_t base = full - pixels * 82;  // what does not scale
+    CHECK(estimate(0, 1920, 1080, 1, 0.5f, false, false).gpu - base == pixels * 82 / 4);
+    const uint64_t tenth = estimate(0, 1920, 1080, 1, 0.1f, false, false).gpu - base;
+    CHECK(tenth > pixels * 82 / 101);
+    CHECK(tenth < pixels * 82 / 99);
+    CHECK(estimate(0, 1920, 1080, 1, 0.73f, false, false).gpu > estimate(0, 1920, 1080, 1, 0.5f, false, false).gpu);
+    // Out of the slider's range it is held to it.
+    CHECK(estimate(0, 1920, 1080, 1, 2.0f, false, false).gpu == full);
+    CHECK(estimate(0, 1920, 1080, 1, 0.0f, false, false).gpu == base + tenth);
+}
+
+TEST_CASE("the trace size per axis is the scene's times the scale, rounded up", "[rt_memory]") {
+    namespace rt = wowee::rendering::rt_trace;
+    // 50 % is the half resolution it always was: (size + 1) / 2.
+    for (uint32_t w : {1u, 2u, 1279u, 1280u, 1921u, 2559u}) {
+        INFO(w);
+        CHECK(rt::traceSize(w, 0.5f) == (w + 1) / 2);
+        CHECK(rt::traceSize(w, 1.0f) == w);
+    }
+    // A tenth of an odd size, rounded up so every pixel has a texel.
+    CHECK(rt::traceSize(1921, 0.1f) == 193);
+    CHECK(rt::traceSize(1079, 0.1f) == 108);
+    CHECK(rt::traceSize(1920, 0.1f) == 192);
+    CHECK(rt::traceSize(5, 0.1f) == 1);
+    CHECK(rt::traceSize(1, 0.1f) == 1);
+    CHECK(rt::traceSize(1001, 0.73f) == 731);
+    // Held to the slider's range.
+    CHECK(rt::traceSize(1000, 0.05f) == 100);
+    CHECK(rt::traceSize(1000, 1.5f) == 1000);
+}
+
+TEST_CASE("the trace resolution's percent and the old full-resolution switch", "[rt_memory][settings]") {
+    namespace rt = wowee::rendering::rt_trace;
+    CHECK(rt::percentFromFullResolution(true) == 100);
+    CHECK(rt::percentFromFullResolution(false) == 50);
+    CHECK(rt::clampPercent(5) == 10);
+    CHECK(rt::clampPercent(150) == 100);
+    CHECK(rt::clampPercent(73) == 73);
+    CHECK(rt::scaleOf(50) == 0.5f);
+    CHECK(rt::scaleOf(100) == 1.0f);
+    CHECK(rt::scaleOf(10) == Catch::Approx(0.1f));
+    CHECK(rt::kDefaultPercent == 50);
 }
 
 TEST_CASE("switching on is refused where the graphics budget will not hold it", "[rt_memory]") {

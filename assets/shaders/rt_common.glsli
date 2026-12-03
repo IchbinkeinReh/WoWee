@@ -147,20 +147,34 @@ vec3 rtSlopeNormal(vec3 p, float d, float dl, vec3 pl, float dr, vec3 pr, float 
 
 // The tracer's G-buffer texel, at trace resolution: octahedral normal in xy
 // (rebuilt from the depth), distance to the camera in z (0 for sky), and in
-// w which pixel of the 2x2 scene block it was taken from (0-3, x fastest),
-// plus 4 where that pixel is a surface of the tracing's (RT_GB_VALID in the
-// opaque G-buffer). The nearest such surface in the block is kept, or the
-// farthest on every other texel (rtTakesFarthest), so along an edge both
-// sides have texels of their own; a surface is always taken over the sky.
+// w which pixel of the scene block it was taken from - its offset from the
+// block's first pixel, x + 32 * y (rtGbufEncodeSub) - plus 1024 where that
+// pixel is a surface of the tracing's (RT_GB_VALID in the opaque G-buffer);
+// whole numbers below 2048, which RGBA16F holds exactly. The nearest such
+// surface in the block is kept, or the farthest on every other texel
+// (rtTakesFarthest), so along an edge both sides have texels of their own;
+// a surface is always taken over the sky.
 vec3 rtGbufNormal(vec4 g) { return rtOctDecode(g.xy); }
 float rtGbufDist(vec4 g) { return g.z; }
-int rtGbufSub(vec4 g) { return int(g.w + 0.5) & 3; }
-bool rtGbufValid(vec4 g) { return (int(g.w + 0.5) & 4) != 0; }
+ivec2 rtGbufSub(vec4 g) {
+    int v = int(g.w + 0.5);
+    return ivec2(v & 31, (v >> 5) & 31);
+}
+bool rtGbufValid(vec4 g) { return (int(g.w + 0.5) & 1024) != 0; }
+float rtGbufEncodeSub(ivec2 o, bool valid) { return float(o.x + 32 * o.y) + (valid ? 1024.0 : 0.0); }
 
-// How many scene pixels a trace texel stands for along each axis: 2 at half
-// resolution, 1 when every pixel is traced (RtLighting::setFullResolution).
-int rtBlockSize() {
-    return pass.extent.x * 1.5 > pass.sceneExtent.x ? 1 : 2;
+// How many scene pixels a trace texel stands for along each axis: the scene's
+// size over the trace's (RtLighting::setTraceScale) - 2 at half resolution,
+// 1 when every pixel is traced, about 10 at a tenth.
+vec2 rtBlockScale() {
+    return pass.sceneExtent.xy * pass.extent.zw;
+}
+
+// The scene pixels a texel's block spans on each axis, rounded up: 2 at half
+// resolution (also for an odd size), 1 at full, 2 at 73 %, 10 or 11 at 10 %.
+// Neighbouring blocks may share a pixel where the scale is not whole.
+ivec2 rtBlockDims() {
+    return max(ivec2(ceil(rtBlockScale() - 0.001)), ivec2(1));
 }
 
 // The first scene pixel of trace texel px's block.
@@ -170,8 +184,7 @@ ivec2 rtBlockBase(ivec2 px) {
 
 // The scene pixel a G-buffer texel stands for.
 ivec2 rtGbufPixel(vec4 g, ivec2 px) {
-    int sub = rtGbufSub(g);
-    return rtBlockBase(px) + ivec2(sub & 1, sub >> 1);
+    return rtBlockBase(px) + rtGbufSub(g);
 }
 
 // World position a G-buffer texel stands for.

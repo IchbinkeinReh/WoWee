@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <future>
@@ -76,13 +77,13 @@ public:
 
     void setMode(Mode mode) { mode_ = mode; }
     [[nodiscard]] Mode mode() const { return mode_; }
-    /// Trace every scene pixel instead of one per 2x2 block (Settings > Ray
-    /// Tracing). About four times the trace's cost, and every pixel finds
-    /// its own surface - thin foliage, poles, edges - instead of falling back
-    /// to the look without the tracing. The images follow on the next
-    /// prepare().
-    void setFullResolution(bool full) { fullResolution_ = full; }
-    [[nodiscard]] bool fullResolution() const { return fullResolution_; }
+    /// The trace's size per axis as a fraction of the scene's, 0.1 to 1
+    /// (Settings > Ray Tracing, "Trace resolution"; rt_trace_scale.hpp): 0.5
+    /// one texel per 2x2 block, 1 every pixel - the cost grows with its
+    /// square, and at 1 every pixel finds its own surface (thin foliage,
+    /// poles, edges). The images follow on the next prepare().
+    void setTraceScale(float scale) { traceScale_ = std::clamp(scale, 0.1f, 1.0f); }
+    [[nodiscard]] float traceScale() const { return traceScale_; }
     [[nodiscard]] bool active() const { return mode_ != Mode::Off && pipelinesOk_; }
     /// What the first traced frame would otherwise do over seconds: the
     /// pipelines, and every mesh of the scene built and uploaded. For the
@@ -261,7 +262,7 @@ private:
     VkContext* ctx_ = nullptr;
     RtScene* scene_ = nullptr;
     Mode mode_ = Mode::Off;
-    bool fullResolution_ = false;
+    float traceScale_ = 0.5f;
     bool pipelinesTried_ = false;
     bool pipelinesOk_ = false;
     bool pipelinesBuilt_ = false;

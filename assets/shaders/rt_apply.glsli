@@ -5,7 +5,8 @@
 // The opaque surfaces drew their colour C0 with the traced terms neutral and
 // wrote beside it how that colour depends on them (rt_gbuffer.glsli). This
 // finds the traced terms of the pixel's own surface in the traced result
-// (half resolution, or full: RtLighting::setFullResolution) and turns them
+// (10 to 100 % of the scene's size per axis, half by default:
+// RtLighting::setTraceScale) and turns them
 // into a factor and an addend, which the blend applies to the colour already
 // there: dst * outMul + outAdd (dual-source blending),
 // so the colour is never copied. Mirrored for the unit tests by
@@ -83,7 +84,7 @@ void gatherTexel(ivec2 q, vec2 pixf, vec3 rel, vec3 np, float expected, inout Fo
     vec3 trel = rtViewDir(tp * pass.sceneExtent.zw) * l.a;
     vec3 tn = rtGbufNormal(tg);
     float match = max(rtDistanceMatch(l.a, expected), rtPlaneMatch(rel, trel, tn, expected, l.a));
-    vec2 o = (tp - pixf) / float(rtBlockSize());
+    vec2 o = (tp - pixf) / rtBlockScale();  // in texels, on each axis
     float w = match * exp(-dot(o, o)) * rtNormalWeight(np, tn);
     if (w <= 1e-5) return;
     acc.best = max(acc.best, match);
@@ -98,7 +99,10 @@ void gatherTexel(ivec2 q, vec2 pixf, vec3 rel, vec3 np, float expected, inout Fo
 Traced findTraced(vec2 pixf, vec3 rel, vec3 np, float expected) {
     Traced r = Traced(0.0, 1.0, 1.0, vec3(0.0), vec3(0.0), 1.0, 1.0, 0.0);
     ivec2 size = ivec2(pass.extent.xy);
-    vec2 f = pixf / float(rtBlockSize()) - 0.5;
+    // The texel whose block holds the pixel: texel q spans scene pixels
+    // q * scale to (q + 1) * scale on each axis, its centre at (q + 0.5) *
+    // scale, whatever the ratio (rtBlockScale).
+    vec2 f = pixf / rtBlockScale() - 0.5;
     ivec2 center = ivec2(floor(f + 0.5));
     Found acc = Found(0.0, 0.0, vec2(0.0), vec4(0.0), 0.0);
     for (int y = -1; y <= 1; ++y) {
@@ -140,7 +144,7 @@ Traced findTraced(vec2 pixf, vec3 rel, vec3 np, float expected) {
                 if (l.a <= 0.0) continue;
                 vec4 tg = texelFetch(uTraceGbuf, q, 0);
                 vec2 tp = vec2(rtGbufPixel(tg, q)) + 0.5;
-                float sc = rtFallbackScore(l.a, expected, np, rtGbufNormal(tg), (tp - pixf) / float(rtBlockSize()));
+                float sc = rtFallbackScore(l.a, expected, np, rtGbufNormal(tg), (tp - pixf) / rtBlockScale());
                 if (sc > score) {
                     score = sc;
                     pick = q;

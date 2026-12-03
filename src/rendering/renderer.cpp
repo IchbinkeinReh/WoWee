@@ -392,7 +392,7 @@ bool Renderer::createPerFrameResources() {
         }
         // Off until the settings say otherwise - or WOWEE_RT_LIGHTING does.
         setRtLightingMode(0);
-        setRtFullResolution(false);
+        setRtTraceScale(0.5f);
     }
 
     // --- Create descriptor set layout for set 0 (per-frame UBO + shadow sampler + fog volume
@@ -7275,14 +7275,14 @@ void Renderer::setRtLightingMode(int mode) {
     rtLighting_->setMode(static_cast<RtLighting::Mode>(applied));
 }
 
-void Renderer::setRtFullResolution(bool full) {
+void Renderer::setRtTraceScale(float scale) {
     if (!rtLighting_) return;
     static const int fullOverride = [] {
         const char* v = std::getenv("WOWEE_RT_FULLRES");
         return (v && *v) ? std::atoi(v) : -1;
     }();
-    if (fullOverride >= 0) full = fullOverride != 0;
-    rtLighting_->setFullResolution(full);
+    if (fullOverride >= 0) scale = fullOverride != 0 ? 1.0f : 0.5f;
+    rtLighting_->setTraceScale(scale);
 }
 
 void Renderer::writeRtLightingBindings() {
@@ -7896,7 +7896,7 @@ void Renderer::rtMemoryGuard() {
         // About to be switched on: whether it fits.
         const VkExtent2D ext = sceneRenderExtent();
         const Need need = estimate(rtScene_->stats().triangles, ext.width, ext.height,
-                                   static_cast<uint32_t>(vkCtx->getMsaaSamples()), rtLighting_->fullResolution(),
+                                   static_cast<uint32_t>(vkCtx->getMsaaSamples()), rtLighting_->traceScale(),
                                    rtLighting_->mode() == RtLighting::Mode::Full,
                                    rtScene_->backend() == RtScene::Backend::Hardware);
         const Verdict v = judgeEnable(memorySnapshot(), need);

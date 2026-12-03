@@ -28,6 +28,7 @@
 #include "core/coordinates.hpp"
 #include "core/input.hpp"
 #include "rendering/renderer.hpp"
+#include "rendering/rt_trace_scale.hpp"
 #include "rendering/post_process_pipeline.hpp"
 #include "rendering/animation_controller.hpp"
 #include "rendering/wmo_renderer.hpp"
@@ -1982,7 +1983,7 @@ void GameScreen::saveSettings() {
     out << "light_shafts=" << settingsPanel_.pendingVolumetricFog << "\n";
     out << "volumetric_light=" << settingsPanel_.pendingVolumetricLight << "\n";
     out << "ray_traced_lighting=" << settingsPanel_.pendingRtLighting << "\n";
-    out << "rt_full_resolution=" << (settingsPanel_.pendingRtFullRes ? 1 : 0) << "\n";
+    out << "rt_trace_scale=" << settingsPanel_.pendingRtTraceScale << "\n";
     out << "rt_soft_lamps=" << (settingsPanel_.pendingRtSoftLamps ? 1 : 0) << "\n";
     out << "rt_realistic_falloff=" << (settingsPanel_.pendingRtRealisticFalloff ? 1 : 0) << "\n";
     out << "rt_point_self_shadow=" << (settingsPanel_.pendingRtPointSelfShadow ? 1 : 0) << "\n";
@@ -2343,7 +2344,14 @@ void GameScreen::loadSettings() {
             else if (key == "light_shafts") settingsPanel_.pendingVolumetricFog = std::clamp(std::stoi(val), 0, 3);
             else if (key == "volumetric_light") settingsPanel_.pendingVolumetricLight = std::clamp(std::stoi(val), 0, 2);
             else if (key == "ray_traced_lighting") settingsPanel_.pendingRtLighting = std::clamp(std::stoi(val), 0, 3);
-            else if (key == "rt_full_resolution") settingsPanel_.pendingRtFullRes = (std::stoi(val) != 0);
+            else if (key == "rt_trace_scale")
+                settingsPanel_.pendingRtTraceScale = wowee::rendering::rt_trace::clampPercent(std::stoi(val));
+            // The switch the trace resolution slider replaced (2026-12-03):
+            // on was every pixel, off the half resolution. A file written
+            // since carries rt_trace_scale instead.
+            else if (key == "rt_full_resolution")
+                settingsPanel_.pendingRtTraceScale =
+                    wowee::rendering::rt_trace::percentFromFullResolution(std::stoi(val) != 0);
             else if (key == "rt_soft_lamps") settingsPanel_.pendingRtSoftLamps = (std::stoi(val) != 0);
             else if (key == "rt_realistic_falloff") settingsPanel_.pendingRtRealisticFalloff = (std::stoi(val) != 0);
             else if (key == "rt_point_self_shadow") settingsPanel_.pendingRtPointSelfShadow = (std::stoi(val) != 0);

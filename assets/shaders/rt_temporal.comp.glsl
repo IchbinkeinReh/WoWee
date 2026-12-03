@@ -66,7 +66,7 @@ void main() {
             // nearest texels are another surface now, one of this surface a
             // texel on still carries it.
             vec2 reprojected = puv * pass.sceneExtent.xy;
-            float bs = float(rtBlockSize());
+            vec2 bs = rtBlockScale();
             ivec2 center = ivec2(floor(reprojected / bs));
             float expected = length(p - pass.prevCameraPos.xyz);
             float wsum = 0.0;

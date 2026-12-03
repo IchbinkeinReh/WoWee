@@ -103,12 +103,12 @@ vec3 rtClampWindow(vec3 sigma, float count) {
 }
 
 // How much last frame's texel, traced from scene pixel `traced`, counts for
-// the history of a point reprojected to scene pixel `reprojected` (blockSize
-// pixels a texel): 1 where they are the same pixel, a quarter at half a
-// texel, nothing at a texel; a thousandth beyond, so that a texel of the same
-// surface anywhere in the 3x3 still carries the history when nothing nearer
-// does.
-float rtHistoryWeight(vec2 traced, vec2 reprojected, float blockSize) {
-    float t = max(1.0 - length(traced - reprojected) / blockSize, 0.0);
+// the history of a point reprojected to scene pixel `reprojected` (blockScale
+// pixels a texel on each axis, rtBlockScale): 1 where they are the same
+// pixel, a quarter at half a texel, nothing at a texel; a thousandth beyond,
+// so that a texel of the same surface anywhere in the 3x3 still carries the
+// history when nothing nearer does.
+float rtHistoryWeight(vec2 traced, vec2 reprojected, vec2 blockScale) {
+    float t = max(1.0 - length((traced - reprojected) / blockScale), 0.0);
     return t * t + 1e-3;
 }

@@ -411,15 +411,16 @@ constexpr SettingDesc kSchema[] = {
      "each step costs frame rate, the compute path more.\n"
      "Characters still cast shadows from the shadow map.",
      "Off|Sun shadows|Shadows and occlusion|Shadows, occlusion and bounce light", 0},
-    // Off by default: half resolution is the trace as it has always run. A
-    // switch on the same page, since Graphics and Detail are full.
-    {"rtfullres", "Trace at full resolution", SettingKind::Bool, 0, 0, 0,
+    // The trace's size per axis in percent of the render size (user,
+    // 2026-12-03; it replaced the full-resolution switch). 50 is the half
+    // resolution the trace has always run at by default, 100 every pixel.
+    {"rttracescale", "Trace resolution (%)", SettingKind::Int, 10, 100, 1,
      "Ray Tracing", "",
-     "Trace every pixel instead of one in four. About four times\n"
-     "the tracing's cost. Thin leaves, grass, poles and the edges of\n"
-     "things then get their own traced light and shadow instead of\n"
-     "the look without ray tracing where the half-resolution trace\n"
-     "missed them.", "", 0},
+     "How finely the lighting is traced, in percent of the picture's\n"
+     "size on each axis. 50 traces one point in four (the default),\n"
+     "100 every pixel at about four times the cost; lower values cost\n"
+     "less and blur the traced light and shadow. Thin leaves, grass,\n"
+     "poles and edges get their own traced light the higher it is.", "", 50},
     // Off is the wrap the lamps have anyway (rt_lamp_wrap.hpp); on wraps them
     // twice as far, for a flatter, softer lamp light.
     {"rtroomsun", "Sun into rooms", SettingKind::Bool, 0, 0, 0,

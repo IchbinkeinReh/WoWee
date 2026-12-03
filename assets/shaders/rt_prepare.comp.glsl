@@ -1,7 +1,7 @@
 #version 460
 // The scene's depth and the opaque surfaces' G-buffer -> the tracer's
-// G-buffer, at trace resolution: per 2x2 block of scene pixels (per pixel
-// when tracing at full resolution) the nearest or, on every other texel, the
+// G-buffer, at trace resolution: per block of scene pixels (2x2 at half
+// resolution, the pixel at full, rtBlockDims) the nearest or, on every other texel, the
 // farthest surface of the tracing's (RT_GB_VALID; any surface where the block has
 // none of those, so the ground under grass is still traced), its normal
 // rebuilt from the depth, its distance from the camera (0 for sky), which
@@ -78,32 +78,39 @@ void main() {
     // edge both the object in front and what lies behind it keep texels of
     // their own (rt_upsample.glsli). The sky is never taken while there is
     // a surface.
-    // At full resolution the block is the pixel itself (rtBlockSize).
+    // The block is rtBlockDims() pixels on each axis: the pixel itself at
+    // full resolution, 2x2 at half, about 10x10 at a tenth. Up to four
+    // candidates an axis, spread evenly over it (every pixel of a block up
+    // to 4 across, x fastest - the 2x2 block's four in the order they always
+    // had).
     ivec2 base = rtBlockBase(px);
+    const ivec2 dims = rtBlockDims();
+    const ivec2 last = ivec2(pass.sceneExtent.xy) - 1;
 #ifdef RT_MSAA
-    {
-        int bs = rtBlockSize();
-        for (int i = 0; i < bs * bs; ++i) {
-            ivec2 ep = base + ivec2(i % bs, i / bs);
+    for (int ey = 0; ey < dims.y; ++ey) {
+        for (int ex = 0; ex < dims.x; ++ex) {
+            ivec2 ep = base + ivec2(ex, ey);
             if (any(greaterThanEqual(ep, ivec2(pass.sceneExtent.xy)))) continue;
             imageStore(uEdge, ep, uvec4(pixelIsEdge(ep) ? 1u : 0u));
         }
     }
 #endif
-    int sub = 0;
+    ivec2 sub = ivec2(0);
     float d = 0.0;  // reversed depth: 0 is the sky, nearer is larger
     bool valid = false;
     bool found = false;
-    const int samples = rtBlockSize() == 1 ? 1 : 4;
+    const ivec2 cand = min(dims, ivec2(4));
+    const int samples = cand.x * cand.y;
     const bool farthest = rtTakesFarthest(px);
     for (int i = 0; i < samples; ++i) {
-        ivec2 sp = clamp(base + ivec2(i & 1, i >> 1), ivec2(0), ivec2(pass.sceneExtent.xy) - 1);
+        ivec2 k = ivec2(i % cand.x, i / cand.x);
+        ivec2 sp = clamp(base + (k * dims) / cand, ivec2(0), last);
         float di = loadDepth(sp);
         if (di <= 0.0) continue;
         bool vi = surfaceValid(sp);
         if (rtBlockPrefers(farthest, found, d, valid, di, vi)) {
             d = di;
-            sub = i;
+            sub = sp - base;
             valid = vi;
             found = true;
         }
@@ -112,7 +119,7 @@ void main() {
         imageStore(uGbuf, px, vec4(0.0, 0.0, 0.0, 0.0));
         return;
     }
-    ivec2 sp = base + ivec2(sub & 1, sub >> 1);
+    ivec2 sp = base + sub;
     vec3 p = relAt(sp, d);
 
     // Pick, on each axis, the neighbour on the same surface - the one whose
@@ -148,5 +155,5 @@ void main() {
                        ? 1.0 : 0.0;
     }
     imageStore(uPointNormal, px, vec4(rtOctEncode(shading), float(storeyBound), resolved));
-    imageStore(uGbuf, px, vec4(rtOctEncode(n), length(p), float(sub) + (valid ? 4.0 : 0.0)));
+    imageStore(uGbuf, px, vec4(rtOctEncode(n), length(p), rtGbufEncodeSub(sub, valid)));
 }

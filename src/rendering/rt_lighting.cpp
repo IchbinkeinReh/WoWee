@@ -1,6 +1,7 @@
 #include "rendering/rt_lighting.hpp"
 #include "rendering/rt_reconstruct.hpp"
 #include "rendering/rt_scene.hpp"
+#include "rendering/rt_trace_scale.hpp"
 #include "rendering/vk_pipeline.hpp"
 #include "rendering/vk_shader.hpp"
 #include "core/env_flag.hpp"
@@ -585,12 +586,12 @@ bool RtLighting::prepare(VkExtent2D sceneExtent, VkSampleCountFlagBits samples) 
         changed = true;
     }
 
-    // One texel per 2x2 block of scene pixels, or one per pixel
-    // (setFullResolution): rt_prepare picks the block's nearest surface, and
+    // One texel per block of scene pixels, the scene's size times the trace
+    // scale on each axis, rounded up (setTraceScale; 0.5 one per 2x2 block,
+    // 1 one per pixel): rt_prepare picks the block's nearest surface, and
     // every pass after it works in texels of whatever size this is.
-    const VkExtent2D want = fullResolution_
-        ? VkExtent2D{std::max(1u, sceneExtent.width), std::max(1u, sceneExtent.height)}
-        : VkExtent2D{std::max(1u, (sceneExtent.width + 1) / 2), std::max(1u, (sceneExtent.height + 1) / 2)};
+    const VkExtent2D want{rt_trace::traceSize(sceneExtent.width, traceScale_),
+                          rt_trace::traceSize(sceneExtent.height, traceScale_)};
     if (want.width == traceExtent_.width && want.height == traceExtent_.height) return changed;
 
     ::wowee::rendering::deviceWaitIdle(ctx_->getDevice());

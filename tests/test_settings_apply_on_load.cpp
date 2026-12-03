@@ -438,7 +438,6 @@ std::map<std::string, float> superUltraSettings() {
 std::string schemaKeyOfFileKey(const std::string& fileKey) {
     static const std::map<std::string, std::string> kRenamed = {
         {"ground_clutter_density", "groundclutter"},
-        {"rt_full_resolution", "rtfullres"},
         {"dbg_interior_unlit", "dbginteriorbase"},
         {"upscaling_mode", "upscaling"},
         {"graphics_preset", "graphicspreset"},

@@ -78,7 +78,7 @@ public:
     int pendingVolumetricLight = 0;
     /// Ray traced lighting: 0 off, 1 sun, 2 + occlusion, 3 + bounce. See RtLighting.
     int pendingRtLighting = 0;
-    bool pendingRtFullRes = false;  ///< trace every pixel (Ray Tracing)
+    int pendingRtTraceScale = 50;  ///< trace resolution, percent per axis (Ray Tracing, 10-100)
     bool pendingRtSoftLamps = false;  ///< the lamps' wider wrap (Ray Tracing)
     bool pendingInteractiveWater = true;  ///< bow waves and wakes on the traced water
     bool pendingRtRealisticFalloff = false;  ///< inverse-square point lights (Ray Tracing)
@@ -496,6 +496,9 @@ private:
     ChatSettings* chatSettings_ = nullptr;      // Owned by ChatPanel, not by this
     float appliedWindowUiScale_ = 1.0f;
     bool windowUiScaleEditing_ = false;
+    /// The trace resolution slider held: its images are made again once,
+    /// when it is let go, not at every step of the drag.
+    bool rtTraceScaleEditing_ = false;
 
     // Keybinding customization (private - only used in Controls tab)
     int pendingRebindAction_ = -1;  // -1 = not rebinding, otherwise action index

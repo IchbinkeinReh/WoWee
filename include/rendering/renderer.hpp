@@ -997,9 +997,10 @@ public:
     /// sample count, in the words the settings show; empty when it can. The
     /// mode asked for is then held at off (setRtLightingMode).
     [[nodiscard]] std::string rtUnavailableReason(bool german = false) const;
-    /// Trace every pixel rather than half the resolution (RtLighting::
-    /// setFullResolution); WOWEE_RT_FULLRES=0/1 holds it whatever this says.
-    void setRtFullResolution(bool full);
+    /// The trace's size per axis as a fraction of the scene's, 0.1 to 1
+    /// (RtLighting::setTraceScale); WOWEE_RT_FULLRES=0/1 holds it at 0.5 / 1
+    /// whatever this says.
+    void setRtTraceScale(float scale);
     /// The lamps' wider wrap (Ray Tracing, "Softer lamp light"; rt_lamp_wrap.hpp).
     void setRtSoftLamps(bool softer) { rtSoftLamps_ = softer; }
     void setRtRealisticFalloff(bool on) { rtRealisticFalloff_ = on; }

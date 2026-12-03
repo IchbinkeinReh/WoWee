@@ -155,7 +155,7 @@ inline constexpr GraphicsPresetExtra kSuperUltraExtras[] = {
     {"texturefiltering", 4.0f},
     {"rtwater", 1.0f},           {"rtswimwaves", 1.0f},
     {"rtwaveamp", 50.0f},        {"rtwavefreq", 50.0f},
-    {"raytracedlighting", 3.0f}, {"rtfullres", 1.0f},
+    {"raytracedlighting", 3.0f}, {"rttracescale", 100.0f},
     {"rtroomsun", 1.0f},         {"rtsoftlamps", 0.0f},
     {"rtrealisticfalloff", 0.0f}, {"rtminbrightness", 20.0f},
     {"rteyebrighten", 100.0f},   {"rteyeseconds", 2.5f},
