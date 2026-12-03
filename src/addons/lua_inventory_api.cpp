@@ -776,9 +776,20 @@ static bool vendorPurchasePossible(game::GameHandler* gh, const game::VendorItem
     // Each thing the row wants besides coin. The reference tests an entry only
     // when both halves are filled, and counts the item the same way
     // GetItemCount does (0x00754d00 with no mode).
+    // That is the mask 0x247 (0x007546f0): worn, the bags and what they hold,
+    // the backpack, the keyring and the currency-token slots (0x200, slots
+    // 0x76..0x95 - where the emblems a row asks for are kept), no broken item.
+    const auto held = [&](uint32_t id) {
+        uint32_t n = 0;
+        gh->getInventory().forEachCarried([&](const game::ItemDef& d) {
+            if (d.itemId != id || (d.maxDurability != 0 && d.curDurability == 0)) return;
+            n += d.stackCount > 0 ? d.stackCount : 1;
+        });
+        return n + gh->currencyTokenCount(id);
+    };
     for (int j = 0; j < 5; ++j) {
         if (cost->itemId[j] == 0 || cost->itemCount[j] == 0) continue;
-        if (gh->getInventory().countItem(cost->itemId[j]) < cost->itemCount[j]) return false;
+        if (held(cost->itemId[j]) < cost->itemCount[j]) return false;
     }
 
     // The arena gate: a rating asked (row +0x38) for a bracket the row names at
@@ -1973,7 +1984,10 @@ static int lua_GetItemCount(lua_State* L) {
         };
         inv.forEachCarried(add);
         if (withBank) inv.forEachBanked(add);
-        return n;
+        // The mask is never short of 0x247 (0x007546f0), whose 0x200 takes
+        // the currency-token slots 0x76..0x95 (0x00753a50) - emblems,
+        // marks, badges held there count too.
+        return n + gh->currencyTokenCount(id);
     };
     uint32_t count = countOf(itemId, bank, withCharges);
     // With the charges asked for, an item that does not stack (template +0x5c,

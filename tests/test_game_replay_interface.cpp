@@ -901,6 +901,20 @@ TEST_CASE("GetItemCount with the charges counts charges and reagent casts", "[re
         oi.spellCharges[1] = -1;
     }
     CHECK(ui.is("GetItemCount(90001, nil, true) == 2"));
+    // A currency token in its slot (0x76..0x95) counts too: 0x007546f0's
+    // mask always holds 0x200.
+    constexpr uint32_t kEmblem = 40752;
+    constexpr uint64_t kEmblemGuid = 0x4000000000000920ull;
+    const uint16_t head = wowee::game::fieldIndex(UF::PLAYER_FIELD_INV_SLOT_HEAD);
+    REQUIRE(head != 0xFFFF);
+    auto player = s.handler().getEntityManager().getEntity(Session::kPlayerGuid);
+    REQUIRE(player);
+    player->setField(static_cast<uint16_t>(head + 0x76 * 2), static_cast<uint32_t>(kEmblemGuid));
+    player->setField(static_cast<uint16_t>(head + 0x76 * 2 + 1), static_cast<uint32_t>(kEmblemGuid >> 32));
+    s.handler().onlineItemsRef()[kEmblemGuid].entry = kEmblem;
+    s.handler().onlineItemsRef()[kEmblemGuid].stackCount = 40;
+    CHECK(ui.is("GetItemCount(40752) == 40"));
+    CHECK(ui.is("GetItemCount(40752, true) == 40"));
 }
 
 // T608: a bar slot with an item counts as 0x005a8a60 does - the charges left
