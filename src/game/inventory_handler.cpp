@@ -3443,9 +3443,13 @@ void InventoryHandler::completeItemUseOnItem(uint64_t targetItemGuid, bool confi
         // (0x005210d0): one bought within the refund window, for a permanent
         // enchant, raises END_REFUND with 1; one bound but still tradeable
         // (ITEM_FIELD_FLAGS 0x1 with 0x100), END_BOUND_TRADEABLE with
-        // "itemenchant", or "spellenchant" for a spell cast on it (0x0080c790
-        // in Spell_C, 0x0080da40 on the answer). Only for an enchanting
-        // spell - effects 53, 54 and 156 - and before the replace question.
+        // "itemenchant" - for the cursor's waiting spell as for an item's
+        // use: 0x005210d0 has only that literal, and EndBoundTradeable
+        // answers it with 0x005210d0(item, 1), the replace question still
+        // to come. ("spellenchant" is 0x0080c790's, the weapon a temporary
+        // enchant picks itself, answered by 0x0080da40.) Only for an
+        // enchanting spell - effects 53, 54 and 156 - and before the
+        // replace question.
         bool enchanting = false, temporary = false;
         {
             const auto& cache = owner_.spellNameCacheRef();
@@ -3476,8 +3480,7 @@ void InventoryHandler::completeItemUseOnItem(uint64_t targetItemGuid, bool confi
                 pendingItemTarget_.reset();
                 pendingEnchant_ = PendingEnchant{.active = true, .targetItemGuid = targetItemGuid, .request = pending};
                 if (owner_.addonEventCallbackRef())
-                    owner_.addonEventCallbackRef()(
-                        "END_BOUND_TRADEABLE", {pending.fromSpell ? "spellenchant" : "itemenchant"});
+                    owner_.addonEventCallbackRef()("END_BOUND_TRADEABLE", {"itemenchant"});
                 return;
             }
         }
