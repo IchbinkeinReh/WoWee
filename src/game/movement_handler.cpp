@@ -5415,6 +5415,9 @@ void MovementHandler::startMoverPitch(bool up) {
 
 void MovementHandler::stopMoverPitch() {
     sendMovement(Opcode::MSG_MOVE_STOP_PITCH);
+    // The stop's movement event (0x006ef860 case 0x10 / 0x33) ends with
+    // 0x005fb510: VEHICLE_ANGLE_UPDATE with the mover's pitch (0x005fa910).
+    owner_.fireVehicleAngleUpdate(movementInfo.pitch);
 }
 
 void MovementHandler::requestMoverPitch(float pitch) {
@@ -5454,11 +5457,17 @@ void MovementHandler::setAimKey(bool up, bool held) {
         if (!aimKeyPitching_) {
             startMoverPitch(way > 0);
             aimKeyPitching_ = true;
+            // 0x0072e900 -> 0x006f1310: a seat row without pitch limits
+            // (Flags 0x40) starts at once and says the angle (0x005fb510).
+            const vehicle::VehicleRecord* row = owner_.vehicleRowOf(activeMover());
+            if (row && (row->flags & vehicle::kVehicleFlagPitchLimits) == 0)
+                owner_.fireVehicleAngleUpdate(movementInfo.pitch);
         }
     } else if (aimKeyPitching_) {
         stopMoverPitch();
         aimKeyPitching_ = false;
-        // VEHICLE_ANGLE_UPDATE with the mover's pitch (0x005fa910).
+        // VEHICLE_ANGLE_UPDATE with the mover's pitch (0x005fa910), at once
+        // (0x005fb1a0) - the stop's own one above comes with its event.
         owner_.fireVehicleAngleUpdate(movementInfo.pitch);
     }
 }
