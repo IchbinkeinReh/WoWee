@@ -560,6 +560,33 @@ TEST_CASE("The quests' areas are drawn at their frame's level", "[widget][drawor
     CHECK(order == std::vector<uint32_t>{map, areas, button});
 }
 
+// T603: the minimap's map is the Minimap frame's own drawing at its level - a
+// lower frame's texture is under it, its children's regions over it.
+TEST_CASE("The minimap's map is drawn at the Minimap frame's level", "[widget][draworder]") {
+    WidgetTree tree;
+    const auto make = [&](int level, uint32_t parent) {
+        const uint32_t f = tree.create(WidgetKind::Frame, parent, "");
+        tree.get(f)->width = tree.get(f)->height = 100.0f;
+        tree.setFrameLevel(f, level);
+        tree.addPoint(f, Anchor{});
+        return f;
+    };
+    const auto picture = [&](uint32_t frame) {
+        const uint32_t t = tree.create(WidgetKind::Texture, frame, "");
+        tree.get(t)->texturePath = "x.blp";
+        tree.setAllPoints(t, frame);
+        return t;
+    };
+    const uint32_t below = picture(make(0, 0));
+    const uint32_t minimap = make(2, 0);
+    tree.get(minimap)->isMinimap = true;
+    const uint32_t ring = picture(make(3, minimap));
+    tree.layout(kScreenW, kScreenH);
+    std::vector<uint32_t> order;
+    for (const auto* w : tree.drawOrder()) order.push_back(w->id);
+    CHECK(order == std::vector<uint32_t>{below, minimap, ring});
+}
+
 TEST_CASE("A frame's backdrop draws beneath its own regions",
           "[widget][backdrop][draworder]") {
     // The backdrop is the panel; anything the frame owns belongs on top of it.

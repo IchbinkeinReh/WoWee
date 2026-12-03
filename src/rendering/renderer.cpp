@@ -2171,8 +2171,10 @@ void Renderer::endFrame() {
         }
 
         // After the water's capture of the finished frame, or the traced
-        // water mirrors the map as a disc in the pond.
-        if (minimapDrawsInOverlay_) renderMinimapOverlay(currentCmd);
+        // water mirrors the map as a disc in the pond. Under the whole
+        // interface only where no Minimap frame put it in its own place in
+        // the interface's order (drawMinimapInInterface, T603).
+        if (minimapDrawsInOverlay_ && !minimapQueuedInInterface_) renderMinimapOverlay(currentCmd);
 
         // ImGui's pipelines are built against the overlay pass, so it always
         // records inline here rather than into a scene-pass secondary buffer.
@@ -2183,6 +2185,7 @@ void Renderer::endFrame() {
             ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), currentCmd);
 #endif
         }
+        minimapQueuedInInterface_ = false;
         vkCmdEndRenderPass(currentCmd);
         if (vkCtx) vkCtx->gpuMark(currentCmd, "interface (ImGui)");
     } else {
@@ -5746,7 +5749,11 @@ void Renderer::syncSwimEffectsTargetPass() {
         minimapDrawsWithWater_ = false;
         minimap->setTargetPass(vkCtx->getOverlayRenderPass(), VK_SAMPLE_COUNT_1_BIT);
 #else
-        minimapDrawsInOverlay_ = !minimapDrawsWithWater_ && vkCtx->getOverlayRenderPass() != VK_NULL_HANDLE;
+        // In the interface's own pass wherever there is one, water or not: the
+        // map is drawn at the Minimap frame's place among the frames (T603),
+        // which is after all of the world anyway.
+        minimapDrawsInOverlay_ = vkCtx->getOverlayRenderPass() != VK_NULL_HANDLE;
+        if (minimapDrawsInOverlay_) minimapDrawsWithWater_ = false;
         if (minimapDrawsInOverlay_) {
             minimap->setTargetPass(vkCtx->getOverlayRenderPass(), VK_SAMPLE_COUNT_1_BIT);
         } else {
@@ -5901,6 +5908,30 @@ void Renderer::renderMinimapOverlay(VkCommandBuffer cmd) {
         minimap->render(cmd, *camera, minimapCenter,
                         window->getWidth(), window->getHeight());
     }
+}
+
+void Renderer::drawMinimapInInterface(ImDrawList* list) {
+#ifdef WOWEE_VR
+    (void)list;
+#else
+    // The map's pipeline is the overlay pass's only when it draws there.
+    if (!list || !minimapDrawsInOverlay_ || !minimap) return;
+    minimapQueuedInInterface_ = true;
+    list->AddCallback(
+        [](const ImDrawList*, const ImDrawCmd* drawCmd) {
+            auto* self = static_cast<Renderer*>(drawCmd->UserCallbackData);
+            auto* rs = static_cast<ImGui_ImplVulkan_RenderState*>(ImGui::GetPlatformIO().Renderer_RenderState);
+            if (!self || !rs || !self->vkCtx) return;
+            // ImGui's last clip rectangle is still set; the map draws to its
+            // own rectangle and mask, so the whole target is let through.
+            const VkRect2D whole{{0, 0}, self->vkCtx->getSwapchainExtent()};
+            vkCmdSetScissor(rs->CommandBuffer, 0, 1, &whole);
+            self->renderMinimapOverlay(rs->CommandBuffer);
+        },
+        this);
+    // ImGui's own pipeline, buffers and state back for what follows.
+    list->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+#endif
 }
 
 bool Renderer::waterDrawsInContinuePass() const {

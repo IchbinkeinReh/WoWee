@@ -1938,6 +1938,10 @@ void Application::openGameData(const std::string& dataPath, bool atStartup) {
         widgetRenderer_.setQuestAreaDrawer([this](ImDrawList* list) {
             if (auto* map = renderer ? renderer->getWorldMap() : nullptr) map->drawQuestAreas(list);
         });
+        // T603: the minimap's map at the Minimap frame's strata and level.
+        widgetRenderer_.setMinimapDrawer([this](ImDrawList* list) {
+            if (renderer) renderer->drawMinimapInInterface(list);
+        });
         if (addonManager_->initialize(gameHandler.get(), luaSvc)) {
             // FrameXML and the AddOns folder are loose directories on disk, not
             // assets reached through the manifest, and they belong to the
