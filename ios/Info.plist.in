@@ -53,6 +53,9 @@
     </array>
     <key>UIRequiresFullScreen</key>
     <true/>
+    <!-- ProMotion iPhones present above 60 Hz only with this. -->
+    <key>CADisableMinimumFrameDurationOnPhone</key>
+    <true/>
     <key>UIStatusBarHidden</key>
     <true/>
     <key>UIViewControllerBasedStatusBarAppearance</key>

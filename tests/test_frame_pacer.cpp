@@ -180,6 +180,20 @@ TEST_CASE("a sleep's lateness is learned, and a hitch is forgotten slowly", "[pa
     CHECK(yieldsAt[1] < yieldsAt[0]);
 }
 
+TEST_CASE("a phone's window is active whenever the app is in the foreground", "[frame_pacer]") {
+    using wowee::core::windowIsActive;
+    // Desktop: the keyboard decides, and the background always loses it.
+    CHECK(windowIsActive(false, true, false));
+    CHECK_FALSE(windowIsActive(false, false, false));
+    CHECK_FALSE(windowIsActive(true, true, false));
+    // Mobile: no keyboard focus (no text input open) is still active - iOS
+    // was held to maxFPSBk's 30 by it; in the background it is not.
+    CHECK(windowIsActive(false, false, true));
+    CHECK(windowIsActive(false, true, true));
+    CHECK_FALSE(windowIsActive(true, false, true));
+    CHECK(wowee::core::capInEffect(120, 30, windowIsActive(false, false, true)) == 120);
+}
+
 TEST_CASE("which of the two caps a frame is held to", "[frame_pacer]") {
     using wowee::core::capInEffect;
     // The pair, both set: a frame keeps the foreground limit while the window

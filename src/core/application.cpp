@@ -2615,9 +2615,35 @@ void Application::run() {
                 backgroundLimit = std::atoi(addons::storedCVarValue("maxFPSBk", "30").c_str());
             }
             const bool inBackground = window->getVkContext() && window->getVkContext()->inBackground();
-            const bool active = !inBackground && SDL_GetKeyboardFocus() != nullptr;
+#ifdef WOWEE_MOBILE
+            constexpr bool kMobile = true;
+#else
+            constexpr bool kMobile = false;
+#endif
+            const bool active = windowIsActive(inBackground, SDL_GetKeyboardFocus() != nullptr, kMobile);
+            const int cap = capInEffect(cvarLimit > 0 ? cvarLimit : setting, backgroundLimit, active);
+            // Which cap holds the frames and why, once and again on a change,
+            // so a device's log says whether it is the background one.
+            {
+                static int loggedCap = -1;
+                static bool loggedActive = false;
+                if (cap != loggedCap || active != loggedActive) {
+                    loggedCap = cap;
+                    loggedActive = active;
+                    // The background limit decided it where the active
+                    // window's would have been another.
+                    const bool byBackground =
+                        !active && cap != capInEffect(cvarLimit > 0 ? cvarLimit : setting, backgroundLimit, true);
+                    const char* why = cap == 0           ? "none"
+                                      : byBackground     ? "background (maxFPSBk)"
+                                      : cvarLimit > 0    ? "foreground (maxFPS)"
+                                                         : "foreground (setting)";
+                    LOG_INFO("Frame cap: ", cap, " (", why, "; window ", active ? "active" : "not active",
+                             inBackground ? ", app in background" : "", ")");
+                }
+            }
             WOWEE_PROFILE_SCOPE("sleep: frame cap", Idle);
-            pacer.waitForCap(capInEffect(cvarLimit > 0 ? cvarLimit : setting, backgroundLimit, active));
+            pacer.waitForCap(cap);
         }
 #endif
 

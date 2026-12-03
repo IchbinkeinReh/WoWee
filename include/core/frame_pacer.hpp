@@ -48,6 +48,16 @@ constexpr int capInEffect(int foregroundLimit, int backgroundLimit, bool windowI
     return chosen < kLowestFrameCap ? kLowestFrameCap : chosen;
 }
 
+/// Whether the window is the active one for the cap: not while the system
+/// has the app in the background, and on a desktop only while it holds the
+/// keyboard. A phone or tablet (mobile) has no other window to give the
+/// keyboard to, and SDL leaves its keyboard focus empty with no text input
+/// open - which held iOS to the background cap of 30 - so there the
+/// foreground alone decides.
+constexpr bool windowIsActive(bool inBackground, bool hasKeyboardFocus, bool mobile) {
+    return !inBackground && (mobile || hasKeyboardFocus);
+}
+
 /// What a FramePacer reads and how it waits: the steady clock, the thread's
 /// sleep and its yield (steadyPacerClock), or a test's own, so that what the
 /// pacer does is checked against a clock the test moves and not against the
