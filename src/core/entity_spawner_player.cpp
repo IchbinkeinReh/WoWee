@@ -1026,7 +1026,13 @@ void EntitySpawner::spawnOnlineGameObject(uint64_t guid, uint32_t entry, uint32_
             if (modelId == 0) return;
         }
 
-        uint32_t instanceId = m2Renderer->createInstance(modelId, renderPos, placement, scale);
+        // Every game object holds its own model (+0x1a0, set up for it by
+        // 0x00713f50), never
+        // folded into another instance of the same model at that spot: a
+        // Demonic Circle summoned where the last one stood got the old
+        // circle's instance, and the old one's destroy then took it (T620).
+        uint32_t instanceId = m2Renderer->createInstance(modelId, renderPos, placement, scale,
+                                                         /*allowPositionDedup=*/false);
         if (instanceId == 0) {
             LOG_WARNING("Failed to create gameobject instance for guid 0x", std::hex, guid, std::dec);
             return;
