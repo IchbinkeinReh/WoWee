@@ -2582,13 +2582,17 @@ void GameHandler::registerRemainingOpcodes() {
             // VehicleUIIndicatorID; 0x0074c7b0 -> 0x0074bc50: LOSES). Getting
             // into or out of a seat is told by the seat's own events, and
             // VEHICLE_UPDATE by a change of mover (0x00747f40).
+            // To every token the player has (0x0060bb70): "target" too when
+            // the player is its own target.
+            const std::vector<std::string> tokens = unitTokensForGuid(playerGuid);
             if (nowInVehicle) {
                 const auto* tables = vehicleRoster_.tables();
                 const auto* row = tables ? tables->vehicle(newVehicleId) : nullptr;
-                fireAddonEvent("PLAYER_GAINS_VEHICLE_DATA",
-                               {"player", std::to_string(row ? row->uiIndicatorId : 0u)});
+                for (const auto& token : tokens)
+                    fireAddonEvent("PLAYER_GAINS_VEHICLE_DATA",
+                                   {token, std::to_string(row ? row->uiIndicatorId : 0u)});
             } else {
-                fireAddonEvent("PLAYER_LOSES_VEHICLE_DATA", {"player"});
+                for (const auto& token : tokens) fireAddonEvent("PLAYER_LOSES_VEHICLE_DATA", {token});
             }
         }
     };

@@ -6046,6 +6046,32 @@ TEST_CASE("the world entry says the vehicle aim hidden (0x00757180)", "[replay][
     s.handler().setAddonEventCallback({});
 }
 
+// 0x0074bbd0 / 0x0074bc50 name the player by every token it has (0x0060bb70):
+// "target" as well while the player is its own target.
+TEST_CASE("the player's vehicle data is said to each of its tokens (0x0074bbd0)", "[replay][vehicle]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.handler().setTargetGuidRaw(Session::kPlayerGuid);
+    std::vector<std::pair<std::string, std::string>> events;
+    s.handler().setAddonEventCallback([&](const std::string& event, const std::vector<std::string>& args) {
+        if (event.find("VEHICLE_DATA") != std::string::npos)
+            events.emplace_back(event, args.empty() ? std::string() : args.front());
+    });
+    const auto vehicle = [&](uint32_t id) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_PLAYER_VEHICLE_DATA));
+        p.writePackedGuid(Session::kPlayerGuid);
+        p.writeUInt32(id);
+        s.receive(p);
+    };
+    vehicle(70);
+    vehicle(0);
+    s.handler().setAddonEventCallback({});
+    CHECK(events == std::vector<std::pair<std::string, std::string>>{{"PLAYER_GAINS_VEHICLE_DATA", "player"},
+                                                                    {"PLAYER_GAINS_VEHICLE_DATA", "target"},
+                                                                    {"PLAYER_LOSES_VEHICLE_DATA", "player"},
+                                                                    {"PLAYER_LOSES_VEHICLE_DATA", "target"}});
+}
+
 // 0x006db1c0: the talent wipe is asked, and confirmed (ConfirmTalentWipe
 // 0x0051bf50), only beside the trainer - its combat reach plus 4 yards -
 // and confirmed only with the money for it (ERR_NOT_ENOUGH_MONEY).

@@ -464,23 +464,16 @@ void EntitySpawner::partySeatMoved(uint64_t guid, uint32_t seatId) {
 void EntitySpawner::fireSeatEventBits(uint64_t guid, uint32_t which, const game::vehicle::SeatRecord* seat,
                                       const game::vehicle::VehicleRecord* vehicle) {
     if (!gameHandler_ || which == 0) return;
-    // The unit's tokens (0x0060bb70): the player, a party or raid member.
-    std::vector<std::string> units;
-    if (guid == gameHandler_->getPlayerGuid()) units.emplace_back("player");
-    const auto& group = gameHandler_->getPartyData();
-    if (game::groupIsRaid(group.groupType)) {
-        for (size_t i = 0; i < group.members.size(); ++i) {
-            if (group.members[i].guid == guid) units.push_back("raid" + std::to_string(i + 1));
-        }
-    } else {
-        int n = 0;
-        for (const auto& m : group.members) {
-            if (m.guid == gameHandler_->getPlayerGuid()) continue;
-            ++n;
-            if (m.guid == guid) units.push_back("party" + std::to_string(n));
-        }
+    // Said only for the player or one of the group, or a group member's pet
+    // (0x0074ad70: 0x004d3790, 0x0052c8c0, 0x00573200), and then to every
+    // token the unit has (0x0060bb70) - "target", "focus", "vehicle" and the
+    // rest as well, not only its party or raid one.
+    const std::vector<std::string> units = gameHandler_->unitTokensForGuid(guid);
+    bool member = false;
+    for (const auto& unit : units) {
+        if (unit == "player" || unit.rfind("party", 0) == 0 || unit.rfind("raid", 0) == 0) member = true;
     }
-    if (units.empty()) return;
+    if (!member) return;
     constexpr uint32_t kEntering = 1, kEntered = 2, kExiting = 4, kExited = 8;
     // 0x00748810's arguments: the unit; whether the seat has the vehicle UI
     // (Flags 0x20000000); its UiSkin; its EnterUISoundID's name; whether it is a control seat (Flags
