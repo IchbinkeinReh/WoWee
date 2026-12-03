@@ -1294,6 +1294,9 @@ private:
     /// then the third uint32 of that side's SMSG_TRADE_STATUS_EXTENDED
     /// (0x00704690). CMSG_ACCEPT_TRADE carries the trader's.
     uint32_t tradeStateIndex_[2] = {1, 1};
+    /// The trade's id (0xca0b68): read from OPEN_WINDOW (status 2), and an
+    /// offer naming another is not this trade's (0x00704680).
+    uint32_t tradeId_ = 0;
     /// What the window has already been told, per side and per slot: the rows
     /// the last offers announced and the enchant spells they announced with
     /// them.  0x00586dc0 keeps exactly this, beside the partner's mirrored

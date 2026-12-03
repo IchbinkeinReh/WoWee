@@ -7250,6 +7250,8 @@ void InventoryHandler::handleTradeStatus(network::Packet& packet) {
             tradeStatus_ = TradeStatus::Open;
             tradeClosedComplete_ = false;   // 0x005870a0 with a partner: 0xbfa678 = 0
             tradeStateIndex_[0] = tradeStateIndex_[1] = 1;  // 0x007044a0 case 2
+            // ...and the trade's id with them (0xca0b68).
+            tradeId_ = packet.hasRemaining(4) ? packet.readUInt32() : 0;
             tradeSelfAccepted_ = false;
             tradePartnerAccepted_ = false;
             // The table starts empty.  Status 2 (0x007044a0 case 2) zeroes the
@@ -7541,7 +7543,15 @@ void InventoryHandler::handleTradeStatusExtended(network::Packet& packet) {
     if (!packet.hasRemaining(kHeaderBytes)) { packet.skipAll(); return; }
 
     const uint8_t traderData = packet.readUInt8();
-    /*uint32_t tradeId    =*/ packet.readUInt32();
+    const uint32_t tradeId = packet.readUInt32();
+    // 0x00704680: an offer of another trade than the one OPEN_WINDOW named
+    // is not read; the client cancels the trade (0x00704040,
+    // CMSG_CANCEL_TRADE alone - the window waits for the realm's answer).
+    if (tradeId != tradeId_) {
+        sendCancelTrade();
+        packet.skipAll();
+        return;
+    }
     const uint32_t slotCount = packet.readUInt32();
     // The side's state index (0x00704690 keeps it at 0xca0b6c + side * 4).
     const uint32_t stateIndex = packet.readUInt32();

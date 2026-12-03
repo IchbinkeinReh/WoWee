@@ -13801,6 +13801,45 @@ TEST_CASE("a tradeable bound item is offered, an enchanting one is used on the p
     CHECK(offers().size() == 2);
 }
 
+// 0x00704680: an offer naming another trade id than OPEN_WINDOW's (0xca0b68)
+// is not read, and CMSG_CANCEL_TRADE goes (0x00704040).
+TEST_CASE("a trade offer of another trade id cancels the trade (0x00704680)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    wowee::network::Packet open(wowee::game::wireOpcode(Opcode::SMSG_TRADE_STATUS));
+    open.writeUInt32(2);
+    open.writeUInt32(5);
+    s.receive(open);
+    REQUIRE(s.handler().isTradeOpen());
+    const auto offer = [&](uint32_t tradeId) {
+        wowee::network::Packet ext(wowee::game::wireOpcode(Opcode::SMSG_TRADE_STATUS_EXTENDED));
+        ext.writeUInt8(1);
+        ext.writeUInt32(tradeId);
+        ext.writeUInt32(7);
+        ext.writeUInt32(7);
+        ext.writeUInt32(0);
+        ext.writeUInt32(0);
+        for (uint8_t slot = 0; slot < 7; ++slot) {
+            ext.writeUInt8(slot);
+            ext.writeUInt32(slot == 0 ? 6948u : 0u);
+            for (int i = 0; i < 3; ++i) ext.writeUInt32(slot == 0 ? 1u : 0u);
+            ext.writeUInt64(0);
+            for (int i = 0; i < 4; ++i) ext.writeUInt32(0);
+            ext.writeUInt64(0);
+            for (int i = 0; i < 6; ++i) ext.writeUInt32(0);
+        }
+        s.receive(ext);
+    };
+    offer(6);
+    CHECK(s.sent().of(Opcode::CMSG_CANCEL_TRADE).size() == 1);
+    CHECK(s.handler().getPeerTradeSlots()[0].itemId == 0);
+    offer(5);
+    CHECK(s.sent().of(Opcode::CMSG_CANCEL_TRADE).size() == 1);
+    CHECK(s.handler().getPeerTradeSlots()[0].itemId == 6948);
+}
+
 // CalendarUpdateEvent (0x005bc310 -> 0x005f1ef0) sends the invite id the
 // event keeps for the player (+0x28: their own row's, with a rank), and for an
 // event whose date is now or gone by the game clock says
