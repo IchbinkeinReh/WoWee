@@ -2272,6 +2272,9 @@ void GameHandler::stopAutoRepeat(bool tellServer) {
         network::Packet packet(wireOpcode(Opcode::CMSG_CANCEL_AUTO_REPEAT_SPELL));
         socket->send(packet);
     }
+    // 0x00807560 -> 0x00806440: the repeating spell's pending casts end with
+    // it (CMSG_CANCEL_CAST where 0x00806200 sends one, FAILED_QUIET).
+    if (auto* spells = getSpellHandler()) spells->cancelCastsOfSpell(autoRepeatSpellId_);
     autoRepeating_ = false;
     autoRepeatSpellId_ = 0;
     fireAddonEvent("STOP_AUTOREPEAT_SPELL", {});

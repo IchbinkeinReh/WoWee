@@ -4555,6 +4555,28 @@ void SpellHandler::cancelCastsAtTarget(uint64_t target, uint8_t reason) {
     if (ended) cancelCraftQueue();
 }
 
+void SpellHandler::cancelCastsOfSpell(uint32_t spellId) {
+    // 0x00806440: the pending casts of this spell (+0x20) go through
+    // 0x00806200(cast, 1, 1, 0x1b) - from the auto-repeat stop (0x00807560),
+    // so a Shoot sent and not yet answered ends with the repeat.
+    if (spellId == 0) return;
+    std::vector<uint8_t> pending;
+    for (const auto& [count, cast] : sentCasts_)
+        if (cast.spellId == spellId) pending.push_back(count);
+    bool ended = false;
+    bool running = false;
+    for (const uint8_t count : pending) {
+        if (casting_ && runningCastCount_ == count) { running = true; continue; }  // below
+        endOwnCast(count, spellId, kCancelDontReport);
+        ended = true;
+    }
+    if (running && !castIsChannel_) {
+        cancelCast(kCancelDontReport);
+        ended = true;
+    }
+    if (ended) cancelCraftQueue();
+}
+
 void SpellHandler::cancelOwnCasts() {
     // 0x00806390 with the player's guid: a cast without an item keeps its
     // caster at +0x8 (0x0080cce0), so every one of the player's own goes

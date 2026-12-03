@@ -1015,6 +1015,10 @@ public:
     /// (Spell_C +0x30) is cancelled through 0x00806200(cast, 1, 1, reason) -
     /// a unit's death (0x00729220) with 0x6d, TARGETS_DEAD.
     void cancelCastsAtTarget(uint64_t target, uint8_t reason);
+    /// 0x00806440: each of the player's pending casts of this spell
+    /// (Spell_C +0x20) is cancelled through 0x00806200(cast, 1, 1, 0x1b) -
+    /// the auto-repeat stop (0x00807560) with the repeating spell.
+    void cancelCastsOfSpell(uint32_t spellId);
     /// 0x00809ac0 -> 0x00806390(player guid): each pending cast the player
     /// began without an item (Spell_C +0x8 is the caster then, 0x0080cce0) is
     /// cancelled the same way, a trade skill repeat with it (0x005d9ff0) -

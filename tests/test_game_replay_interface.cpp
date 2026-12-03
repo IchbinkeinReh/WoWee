@@ -8923,6 +8923,53 @@ TEST_CASE("a Shoot refused at its unit starts no repeat (T591)", "[replay][inter
     CHECK(ui.is("rep == 3"));
 }
 
+// The auto-repeat stop (0x00807560) runs 0x00806440(the repeating spell): a
+// Shoot sent and not yet answered ends with it, FAILED_QUIET; another spell's
+// pending cast stays.
+TEST_CASE("the auto-repeat stop ends its spell's pending cast (0x00806440)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::UNIT_FIELD_LEVEL, 80},
+                   {UF::UNIT_FIELD_FLAGS, 0x8}});
+    s.setConnected(true);
+    auto& gh = s.handler();
+    constexpr uint64_t kOgre = 0xF1300008CC000002ull;
+    s.receive(UpdateObject().create(kOgre, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 100},
+                                     {UF::UNIT_FIELD_MAXHEALTH, 100},
+                                     {UF::UNIT_FIELD_FACTIONTEMPLATE, 14}}));
+    REQUIRE(gh.unitMayAttack(Session::kPlayerGuid, kOgre));
+    constexpr uint32_t kShoot = 5019;
+    auto& shoot = gh.spellNameCacheRef()[kShoot];
+    shoot.name = "Shoot";
+    shoot.attrEx2 = 0x20;
+    shoot.implicitTargetsA[0] = 6;
+    shoot.hasRangeRow = true;
+    shoot.rangeMax[0] = shoot.rangeMax[1] = 30.0f;
+    wowee::network::Packet known(wowee::game::wireOpcode(Opcode::SMSG_INITIAL_SPELLS));
+    known.writeUInt8(0);
+    known.writeUInt16(1);
+    known.writeUInt32(kShoot);
+    known.writeUInt16(0);
+    known.writeUInt16(0);
+    s.receive(known);
+    Interface ui(s);
+    ui.run("quiet = {} local f = CreateFrame('Frame') f:RegisterEvent('UNIT_SPELLCAST_FAILED_QUIET') "
+           "f:SetScript('OnEvent', function(self, e, u, name) quiet[#quiet + 1] = u .. '/' .. name end)");
+    gh.setTarget(kOgre);
+    ui.run("CastSpellByID(" + std::to_string(kShoot) + ")");
+    REQUIRE(s.sent().of(Opcode::CMSG_CAST_SPELL).size() == 1);
+    REQUIRE(gh.isAutoRepeating());
+    // Another spell's stop leaves the Shoot pending.
+    if (auto* spells = gh.getSpellHandler()) spells->cancelCastsOfSpell(9999);
+    CHECK(ui.is("#quiet == 0"));
+    gh.stopAutoRepeat(true);
+    CHECK(s.sent().of(Opcode::CMSG_CANCEL_AUTO_REPEAT_SPELL).size() == 1);
+    CHECK(ui.is("#quiet == 1 and quiet[1] == 'player/Shoot'"));
+    // Gone from the list: a second stop finds nothing.
+    if (auto* spells = gh.getSpellHandler()) spells->cancelCastsOfSpell(kShoot);
+    CHECK(ui.is("#quiet == 1"));
+}
+
 // ResetChatWindows (0x00501f00): the colour table back to its defaults, then
 // UPDATE_CHAT_WINDOWS and after it every type's UPDATE_CHAT_COLOR and
 // UPDATE_CHAT_COLOR_NAME_BY_CLASS - no UPDATE_FLOATING_CHAT_WINDOWS (that is
