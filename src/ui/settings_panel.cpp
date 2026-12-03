@@ -259,28 +259,13 @@ for (int i = 0; i < numActions; ++i) {
     ImGui::Text("%s:", tr(actionName));
     ImGui::SameLine(200);
 
-    // Get human-readable key name (basic implementation)
-    const char* keyName = "Unknown";
-    if (currentKey >= ImGuiKey_A && currentKey <= ImGuiKey_Z) {
-        static char keyBuf[16];
-        snprintf(keyBuf, sizeof(keyBuf), "%c", 'A' + (currentKey - ImGuiKey_A));
-        keyName = keyBuf;
-    } else if (currentKey >= ImGuiKey_0 && currentKey <= ImGuiKey_9) {
-        static char keyBuf[16];
-        snprintf(keyBuf, sizeof(keyBuf), "%c", '0' + (currentKey - ImGuiKey_0));
-        keyName = keyBuf;
-    } else if (currentKey == ImGuiKey_Escape) {
-        keyName = "Escape";
-    } else if (currentKey == ImGuiKey_Enter) {
-        keyName = "Enter";
-    } else if (currentKey == ImGuiKey_Tab) {
-        keyName = "Tab";
-    } else if (currentKey == ImGuiKey_Space) {
-        keyName = "Space";
-    } else if (currentKey >= ImGuiKey_F1 && currentKey <= ImGuiKey_F12) {
-        static char keyBuf[16];
-        snprintf(keyBuf, sizeof(keyBuf), "F%d", 1 + (currentKey - ImGuiKey_F1));
-        keyName = keyBuf;
+    // The key's name, or that none is bound (T632: an unbound action - the
+    // inventory, the minimap - read '[Unknown]'). Every named key by ImGui's
+    // own name rather than the few spelled out here before.
+    const char* keyName = "Not bound";
+    if (currentKey != ImGuiKey_None) {
+        const char* named = ImGui::GetKeyName(currentKey);
+        keyName = named && named[0] != '\0' ? named : "Unknown";
     }
 
     ImGui::Text("[%s]", tr(keyName));
@@ -670,9 +655,9 @@ void SettingsPanel::renderSettingsWindow(ChatPanel& chatPanel,
                 // on the tab, as the options panels put them after Display.
                 ImGui::Spacing();
                 ImGui::SeparatorText(tr("Debug Graphics"));
-                ImGui::TextWrapped("For looking at the lighting's parts. Every default is the "
-                                   "picture as it is; the ray traced ones change nothing with "
-                                   "ray tracing off.");
+                ImGui::TextWrapped("%s", tr("For looking at the lighting's parts. Every default is the "
+                                            "picture as it is; the ray traced ones change nothing with "
+                                            "ray tracing off."));
                 ImGui::Spacing();
                 drawSchemaCategory("Debug Graphics", saveCallback);
                 ImGui::Spacing();
@@ -946,15 +931,24 @@ void SettingsPanel::drawSchemaCategory(const char* category,
             if (ImGui::IsItemActive()) windowUiScaleEditing_ = true;
             if (ImGui::IsItemDeactivatedAfterEdit()) windowUiScaleEditing_ = false;
         }
+        // Wrapped at about forty characters' width (T629: a long tooltip was
+        // one line wider than the screen, cut off at both edges).
+        const auto wrappedTooltip = [](const std::string& body) {
+            if (!ImGui::BeginTooltip()) return;
+            ImGui::PushTextWrapPos(ImGui::GetFontSize() * 40.0f);
+            ImGui::TextUnformatted(body.c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        };
         if (unavailable && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
             // The reason first: it is why the control will not move.
-            if (!text.tooltip.empty()) ImGui::SetTooltip("%s\n\n%s", unavailableReason.c_str(), text.tooltip.c_str());
-            else ImGui::SetTooltip("%s", unavailableReason.c_str());
+            wrappedTooltip(text.tooltip.empty() ? unavailableReason
+                                                : unavailableReason + "\n\n" + text.tooltip);
         } else if (rtIgnored && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-            if (!text.tooltip.empty()) ImGui::SetTooltip("%s\n\n%s", rtIgnored, text.tooltip.c_str());
-            else ImGui::SetTooltip("%s", rtIgnored);
+            wrappedTooltip(text.tooltip.empty() ? std::string(rtIgnored)
+                                                : std::string(rtIgnored) + "\n\n" + text.tooltip);
         } else if (!text.tooltip.empty() && ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("%s", text.tooltip.c_str());
+            wrappedTooltip(text.tooltip);
         }
         if (!enabled) ImGui::EndDisabled();
         if (changed && saveCallback) saveCallback();
@@ -1120,6 +1114,13 @@ void SettingsPanel::applyLoadedSettings() {
     // Everything the config file just filled in, handed to the thing it
     // affects. Same route the sliders and the presets take.
     for (const char* key : kGraphicsApplyKeys) applySettingSideEffects(key);
+    // The stored trace resolution at once: no slider is held while a file
+    // loads, and waiting for GameScreen::render traced the login and the
+    // loading screen at the default until world entry (r8, V879).
+    if (services_.renderer && rtTraceScaleDue_) {
+        rtTraceScaleDue_ = false;
+        services_.renderer->setRtTraceScale(wowee::rendering::rt_trace::scaleOf(pendingRtTraceScale));
+    }
     if (services_.renderer) services_.renderer->setLowCostShading(currentGraphicsPreset == GraphicsPreset::LOW);
     publishGraphicsPresetLabel();
 }

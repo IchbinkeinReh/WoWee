@@ -24,40 +24,12 @@ void ChatSettings::restoreDefaults() {
 void ChatSettings::renderSettingsTab(const std::function<void()>& saveSettingsFn) {
     ImGui::Spacing();
 
-    ImGui::Text("%s", settingsWindowText("Appearance"));
-    ImGui::Separator();
-
-    if (ImGui::Checkbox(settingsWindowText("Show Timestamps"), &showTimestamps)) {
-        saveSettingsFn();
-    }
-    ImGui::SetItemTooltip("Show [HH:MM] before each chat message");
-
-    const char* fontSizes[] = { settingsWindowText("Small"), settingsWindowText("Medium"), settingsWindowText("Large") };
-    if (ImGui::Combo(settingsWindowText("Chat Font Size"), &fontSize, fontSizes, 3)) {
-        saveSettingsFn();
-    }
-
-    if (ImGui::SliderFloat(settingsWindowText("Background Opacity"), &backgroundAlpha, 0.0f, 1.0f, "%.1f")) {
-        saveSettingsFn();
-    }
-    ImGui::SetItemTooltip("Transparency of the chat window background");
-
-    if (ImGui::Checkbox(settingsWindowText("Fade Old Messages"), &fadeMessages)) {
-        saveSettingsFn();
-    }
-    ImGui::SetItemTooltip("Messages fade out when chat is not hovered");
-
-    if (fadeMessages) {
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(100);
-        if (ImGui::SliderFloat("##FadeTime", &messageFadeTime, 5.0f, 120.0f, "%.0fs")) {
-            saveSettingsFn();
-        }
-        ImGui::SetItemTooltip("Seconds before messages start fading");
-    }
-
-    ImGui::Spacing();
-    ImGui::Spacing();
+    // No 'Appearance' rows (T632; user 2026-12-03: an option that does
+    // nothing is removed). Timestamps, font size, background opacity and
+    // fading had no reader - the chat is FrameXML's, whose own Social page
+    // (showTimestamps), chat-tab menu (font size, opacity) and kChatNoFadeLua
+    // decide them. The fields stay, so an old settings.cfg still loads and
+    // saves them, unread.
     ImGui::Text("%s", settingsWindowText("Auto-Join Channels"));
     ImGui::Separator();
 

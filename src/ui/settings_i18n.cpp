@@ -1646,6 +1646,11 @@ constexpr Pair kWindowWords[] = {
     {"Restore Chat Defaults", "Chat zurücksetzen"},
     {"no controller connected", "kein Controller verbunden"},
     {"Unknown", "Unbekannt"},
+    {"Not bound", "Nicht belegt"},
+    {"For looking at the lighting's parts. Every default is the picture as it is; the ray traced ones "
+     "change nothing with ray tracing off.",
+     "Zum Betrachten der Teile der Beleuchtung. Jede Voreinstellung ist das Bild, wie es ist; die "
+     "Raytracing-Regler ändern ohne Raytracing nichts."},
     {"WoWee - World of Warcraft Client Emulator", "WoWee - ein Client für World of Warcraft"},
     {"A multi-expansion WoW client supporting Classic, TBC, and WotLK (3.3.5a).",
      "Ein WoW-Client für mehrere Erweiterungen: Classic, TBC und WotLK (3.3.5a)."},
