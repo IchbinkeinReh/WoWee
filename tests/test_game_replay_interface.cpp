@@ -7375,6 +7375,29 @@ TEST_CASE("a spell held for its place redraws the bars' state as it is held and 
     s.handler().setAddonEventCallback({});
 }
 
+// A cast the client turns down itself ('no target', out of reach) ends
+// through 0x00808200 like any: 0x007fecc0's event, then 0x008054f0 frees the
+// cast and redraws the bars' state (0x0053b480). Nothing goes out.
+TEST_CASE("a cast the client refuses redraws the bars' state (0x00808200 -> 0x008054f0)", "[replay][interface]") {
+    constexpr uint32_t kBolt = 686;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    Interface ui(s);
+    s.handler().spellNameCacheRef()[kBolt].name = "Bolt";
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback([&](const std::string& e, const std::vector<std::string>&) {
+        if (e == "ACTIONBAR_UPDATE_STATE" || e == "CURRENT_SPELL_CAST_CHANGED" || e.rfind("UNIT_SPELLCAST_", 0) == 0)
+            events.push_back(e);
+    });
+    REQUIRE(s.handler().getSpellHandler());
+    s.handler().getSpellHandler()->reportLocalCastFailure(kBolt, 0x0c);  // SPELL_FAILED_BAD_TARGETS
+    CHECK(events == std::vector<std::string>{"UNIT_SPELLCAST_FAILED", "ACTIONBAR_UPDATE_STATE",
+                                             "CURRENT_SPELL_CAST_CHANGED"});
+    CHECK(s.sent().of(Opcode::CMSG_CAST_SPELL).empty());
+    s.handler().setAddonEventCallback({});
+}
+
 // UnitIsPVP 0x0060ce20 / UnitIsPVPFreeForAll 0x0060cfb0: a unit's PvP byte of
 // UNIT_FIELD_BYTES_2 (0x01 flagged, 0x04 free-for-all), not UNIT_FIELD_FLAGS.
 TEST_CASE("UnitIsPVP reads the PvP byte of UNIT_FIELD_BYTES_2 (0x0060ce20)", "[replay][interface]") {

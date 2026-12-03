@@ -59,7 +59,7 @@ public:
     /// ACTIONBAR_UPDATE_STATE, then CURRENT_SPELL_CAST_CHANGED - for a cast
     /// of the player's or of its charm's, else its summon's (0x007fe8d0),
     /// that has a cast count.
-    void sayCurrentCastChanged(uint64_t caster, uint8_t castCount);
+    void sayCurrentCastChanged(uint64_t caster, uint8_t castCount) const;
     /// 0x0080ac90 before it sends (a cast or an item's use): stand up, get
     /// down, leave a form the spell may not be cast in.
     void readyPlayerForCast(uint32_t spellId);
@@ -852,11 +852,14 @@ public:
     /// 0x0080cce0 made, its count taken then by 0x00805010): the line as
     /// showPlayerCastFailure gives it, then the cast's end event for the
     /// player under a count of its own (0x007fecc0) - UNIT_SPELLCAST_FAILED,
-    /// _FAILED_QUIET for DONT_REPORT - and never the running cast's stop.
+    /// _FAILED_QUIET for DONT_REPORT - and never the running cast's stop -
+    /// and the cast freed (0x008054f0: the bars' state redrawn).
     void refuseOwnCast(uint32_t spellId, uint8_t result, const std::string& text, uint32_t miscArg = 0) const;
-    /// Only that end event (0x00808200's tail: 0x007fecc0), after its head
-    /// 0x005da020: the trade skill repeat of the refused spell ends.
-    void raiseOwnRefusal(uint32_t spellId, uint8_t result) const;
+    /// Only that end (0x00808200's tail: 0x007fecc0, 0x008054f0), after its
+    /// head 0x005da020: the trade skill repeat of the refused spell ends.
+    /// `letGo` runs where 0x007fecc0 lets the cursor go of the refused cast
+    /// it held, between the event and 0x008054f0.
+    void raiseOwnRefusal(uint32_t spellId, uint8_t result, const std::function<void()>& letGo = {}) const;
     /// The character's line for the player's failed cast: its game error's
     /// (cast_failure::gameError), where the client's table gives it one
     /// (0x00808200 -> 0x005216f0 -> 0x00986d00). REAGENTS for -2 is

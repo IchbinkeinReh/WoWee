@@ -1531,7 +1531,7 @@ void SpellHandler::refuseOwnCast(uint32_t spellId, uint8_t result, const std::st
     raiseOwnRefusal(spellId, result);
 }
 
-void SpellHandler::raiseOwnRefusal(uint32_t spellId, uint8_t result) const {
+void SpellHandler::raiseOwnRefusal(uint32_t spellId, uint8_t result, const std::function<void()>& letGo) const {
     // 0x00808200 begins with 0x005da020(spell): a trade skill repeat of the
     // refused spell, running or asked for, ends with UPDATE_TRADESKILL_RECAST
     // - so a Create refused for a missing reagent leaves no repeat behind
@@ -1547,13 +1547,21 @@ void SpellHandler::raiseOwnRefusal(uint32_t spellId, uint8_t result) const {
     // one on. Its stop (0x00726200) only for the unit's shown count, which
     // a new count never is; a press beside a running cast leaves that bar.
     const uint64_t me = owner_.getPlayerGuid();
-    if (me == 0) return;
     loadSpellNameCache();
-    if (owner_.spellNameCacheRef().find(spellId) == owner_.spellNameCacheRef().end()) return;
+    if (me == 0 || owner_.spellNameCacheRef().find(spellId) == owner_.spellNameCacheRef().end()) {
+        if (letGo) letGo();
+        return;
+    }
     const uint8_t castCount = cast_check::nextCastCount(castCount_);
     const std::string event(cast_failure::castEventName(cast_failure::castEvent(result)));
     for (const auto& unitId : owner_.unitTokensForGuid(me))
         owner_.fireAddonEvent(event, spellcastArgs(unitId, spellId, castCount));
+    if (letGo) letGo();
+    // Then 0x008054f0 frees the refused cast - the player's, with its count
+    // - and redraws the bars' state (0x0053b480), as every pending cast's
+    // end does: a cast the client turned down ('no target', out of range)
+    // says the pair too.
+    sayCurrentCastChanged(me, castCount);
 }
 
 void SpellHandler::sayCastFailure(uint32_t spellId, uint8_t result, uint32_t miscArg) const {
@@ -1666,13 +1674,21 @@ void SpellHandler::spellTargetUnit(uint64_t unitGuid) {
         const std::string text =
             castFailureMessage(owner_, unitTarget_.spellId, unit_target::kFailedOutOfRange, -1, 0, 0);
         reuseHeldCastCount(unitTarget_.castCount);
-        if (unitTarget_.caster == owner_.getPlayerGuid())
-            refuseOwnCast(unitTarget_.spellId, unit_target::kFailedOutOfRange, text);
-        else owner_.addUIError(text);
+        if (unitTarget_.caster != owner_.getPlayerGuid()) {
+            owner_.addUIError(text);
+            putDownHeldCast(false);
+            return;
+        }
         // The failed cast is the one the cursor held (0x00d3f4e4), so
-        // 0x007fecc0 puts the cursor down with it - its failure said, no
-        // FAILED_QUIET besides.
-        putDownHeldCast(false);
+        // 0x00808200's 0x007fecc0 says its FAILED, lets the cursor go with
+        // it and 0x008054f0 says the pair - no FAILED_QUIET besides.
+        const uint32_t spellId = unitTarget_.spellId;
+        unitTarget_ = UnitTarget{};
+        LOG_INFO("Targeting: spell ", spellId, " found no unit");
+        showPlayerCastFailure(spellId, unit_target::kFailedOutOfRange, text);
+        raiseOwnRefusal(spellId, unit_target::kFailedOutOfRange, [this] {
+            if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("CURSOR_UPDATE", {});
+        });
         return;
     }
     const auto t = takeUnit(unitTarget_.spellId, unitTarget_.caster, unitGuid, unitTarget_.required, true);
@@ -4442,7 +4458,7 @@ void SpellHandler::setPendingSwing(const PendingSwing& swing) {
     pendingSwing_ = swing;
 }
 
-void SpellHandler::sayCurrentCastChanged(uint64_t caster, uint8_t castCount) {
+void SpellHandler::sayCurrentCastChanged(uint64_t caster, uint8_t castCount) const {
     // 0x0053b480: ACTIONBAR_UPDATE_STATE (0xb1), CURRENT_SPELL_CAST_CHANGED
     // (0xf3) - for the player's cast or its charm's / summon's (0x007fe8d0)
     // with a cast count (+0x24). WoWee said them for a spell on the next
