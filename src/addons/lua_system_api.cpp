@@ -2578,8 +2578,11 @@ static void applyCVarSideEffects(lua_State* L, const std::string& key,
     if (key == "uiscale") {
         if (auto* tree = getWidgetTree(L)) {
             // Only when the switch beside it is on. Otherwise the stored value
-            // is kept for when it is turned back on, but not applied.
-            const std::string useIt = cvarValueOr(L, "useuiscale", "1");
+            // is kept for when it is turned back on, but not applied. A switch
+            // never written is off: useUiScale's registered default is "0", as
+            // GetCVar reads it above (T631 - a "1" fallback here applied every
+            // SetCVar('uiScale') while the box showed unticked).
+            const std::string useIt = cvarValueOr(L, "useuiscale", "0");
             if (useIt != "0") {
                 tree->setUserScale(static_cast<float>(std::atof(value.c_str())));
             }

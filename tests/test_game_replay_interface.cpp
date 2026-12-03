@@ -7590,6 +7590,27 @@ TEST_CASE("an item with nothing targeted goes on the player only with autoSelfCa
     CHECK(use.readUInt32() == kFirstAid);
 }
 
+// T631: with useUiScale off - including never written, its registered default
+// "0" - SetCVar('uiScale') stores the value and leaves the interface at the
+// screen's own scale; only ticking the box applies it.
+TEST_CASE("SetCVar('uiScale') does not rescale the interface while useUiScale is off (T631)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    CHECK(ui.is("GetCVar('useUiScale') == '0'"));
+    // The player's scale (uiScale() itself is worked out at the next layout).
+    const float before = ui.engine.widgets().playerScale();
+    ui.run("SetCVar('uiScale', '1.7', 'UI_SCALE')");
+    CHECK(ui.engine.widgets().playerScale() == Catch::Approx(before));
+    CHECK(ui.is("tonumber(GetCVar('uiScale')) == 1.7"));
+    // Ticking the box applies it. (Unticking goes back to the screen's
+    // default, which is worked out at the next layout - none runs here.)
+    ui.run("SetCVar('useUiScale', '1')");
+    CHECK(ui.engine.widgets().playerScale() == Catch::Approx(1.7f));
+    ui.run("SetCVar('useUiScale', '0')");
+    ui.run("SetCVar('uiScale', '1', 'UI_SCALE')");
+}
+
 // T627: the interface scale is stored as applied, 0.64 to 2.0, and
 // CVAR_UPDATE says that value, not the one asked for.
 TEST_CASE("SetCVar holds the interface scale to 0.64 - 2.0 before it is told (T627)", "[replay][interface]") {
