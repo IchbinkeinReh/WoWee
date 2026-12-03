@@ -4324,6 +4324,16 @@ void Application::connectWorldHooks() {
                 return;
             }
             gameHandler->sendMovement(static_cast<game::Opcode>(opcode));
+            // The pitch keys' release (only the camera's pitch keys send the
+            // stop here): 0x005fb1a0 says VEHICLE_ANGLE_UPDATE at once, and
+            // the stop's movement event (0x006ef860 -> 0x005fb510) again -
+            // both by the mover's vehicle row only (0x005fa910), as
+            // MovementHandler::setAimKey's release.
+            if (opcode == static_cast<uint32_t>(game::Opcode::MSG_MOVE_STOP_PITCH)) {
+                const float pitch = gameHandler->getMovementInfo().pitch;
+                gameHandler->fireVehicleAngleUpdate(pitch);
+                gameHandler->fireVehicleAngleUpdate(pitch);
+            }
         });
         // The movement state of whatever the keys move (MoverStep).
         rendering::CameraController::MoverStateHooks state;
