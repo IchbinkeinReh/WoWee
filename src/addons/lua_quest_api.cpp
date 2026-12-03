@@ -3822,6 +3822,11 @@ static int lua_AddPreviewTalentPoints(lua_State* L) {
     // The pet's tree stages in its own record, bounded by its talent's cap and
     // the pet's own unspent points; PREVIEW_PET_TALENT_POINTS_CHANGED (0x275).
     if (wantsPetTalents(L, 4)) {
+        // The pet has one record, group 0: 0x005c94f0 / 0x005c6010 take a
+        // pet's group only below 1, the group being the fifth argument or
+        // the player's active one (0x005c57d0). Any other stages nothing and
+        // says nothing.
+        if (talentGroupArg(L, 5, gh) != 0) return 0;
         const auto* talent = petTalentAt(gh, false, tab, index);
         if (!talent) return 0;
         // 0x005c73d0 with 3 points a tier: the tier open, the prerequisites
@@ -3926,7 +3931,9 @@ static int lua_ResetPreviewTalentPoints(lua_State* L) {
     const int group = lua_isnumber(L, 3) ? luaToClientInt(L, 3) - 1
                                          : static_cast<int>(gh->getActiveTalentSpec());
     if (pet) {
-        // The pet's one tree (0x005c7130 fires 0x275 for it).
+        // The pet's one tree (0x005c7130 fires 0x275 for it), in its one
+        // record: a group other than 0 reaches none (0x005c7010).
+        if (group != 0) return 0;
         const int before = petPreviewTotal();
         if (tab == 1) petPreviewPoints().clear();
         if (tab == 1) firePreviewChanged(gh, true, 0, tab, 1, -before);
@@ -4057,6 +4064,8 @@ static int lua_GetGroupPreviewTalentPointsSpent(lua_State* L) {
 static int lua_ResetGroupPreviewTalentPoints(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (luaClientSwitchArg(L, 1, false)) {
+        // The pet's one record, group 0 only (0x005c7200 -> 0x005c7070).
+        if (talentGroupArg(L, 2, gh) != 0) return 0;
         const int before = petPreviewTotal();
         petPreviewPoints().clear();
         firePreviewChanged(gh, true, 0, 0, 1, -before);
