@@ -97,6 +97,12 @@ constexpr SettingGerman kGerman[] = {
      "einzige Karte über die ganze Schattenweite. Mehr Stufen brauchen mehr Grafikspeicher (siehe "
      "Schattenauflösung), und jede zeichnet die Schattenwerfer erneut.",
      "1|2|3", nullptr, nullptr},
+    {"shadowquality",
+     "Schattenqualität",
+     "Die Schattenqualität des ursprünglichen Clients: die Größe der Schattenkarte, 512 bis 4096, "
+     "und auf den beiden niedrigsten Stufen die runden Schatten unter Einheiten. Wirkt beim "
+     "nächsten Spielstart.",
+     "Niedrig|Mäßig|Gut|Hoch|Ultra", nullptr, nullptr},
     {"groundclutter",
      "Bodenobjektdichte",
      "Wie viele kleine Pflanzen, Grasbüschel und Steine über den Boden verstreut sind, in Prozent "
@@ -139,6 +145,27 @@ constexpr SettingGerman kGerman[] = {
      "sie sind, und die Häute, die der Client zusammensetzt, auf dieselbe Weise kodiert - ein "
      "Viertel bis ein Achtel des Speichers. Diese Häute verlieren etwas Detail. Gilt für ab jetzt "
      "geladene Texturen: alles nach dem nächsten Ladebildschirm.",
+     nullptr, nullptr, nullptr},
+    {"terraintexture",
+     "Geländetexturdetails",
+     "Die Geländetexturdetails des ursprünglichen Clients (TerrainMip). Dieser Client zeichnet "
+     "die Texturen des Bodens immer voll; der Wert bleibt für Addons, die ihn lesen.",
+     "Hoch|Niedrig", nullptr, nullptr},
+    {"texturedetail",
+     "Texturauflösung",
+     "Die Texturauflösung des ursprünglichen Clients (BaseMip). Dieser Client lädt Texturen immer "
+     "voll; der Wert bleibt für Addons, die ihn lesen.",
+     "Hoch|Niedrig", nullptr, nullptr},
+    {"playertexture",
+     "Spielertexturdetails",
+     "Die Spielertexturdetails des ursprünglichen Clients (componentTextureLevel). Dieser Client "
+     "malt Charaktere immer voll; der Wert bleibt für Addons, die ihn lesen.",
+     "Niedrig|Hoch", nullptr, nullptr},
+    {"projectedtextures",
+     "Projizierte Texturen",
+     "Der Schalter für projizierte Texturen des ursprünglichen Clients. Dieser Client zeichnet "
+     "Zaubermarkierungen am Boden auf seine eigene Weise, was immer er sagt; der Wert bleibt für "
+     "Addons, die ihn lesen.",
      nullptr, nullptr, nullptr},
     {"texturefiltering",
      "Texturenfilter",
@@ -677,6 +704,11 @@ constexpr SettingGerman kGerman[] = {
      "Vollbild-Leuchten",
      "Ein weiches Leuchten über den hellen Teilen des Bildes, so stark, wie das Licht der Zone "
      "verlangt. Das ffxGlow des ursprünglichen Clients, standardmäßig an.",
+     nullptr, nullptr, nullptr},
+    {"deatheffect",
+     "Todeseffekt",
+     "Solange Ihr ein Geist seid, wird die Welt grau gezeichnet, wie mit dem Todeseffekt des "
+     "ursprünglichen Clients (ffxDeath). Aus sieht ein Geist sie in Farbe.",
      nullptr, nullptr, nullptr},
     {"texturemagnification",
      "Nahfilterung",

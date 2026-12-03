@@ -1442,9 +1442,15 @@ static void pushCvarDefault(lua_State* L, const std::string& n,
     // The top of the slider: this client has always drawn at 16x, so anything
     // less would be a quality setting the player never asked for.
     else if (n == "texturefilteringmode") lua_pushstring(L, "5");
-    // As registered (0x00767fc0): 70 yards of clutter, level 0 shadows.
+    // As registered (0x00767fc0): 70 yards of clutter.
     else if (n == "groundeffectdist") lua_pushstring(L, "70");
-    else if (n == "extshadowquality") lua_pushstring(L, "0");
+    // Registered as level 0 (0x00767fc0), but unset this renderer builds its
+    // shadow map at level 2 (Renderer::initialize, 2048 a side) - the answer
+    // is what is drawn, which the Shadows page's row shows too.
+    else if (n == "extshadowquality") lua_pushstring(L, "2");
+    // As registered (client_cvar_registry), the low end of the shipped
+    // slider's 8..9.
+    else if (n == "componenttexturelevel") lua_pushstring(L, "8");
     // The horizon past the far clip at four times it, as registered and as
     // the renderer reads it.
     else if (n == "horizonfarclipscale") lua_pushstring(L, "4.0");

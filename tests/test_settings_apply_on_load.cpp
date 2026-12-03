@@ -985,6 +985,12 @@ TEST_CASE("a preset puts every other row on its pages back to its default", "[se
         bool column = key == "graphicspreset";
         for (const char* k : wowee::ui::kGraphicsPresetKeys) column = column || key == k;
         INFO(key);
+        // A row on the game's CVar store - the original client's own Shadow
+        // Quality and the like (user, 2026-12-03) - is no preset's.
+        if (schema[i].store[0] != '\0') {
+            CHECK(keys.count(key) == 0);
+            continue;
+        }
         CHECK((column || keys.count(key) == 1));
     }
 

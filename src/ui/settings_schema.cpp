@@ -183,6 +183,16 @@ constexpr SettingDesc kSchema[] = {
      "shadow distance. More cascades take more video memory (see Shadow\n"
      "resolution), and every cascade draws the shadow casters again.",
      "1|2|3", 1, "shadows"},
+    // The original client's own Shadow Quality (extShadowQuality), which its
+    // Effects page carried; that page is not offered any more (user,
+    // 2026-12-03), so the CVar is a row here. The renderer reads it once, as
+    // it builds the shadow map (Renderer::initialize): the map's side, and
+    // below 2 the painted terrain shadows and the round unit shadows.
+    {"shadowquality", "Shadow quality", SettingKind::Enum, 0, 4, 1, "Shadows", "",
+     "The original client's shadow quality: the shadow map's size,\n"
+     "512 to 4096, and on the two lowest levels the round shadows under\n"
+     "units. Takes effect the next time the game starts.",
+     "Low|Fair|Good|High|Ultra", 2, "", "cvar:extShadowQuality"},
 
     // ------------------------------------------------------------------ Detail
     //
@@ -803,6 +813,37 @@ constexpr SettingDesc kSchema[] = {
      "A soft bloom over the bright parts of the picture, as strong as\n"
      "the zone's light asks for. The original client's ffxGlow, on by\n"
      "default.", "", 1},
+    // The original client's ffxDeath, off its Effects page (user,
+    // 2026-12-03): the renderer reads the CVar as a ghost's world is drawn.
+    {"deatheffect", "Death effect", SettingKind::Bool, 0, 0, 0, "Display", "",
+     "While you are a ghost the world is drawn grey, as the original\n"
+     "client's death effect (ffxDeath). Off, a ghost sees it in colour.",
+     "", 1, "", "cvar:ffxDeath"},
+    // The rest of the original client's Effects page, kept as its CVars
+    // (TerrainMip, BaseMip, componentTextureLevel, projectedTextures) now
+    // that the page is not offered (user, 2026-12-03). This renderer reads
+    // none of them: it draws every texture at full detail and its own spell
+    // markers on the ground. The values stay for the interface and addons.
+    // Here rather than on Detail, whose two columns are full.
+    {"terraintexture", "Terrain texture detail", SettingKind::Enum, 0, 1, 1, "Display", "",
+     "The original client's terrain texture detail (TerrainMip).\n"
+     "This client always draws the ground's textures in full; the\n"
+     "value is kept for addons that read it.",
+     "High|Low", 0, "", "cvar:TerrainMip"},
+    {"texturedetail", "Texture resolution", SettingKind::Enum, 0, 1, 1, "Display", "",
+     "The original client's texture resolution (BaseMip). This\n"
+     "client always loads textures in full; the value is kept for\n"
+     "addons that read it.",
+     "High|Low", 0, "", "cvar:BaseMip"},
+    {"playertexture", "Player texture detail", SettingKind::Enum, 0, 1, 1, "Display", "",
+     "The original client's player texture detail\n"
+     "(componentTextureLevel). This client always paints characters\n"
+     "in full; the value is kept for addons that read it.",
+     "Low|High", 0, "", "cvar:componentTextureLevel", "8|9"},
+    {"projectedtextures", "Projected textures", SettingKind::Bool, 0, 0, 0, "Display", "",
+     "The original client's projected textures switch. This client\n"
+     "draws spell markers on the ground its own way whatever it says;\n"
+     "the value is kept for addons that read it.", "", 0, "", "cvar:projectedTextures"},
     // Not the client's, which filters every magnified texture bilinearly -
     // the first choice. Smooth, the default, only changes a texture seen up
     // close, where one texel covers several pixels.
@@ -1592,7 +1633,9 @@ std::vector<PresetRowValue> presetRowValues(bool superUltra) {
         const std::string key = row.key;
         bool onPage = false;
         for (const char* page : kGraphicsPresetPages) onPage = onPage || std::string(row.category) == page;
-        if (!onPage || key == "graphicspreset") continue;
+        // A row on the game's CVar store is the original client's own option,
+        // which this client's presets do not set.
+        if (!onPage || key == "graphicspreset" || row.store[0] != '\0') continue;
         bool column = false;
         for (const char* k : kGraphicsPresetKeys) column = column || key == k;
         if (column) continue;

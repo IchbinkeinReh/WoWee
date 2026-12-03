@@ -761,6 +761,67 @@ void SettingsPanel::renderSettingsWindow(ChatPanel& chatPanel,
     ImGui::End();
 }
 
+namespace {
+
+/// A graphics row kept on the game's CVar store (SettingDesc::store
+/// "cvar:NAME"): the original client's Effects page options that have no
+/// field of this client's (user, 2026-12-03: that page is not offered). This
+/// window shows them beside the rest of their page, reading and writing the
+/// store - where the renderer reads extShadowQuality and ffxDeath, and where
+/// the interface's own GetCVar finds them. Every other store row stays the
+/// interface's alone.
+const SettingDesc* graphicsCVarRow(const std::string& key) {
+    std::size_t count = 0;
+    const SettingDesc* schema = clientSettingsSchema(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (key != schema[i].key) continue;
+        if (!isGraphicsCategory(schema[i].category)) return nullptr;
+        return std::string(schema[i].store).rfind("cvar:", 0) == 0 ? &schema[i] : nullptr;
+    }
+    return nullptr;
+}
+
+/// An Enum store row's choices as the store keeps them ('|'-separated
+/// `values`); empty for a row kept as its index.
+std::vector<std::string> storeValues(const SettingDesc& d) {
+    std::vector<std::string> out;
+    const std::string all = d.values;
+    if (all.empty()) return out;
+    std::size_t from = 0;
+    while (true) {
+        const std::size_t bar = all.find('|', from);
+        out.push_back(all.substr(from, bar == std::string::npos ? bar : bar - from));
+        if (bar == std::string::npos) return out;
+        from = bar + 1;
+    }
+}
+
+/// The row's value as the settings read it: the index for an Enum.
+std::string graphicsCVarValue(const SettingDesc& d) {
+    const std::string cvar = std::string(d.store).substr(5);
+    const auto values = storeValues(d);
+    const int byDefault = static_cast<int>(std::lround(d.defaultValue));
+    const std::string fallback = values.empty() || byDefault < 0 || byDefault >= static_cast<int>(values.size())
+                                     ? std::to_string(byDefault)
+                                     : values[static_cast<std::size_t>(byDefault)];
+    const std::string raw = addons::storedCVarValue(cvar, fallback);
+    for (std::size_t i = 0; i < values.size(); ++i)
+        if (values[i] == raw) return std::to_string(i);
+    return std::to_string(std::atoi(raw.c_str()));
+}
+
+/// Written to the store as the interface's control wrote it.
+void setGraphicsCVarValue(const SettingDesc& d, double v) {
+    const int index = static_cast<int>(std::lround(v));
+    const auto values = storeValues(d);
+    const std::string out = index >= 0 && index < static_cast<int>(values.size())
+                                ? values[static_cast<std::size_t>(index)]
+                                : std::to_string(index);
+    addons::setStoredCVar(std::string(d.store).substr(5), out);
+}
+
+}  // namespace
+
 void SettingsPanel::drawSchemaCategory(const char* category,
                                        const std::function<void()>& saveCallback) {
     std::size_t count = 0;
@@ -775,8 +836,9 @@ void SettingsPanel::drawSchemaCategory(const char* category,
         const auto& d = schema[i];
         if (std::string(d.category) != category) continue;
         // A row on the game's own store is the interface's to show; this
-        // window has no CVar to read and is not on screen while it is.
-        if (d.store[0] != '\0') continue;
+        // window has no CVar to read and is not on screen while it is -
+        // except the graphics rows kept on their CVars (graphicsCVarRow).
+        if (d.store[0] != '\0' && graphicsCVarRow(d.key) != &d) continue;
         // The row's words in the client's language (settings_i18n), the key
         // as the control's id so a translation cannot collide or move it.
         const SettingText text = settingText(d, g_settingsGerman);
@@ -1942,6 +2004,7 @@ std::string SettingsPanel::settingValue(const std::string& key) const {
     if (key == "graphicspreset") {
         return settingNumberText(static_cast<int>(pendingGraphicsPreset));
     }
+    if (const SettingDesc* d = graphicsCVarRow(key)) return graphicsCVarValue(*d);
     if (const ChatFieldBinding* c = findChatFieldBinding(key)) {
         if (!chatSettings_) return {};
         return chatSettings_->*(c->asBool) ? "1" : "0";
@@ -1993,6 +2056,10 @@ bool SettingsPanel::setSettingValue(const std::string& key, const std::string& v
         const int idx = std::clamp(static_cast<int>(v + 0.5), 0, kGraphicsPresetCount);
         pendingGraphicsPreset = static_cast<GraphicsPreset>(idx);
         applySettingSideEffects(key);
+        return true;
+    }
+    if (const SettingDesc* d = graphicsCVarRow(key)) {
+        setGraphicsCVarValue(*d, clampedToSchema(key, v));
         return true;
     }
     if (const ChatFieldBinding* c = findChatFieldBinding(key)) {
