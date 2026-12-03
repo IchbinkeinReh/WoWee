@@ -2877,16 +2877,6 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
         }
     }
 
-    // Bind-on-use, and not yet bound. Same warning as the equip prompt, one
-    // step earlier: using the item is what binds it.
-    if (!confirmed && item.bindType == 3 && !item.soulbound) {
-        pendingUse_ = PendingUse{.active = true, .wowBag = wowBag, .wowSlot = wowSlot, .itemGuid = itemGuid,
-                                 .item = item, .unitTarget = unitTarget};
-        if (owner_.addonEventCallbackRef())
-            owner_.addonEventCallbackRef()("USE_BIND_CONFIRM", {});
-        return;
-    }
-
     if (itemGuid == 0) {
         LOG_WARNING("useItem: itemGuid=0 for item='", item.name, "' entry=", item.itemId,
                     " - cannot use");
@@ -2956,6 +2946,18 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
     if (useSpellId != 0 && itemInfo && itemInfo->valid &&
         !itemUseAllowed(wowBag, wowSlot, itemGuid, *itemInfo, useSpellId))
         return;
+    // Bind-on-use (Bonding 3) and not yet bound (0x00708520): 0x00708c20
+    // asks USE_BIND_CONFIRM (0x111) only here, after its own refusals - the
+    // wrapper, a charter, nothing to use, something worn, a form - and
+    // before the cast routine (0x0080da40). It was asked right after
+    // CanUseItem, so a confirmed use could still be refused by those.
+    if (!confirmed && item.bindType == 3 && !item.soulbound) {
+        pendingUse_ = PendingUse{.active = true, .wowBag = wowBag, .wowSlot = wowSlot, .itemGuid = itemGuid,
+                                 .item = item, .unitTarget = unitTarget};
+        if (owner_.addonEventCallbackRef())
+            owner_.addonEventCallbackRef()("USE_BIND_CONFIRM", {});
+        return;
+    }
     // T478: the use goes through the cast routine (0x00708c20 -> 0x0080cce0),
     // whose checks refuse a spell still in the history - its own cooldown,
     // its category's (the item's template may give it one), the global one,
