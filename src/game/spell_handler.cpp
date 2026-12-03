@@ -1169,12 +1169,10 @@ bool SpellHandler::isTargetCastInterruptible() const {
 
 namespace {
 /// 0x0053b480 for a cast the cursor holds or lets go (the player's when no
-/// caster is named). The held cast was made with a count (0x00805010(1) at
-/// 0x0080cce0) that WoWee gives only as it is sent; any nonzero one says
-/// the same.
-void sayHeldCastChanged(SpellHandler& h, uint64_t player, uint64_t caster) {
-    constexpr uint8_t kHeldCastCount = 1;
-    h.sayCurrentCastChanged(caster != 0 ? caster : player, kHeldCastCount);
+/// caster is named), with the count the held cast was made with
+/// (0x00805010(1) at 0x0080cce0).
+void sayHeldCastChanged(SpellHandler& h, uint64_t player, uint64_t caster, uint8_t castCount) {
+    h.sayCurrentCastChanged(caster != 0 ? caster : player, castCount);
 }
 }  // namespace
 
@@ -1198,6 +1196,9 @@ bool SpellHandler::armGroundTarget(uint32_t spellId, uint64_t caster) {
     groundTarget_.caster = caster;
     groundTarget_.required = required &
         (ground_target::kTargetFlagSourceLocation | ground_target::kTargetFlagDestLocation);
+    // 0x0080cce0 makes the cast with its count (0x00805010(1)) before the
+    // cursor takes it.
+    groundTarget_.castCount = nextCastCount();
     // The first effect that summons a game object shows its
     // model at the place (0x0080cce0).
     for (int k = 0; k < 3; ++k) {
@@ -1212,7 +1213,7 @@ bool SpellHandler::armGroundTarget(uint32_t spellId, uint64_t caster) {
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("CURSOR_UPDATE", {});
     // 0x0080cce0 -> 0x0080c6f0: the cursor takes the held cast (0x00616800,
     // CURSOR_UPDATE), then the bars' state is redrawn (0x0053b480).
-    sayHeldCastChanged(*this, owner_.getPlayerGuid(), caster);
+    sayHeldCastChanged(*this, owner_.getPlayerGuid(), caster, groundTarget_.castCount);
     return true;
 }
 
@@ -1647,10 +1648,15 @@ void SpellHandler::armUnitTarget(uint32_t spellId, uint64_t caster, uint32_t req
     if (owner_.isAwaitingItemTarget()) owner_.cancelItemTargeting();
     owner_.cancelGlyphTargeting();
     groundTarget_ = GroundTarget{};
-    unitTarget_ = UnitTarget{spellId, caster, required};
+    unitTarget_ = UnitTarget{spellId, caster, required, nextCastCount()};  // 0x00805010(1)
     LOG_INFO("Unit targeting: spell ", spellId, " waits for a unit (wants 0x", std::hex, required, std::dec, ")");
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("CURSOR_UPDATE", {});
-    sayHeldCastChanged(*this, owner_.getPlayerGuid(), caster);  // 0x0080c6f0 -> 0x0053b480
+    // 0x0080c6f0 -> 0x0053b480
+    sayHeldCastChanged(*this, owner_.getPlayerGuid(), caster, unitTarget_.castCount);
+}
+
+void SpellHandler::reuseHeldCastCount(uint8_t count) {
+    if (count != 0 && castCount_ == count) castCount_ = static_cast<uint8_t>(count - 1);
 }
 
 void SpellHandler::spellTargetUnit(uint64_t unitGuid) {
@@ -1659,12 +1665,14 @@ void SpellHandler::spellTargetUnit(uint64_t unitGuid) {
         // 0x0080dc00: no unit there.
         const std::string text =
             castFailureMessage(owner_, unitTarget_.spellId, unit_target::kFailedOutOfRange, -1, 0, 0);
+        reuseHeldCastCount(unitTarget_.castCount);
         if (unitTarget_.caster == owner_.getPlayerGuid())
             refuseOwnCast(unitTarget_.spellId, unit_target::kFailedOutOfRange, text);
         else owner_.addUIError(text);
         // The failed cast is the one the cursor held (0x00d3f4e4), so
-        // 0x007fecc0 puts the cursor down with it.
-        cancelGroundTargeting();
+        // 0x007fecc0 puts the cursor down with it - its failure said, no
+        // FAILED_QUIET besides.
+        putDownHeldCast(false);
         return;
     }
     const auto t = takeUnit(unitTarget_.spellId, unitTarget_.caster, unitGuid, unitTarget_.required, true);
@@ -1674,6 +1682,7 @@ void SpellHandler::spellTargetUnit(uint64_t unitGuid) {
     const UnitTarget held = unitTarget_;
     unitTarget_ = UnitTarget{};
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("CURSOR_UPDATE", {});
+    reuseHeldCastCount(held.castCount);
     sendCastBy(held.spellId, held.caster, t.unit);
 }
 
@@ -4228,16 +4237,24 @@ void SpellHandler::castAtUnits(uint32_t spellId, uint64_t caster, uint64_t targe
     armUnitTarget(spellId, caster, required);
 }
 
-bool SpellHandler::cancelGroundTargeting() {
+bool SpellHandler::cancelGroundTargeting() { return putDownHeldCast(true); }
+
+bool SpellHandler::putDownHeldCast(bool quiet) {
     if (groundTarget_.spellId == 0 && unitTarget_.spellId == 0) return false;
-    LOG_INFO("Targeting: spell ", groundTarget_.spellId | unitTarget_.spellId, " put down");
+    const uint32_t spellId = groundTarget_.spellId != 0 ? groundTarget_.spellId : unitTarget_.spellId;
+    LOG_INFO("Targeting: spell ", spellId, " put down");
     const uint64_t caster = groundTarget_.spellId != 0 ? groundTarget_.caster : unitTarget_.caster;
+    const uint8_t castCount = groundTarget_.spellId != 0 ? groundTarget_.castCount : unitTarget_.castCount;
     groundTarget_ = GroundTarget{};
     unitTarget_ = UnitTarget{};
+    // 0x00809a60 -> 0x00806200(held, 1, 1, 0x1b): the held cast ends through
+    // 0x007fecc0 - UNIT_SPELLCAST_FAILED_QUIET for its caster (0x147), then
+    // the cursor let go (0x00616800, CURSOR_UPDATE) - and 0x008054f0's
+    // 0x0053b480.
+    const uint64_t endedBy = caster != 0 ? caster : owner_.getPlayerGuid();
+    if (quiet) raiseCastEnd(endedBy, castCount, spellId, cast_check::kDontReport);
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("CURSOR_UPDATE", {});
-    // 0x00809a60 -> 0x00806200: the held cast ends - the cursor let go in
-    // 0x007fecc0, then 0x008054f0's 0x0053b480.
-    sayHeldCastChanged(*this, owner_.getPlayerGuid(), caster);
+    sayHeldCastChanged(*this, owner_.getPlayerGuid(), caster, castCount);
     return true;
 }
 
@@ -4259,8 +4276,10 @@ void SpellHandler::placeGroundTarget(const ground_target::Place& place) {
     if (groundTarget_.required != 0) return;
     const uint32_t spellId = groundTarget_.spellId;
     const uint64_t caster = groundTarget_.caster;
+    const uint8_t castCount = groundTarget_.castCount;
     groundTarget_ = GroundTarget{};
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("CURSOR_UPDATE", {});
+    reuseHeldCastCount(castCount);
     castAtLocation(spellId, place, caster);
 }
 

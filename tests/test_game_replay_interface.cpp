@@ -7334,9 +7334,12 @@ TEST_CASE("a spell held for its place redraws the bars' state as it is held and 
     known.writeUInt16(0);
     s.receive(known);
     std::vector<std::string> events;
-    s.handler().setAddonEventCallback([&](const std::string& e, const std::vector<std::string>&) {
-        if (e == "ACTIONBAR_UPDATE_STATE" || e == "CURRENT_SPELL_CAST_CHANGED" || e == "CURSOR_UPDATE")
+    std::vector<std::string> quietArgs;
+    s.handler().setAddonEventCallback([&](const std::string& e, const std::vector<std::string>& args) {
+        if (e == "ACTIONBAR_UPDATE_STATE" || e == "CURRENT_SPELL_CAST_CHANGED" || e == "CURSOR_UPDATE" ||
+            e == "UNIT_SPELLCAST_FAILED_QUIET")
             events.push_back(e);
+        if (e == "UNIT_SPELLCAST_FAILED_QUIET") quietArgs = args;
     });
     const std::vector<std::string> held{"CURSOR_UPDATE", "ACTIONBAR_UPDATE_STATE", "CURRENT_SPELL_CAST_CHANGED"};
     s.handler().castSpell(kRain, 0);
@@ -7344,8 +7347,27 @@ TEST_CASE("a spell held for its place redraws the bars' state as it is held and 
     CHECK(s.sent().of(Opcode::CMSG_CAST_SPELL).empty());
     CHECK(events == held);
     events.clear();
+    // Put down: 0x007fecc0 with 0x1b says FAILED_QUIET for the player with
+    // the count the held cast was made with (the first, 1), then lets the
+    // cursor go.
     CHECK(s.handler().cancelGroundTargeting());
-    CHECK(events == held);
+    const std::vector<std::string> putDown{"UNIT_SPELLCAST_FAILED_QUIET", "CURSOR_UPDATE", "ACTIONBAR_UPDATE_STATE",
+                                           "CURRENT_SPELL_CAST_CHANGED"};
+    CHECK(events == putDown);
+    REQUIRE(quietArgs.size() == 4);
+    CHECK(quietArgs[0] == "player");
+    CHECK(quietArgs[3] == "1");
+    // Held again: a count of its own (2), sent with it when a place is
+    // clicked - not a third one taken at the send.
+    s.handler().castSpell(kRain, 0);
+    REQUIRE(s.handler().isGroundTargeting());
+    s.handler().placeGroundTarget(wowee::game::ground_target::Place{});
+    REQUIRE_FALSE(s.handler().isGroundTargeting());
+    const auto casts = s.sent().of(Opcode::CMSG_CAST_SPELL);
+    REQUIRE(casts.size() == 1);
+    auto cast = casts.back();
+    CHECK(cast.readUInt8() == 2);
+    CHECK(cast.readUInt32() == kRain);
     s.handler().setAddonEventCallback({});
 }
 

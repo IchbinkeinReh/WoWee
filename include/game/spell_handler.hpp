@@ -1094,6 +1094,7 @@ private:
         uint32_t objectEntry = 0;
         bool objectFixedFacing = false;
         float objectFacing = 0.0f;  // 0x00d3f4dc for effect 81, from 0
+        uint8_t castCount = 0;      ///< taken as the cast was made (0x00805010(1))
     };
     GroundTarget groundTarget_;
     /// The spell the cursor holds for a unit, its caster and what it still
@@ -1102,6 +1103,7 @@ private:
         uint32_t spellId = 0;
         uint64_t caster = 0;
         uint32_t required = 0;
+        uint8_t castCount = 0;  ///< taken as the cast was made (0x00805010(1))
     };
     UnitTarget unitTarget_;
     uint64_t castItemGuid_ = 0;
@@ -1181,6 +1183,14 @@ private:
     bool auraLetsSpell(uint64_t unit, uint32_t spellId) const;
     /// The cursor holds the spell for a unit (0x0080cce0).
     void armUnitTarget(uint32_t spellId, uint64_t caster, uint32_t required);
+    /// The held cast put down (0x00806200 -> 0x007fecc0): `quiet` says its
+    /// UNIT_SPELLCAST_FAILED_QUIET (reason 0x1b); a failure that already said
+    /// its own event lets the cursor go without it. True when one was held.
+    bool putDownHeldCast(bool quiet);
+    /// The held cast goes out with the count it was made with: the counter
+    /// is set back one when nothing took a count since (0x0080ac90 sends the
+    /// held cast's own +0x24).
+    void reuseHeldCastCount(uint8_t count);
     /// An aimed trajectory cast (0x0080ac90 -> 0x00809f80): a spell whose
     /// SpellMissile row has Flags bit 1. NotAimed for any other; Refused
     /// where the caster is not the active mover or nothing could be worked
