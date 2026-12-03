@@ -1630,6 +1630,8 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
         // and docked state; without it they keep the defaults
         // they were built with however much was saved.
         addonManager_->fireEvent("UPDATE_CHAT_WINDOWS");
+        // And after it every chat colour, from the chat cache (0x00508320).
+        addonManager_->readChatCache();
         // The player's creation said its guild (0x006e8280 -> 0x006df7a0(0):
         // TABARD_CANSAVE_CHANGED, then PLAYER_GUILD_UPDATE for its tokens)
         // to an interface 12340 already has at that point, ahead of

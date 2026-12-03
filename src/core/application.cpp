@@ -7193,6 +7193,8 @@ void Application::update(float deltaTime) {
             // and docked state; without it they keep the defaults
             // they were built with however much was saved.
             addonManager_->fireEvent("UPDATE_CHAT_WINDOWS");
+            // And after it every chat colour, from the chat cache (0x00508320).
+            addonManager_->readChatCache();
             addonManager_->fireEvent("PLAYER_LOGIN");
             addonManager_->fireEvent("PLAYER_ENTERING_WORLD");
             // 0x00528010 -> 0x005831c0 -> 0x007f6730: MINIMAP_UPDATE_ZOOM.

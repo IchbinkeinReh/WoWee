@@ -19,6 +19,11 @@ public:
     bool initialize(game::GameHandler* gameHandler, const LuaServices& services = {});
     void scanAddons(const std::string& addonsPath);
     void loadAllAddons();
+    /// The character's chat cache read in and its colours told to the
+    /// interface (0x00508320): after the addons and VARIABLES_LOADED, right
+    /// after UPDATE_CHAT_WINDOWS, as the client's interface load runs it last
+    /// (0x0052a980 -> 0x00509780).
+    void readChatCache();
     /// Parse an XML file, build what it declares, and follow its includes and
     /// scripts. depth guards against a file that includes itself.
     bool loadXmlFile(const std::string& path, int depth);

@@ -1080,81 +1080,9 @@ bool AddonManager::loadFrameXml(const std::string& frameXmlDir) {
         std::string("__WoweeOwnsGameMenu = ") +
         (ui::frameXmlOwns(ui::UiElement::GameMenu) ? "true" : "false") + "\n");
 
-    // The colour of every kind of chat message, and whether its names are
-    // coloured by class: the client's chat colour table (0x00b746e8), read
-    // from this character's chat-cache COLORS section over the defaults, and
-    // told to the interface one UPDATE_CHAT_COLOR and one
-    // UPDATE_CHAT_COLOR_NAME_BY_CLASS per type (0x00501f00).
-    //
-    // chatframe.lua builds ChatTypeInfo with no colour at all and fills it
-    // from these events, so without them every line of chat draws white.
-    //
-    // Fired straight into the interface rather than through the game
-    // handler, which drops events until world entry. After FrameXML has
-    // loaded, since ChatFrame_OnLoad is what registers for them.
-    //
-    // Three decimals, because an event argument is only read back as a number
-    // when it is short.
-    {
-        ChatColorTable& table = chatColorTable();
-        table.setDefaults();
-        if (const std::string path = chatCachePath(); !path.empty()) {
-            std::ifstream in(path);
-            if (in) {
-                std::stringstream text;
-                text << in.rdbuf();
-                table.parse(text.str());
-                // And the Guild Recruitment option kept with it (0x00508320).
-                if (const auto on = guildRecruitmentCacheOption(text.str()))
-                    if (auto* chat = gameHandler_ ? gameHandler_->getChatHandler() : nullptr)
-                        chat->guildRecruitmentCacheRead(*on);
-            }
-        }
-        char r[16], g[16], b[16];
-        for (const auto& c : table.entries()) {
-            std::snprintf(r, sizeof(r), "%.3f", c.r / 255.0);
-            std::snprintf(g, sizeof(g), "%.3f", c.g / 255.0);
-            std::snprintf(b, sizeof(b), "%.3f", c.b / 255.0);
-            luaEngine_.fireEvent("UPDATE_CHAT_COLOR", {c.name, r, g, b});
-            luaEngine_.fireEvent("UPDATE_CHAT_COLOR_NAME_BY_CLASS",
-                                 {c.name, c.nameByClass ? "1" : game::kEventNil});
-        }
-    }
-
-    // Whether that landed. chatframe.lua sets every ChatTypeInfo entry to white
-    // at file scope and the colours only arrive from here, so if this says
-    // GUILD is still 1,1,1 the seeding did not reach the table - and every line
-    // of chat draws the same colour with nothing else to show for it.
-    {
-        lua_State* L = luaEngine_.getState();
-        if (L) {
-            lua_getglobal(L, "ChatTypeInfo");
-            if (lua_istable(L, -1)) {
-                lua_getfield(L, -1, "GUILD");
-                if (lua_istable(L, -1)) {
-                    lua_getfield(L, -1, "r"); const double r = lua_tonumber(L, -1); lua_pop(L, 1);
-                    lua_getfield(L, -1, "g"); const double g = lua_tonumber(L, -1); lua_pop(L, 1);
-                    lua_getfield(L, -1, "b"); const double b = lua_tonumber(L, -1); lua_pop(L, 1);
-                    // Only when it did not take. chatframe.lua writes white
-                    // over every entry at file scope and the colours arrive
-                    // only from here, so a GUILD still at white means the
-                    // seeding never reached the table - and every line of chat
-                    // draws the same colour with nothing else to show for it.
-                    if (r > 0.9 && g > 0.9 && b > 0.9) {
-                        LOG_WARNING("Chat colours did not take: GUILD is still ",
-                                    r, ",", g, ",", b, " - every kind of chat "
-                                    "message will draw the same colour");
-                    }
-                } else {
-                    LOG_WARNING("Chat colours: ChatTypeInfo has no GUILD entry");
-                }
-                lua_pop(L, 1);
-            } else {
-                LOG_WARNING("Chat colours: ChatTypeInfo is not a table");
-            }
-            lua_pop(L, 1);
-        }
-    }
+    // The chat colours are not said here: the chat cache is read after the
+    // addons and VARIABLES_LOADED (readChatCache, 0x00509780 last in
+    // 0x0052a980), so an addon's own OnLoad registration hears them too.
 
     // The three name tables the calendar reads its labels from.
     //
@@ -1999,6 +1927,81 @@ bool AddonManager::unloadAll() {
     // nothing is loaded at all.
     if (!addonsPath_.empty()) scanAddons(addonsPath_);
     return true;
+}
+
+void AddonManager::readChatCache() {
+    // The colour of every kind of chat message, and whether its names are
+    // coloured by class: the client's chat colour table (0x00b746e8), read
+    // from this character's chat-cache COLORS section over the defaults, and
+    // told to the interface one UPDATE_CHAT_COLOR and one
+    // UPDATE_CHAT_COLOR_NAME_BY_CLASS per type and channel (0x00508320, the
+    // account-data type 7 reader 0x00509780 registers last in the interface
+    // load 0x0052a980 - after the addons 0x005f84a0, their saved variables
+    // and VARIABLES_LOADED 0x00518c80; it says UPDATE_CHAT_WINDOWS first,
+    // which the caller has just done).
+    //
+    // chatframe.lua builds ChatTypeInfo with no colour at all and fills it
+    // from these events, so without them every line of chat draws white. An
+    // addon that registers for them in its OnLoad (a chat addon's own type
+    // table) hears them too, as it does in 12340; said at FrameXML's load,
+    // before any addon, it heard none.
+    //
+    // Fired straight into the interface rather than through the game
+    // handler, which drops events until world entry.
+    //
+    // Three decimals, because an event argument is only read back as a number
+    // when it is short.
+    {
+        ChatColorTable& table = chatColorTable();
+        table.setDefaults();
+        if (const std::string path = chatCachePath(); !path.empty()) {
+            std::ifstream in(path);
+            if (in) {
+                std::stringstream text;
+                text << in.rdbuf();
+                table.parse(text.str());
+                // And the Guild Recruitment option kept with it (0x00508320).
+                if (const auto on = guildRecruitmentCacheOption(text.str()))
+                    if (auto* chat = gameHandler_ ? gameHandler_->getChatHandler() : nullptr)
+                        chat->guildRecruitmentCacheRead(*on);
+            }
+        }
+        char r[16], g[16], b[16];
+        for (const auto& c : table.entries()) {
+            std::snprintf(r, sizeof(r), "%.3f", c.r / 255.0);
+            std::snprintf(g, sizeof(g), "%.3f", c.g / 255.0);
+            std::snprintf(b, sizeof(b), "%.3f", c.b / 255.0);
+            luaEngine_.fireEvent("UPDATE_CHAT_COLOR", {c.name, r, g, b});
+            luaEngine_.fireEvent("UPDATE_CHAT_COLOR_NAME_BY_CLASS",
+                                 {c.name, c.nameByClass ? "1" : game::kEventNil});
+        }
+    }
+
+    // Whether that landed. chatframe.lua sets every ChatTypeInfo entry to white
+    // at file scope and the colours only arrive from here, so if this says
+    // GUILD is still 1,1,1 the seeding did not reach the table - and every line
+    // of chat draws the same colour with nothing else to show for it. Only
+    // with FrameXML loaded: without it there is no ChatTypeInfo to ask.
+    if (lua_State* L = luaEngine_.getState()) {
+        lua_getglobal(L, "ChatTypeInfo");
+        if (lua_istable(L, -1)) {
+            lua_getfield(L, -1, "GUILD");
+            if (lua_istable(L, -1)) {
+                lua_getfield(L, -1, "r"); const double r = lua_tonumber(L, -1); lua_pop(L, 1);
+                lua_getfield(L, -1, "g"); const double g = lua_tonumber(L, -1); lua_pop(L, 1);
+                lua_getfield(L, -1, "b"); const double b = lua_tonumber(L, -1); lua_pop(L, 1);
+                if (r > 0.9 && g > 0.9 && b > 0.9) {
+                    LOG_WARNING("Chat colours did not take: GUILD is still ",
+                                r, ",", g, ",", b, " - every kind of chat "
+                                "message will draw the same colour");
+                }
+            } else {
+                LOG_WARNING("Chat colours: ChatTypeInfo has no GUILD entry");
+            }
+            lua_pop(L, 1);
+        }
+        lua_pop(L, 1);
+    }
 }
 
 bool AddonManager::reload() {
