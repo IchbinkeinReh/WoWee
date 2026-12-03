@@ -155,6 +155,59 @@ TEST_CASE("a pushed-back cast names its caster as the server writes it", "[repla
     }
 }
 
+TEST_CASE("a unit gone from the world ends the cast and channel it showed (0x00734fd0)", "[replay][castguid]") {
+    // The player's pet: "pet" still names it once target and focus are let go.
+    constexpr uint64_t kPet = 0x5001;
+    using wowee::game::UF;
+    for (const bool destroyed : {true, false}) {
+        CAPTURE(destroyed);
+        Session s;
+        s.handler().spellNameCacheRef()[133].name = "Fireball";
+        s.handler().spellNameCacheRef()[689].name = "Drain Life";
+        s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100},
+                       {UF::UNIT_FIELD_MAXHEALTH, 100},
+                       {UF::UNIT_FIELD_SUMMON, static_cast<uint32_t>(kPet)}});
+        s.receive(replay::UpdateObject().create(kPet, wowee::game::ObjectType::UNIT,
+                                                {{UF::UNIT_FIELD_HEALTH, 10},
+                                                 {UF::UNIT_FIELD_MAXHEALTH, 10},
+                                                 {UF::UNIT_CHANNEL_SPELL, 689}}));
+        Packet start(wireOpcode(Opcode::SMSG_SPELL_START));
+        start.writePackedGuid(kPet);
+        start.writePackedGuid(kPet);
+        start.writeUInt8(7);
+        start.writeUInt32(133);
+        start.writeUInt32(0);
+        start.writeUInt32(3000);
+        start.writeUInt32(0);
+        s.receive(start);
+        s.handler().setTargetGuidRaw(kPet);
+        std::vector<std::pair<std::string, std::vector<std::string>>> heard;
+        s.handler().setAddonEventCallback([&heard](const std::string& name, const std::vector<std::string>& args) {
+            if (name.rfind("UNIT_SPELLCAST_", 0) == 0) heard.emplace_back(name, args);
+        });
+        if (destroyed) {
+            Packet gone(wireOpcode(Opcode::SMSG_DESTROY_OBJECT));
+            gone.writeUInt64(kPet);
+            gone.writeUInt8(0);
+            s.receive(gone);
+        } else {
+            // SMSG_UPDATE_OBJECT's out-of-range block.
+            Packet away(wireOpcode(Opcode::SMSG_UPDATE_OBJECT));
+            away.writeUInt32(1);
+            away.writeUInt8(static_cast<uint8_t>(wowee::game::UpdateType::OUT_OF_RANGE_OBJECTS));
+            away.writeUInt32(1);
+            away.writePackedGuid(kPet);
+            s.receive(away);
+        }
+        s.handler().setAddonEventCallback({});
+        const std::vector<std::pair<std::string, std::vector<std::string>>> expected{
+            {"UNIT_SPELLCAST_STOP", {"pet", "Fireball", "", "7"}},
+            {"UNIT_SPELLCAST_CHANNEL_STOP", {"pet", "Drain Life", "", "0"}}};
+        CHECK(heard == expected);
+        CHECK(s.handler().getUnitCastState(kPet) == nullptr);
+    }
+}
+
 TEST_CASE("a delay for a unit casting nothing raises nothing", "[replay][castguid]") {
     // 0x00801b80 looks the unit's own cast up; with none there is no record
     // and so no event.

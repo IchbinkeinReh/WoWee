@@ -408,6 +408,11 @@ public:
         unitCastEnds_.erase(guid);
         castLocks_.erase(guid);
     }
+    /// 0x00734fd0: a unit other than the player gone from the world - its
+    /// cast state dropped, then UNIT_SPELLCAST_STOP for the cast it showed
+    /// and UNIT_SPELLCAST_CHANNEL_STOP for its channel field, to the tokens
+    /// that still name it (target and focus were let go before it).
+    void unitLeftWorld(uint64_t guid);
     /// 0x0071ab20: whether the unit's cast reports itself as one the player
     /// cannot interrupt - the bit 0x007262e0 left on the unit, while the
     /// player knows an interrupt at all.

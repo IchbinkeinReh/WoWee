@@ -815,6 +815,38 @@ bool SpellHandler::raiseCastEnd(uint64_t caster, uint8_t castCount, uint32_t spe
     return true;
 }
 
+// 0x00734fd0, after the target and focus are let go (0x00524350): the cast
+// the unit shows (+0xa60, its count +0xa5c) is cleared and says
+// UNIT_SPELLCAST_STOP with that count; a channel in its UNIT_CHANNEL_SPELL
+// field says UNIT_SPELLCAST_CHANNEL_STOP with 0. Each only for a spell the
+// client knows (0x004cfd20). WoWee dropped the state without a word, or -
+// out of range - kept it till its time ran out, so an arena or party frame's
+// bar stayed up for a unit no longer there.
+void SpellHandler::unitLeftWorld(uint64_t guid) {
+    if (guid == 0 || guid == owner_.getPlayerGuid()) return;
+    uint8_t castCount = 0;
+    uint32_t castSpell = 0;
+    if (const auto* cast = shownCasts_.of(guid)) {
+        castCount = cast->count;
+        castSpell = cast->spell;
+    }
+    uint32_t channelSpell = 0;
+    if (const auto unit = owner_.getEntityManager().getEntity(guid)) {
+        if (const uint16_t ch = fieldIndex(UF::UNIT_CHANNEL_SPELL); ch != 0xFFFF) channelSpell = unit->getField(ch);
+    }
+    removeUnitCastState(guid);
+    loadSpellNameCache();
+    const auto known = [&](uint32_t spell) {
+        return spell != 0 && owner_.spellNameCacheRef().find(spell) != owner_.spellNameCacheRef().end();
+    };
+    const auto raise = [&](const char* event, uint32_t spell, uint8_t count) {
+        for (const auto& unitId : owner_.unitTokensForGuid(guid))
+            owner_.fireAddonEvent(event, spellcastArgs(unitId, spell, count));
+    };
+    if (known(castSpell)) raise("UNIT_SPELLCAST_STOP", castSpell, castCount);
+    if (known(channelSpell)) raise("UNIT_SPELLCAST_CHANNEL_STOP", channelSpell, 0);
+}
+
 bool SpellHandler::hasOwnCast() const {
     if (casting_ && !castIsChannel_) return true;
     const auto* sent = owner_.castVisuals().state(owner_.getPlayerGuid());

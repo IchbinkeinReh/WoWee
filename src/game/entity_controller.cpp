@@ -254,6 +254,8 @@ void EntityController::processOutOfRangeObjects(const std::vector<uint64_t>& gui
         LOG_DEBUG("Entity went out of range: 0x", std::hex, guid, std::dec);
         if (entity->isUnit() && owner_.getCombatHandler()) owner_.getCombatHandler()->unitLeavesView(guid);
         else if (guid == owner_.getTargetGuid()) owner_.setTargetGuidRaw(0);
+        // 0x00734fd0: the cast or channel it showed ends with it.
+        if (entity->isUnit() && owner_.getSpellHandler()) owner_.getSpellHandler()->unitLeftWorld(guid);
         // The player object's teardown (0x006e6020) whether or not a renderer listens.
         if (entity->getType() == ObjectType::PLAYER) owner_.playerLeftSight(guid);
         // Trigger despawn callbacks before removing entity
@@ -4753,6 +4755,9 @@ void EntityController::handleDestroyObject(network::Packet& packet) {
             destroyedUnit = true;
             owner_.getCombatHandler()->unitLeavesView(data.guid);
         }
+        // 0x00734fd0: the cast or channel it showed ends with it.
+        if (entity && entity->isUnit() && owner_.getSpellHandler())
+            owner_.getSpellHandler()->unitLeftWorld(data.guid);
         if (entity && entity->getType() == ObjectType::PLAYER) owner_.playerLeftSight(data.guid);   // 0x006e6020
         if (entity) {
             if (entity->getType() == ObjectType::UNIT && owner_.creatureDespawnCallbackRef()) {
