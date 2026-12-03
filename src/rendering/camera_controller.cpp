@@ -2524,6 +2524,16 @@ void CameraController::update(float deltaTime) {
     const bool pitchKeysPitch = pitchKeys != 0 && !uiWantsKeyboard && !movementSuppressed && !rightMouseDown &&
                                 !moverHeld_ && moverKeysTurn_ && (swimming || isFlightAirborne());
     nowPitchKeys_ = pitchKeysPitch ? pitchKeys : 0;
+    // 0x005fa170 runs 0x005fb1a0 also for a mover with movement flags2 0x20
+    // (it may always pitch - a cannon, a catapult): off the water and the air
+    // the keys hold the aim keys' bits there and the mover pitches by
+    // 0x0072e900 (over time to its row's limit, MovementHandler::setAimKey),
+    // not by the camera. 0x005fbbc0 asks only that the mover may turn
+    // (0x005fa0d0), not that it may move: a rooted cannon aims too.
+    const bool aimKeysGate = !uiWantsKeyboard && !movementSuppressed && !rightMouseDown && moverKeysTurn_ &&
+                             !swimming && !isFlightAirborne() && moverState_.alwaysPitches &&
+                             moverState_.alwaysPitches();
+    nowAimKeys_ = aimKeysGate ? (int(held(kControlPitchUp)) | (int(held(kControlPitchDown)) << 1)) : 0;
     if (pitchKeysPitch) {
         const float pitched = float(pitchKeys) * 180.0f * (moverState_.pitchShare ? moverState_.pitchShare() : 1.0f) *
                               deltaTime;
@@ -2867,6 +2877,14 @@ void CameraController::update(float deltaTime) {
         if (nowPitchKeys_ < 0) movementCallback(static_cast<uint32_t>(game::Opcode::MSG_MOVE_START_PITCH_DOWN));
     }
     wasPitchKeys_ = nowPitchKeys_;
+    // The aim keys' bits as they are held and let go (0x005fb1a0: started
+    // the way the bits point, stopped when they point nowhere).
+    if (moverState_.aimKey && nowAimKeys_ != wasAimKeys_) {
+        for (const int bit : {1, 2}) {
+            if ((nowAimKeys_ & bit) != (wasAimKeys_ & bit)) moverState_.aimKey(bit == 1, (nowAimKeys_ & bit) != 0);
+        }
+    }
+    wasAimKeys_ = nowAimKeys_;
 
     // Swimming state transitions
     if (movementCallback) {

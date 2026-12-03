@@ -346,6 +346,13 @@ public:
         std::function<bool(float liquidOverFeet)> jumpPressed;
         /// The part of its turn and pitch rates the mover's keys turn it at.
         std::function<float()> turnShare, pitchShare;
+        /// The mover may always pitch (movement flags2 0x20), as a vehicle
+        /// that aims does (0x005fa170's second test).
+        std::function<bool()> alwaysPitches;
+        /// A pitch key held or let go on such a mover off the water and the
+        /// air: the same bits the aim keys hold (0x005fb1a0 -> 0x0072e900 /
+        /// 0x0072e9b0, MovementHandler::setAimKey).
+        std::function<void(bool up, bool held)> aimKey;
     };
     void setMoverStateHooks(MoverStateHooks hooks) { moverState_ = std::move(hooks); }
     /// The frame's real length, which the next update goes by: the delta it is
@@ -1314,6 +1321,10 @@ private:
     /// The pitch keys' way this frame and last: 1 up, -1 down, 0 none.
     int nowPitchKeys_ = 0;
     int wasPitchKeys_ = 0;
+    /// The pitch keys held for a mover that always pitches, off the water
+    /// and the air (bit 1 up, bit 2 down), this frame and last.
+    int nowAimKeys_ = 0;
+    int wasAimKeys_ = 0;
     bool wasDescending_ = false;  // X held while flyingActive_
     /// True while the tile under a position has not finished streaming, which
     /// is when there is no floor to find and gravity must wait for one.

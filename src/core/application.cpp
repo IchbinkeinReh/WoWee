@@ -4392,6 +4392,14 @@ void Application::connectWorldHooks() {
             const auto& move = gameHandler->getMovementInfo();
             return game::pitchShare(move.flags, move.flags2);
         };
+        // Movement flags2 0x20: the mover may always pitch (0x005fa170), and
+        // its pitch keys go the aim keys' way (0x005fb1a0 -> 0x0072e900).
+        state.alwaysPitches = [this]() {
+            return gameHandler && (gameHandler->getMovementInfo().flags2 & 0x20u) != 0;
+        };
+        state.aimKey = [this](bool up, bool held) {
+            if (gameHandler) gameHandler->setVehicleAimKey(up, held);
+        };
         cc->setMoverStateHooks(std::move(state));
         // The player sitting down or getting up: the request to the server,
         // and the animation at once (0x006d SetStandState -> 0x0073f060).
