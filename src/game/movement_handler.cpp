@@ -5432,6 +5432,10 @@ void MovementHandler::requestMoverPitch(float pitch) {
     // Over time (0x0072d470 -> 0x006ef490, event 0x36 -> 0x006ef7a0): up or
     // down at its pitch rate, and stopped (event 0x33) when it is there.
     if (pitchingToTarget_ && pitchTarget_ == pitch) return;  // on its way there already
+    pitchMoverOverTime(pitch);
+}
+
+void MovementHandler::pitchMoverOverTime(float pitch) {
     const auto way = vehicle::pitchOverTime(movementInfo.pitch, pitch, moverPitchRate());
     pitchTarget_ = pitch;
     pitchingToTarget_ = true;
@@ -5453,17 +5457,25 @@ void MovementHandler::setAimKey(bool up, bool held) {
     // 0x005fb1a0: the keys' way, the input control's 0x80000 while it pitches.
     const int way = vehicle::aimKeyDirection((aimKeys_ & 1) != 0, (aimKeys_ & 2) != 0);
     if (way != 0) {
-        pitchingToTarget_ = false;
         if (!aimKeyPitching_) {
-            startMoverPitch(way > 0);
             aimKeyPitching_ = true;
-            // 0x0072e900 -> 0x006f1310: a seat row without pitch limits
-            // (Flags 0x40) starts at once and says the angle (0x005fb510).
+            pitchingToTarget_ = false;
+            // 0x0072e900 -> 0x006f1310: a seat row with pitch limits (Flags
+            // 0x40) pitches over time to the limit the key points at
+            // (0x006ef490(PitchMax / PitchMin), event 0x36 -> 0x006ef7a0) and
+            // stops there (event 0x33), with no angle said now; one without
+            // starts at once and says the angle (0x005fb510).
             const vehicle::VehicleRecord* row = owner_.vehicleRowOf(activeMover());
-            if (row && (row->flags & vehicle::kVehicleFlagPitchLimits) == 0)
-                owner_.fireVehicleAngleUpdate(movementInfo.pitch);
+            if (row && (row->flags & vehicle::kVehicleFlagPitchLimits)) {
+                pitchMoverOverTime(way > 0 ? row->pitchMax : row->pitchMin);
+            } else {
+                startMoverPitch(way > 0);
+                if (row) owner_.fireVehicleAngleUpdate(movementInfo.pitch);
+            }
         }
     } else if (aimKeyPitching_) {
+        // 0x0072e9b0 -> 0x006eeca0: the stop, whatever was on its way.
+        pitchingToTarget_ = false;
         stopMoverPitch();
         aimKeyPitching_ = false;
         // VEHICLE_ANGLE_UPDATE with the mover's pitch (0x005fa910), at once

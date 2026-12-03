@@ -693,6 +693,9 @@ private:
     float lastSentPitch_ = 0.0f;            ///< +0x295
     [[nodiscard]] float moverPitchRate() const;
     void startMoverPitch(bool up);
+    /// 0x006ef490's event 0x36 -> 0x006ef7a0: the mover pitches toward
+    /// `pitch` at its pitch rate and stops there (event 0x33).
+    void pitchMoverOverTime(float pitch);
     void stopMoverPitch();
     /// 0x006e9980: the mover's turn, pitch and strafe stopped and said, its
     /// run let go.
