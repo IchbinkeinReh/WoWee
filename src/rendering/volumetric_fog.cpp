@@ -291,24 +291,28 @@ bool VolumetricFog::createPipelines(VkDescriptorSetLayout perFrameLayout,
 bool VolumetricFog::createVolumes(glm::uvec3 size) {
     constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     for (uint32_t i = 0; i < MAX_FRAMES; i++) {
-        if (!createVolume(scatter_[i], size, usage) || !createVolume(integrated_[i], size, usage)) {
+        if (!createVolume(scatter_[i], size, usage)) {
             destroyVolumes();
             return false;
         }
         setObjectName(ctx_->getDevice(), VK_OBJECT_TYPE_IMAGE,
                       reinterpret_cast<uint64_t>(scatter_[i].image), "volumetric fog cells");
-        setObjectName(ctx_->getDevice(), VK_OBJECT_TYPE_IMAGE,
-                      reinterpret_cast<uint64_t>(integrated_[i].image), "volumetric fog integrated");
     }
+    // One running sum for both slots (memory item (10)); see record()'s
+    // first barrier for the order against the last frame's readers.
+    if (!createVolume(integrated_, size, usage)) {
+        destroyVolumes();
+        return false;
+    }
+    setObjectName(ctx_->getDevice(), VK_OBJECT_TYPE_IMAGE,
+                  reinterpret_cast<uint64_t>(integrated_.image), "volumetric fog integrated");
     size_ = size;
     return true;
 }
 
 void VolumetricFog::destroyVolumes() {
-    for (uint32_t i = 0; i < MAX_FRAMES; i++) {
-        destroyVolume(scatter_[i]);
-        destroyVolume(integrated_[i]);
-    }
+    for (uint32_t i = 0; i < MAX_FRAMES; i++) destroyVolume(scatter_[i]);
+    destroyVolume(integrated_);
     size_ = glm::uvec3(0);
     volumesReady_ = false;
     computeSetsWritten_ = false;
@@ -323,7 +327,7 @@ bool VolumetricFog::writeComputeSets() {
     for (uint32_t f = 0; f < MAX_FRAMES; f++) {
         if (computeSets_[f] == VK_NULL_HANDLE || paramsUBO_[f] == VK_NULL_HANDLE ||
             shadowViews_[f] == VK_NULL_HANDLE || scatter_[f].view == VK_NULL_HANDLE ||
-            integrated_[f].view == VK_NULL_HANDLE) {
+            integrated_.view == VK_NULL_HANDLE) {
             computeSetsWritten_ = false;
             return false;
         }
@@ -339,7 +343,7 @@ bool VolumetricFog::writeComputeSets() {
                                       .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo cellsIn{.sampler = sampler_, .imageView = scatter_[f].view,
                                       .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorImageInfo sumOut{.sampler = VK_NULL_HANDLE, .imageView = integrated_[f].view,
+        VkDescriptorImageInfo sumOut{.sampler = VK_NULL_HANDLE, .imageView = integrated_.view,
                                      .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
 
         VkWriteDescriptorSet w[6]{};
@@ -429,7 +433,7 @@ glm::vec4 VolumetricFog::frameParams() const {
 }
 
 VkImageView VolumetricFog::getVolumeView(uint32_t frame) const {
-    if (volumesReady_ && frame < MAX_FRAMES) return integrated_[frame].view;
+    if (volumesReady_ && frame < MAX_FRAMES) return integrated_.view;
     return neutral_.view;
 }
 
@@ -474,8 +478,11 @@ void VolumetricFog::record(VkCommandBuffer cmd, uint32_t frame, VkDescriptorSet 
     std::memcpy(paramsMapped_[frame], &p, sizeof(p));
 
     // Everything that last touched these volumes: last frame's inject and
-    // integrate, which wrote the history this frame reads, and the shaders of
-    // the frame before that, which sampled the volume this one overwrites.
+    // integrate, which wrote the history this frame reads, and the shaders
+    // that sampled the volume this one overwrites - the one running sum is
+    // read by the last frame's scene (vertex and fragment), so its stages are
+    // in the first scope: a write-after-read needs that execution order and
+    // no more, and with one queue it covers the earlier submission too.
     VkMemoryBarrier2 before{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     before.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
                           VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |

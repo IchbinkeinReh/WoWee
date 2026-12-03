@@ -170,9 +170,12 @@ private:
     VkSampler depthSampler_ = VK_NULL_HANDLE;  // nearest, for reading the shadow map's depth
     Volume neutral_;                           // 1x1x1: no light scattered, everything through
 
-    // Per frame slot: the lit cells and their running sum.
+    // Per frame slot: the lit cells (each frame reads the other slot's as its
+    // history). Their running sum is one volume (user memory item (10),
+    // 2026-12-03): record()'s first barrier orders this frame's integrate
+    // after the last frame's vertex / fragment reads of it, on the one queue.
     Volume scatter_[MAX_FRAMES];
-    Volume integrated_[MAX_FRAMES];
+    Volume integrated_;
     glm::uvec3 size_{0};
     bool volumesReady_ = false;
     bool formatSupported_ = true;
