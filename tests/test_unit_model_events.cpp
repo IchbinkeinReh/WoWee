@@ -40,6 +40,12 @@ TEST_CASE("unit events by their ids", "[unit_model_events]") {
     CHECK(ue::classify(0x44534624u).kind == ue::Kind::Footstep);
     CHECK(ue::classify(ue::fourCC("$FSD")).index == ue::kColumnFootstep);
     CHECK(ue::classify(ue::fourCC("$SHL")).kind == ue::Kind::None);
+
+    // T616: a character's emote voice (0x00732650: 0x44534324 -> 0x00746d60),
+    // handed on for the spawner to say.
+    CHECK(ue::fourCC("$CSD") == 0x44534324u);
+    CHECK(ue::classify(0x44534324u).kind == ue::Kind::EmoteVoice);
+    CHECK(ue::handedOn(0x44534324u));
 }
 
 TEST_CASE("a slot's CreatureSoundData column", "[unit_model_events]") {

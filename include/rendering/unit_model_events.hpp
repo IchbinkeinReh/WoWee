@@ -26,6 +26,12 @@
 // (CreatureSoundData +0x24) and the ground the unit stands on pick a
 // FootstepTerrainLookup sound - its splash where the foot is in water - see
 // FootstepTerrainSounds.
+//
+// And $CSD (0x00746d60(data, 1, -1)): the SoundEntries row the event's data
+// names, as the unit's own voice line - nothing while
+// Sound_EnableEmoteSounds is off, nothing of a pet while
+// Sound_EnablePetSounds is. A character model's laugh, roar and cry ride
+// its emote animations this way; EmotesTextSound has no rows for them.
 
 #include "audio/play_limit.hpp"
 #include "rendering/melee_sound.hpp"
@@ -60,6 +66,10 @@ enum class Kind : uint8_t {
     DeathThud,
     /// $BTH: a breath let out (unit_breath.hpp).
     Breath,
+    /// $CSD: the SoundEntries row in the event's data, said as the unit's
+    /// own voice under the emote gates (0x00746d60 with its emote flag) -
+    /// the laugh, roar and cry of a player's emote animation.
+    EmoteVoice,
 };
 
 struct Action {
@@ -174,6 +184,7 @@ constexpr Action classify(uint32_t eventId) {
     if (eventId == fourCC("$FSD")) return {Kind::Footstep, kColumnFootstep};
     if (eventId == fourCC("$DTH")) return {Kind::DeathThud, 0};
     if (eventId == fourCC("$BTH")) return {Kind::Breath, 0};
+    if (eventId == fourCC("$CSD")) return {Kind::EmoteVoice, 0};
     return {};
 }
 

@@ -662,6 +662,17 @@ void EntitySpawner::playUnitModelEvents(uint32_t localPlayerInstance) {
             unitBreathes(unit, unitPosition);
             break;
         }
+        case ue::Kind::EmoteVoice: {
+            // $CSD -> 0x00746d60(data, 1, -1): the emote gates, then the
+            // data's sound as the unit's voice - any unit whose model plays
+            // it, with no party gate (that one is 0x00747000's, a text
+            // emote's ask) (T616).
+            if (event.data == 0) break;
+            if (addons::storedCVarValue("Sound_EnableEmoteSounds", "1") == "0") break;
+            if (!petVoiceAllowed(unit)) break;
+            playUnitVoiceLine(unit, event.data);
+            break;
+        }
         case ue::Kind::DeathThud: {
             // The unit's size class: its display's, else its model's.
             const int32_t drow = displays->findRecordById(unit.getDisplayId());
