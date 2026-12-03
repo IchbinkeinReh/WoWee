@@ -3574,15 +3574,30 @@ int lua_Tooltip_SetFrameStack(lua_State* L) {
 
     struct Entry { const wowee::ui::Widget* w; };
     std::vector<Entry> under;
+    // Only frames of the frame list (0x0081b9c0's, nextFrameWid's): not the
+    // tree's own screen and UIParent, nor a stand-in the interface's frame
+    // has replaced (V857 (b)).
+    lua_getglobal(L, "__WoweeFramesByWid");
+    const int listed = lua_gettop(L);
+    const auto inFrameList = [&](uint32_t id) {
+        if (!lua_istable(L, listed)) return true;
+        lua_pushinteger(L, static_cast<lua_Integer>(id));
+        lua_rawget(L, listed);
+        const bool has = lua_istable(L, -1);
+        lua_pop(L, 1);
+        return has;
+    };
     for (size_t id = 1; id < tree->size(); ++id) {
         const auto* c = tree->get(static_cast<uint32_t>(id));
         if (!c || c->id == 0) continue;
+        if (c->kind == wowee::ui::WidgetKind::Frame && !inFrameList(c->id)) continue;
         if (!showHidden && !c->visible) continue;
         if (c->rectW <= 0.0f || c->rectH <= 0.0f) continue;
         if (x < c->left || x > c->left + c->rectW) continue;
         if (y < c->bottom || y > c->bottom + c->rectH) continue;
         under.push_back({c});
     }
+    lua_settop(L, listed - 1);
     std::sort(under.begin(), under.end(), [](const Entry& a, const Entry& b) {
         if (a.w->effStrata != b.w->effStrata)
             return static_cast<int>(a.w->effStrata) < static_cast<int>(b.w->effStrata);
