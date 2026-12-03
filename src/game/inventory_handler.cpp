@@ -2960,11 +2960,14 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
     // whose checks refuse a spell still in the history - its own cooldown,
     // its category's (the item's template may give it one), the global one,
     // and the equip cooldown the realm puts on the item (SMSG_ITEM_COOLDOWN)
-    // - with SPELL_FAILED_NOT_READY said here and nothing sent (0x00809000).
+    // - and nothing is sent. With an item the check is 0x00739650's item leg
+    // (0x008090c0 -> 0x00807980 with the item's entry), whose result is
+    // SPELL_FAILED_ITEM_NOT_READY (0x2d: ERR_ITEM_COOLDOWN, or the potion's
+    // / food's), not the spell's NOT_READY (0x43, T624).
     if (useSpellId != 0 && owner_.getSpellHandler() &&
         owner_.getSpellHandler()->historyCooldown(useSpellId, item.itemId, false).running) {
-        constexpr uint8_t kSpellFailedNotReady = 67;
-        owner_.getSpellHandler()->reportLocalCastFailure(useSpellId, kSpellFailedNotReady);
+        constexpr uint8_t kSpellFailedItemNotReady = 0x2d;
+        owner_.getSpellHandler()->reportLocalCastFailure(useSpellId, kSpellFailedItemNotReady);
         return;
     }
     // T486: the use goes through the cast routine, whose vehicle seat test

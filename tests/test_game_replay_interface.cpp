@@ -12036,8 +12036,12 @@ TEST_CASE("an item on cooldown is not used (T478)", "[replay][interface]") {
     cooldown.writeUInt64(kWater);
     cooldown.writeUInt32(430);
     s.receive(cooldown);
+    ui.run("said = nil local f = CreateFrame('Frame') f:RegisterEvent('UI_ERROR_MESSAGE') "
+           "f:SetScript('OnEvent', function(self, e, msg) said = msg end)");
     ui.run("UseContainerItem(0, 1)");
     CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).size() == 1);
+    // T624: an item's refusal is ITEM_NOT_READY (0x00739650's item leg, 0x2d).
+    CHECK(ui.is("said ~= nil and (said == ERR_ITEM_COOLDOWN or said == 'Item is not ready yet.')"));
 }
 
 // T480: the key ring's inventory slots 87-118 are slots 0x005e7c00 takes
