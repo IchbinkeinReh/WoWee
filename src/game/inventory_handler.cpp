@@ -3092,15 +3092,22 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
         }
     }
 
-    if (isBandageItem(itemInfo)) synchronizeStationaryBandageCast(owner_);
     // A unit the caller named wins over the default the item's class implies.
     // Only the interface's /use handling passes one, and it is the whole of
     // what `/use [target=Bob] <bandage>` means - targetGuidForUseItem answers
     // the player for every consumable, so without this the bandage went on
     // whoever asked for it rather than on whoever was named.
-    sendUseItem(wowBag, wowSlot, itemGuid, useSpellId,
-                unitTarget != 0 ? unitTarget
-                                : targetGuidForUseItem(owner_, itemInfo, useSpellId), 0);
+    const uint64_t useTarget = unitTarget != 0 ? unitTarget : targetGuidForUseItem(owner_, itemInfo, useSpellId);
+    // T623: the use goes through the cast routine's checks as a spell's
+    // does (0x00708c20 -> 0x0080cce0 with the item): the unit held to the
+    // spell's reach (0x00809610) and 0x00739650 - on the move a spell with
+    // a cast time (a bandage, the hearthstone) is refused (0x33). Refused
+    // there, it is said and nothing is sent; it went to the realm instead.
+    if (useSpellId != 0 && owner_.getSpellHandler() &&
+        !owner_.getSpellHandler()->itemUseChecksPass(useSpellId, useTarget, itemGuid))
+        return;
+    if (isBandageItem(itemInfo)) synchronizeStationaryBandageCast(owner_);
+    sendUseItem(wowBag, wowSlot, itemGuid, useSpellId, useTarget, 0);
 }
 
 void InventoryHandler::sendUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t itemGuid,

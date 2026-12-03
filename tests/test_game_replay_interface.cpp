@@ -12044,6 +12044,32 @@ TEST_CASE("an item on cooldown is not used (T478)", "[replay][interface]") {
     CHECK(ui.is("said ~= nil and (said == ERR_ITEM_COOLDOWN or said == 'Item is not ready yet.')"));
 }
 
+// T623: an item's use goes through the cast routine's checks (0x00708c20 ->
+// 0x0080cce0, 0x00739650 with the item): on the move a spell broken by
+// moving is refused (0x33) and nothing is sent; standing, it goes.
+TEST_CASE("an item's spell broken by moving is refused on the move (T623)", "[replay][interface]") {
+    constexpr uint64_t kStone = 0x4000000000000B51ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    auto& gh = s.handler();
+    carryForAuction(s, 0, kStone, 6948, 1);
+    auto& info = gh.itemInfoCacheRef()[6948];
+    info.spells[0].spellId = 8690;
+    info.spells[0].spellTrigger = 0;
+    auto& spell = gh.spellNameCacheRef()[8690];
+    spell.name = "Hearthstone";
+    spell.interruptFlags = 0x1;
+    spell.auraInterruptFlags = 0x8;
+    gh.movementInfoRef().flags |= static_cast<uint32_t>(wowee::game::MovementFlags::FORWARD);
+    ui.run("UseContainerItem(0, 1)");
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).empty());
+    gh.movementInfoRef().flags &= ~static_cast<uint32_t>(wowee::game::MovementFlags::FORWARD);
+    ui.run("UseContainerItem(0, 1)");
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).size() == 1);
+}
+
 // T480: the key ring's inventory slots 87-118 are slots 0x005e7c00 takes
 // (0x56-0x75), so GetInventoryItem* and GameTooltip:SetInventoryItem
 // (0x0062e050) read the key there through 0x00754390 - the key ring's

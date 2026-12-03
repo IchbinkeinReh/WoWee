@@ -220,6 +220,12 @@ public:
     /// and the click sends CMSG_USE_ITEM at that place. False where the
     /// spell wants none.
     bool armGroundTargetForItem(uint32_t spellId, uint8_t bag, uint8_t slot, uint64_t itemGuid);
+    /// The cast routine's checks for an item's use (0x0080cce0 with the
+    /// item): tools and reagents, the unit's reach (0x00809610), then
+    /// 0x00739650's item leg (moving, form, ...). False, said, where refused.
+    bool itemUseChecksPass(uint32_t spellId, uint64_t targetGuid, uint64_t itemGuid) {
+        return castChecksPass(spellId, targetGuid, itemGuid);
+    }
     /// The ground under the cursor this frame, canonical, or none - where a
     /// click would land. Set by the world view, read by
     /// CameraOrSelectOrMoveStop.

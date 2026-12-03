@@ -3310,7 +3310,15 @@ bool SpellHandler::castChecksPass(uint32_t spellId, uint64_t targetGuid, uint64_
     // 0x00739650.
     const auto player = owner_.getEntityManager().getEntity(owner_.getPlayerGuid());
     if (!player || !player->isUnit()) return true;
-    const auto r = cast_check::check(checkSpellOf(e), casterState(spellId, *player));
+    auto caster = casterState(spellId, *player);
+    if (itemGuid != 0) {
+        // 0x00739650 with an item: no spell history (0x43) and no power
+        // (0x55) - the item leg's history (0x008090c0, 0x2d) is the
+        // caller's, asked before.
+        caster.notReady = false;
+        caster.enoughPower = true;
+    }
+    const auto r = cast_check::check(checkSpellOf(e), caster);
     switch (r.error) {
         case cast_check::GameError::SpellAlreadyKnown:
             // ERR_SPELL_ALREADY_KNOWN_S with the spell's name (0x005216f0 0x36).
