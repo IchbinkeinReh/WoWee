@@ -53,3 +53,31 @@ TEST_CASE("Insets that leave nothing fall back to the whole window", "[touch]") 
     REQUIRE(splitX(a) == 400.0f);
 }
 
+TEST_CASE("The jump button sits in the lower right of the camera half", "[touch]") {
+    // A 2400x1080 phone, a notch of 140 left, 60 of gesture bar, a 260 px stick.
+    const Area a = usableArea(2400.0f, 1080.0f, 140.0f, 40.0f, 0.0f, 60.0f);
+    const float stick = 260.0f;
+    const Circle c = jumpButton(a, stick);
+    REQUIRE(c.r == Catch::Approx(stick * kJumpRadiusOfStick));
+    // Inside the safe area, right of the split, low.
+    REQUIRE(c.x + c.r <= a.x + a.w);
+    REQUIRE(c.y + c.r <= a.y + a.h);
+    REQUIRE(c.x - c.r > splitX(a));
+    REQUIRE(c.y > a.y + a.h * 0.6f);
+    // Its centre and its edge are the button; the camera half's middle and a
+    // point just off its rim are the camera stick's.
+    REQUIRE(inJumpButton(c.x, c.y, a, stick));
+    REQUIRE(inJumpButton(c.x + c.r * 0.9f, c.y, a, stick));
+    REQUIRE_FALSE(inJumpButton(c.x - c.r * 1.1f, c.y, a, stick));
+    REQUIRE_FALSE(inJumpButton(splitX(a) + 200.0f, a.y + a.h * 0.5f, a, stick));
+    REQUIRE(halfAt(splitX(a) + 200.0f, a) == Half::Look);
+    // Nowhere on the movement half.
+    REQUIRE_FALSE(inJumpButton(a.x + 100.0f, c.y, a, stick));
+}
+
+TEST_CASE("On a narrow area the jump button keeps clear of the middle", "[touch]") {
+    const Area a = usableArea(300.0f, 600.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    const Circle c = jumpButton(a, 260.0f);
+    REQUIRE(c.x - c.r >= splitX(a));
+}
+

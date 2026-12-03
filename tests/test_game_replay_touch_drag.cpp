@@ -360,6 +360,83 @@ TEST_CASE("a spell dragged by a finger and let go over nothing stays on the curs
     p.run("ClearCursor()");
 }
 
+namespace {
+/// A finger other than the harness's first: no mouse SDL makes of it.
+SDL_Event otherFinger(SDL_EventType type, SDL_FingerID id, float x, float y) {
+    SDL_Event e{};
+    e.type = type;
+    e.tfinger.touchID = kScreen;
+    e.tfinger.fingerID = id;
+    e.tfinger.x = x / kW;
+    e.tfinger.y = y / kH;
+    e.tfinger.pressure = type == SDL_EVENT_FINGER_UP ? 0.0f : 1.0f;
+    return e;
+}
+}  // namespace
+
+// User decision 2026-12-03: the jump button holds Space as the key does -
+// the same virtual key the stick's W / S / Q / E are - while a finger is on
+// it, and its first finger's left press is nobody's: no click, no long press.
+TEST_CASE("the jump button holds Space while a finger is on it and clicks nothing", "[replay][interface][touch]") {
+    Phone p;
+    auto& input = wowee::core::Input::getInstance();
+    const auto c = p.touch.jumpButtonIn(kW, kH);
+    p.down(c.x, c.y);
+    p.frame();
+    input.update();
+    CHECK(p.touch.isJumpHeld());
+    CHECK(input.isKeyPressed(SDL_SCANCODE_SPACE));
+    CHECK(input.isKeyJustPressed(SDL_SCANCODE_SPACE));
+    CHECK_FALSE(p.touch.isLookStickHeld());
+    // Held past a long press: still Space, no right click.
+    p.frames(40, 15);
+    input.update();
+    CHECK(input.isKeyPressed(SDL_SCANCODE_SPACE));
+    CHECK_FALSE(ImGui::IsMouseDown(ImGuiMouseButton_Right));
+    p.up();
+    p.frames(2);
+    input.update();
+    CHECK_FALSE(p.touch.isJumpHeld());
+    CHECK_FALSE(input.isKeyPressed(SDL_SCANCODE_SPACE));
+    CHECK(p.logIs(""));
+    CHECK_FALSE(p.touch.anyFingerDown());
+}
+
+TEST_CASE("the move stick held while the jump button is tapped", "[replay][interface][touch]") {
+    Phone p;
+    auto& input = wowee::core::Input::getInstance();
+    // The left thumb on the world: the movement stick.
+    p.down(150.0f, 600.0f);
+    p.frame();
+    REQUIRE(p.touch.isStickHeld());
+    // The right thumb taps jump: a second finger, never a pinch.
+    const auto c = p.touch.jumpButtonIn(kW, kH);
+    p.queue.push_back(otherFinger(SDL_EVENT_FINGER_DOWN, 2, c.x, c.y));
+    p.frame();
+    input.update();
+    CHECK(p.touch.isJumpHeld());
+    CHECK(p.touch.isStickHeld());
+    CHECK(input.isKeyPressed(SDL_SCANCODE_SPACE));
+    // The stick still walks while jump is held.
+    p.move(150.0f, 450.0f);
+    p.frame();
+    input.update();
+    CHECK(input.isKeyPressed(SDL_SCANCODE_W));
+    CHECK(input.isKeyPressed(SDL_SCANCODE_SPACE));
+    p.queue.push_back(otherFinger(SDL_EVENT_FINGER_UP, 2, c.x, c.y));
+    p.frame();
+    input.update();
+    CHECK_FALSE(p.touch.isJumpHeld());
+    CHECK_FALSE(input.isKeyPressed(SDL_SCANCODE_SPACE));
+    CHECK(p.touch.isStickHeld());
+    CHECK(input.isKeyPressed(SDL_SCANCODE_W));
+    p.up();
+    p.frames(2);
+    input.update();
+    CHECK_FALSE(input.isKeyPressed(SDL_SCANCODE_W));
+    CHECK(p.logIs(""));
+}
+
 TEST_CASE("what a finger carries is drawn above it", "[touch]") {
     const wowee::ui::touch::Corner c = wowee::ui::touch::carriedIconCorner(200.0f, 300.0f, 40.0f);
     CHECK(c.x == 180.0f);

@@ -46,4 +46,30 @@ inline Half halfAt(float x, const Area& area) {
     return x < splitX(area) ? Half::Move : Half::Look;
 }
 
+/// The jump button (user decision 2026-12-03): a circle in the lower right of
+/// the area, where the right thumb rests, its radius a share of the stick's
+/// (both from the same density-independent size). Half a radius clear of the
+/// right edge and three quarters of one clear of the bottom, and never over
+/// the middle, so the camera half keeps room to the left and above it.
+struct Circle {
+    float x = 0.0f;
+    float y = 0.0f;
+    float r = 0.0f;
+};
+inline constexpr float kJumpRadiusOfStick = 0.42f;
+inline Circle jumpButton(const Area& area, float stickRadius) {
+    const float r = stickRadius * kJumpRadiusOfStick;
+    float x = area.x + area.w - r * 1.5f;
+    const float y = area.y + area.h - r * 1.75f;
+    if (x - r < splitX(area)) x = splitX(area) + r;
+    return Circle{x, y, r};
+}
+
+/// Whether a press landed on the jump button: inside its circle.
+inline bool inJumpButton(float x, float y, const Area& area, float stickRadius) {
+    const Circle c = jumpButton(area, stickRadius);
+    const float dx = x - c.x, dy = y - c.y;
+    return dx * dx + dy * dy <= c.r * c.r;
+}
+
 }  // namespace wowee::ui::touch

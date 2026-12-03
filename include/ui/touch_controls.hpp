@@ -5,6 +5,7 @@
 #include "core/platform.hpp"
 
 #include "ui/touch_press.hpp"
+#include "ui/touch_zones.hpp"
 
 #include <cstdint>
 
@@ -93,7 +94,8 @@ public:
     /// frame, after events.
     void update();
 
-    /// Draws the sticks where the thumbs put them. Nothing when idle.
+    /// Draws the sticks where the thumbs put them, and the jump button
+    /// (pressed while held). Nothing outside the world.
     void draw() const;
 
     /// On a desktop, where SDL makes no finger events of its own here, the
@@ -109,8 +111,14 @@ public:
     }
     /// True while any finger the controls know of is down.
     [[nodiscard]] bool anyFingerDown() const {
-        return mouseFingerId_ != kNoFinger || stickFingerId_ != kNoFinger || lookFingerId_ != kNoFinger;
+        return mouseFingerId_ != kNoFinger || stickFingerId_ != kNoFinger || lookFingerId_ != kNoFinger ||
+               jumpFingerId_ != kNoFinger;
     }
+    /// True while a finger holds the jump button (Space held, as the key).
+    [[nodiscard]] bool isJumpHeld() const { return jumpFingerId_ != kNoFinger; }
+    /// Where the jump button is in a window of this size, in pixels from the
+    /// top left (touch::jumpButton in the safe area, at the stick's size).
+    [[nodiscard]] touch::Circle jumpButtonIn(float windowW, float windowH) const;
     /// True from a hold on a frame that is dragged until the finger lifts or
     /// moves: the press is waiting to be a drag or a right click.
     [[nodiscard]] bool isDragArmed() const { return dragArmed_; }
@@ -170,8 +178,19 @@ private:
     /// Held with hysteresis: a direction already on lets go later than it came on.
     [[nodiscard]] static bool held(float axis, float threshold, bool wasOn);
 
+    /// Holds or lets go of the jump, as Space held on a keyboard: a jump as
+    /// it goes down, swimming up while held (the same virtual-key path as
+    /// setMovementKeys).
+    void setJumpKey(bool held) const;
+
     bool inWorld_ = false;
     rendering::CameraController* camera_ = nullptr;
+
+    // The jump button's finger, and whether it was the one SDL makes the
+    // mouse of (its left press then dropped unseen; the button unmasked when
+    // it lifts).
+    SDL_FingerID jumpFingerId_ = kNoFinger;
+    bool jumpWasMouse_ = false;
 
     // The finger SDL reports as the mouse: the first one down while no other
     // is. A long press clicks where the mouse is, so only that finger's can.

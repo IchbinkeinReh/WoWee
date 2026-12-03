@@ -87,6 +87,28 @@ TEST_CASE("The finger may be seen before its button", "[touch]") {
     REQUIRE(next.update() == PressStep::Deliver);
 }
 
+TEST_CASE("The jump button's press is seen by nobody, in either order", "[touch]") {
+    // The button first, then the finger on the jump button.
+    HeldPress first;
+    REQUIRE(first.buttonDown(true) == PressStep::Swallow);
+    first.fingerDownDropped();
+    REQUIRE(first.keptBack());
+    REQUIRE_FALSE(first.held());
+    REQUIRE(first.update() == PressStep::None);
+    REQUIRE(first.moved() == PressStep::None);
+    REQUIRE(first.buttonUp() == PressStep::Swallow);
+    // The finger first.
+    HeldPress later;
+    later.fingerDownDropped();
+    REQUIRE(later.buttonDown(true) == PressStep::Swallow);
+    REQUIRE(later.keptBack());
+    REQUIRE(later.update() == PressStep::None);
+    REQUIRE(later.buttonUp() == PressStep::Swallow);
+    // And the next finger is an ordinary one again.
+    REQUIRE(later.buttonDown(true) == PressStep::Swallow);
+    REQUIRE(later.update() == PressStep::Deliver);
+}
+
 TEST_CASE("Outside the world the press is the mouse's as it came", "[touch]") {
     HeldPress p;
     REQUIRE(p.buttonDown(false) == PressStep::Pass);

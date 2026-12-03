@@ -65,8 +65,17 @@ public:
             state_ = State::Passed;
             return PressStep::Pass;
         }
-        state_ = expect == Expect::Hold ? State::Held : State::Pending;
+        state_ = expect == Expect::Hold ? State::Held : expect == Expect::Drop ? State::Dropped : State::Pending;
         return PressStep::Swallow;
+    }
+
+    /// The finger that is the mouse landed on a control of the touch layer's
+    /// own (the jump button): its press is no click on anything, now or at
+    /// the lift - nobody ever sees it, as a long press's. Either order of the
+    /// button and the finger is taken.
+    void fingerDownDropped() {
+        if (state_ == State::Pending || state_ == State::Held) state_ = State::Dropped;
+        else if (state_ == State::Idle) expect_ = Expect::Drop;
     }
 
     /// The finger that is the mouse landed, on something a long press can be
@@ -141,7 +150,7 @@ public:
 
 private:
     enum class State : uint8_t { Idle, Pending, Held, Passed, Dropped };
-    enum class Expect : uint8_t { Unknown, Hold, Pass };
+    enum class Expect : uint8_t { Unknown, Hold, Pass, Drop };
     State state_ = State::Idle;
     Expect expect_ = Expect::Unknown;
 };

@@ -57,6 +57,20 @@ void TouchControls::setMovementKeys(bool forward, bool back, bool left, bool rig
     input.setVirtualKey(SDL_SCANCODE_E, right);
 }
 
+touch::Circle TouchControls::jumpButtonIn(float windowW, float windowH) const {
+    const safe_area::Insets& inset = safe_area::current();
+    const touch::Area area =
+        touch::usableArea(windowW, windowH, inset.left, inset.right, inset.top, inset.bottom);
+    return touch::jumpButton(area, stickRadius());
+}
+
+void TouchControls::setJumpKey(bool held) const {
+    // Space, as the keyboard's jump: the camera controller jumps as it goes
+    // down and swims up while it is held, from the same virtual keys the
+    // stick's W, S, Q and E are.
+    core::Input::getInstance().setVirtualKey(SDL_SCANCODE_SPACE, held);
+}
+
 bool TouchControls::pointOverInterface(float x, float y) {
     // This client's own windows, asked the way ImGui itself finds the hovered
     // one, at the point rather than where the cursor last was: the finger has
@@ -137,6 +151,19 @@ bool TouchControls::handleEvent(const SDL_Event& event, int windowWidth, int win
             return false;
         }
 
+        // The jump button, before the halves: its circle is no part of the
+        // camera stick, and its finger never part of a pinch. Held, it is
+        // Space held; its left press (when it is the mouse's finger) is
+        // dropped unseen - no click on the world under it.
+        if (jumpFingerId_ == kNoFinger && touch::inJumpButton(x, y, area, stickRadius())) {
+            LOG_DEBUG("touch: jump at ", x, ",", y);
+            jumpFingerId_ = id;
+            jumpWasMouse_ = id == mouseFingerId_;
+            if (jumpWasMouse_) leftPress_.fingerDownDropped();
+            setJumpKey(true);
+            return false;
+        }
+
         const bool leftHalf = touch::halfAt(x, area) == touch::Half::Move;
 
         if (leftHalf && stickFingerId_ == kNoFinger) {
@@ -188,6 +215,15 @@ bool TouchControls::handleEvent(const SDL_Event& event, int windowWidth, int win
     }
 
     if (up) {
+        if (id == jumpFingerId_) {
+            jumpFingerId_ = kNoFinger;
+            setJumpKey(false);
+            // Its press was dropped and masked from core::Input; SDL's
+            // button is up with the finger.
+            if (jumpWasMouse_) unmaskLeft();
+            jumpWasMouse_ = false;
+            return false;
+        }
         if (id == pinchA_ || id == pinchB_) endPinch();
         if (id == stickFingerId_) {
             stickFingerId_ = kNoFinger;
@@ -394,7 +430,8 @@ void TouchControls::unmaskLeft() {
 }
 
 void TouchControls::settleMousePress(SDL_FingerID id) {
-    if (id != mouseFingerId_) return;
+    // The jump button's press is dropped already (fingerDownDropped).
+    if (id != mouseFingerId_ || id == jumpFingerId_) return;
     // Long-pressable when it took the camera stick or a frame: the finger
     // updateLongPress() watches.
     if (leftPress_.fingerDown(lookFingerId_ == id) == touch::PressStep::Deliver) letHeldPressThrough();
@@ -556,6 +593,23 @@ void TouchControls::draw() const {
     // Only the movement stick: the right thumb drags the view directly and
     // has no stick to show.
     if (stickFingerId_ != kNoFinger) ring(stickOriginX_, stickOriginY_, stickX_, stickY_);
+
+    // The jump button, always there in the world: a ring with an up chevron,
+    // filled and brighter while a finger holds it.
+    {
+        const ImVec2 display = ImGui::GetIO().DisplaySize;
+        const touch::Circle c = jumpButtonIn(display.x, display.y);
+        const bool pressed = jumpFingerId_ != kNoFinger;
+        const ImVec2 centre(c.x, c.y);
+        dl->AddCircleFilled(centre, c.r, pressed ? IM_COL32(255, 255, 255, 110) : IM_COL32(0, 0, 0, 60), 40);
+        dl->AddCircle(centre, c.r, pressed ? IM_COL32(255, 255, 255, 200) : IM_COL32(255, 255, 255, 90), 40,
+                      pressed ? 4.0f : 3.0f);
+        const float a = c.r * 0.38f;
+        const ImU32 mark = pressed ? IM_COL32(255, 255, 255, 240) : IM_COL32(255, 255, 255, 150);
+        const ImVec2 chevron[3] = {ImVec2(c.x - a, c.y + a * 0.5f), ImVec2(c.x, c.y - a * 0.6f),
+                                   ImVec2(c.x + a, c.y + a * 0.5f)};
+        dl->AddPolyline(chevron, 3, mark, ImDrawFlags_None, pressed ? 5.0f : 4.0f);
+    }
 }
 
 void TouchControls::reset() {
@@ -567,6 +621,8 @@ void TouchControls::reset() {
     pinchA_ = pinchB_ = kNoFinger;
     stickX_ = stickY_ = 0.0f;
     wasForward_ = wasBack_ = wasLeft_ = wasRight_ = false;
+    jumpFingerId_ = kNoFinger;
+    jumpWasMouse_ = false;
     endLongPress();
     // Everything the stick could be holding, not just the four it uses now.
     core::Input::getInstance().clearVirtualKeys();
