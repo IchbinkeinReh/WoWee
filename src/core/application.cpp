@@ -8520,6 +8520,7 @@ void Application::setupUICallbacks() {
     gameHandler->setCinematicCallbacks(
         [this](uint32_t sequenceId) { if (cinematicPlayer_) cinematicPlayer_->start(sequenceId); },
         [this] { if (cinematicPlayer_) cinematicPlayer_->stop(); });
+    gameHandler->setCinematicAbandonCallback([this] { if (cinematicPlayer_) cinematicPlayer_->abandon(); });
     gameHandler->setWorldLoadingProbe([this] { return worldLoader_ && worldLoader_->isLoadingWorld(); });
 }
 

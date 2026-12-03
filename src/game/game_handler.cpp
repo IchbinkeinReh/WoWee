@@ -4775,6 +4775,15 @@ void GameHandler::onLeaveWorld(bool worldport) {
     // that comes back has no flags before its own to see it end by, and the
     // interface stayed locked in the fight.
     if (worldport && playerFights()) fireAddonEvent("PLAYER_REGEN_ENABLED", {});
+    // A cinematic still playing ends with the world, first (DAT_00bd07fc):
+    // CINEMATIC_STOP, its camera and sounds let go, the flag cleared - and
+    // nothing sent, where StopCinematic would complete it. It played on into
+    // the next world.
+    if (inCinematic_) {
+        fireAddonEvent("CINEMATIC_STOP");
+        if (cinematicAbandonCallback_) cinematicAbandonCallback_();
+        inCinematic_ = false;
+    }
     // The three mirror timers stop, each said by name (0x00513ea0).
     for (size_t i = 0; i < 3; ++i) {
         mirrorTimers_[i] = MirrorTimer{};

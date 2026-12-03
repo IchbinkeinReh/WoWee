@@ -9800,6 +9800,44 @@ TEST_CASE("a new world calls off a logout asked (0x006b1840)", "[replay][interfa
     s.handler().setWorldEntryCallback({});
 }
 
+// 0x00528c30 starts with the cinematic: one still playing when the world goes
+// says CINEMATIC_STOP, lets its camera go and is over - with nothing sent.
+TEST_CASE("a cinematic playing ends with the world it was in (0x00528c30)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    int abandoned = 0;
+    s.handler().setCinematicAbandonCallback([&] {
+        ++abandoned;
+        s.handler().setInCinematic(false);
+    });
+    std::vector<std::string> heard;
+    s.handler().setAddonEventCallback([&](const std::string& event, const std::vector<std::string>&) {
+        if (event.rfind("CINEMATIC_", 0) == 0) heard.push_back(event);
+    });
+    s.handler().setWorldEntryCallback([](uint32_t, float, float, float, bool) {});
+    const auto newWorld = [&] {
+        wowee::network::Packet world(wowee::game::wireOpcode(Opcode::SMSG_NEW_WORLD));
+        world.writeUInt32(1);
+        for (const float v : {-1431.29f, -68.57f, 156.87f, 0.4f}) world.writeFloat(v);
+        s.receive(world);
+        s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    };
+    // None playing: nothing.
+    newWorld();
+    CHECK(heard.empty());
+    CHECK(abandoned == 0);
+    s.handler().setInCinematic(true);
+    newWorld();
+    s.handler().setAddonEventCallback({});
+    s.handler().setWorldEntryCallback({});
+    s.handler().setCinematicAbandonCallback({});
+    CHECK(heard == std::vector<std::string>{"CINEMATIC_STOP"});
+    CHECK(abandoned == 1);
+    CHECK_FALSE(s.handler().inCinematic());
+    CHECK(s.sent().of(Opcode::CMSG_COMPLETE_CINEMATIC).empty());
+}
+
 // A refused logout (0x006b08b0, result != 0) says ERR_LOGOUT_FAILED and
 // clears the pending flag +0x2f59 - for Quit (quit flag +0x2f58) too: the
 // client stays in the world, the next Quit asks again.

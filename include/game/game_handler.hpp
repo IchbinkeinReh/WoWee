@@ -370,6 +370,11 @@ public:
         cinematicStartCallback_ = std::move(start);
         cinematicStopCallback_ = std::move(stop);
     }
+    /// The world gone under a cinematic still playing (0x00528c30): its
+    /// camera and sounds let go, nothing said to the server.
+    void setCinematicAbandonCallback(std::function<void()> abandon) {
+        cinematicAbandonCallback_ = std::move(abandon);
+    }
     /// Whether the world is loading, when a cinematic waits for it (the
     /// client keeps it in DAT_00c9eaac while its connection's +0x2f54 says
     /// the world has not entered, 0x006e2e90).
@@ -8487,6 +8492,7 @@ private:
     uint32_t deferredCinematic_ = 0;  ///< DAT_00c9eaac
     CinematicStartCallback cinematicStartCallback_;
     CinematicStopCallback cinematicStopCallback_;
+    std::function<void()> cinematicAbandonCallback_;
     std::function<bool()> worldLoadingProbe_;
     bool releasedSpirit_ = false;
     uint32_t corpseMapId_ = 0;
