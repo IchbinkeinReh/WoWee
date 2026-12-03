@@ -3784,7 +3784,9 @@ void GameHandler::registerRemainingOpcodes() {
             packet.skipAll(); return;
         }
         const uint32_t bfId = packet.readUInt32();
-        const bool warmup = packet.readUInt8() != 0;
+        // Warmup only for the byte 1 (`local_5 == '\x01'`, 0x0054b7a0), as
+        // in the queue answer's own warmup byte.
+        const bool warmup = packet.readUInt8() == 1;
         bfMgrBattleId_ = bfId;
         bfMgrInvitePending_ = true;
         bfMgrZoneId_        = bfId;

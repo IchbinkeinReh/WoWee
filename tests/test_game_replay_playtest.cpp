@@ -6072,6 +6072,24 @@ TEST_CASE("the player's vehicle data is said to each of its tokens (0x0074bbd0)"
                                                                     {"PLAYER_LOSES_VEHICLE_DATA", "target"}});
 }
 
+// 0x0054b7a0: BATTLEFIELD_MGR_QUEUE_INVITE's warmup is the byte 1 alone.
+TEST_CASE("a battlefield queue invite's warmup is the byte 1 (0x0054b7a0)", "[replay][playtest]") {
+    Session s;
+    std::vector<std::vector<std::string>> heard;
+    s.handler().setAddonEventCallback([&](const std::string& event, const std::vector<std::string>& args) {
+        if (event == "BATTLEFIELD_MGR_QUEUE_INVITE") heard.push_back(args);
+    });
+    for (const uint8_t byte : {uint8_t{1}, uint8_t{2}, uint8_t{0}}) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_BATTLEFIELD_MGR_QUEUE_INVITE));
+        p.writeUInt32(1);
+        p.writeUInt8(byte);
+        s.receive(p);
+    }
+    s.handler().setAddonEventCallback({});
+    const std::string yes = wowee::game::eventBool(true), no = wowee::game::eventBool(false);
+    CHECK(heard == std::vector<std::vector<std::string>>{{"1", yes}, {"1", no}, {"1", no}});
+}
+
 // 0x006db1c0: the talent wipe is asked, and confirmed (ConfirmTalentWipe
 // 0x0051bf50), only beside the trainer - its combat reach plus 4 yards -
 // and confirmed only with the money for it (ERR_NOT_ENOUGH_MONEY).
