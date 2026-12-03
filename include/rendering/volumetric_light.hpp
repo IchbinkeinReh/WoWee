@@ -179,9 +179,13 @@ private:
     bool usable_ = false;
     Quality quality_ = Quality::Off;
 
-    ScreenTarget lowDepth_[MAX_FRAMES];
-    ScreenTarget march_[MAX_FRAMES];
-    ScreenTarget blurred_[MAX_FRAMES];
+    /// One each, not one a frame slot (user memory item (11), 2026-12-03):
+    /// only this frame's compute passes read them, and each pass's first
+    /// barrier (src COMPUTE) orders its write after the last frame's reads on
+    /// the one queue.
+    ScreenTarget lowDepth_;
+    ScreenTarget march_;
+    ScreenTarget blurred_;
     /// Two histories, not one a frame slot: each frame reads the one the
     /// frame before wrote and writes the other (historyWrite_).
     ScreenTarget history_[2];

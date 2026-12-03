@@ -347,13 +347,11 @@ void VolumetricLight::destroyTracedPipelines() {
 }
 
 void VolumetricLight::destroyTargets() {
-    for (uint32_t i = 0; i < MAX_FRAMES; i++) {
-        destroyScreenTarget(*ctx_, lowDepth_[i]);
-        destroyScreenTarget(*ctx_, march_[i]);
-        destroyScreenTarget(*ctx_, blurred_[i]);
-        destroyScreenTarget(*ctx_, history_[i]);
-        drawThisFrame_[i] = false;
-    }
+    destroyScreenTarget(*ctx_, lowDepth_);
+    destroyScreenTarget(*ctx_, march_);
+    destroyScreenTarget(*ctx_, blurred_);
+    for (ScreenTarget& h : history_) destroyScreenTarget(*ctx_, h);
+    for (uint32_t i = 0; i < MAX_FRAMES; i++) drawThisFrame_[i] = false;
     historyValid_ = false;
     targetExtent_ = {.width = 0, .height = 0};
     sourceExtent_ = {.width = 0, .height = 0};
@@ -363,7 +361,7 @@ void VolumetricLight::destroyTargets() {
 void VolumetricLight::setQuality(Quality q) {
     if (q == quality_) return;
     quality_ = q;
-    if (q == Quality::Off && ctx_ && lowDepth_[0].image != VK_NULL_HANDLE) {
+    if (q == Quality::Off && ctx_ && lowDepth_.image != VK_NULL_HANDLE) {
         // Its images go with the option: either slot's may still be in flight.
         ::wowee::rendering::deviceWaitIdle(ctx_->getDevice());
         destroyTargets();
@@ -373,7 +371,7 @@ void VolumetricLight::setQuality(Quality q) {
 
 bool VolumetricLight::ensureTargets(VkExtent2D extent) {
     if (extent.width == sourceExtent_.width && extent.height == sourceExtent_.height &&
-        targetQuality_ == quality_ && blurred_[0].image != VK_NULL_HANDLE) {
+        targetQuality_ == quality_ && blurred_.image != VK_NULL_HANDLE) {
         return true;
     }
     ::wowee::rendering::deviceWaitIdle(ctx_->getDevice());
@@ -382,22 +380,24 @@ bool VolumetricLight::ensureTargets(VkExtent2D extent) {
     const unsigned divisor = std::max(volumetric_light::budgetFor(quality_).divisor, 1u);
     targetExtent_ = {.width = std::max(1u, extent.width / divisor), .height = std::max(1u, extent.height / divisor)};
     constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    for (uint32_t i = 0; i < MAX_FRAMES; i++) {
-        if (!createScreenTarget(*ctx_, lowDepth_[i], targetExtent_, kDepthFormat, usage) ||
-            !createScreenTarget(*ctx_, march_[i], targetExtent_, kLightFormat, usage) ||
-            !createScreenTarget(*ctx_, blurred_[i], targetExtent_, kLightFormat, usage) ||
-            !createScreenTarget(*ctx_, history_[i], targetExtent_, kLightFormat, usage)) {
-            LOG_WARNING("VolumetricLight: could not allocate ", targetExtent_.width, "x", targetExtent_.height,
-                        " targets - volumetric light off this frame");
-            destroyTargets();
-            return false;
-        }
+    bool made = createScreenTarget(*ctx_, lowDepth_, targetExtent_, kDepthFormat, usage) &&
+                createScreenTarget(*ctx_, march_, targetExtent_, kLightFormat, usage) &&
+                createScreenTarget(*ctx_, blurred_, targetExtent_, kLightFormat, usage);
+    for (ScreenTarget& h : history_) made = made && createScreenTarget(*ctx_, h, targetExtent_, kLightFormat, usage);
+    if (!made) {
+        LOG_WARNING("VolumetricLight: could not allocate ", targetExtent_.width, "x", targetExtent_.height,
+                    " targets - volumetric light off this frame");
+        destroyTargets();
+        return false;
     }
 
-    // All four live in GENERAL, each written by one pass and read by the next.
+    // All five live in GENERAL, each written by one pass and read by the next.
     ctx_->immediateSubmit([&](VkCommandBuffer cmd) {
-        VkImageMemoryBarrier2 b[MAX_FRAMES * 4]{};
-        for (uint32_t i = 0; i < MAX_FRAMES * 4; i++) {
+        const VkImage images[] = {lowDepth_.image, march_.image, blurred_.image, history_[0].image,
+                                  history_[1].image};
+        constexpr uint32_t kTargets = static_cast<uint32_t>(std::size(images));
+        VkImageMemoryBarrier2 b[kTargets]{};
+        for (uint32_t i = 0; i < kTargets; i++) {
             b[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
             b[i].srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
             b[i].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -406,16 +406,12 @@ bool VolumetricLight::ensureTargets(VkExtent2D extent) {
             b[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
             b[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             b[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            const uint32_t slot = i % MAX_FRAMES;
-            b[i].image = i < MAX_FRAMES       ? lowDepth_[slot].image
-                         : i < MAX_FRAMES * 2 ? march_[slot].image
-                         : i < MAX_FRAMES * 3 ? blurred_[slot].image
-                                              : history_[slot].image;
+            b[i].image = images[i];
             b[i].subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .baseMipLevel = 0, .levelCount = 1,
                                      .baseArrayLayer = 0, .layerCount = 1};
         }
         VkDependencyInfo dep{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-        dep.imageMemoryBarrierCount = MAX_FRAMES * 4;
+        dep.imageMemoryBarrierCount = kTargets;
         dep.pImageMemoryBarriers = b;
         cmdPipelineBarrier2(cmd, dep);
     });
@@ -451,8 +447,8 @@ bool VolumetricLight::record(VkCommandBuffer cmd, uint32_t frame, VkExtent2D ext
     const uint32_t histRead = historyWrite_;
     const uint32_t histWrite = historyWrite_ ^ 1u;
     if (sets_[frame] == VK_NULL_HANDLE || compositeSets_[frame] == VK_NULL_HANDLE ||
-        lowDepth_[frame].view == VK_NULL_HANDLE || march_[frame].view == VK_NULL_HANDLE ||
-        blurred_[frame].view == VK_NULL_HANDLE || history_[histRead].view == VK_NULL_HANDLE ||
+        lowDepth_.view == VK_NULL_HANDLE || march_.view == VK_NULL_HANDLE ||
+        blurred_.view == VK_NULL_HANDLE || history_[histRead].view == VK_NULL_HANDLE ||
         history_[histWrite].view == VK_NULL_HANDLE || paramsMapped_[frame] == nullptr) {
         return false;
     }
@@ -528,11 +524,11 @@ bool VolumetricLight::record(VkCommandBuffer cmd, uint32_t frame, VkExtent2D ext
                                      .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkDescriptorImageInfo depth{.sampler = pointSampler_, .imageView = depthView,
                                     .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
-        VkDescriptorImageInfo low{.sampler = VK_NULL_HANDLE, .imageView = lowDepth_[frame].view,
+        VkDescriptorImageInfo low{.sampler = VK_NULL_HANDLE, .imageView = lowDepth_.view,
                                   .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorImageInfo marchImg{.sampler = VK_NULL_HANDLE, .imageView = march_[frame].view,
+        VkDescriptorImageInfo marchImg{.sampler = VK_NULL_HANDLE, .imageView = march_.view,
                                        .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorImageInfo blurImg{.sampler = VK_NULL_HANDLE, .imageView = blurred_[frame].view,
+        VkDescriptorImageInfo blurImg{.sampler = VK_NULL_HANDLE, .imageView = blurred_.view,
                                       .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo histIn{.sampler = VK_NULL_HANDLE, .imageView = history_[histRead].view,
                                      .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
@@ -613,20 +609,21 @@ bool VolumetricLight::record(VkCommandBuffer cmd, uint32_t frame, VkExtent2D ext
     const uint32_t gy = (targetExtent_.height + kGroup - 1) / kGroup;
     const VkDescriptorSet baseSets[2] = {in.perFrameSet, sets_[frame]};
 
-    // The depth at the march's size. This slot's images were last read by
-    // its passes and its composite two frames ago.
-    barrier(lowDepth_[frame].image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
+    // The depth at the march's size. The depth, march and blur images are one
+    // each (memory item (11)): last read by the previous frame's compute
+    // passes, which each write's barrier (src COMPUTE) orders before it.
+    barrier(lowDepth_.image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
     depthBarrier(in.depthLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, true);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, in.depthMultisampled ? depthPipelineMs_ : depthPipeline_);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, baseLayout_, 0, 2, baseSets, 0, nullptr);
     vkCmdDispatch(cmd, gx, gy, 1);
     depthBarrier(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, in.depthLayout, false);
-    barrier(lowDepth_[frame].image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+    barrier(lowDepth_.image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
 
     // The march.
-    barrier(march_[frame].image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
+    barrier(march_.image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, march);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, marchLayout, 0, 2, baseSets, 0, nullptr);
@@ -634,16 +631,16 @@ bool VolumetricLight::record(VkCommandBuffer cmd, uint32_t frame, VkExtent2D ext
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, marchLayout, 2, 1, &in.sceneSet, 0, nullptr);
     }
     vkCmdDispatch(cmd, gx, gy, 1);
-    barrier(march_[frame].image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+    barrier(march_.image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
 
     // The blur.
-    barrier(blurred_[frame].image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
+    barrier(blurred_.image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, blurPipeline_);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, baseLayout_, 0, 2, baseSets, 0, nullptr);
     vkCmdDispatch(cmd, gx, gy, 1);
-    barrier(blurred_[frame].image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+    barrier(blurred_.image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
 
     // The history (volumetric_light_temporal.comp.glsl). The one it writes
