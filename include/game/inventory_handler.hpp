@@ -612,6 +612,10 @@ public:
     bool equipmentSetListReceived() const { return equipmentSetListReceived_; }
     /// A set's swap asked for and not answered yet (0x00c1e956).
     bool equipmentSwapPending() const { return equipmentSwapPending_; }
+    /// A swap's answer is being told and its bags-full line comes after
+    /// EQUIPMENT_SWAP_FINISHED: the bars' usability is rewritten after that
+    /// line, not after the event (0x005af710).
+    bool equipmentSwapErrorFollows() const { return equipmentSwapErrorFollows_; }
     /// A character entered: no set list yet and no swap waiting (0x005ae1b0
     /// zeroes 0x00c1e955 and 0x00c1e956).
     void forgetEquipmentSetList() {
@@ -1626,6 +1630,7 @@ private:
     /// EQUIPMENT_SWAP_FINISHED carries when the answer comes (0x005af710).
     uint32_t pendingUseSetId_ = 0;
     bool equipmentSwapPending_ = false;   ///< 0x00c1e956
+    bool equipmentSwapErrorFollows_ = false;
     std::vector<EquipmentSetInfo> equipmentSetInfo_;
 
     // ---- Repair cost DBC cache ----

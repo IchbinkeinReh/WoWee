@@ -32,6 +32,7 @@
 #include "ui/text_markup.hpp"
 #include "ui/plural_escape.hpp"
 #include "game/game_utils.hpp"
+#include "game/inventory_handler.hpp"
 #include "game/glyph_tooltip.hpp"
 #include "game/expansion_profile.hpp"
 #include "ui/keyboard_frame.hpp"
@@ -17314,6 +17315,10 @@ void LuaEngine::fireEventWith(const std::string& eventName, int nargs,
     // action bars' usability at once (0x005aa470) - a set's button is not
     // usable while the swap is pending (0x005ad6b0) - and say
     // ACTIONBAR_UPDATE_USABLE where an answer moved, not at the next rescan.
+    // An answer of bags too full says EQUIPMENT_MANAGER_BAGS_FULL between the
+    // event and the rewrite, so then the rewrite follows that line.
+    const auto* inventory = gameHandler_ ? gameHandler_->getInventoryHandler() : nullptr;
+    const bool swapErrorFollows = inventory && inventory->equipmentSwapErrorFollows();
     struct UsableAfter {
         LuaEngine* engine;
         lua_State* L;
@@ -17322,7 +17327,11 @@ void LuaEngine::fireEventWith(const std::string& eventName, int nargs,
             if (engine && L && gh && gh->isInWorld() && wowee::addons::rescanActionUsability(L))
                 engine->fireEvent("ACTIONBAR_UPDATE_USABLE", {});
         }
-    } usableAfter{eventName == "EQUIPMENT_SWAP_PENDING" || eventName == "EQUIPMENT_SWAP_FINISHED" ? this : nullptr,
+    } usableAfter{eventName == "EQUIPMENT_SWAP_PENDING" ||
+                          (eventName == "EQUIPMENT_SWAP_FINISHED" && !swapErrorFollows) ||
+                          (eventName == "UI_ERROR_MESSAGE" && swapErrorFollows)
+                      ? this
+                      : nullptr,
                   L_, gameHandler_};
 
     // The event and its payload go out secure, and finding who is listening

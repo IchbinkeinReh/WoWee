@@ -10982,9 +10982,9 @@ TEST_CASE("a pending set swap leaves the sets' buttons unusable until it is answ
     gh.setActionBarSlot(3, ActionBarSlot::EQUIPMENT_SET, 0);
     ui.run("SetCVar('equipmentManager', '1')");
     REQUIRE(ui.is("IsUsableAction(4) == 1"));
-    const auto answer = [&] {
+    const auto answer = [&](uint8_t result = 0) {
         wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_EQUIPMENT_SET_USE_RESULT));
-        p.writeUInt8(0);
+        p.writeUInt8(result);
         s.receive(p);
     };
     // Once round, so the remembered answers are this session's.
@@ -11004,6 +11004,16 @@ TEST_CASE("a pending set swap leaves the sets' buttons unusable until it is answ
     CHECK(ui.is("seen[2] == 'ACTIONBAR_UPDATE_USABLE 1'"));
     CHECK(ui.is("#seen == 2"));
     CHECK(ui.is("CanUseEquipmentSets() == 1"));
+    // Bags too full (4): EQUIPMENT_MANAGER_BAGS_FULL comes between the event
+    // and the rewrite (0x005af710: 0x27f, 0xbb, 0x005aa470).
+    ui.run("UseEquipmentSet('Tank') g = CreateFrame('Frame') g:RegisterEvent('UI_ERROR_MESSAGE') "
+           "g:SetScript('OnEvent', function(self, e) seen[#seen + 1] = e end) seen = {}");
+    answer(4);
+    CHECK(ui.is("seen[1] == 'EQUIPMENT_SWAP_FINISHED 1'"));
+    CHECK(ui.is("seen[2] == 'UI_ERROR_MESSAGE'"));
+    CHECK(ui.is("seen[3] == 'ACTIONBAR_UPDATE_USABLE 1'"));
+    CHECK(ui.is("#seen == 3"));
+    ui.run("g:UnregisterAllEvents()");
     ui.run("UseEquipmentSet('Tank')");
     CHECK(ui.is("CanUseEquipmentSets() == 0"));
     answer();

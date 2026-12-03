@@ -1381,6 +1381,10 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
                 if (es.setId == pendingUseSetId_) { setName = es.name; break; }
             }
             pendingUseSetId_ = 0;
+            // 0x005af710: the event, the bags-full line for 4, then the bars'
+            // usability rewrite (0x005aa470) - after the line, so the engine
+            // waits for it (equipmentSwapErrorFollows).
+            equipmentSwapErrorFollows_ = result == 4;
             if (owner_.addonEventCallbackRef())
                 owner_.addonEventCallbackRef()("EQUIPMENT_SWAP_FINISHED", {result == 0 ? "1" : "0", setName});
             // 0x005af710 has words for one failure only - bags too full to
@@ -1390,6 +1394,7 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
             if (result == 4)
                 owner_.addUIError(uiText("EQUIPMENT_MANAGER_BAGS_FULL",
                                          "Equipment swap failed. Inventory is full."));
+            equipmentSwapErrorFollows_ = false;
         }
     };
 
