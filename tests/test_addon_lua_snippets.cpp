@@ -621,26 +621,45 @@ TEST_CASE("the pet bar comes back after a vehicle", "[addonlua]") {
     CHECK(got == "false/hide false/hide false/hide false/hide true/show false/show top 1");
 }
 
-// User 2026-12-03: the original graphics page (VideoOptionsEffectsPanel) is out
-// of the Video list, given nothing to commit, and the list redrawn; the
-// Resolution page stays.
-TEST_CASE("the original graphics page leaves the Video options", "[addonlua]") {
+// User 2026-12-03: both original video pages (VideoOptionsEffectsPanel and
+// VideoOptionsResolutionPanel) are out of the Video list, given nothing to
+// commit, and the list redrawn once.
+TEST_CASE("the original video pages leave the Video options", "[addonlua]") {
     const std::string got = runChunks({
         {R"LUA(
             written = 0
-            VideoOptionsEffectsPanel = { shown = true, Hide = function(self) self.shown = false end,
-                okay = function() written = written + 1 end, cancel = function() written = written + 1 end,
-                default = function() written = written + 1 end, refresh = function() written = written + 1 end }
-            VideoOptionsResolutionPanel = { shown = true }
+            local function page()
+                return { shown = true, Hide = function(self) self.shown = false end,
+                    okay = function() written = written + 1 end, cancel = function() written = written + 1 end,
+                    default = function() written = written + 1 end, refresh = function() written = written + 1 end }
+            end
+            VideoOptionsEffectsPanel = page()
+            VideoOptionsResolutionPanel = page()
             VideoOptionsFrame = { categoryFrame = { update = function(self) redrawn = (redrawn or 0) + 1 end } }
         )LUA", "Stubs"},
         {wowee::addons::kRetiredVideoPagesLua, "RetiredVideoPages"},
         {R"LUA(
-            local p = VideoOptionsEffectsPanel
-            p.okay() p.cancel() p.default() p.refresh()
-            return tostring(p.hidden) .. " " .. tostring(p.shown) .. " " .. written .. " " ..
-                   tostring(VideoOptionsResolutionPanel.hidden) .. " " .. tostring(redrawn)
+            local out = ""
+            for _, p in ipairs({ VideoOptionsEffectsPanel, VideoOptionsResolutionPanel }) do
+                p.okay() p.cancel() p.default() p.refresh()
+                out = out .. tostring(p.hidden) .. " " .. tostring(p.shown) .. " "
+            end
+            return out .. written .. " " .. tostring(redrawn)
         )LUA", "Check"},
     });
-    CHECK(got == "true false 0 nil 1");
+    CHECK(got == "true false true false 0 1");
+}
+
+// Without the Resolution page (a data tree that lacks it) the Effects page
+// still goes.
+TEST_CASE("the video pages retire one without the other", "[addonlua]") {
+    const std::string got = runChunks({
+        {R"LUA(
+            VideoOptionsEffectsPanel = { shown = true }
+            VideoOptionsResolutionPanel = nil
+        )LUA", "Stubs"},
+        {wowee::addons::kRetiredVideoPagesLua, "RetiredVideoPages"},
+        {"return tostring(VideoOptionsEffectsPanel.hidden)", "Check"},
+    });
+    CHECK(got == "true");
 }

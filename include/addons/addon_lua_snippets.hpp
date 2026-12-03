@@ -1408,27 +1408,37 @@ if EffectsPanelOptions and EffectsPanelOptions.extShadowQuality then
 end
 )LUA";
 
-/// The original client's graphics page out of the Video options (user,
-/// 2026-12-03): VideoOptionsEffectsPanel ('Effects', EFFECTS_LABEL) sat in
-/// the same list as this client's own Graphics, Shadows, Detail and Display
-/// pages, two sets of graphics controls for the same settings. Every option
-/// on it is a row on one of those pages, on the same CVar: quality preset,
+/// The original client's two video pages out of the Video options (user,
+/// 2026-12-03). They sat in the same list as this client's own Graphics,
+/// Shadows, Detail and Display pages, two sets of controls for the same
+/// settings.
+///
+/// VideoOptionsEffectsPanel ('Effects', EFFECTS_LABEL): what does something
+/// here is a row on one of those pages, on the same CVar - quality preset,
 /// farclip, particle and environment detail, ground clutter and its radius,
-/// texture filtering, weather, specular and full-screen glow already were;
-/// shadow quality, death effect, terrain and texture detail, player texture
-/// detail and projected textures since 48820d6b2.
+/// texture filtering, weather, specular and full-screen glow, shadow quality
+/// and death effect. Terrain and texture detail, player texture detail and
+/// projected textures do nothing in this client and go with the page.
+///
+/// VideoOptionsResolutionPanel ('Resolution', RESOLUTION_LABEL): vertical
+/// sync, windowed mode (the fullscreen row), gamma (brightness) and the
+/// interface scale are Display rows, multisampling is Graphics'
+/// anti-aliasing, and the window size is the settings window's resolution.
+/// Refresh rate, triple buffering, hardware cursor, input lag, maximized,
+/// window lock and desktop gamma do nothing in this client and go with it.
 ///
 /// Out of the list is not out of the frame: Okay, Cancel and Defaults still
-/// run every registered page, and this one would write its controls' values
-/// back over what the rows set - so it is given nothing to do. A departure
-/// from 12340, the user's.
+/// run every registered page, and these would write their controls' values
+/// back over what the rows set - so they are given nothing to do. A
+/// departure from 12340, the user's.
 inline constexpr const char* kRetiredVideoPagesLua = R"LUA(
-local panel = VideoOptionsEffectsPanel
-if panel then
-    local function nothing() end
-    panel.hidden = true
-    if panel.Hide then panel:Hide() end
-    panel.okay, panel.cancel, panel.default, panel.refresh = nothing, nothing, nothing, nothing
+local function nothing() end
+for _, panel in ipairs({ VideoOptionsEffectsPanel or false, VideoOptionsResolutionPanel or false }) do
+    if panel then
+        panel.hidden = true
+        if panel.Hide then panel:Hide() end
+        panel.okay, panel.cancel, panel.default, panel.refresh = nothing, nothing, nothing, nothing
+    end
 end
 local list = VideoOptionsFrame and VideoOptionsFrame.categoryFrame or VideoOptionsFrameCategoryFrame
 if list and list.update then
