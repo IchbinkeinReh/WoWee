@@ -4759,12 +4759,23 @@ TEST_CASE("a trade asked for opens without a popup and says why it failed (0x005
     status(9, [](wowee::network::Packet&) {});
     CHECK(ui.is("#seen == 3 and seen[3] == 'TRADE_ACCEPT_UPDATE00'"));
     CHECK(s.handler().isTradeOpen());
+    // BACK_TO_TRADE (0x00586930): each accept said as it goes, the player's
+    // own taken back with CMSG_UNACCEPT_TRADE; nothing set, nothing said.
+    s.handler().acceptTrade();
+    status(4, [](wowee::network::Packet&) {});
+    CHECK(ui.is("#seen == 5 and seen[4] == 'TRADE_ACCEPT_UPDATE10' and seen[5] == 'TRADE_ACCEPT_UPDATE11'"));
+    status(7, [](wowee::network::Packet&) {});
+    CHECK(ui.is("#seen == 7 and seen[6] == 'TRADE_ACCEPT_UPDATE01' and seen[7] == 'TRADE_ACCEPT_UPDATE00'"));
+    CHECK(s.sent().of(Opcode::CMSG_UNACCEPT_TRADE).size() == 1);
+    status(7, [](wowee::network::Packet&) {});
+    CHECK(ui.is("#seen == 7"));
+    CHECK(s.handler().isTradeOpen());
     status(12, [](wowee::network::Packet& p) {
         p.writeUInt32(4);
         p.writeUInt8(1);
         p.writeUInt32(0);
     });
-    CHECK(ui.is("errors[1] ~= nil and seen[4] == 'TRADE_CLOSED'"));
+    CHECK(ui.is("errors[1] ~= nil and seen[8] == 'TRADE_CLOSED'"));
 }
 
 // FIXER R (trade rest): 0x005873e0 case 1 answers busy for a dead asker, needs

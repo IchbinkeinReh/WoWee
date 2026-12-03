@@ -1263,6 +1263,9 @@ private:
     bool tradeSelfAccepted_ = false;
     bool tradePartnerAccepted_ = false;
     void fireTradeAcceptUpdate();
+    /// 0x00586930: both accepts taken back, each said where it was set; the
+    /// player's own with CMSG_UNACCEPT_TRADE.
+    void takeBackTradeAccepts();
     /// The last open window closed by a completed trade (0xbfa678: 1 from
     /// 0x005870a0's TRADE_COMPLETE close, 0 when one opens or CloseTrade ends
     /// one); CloseTrade raises PLAYER_TRADE_MONEY only without it.

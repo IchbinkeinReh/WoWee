@@ -6928,6 +6928,26 @@ void InventoryHandler::unacceptTrade() {
     fireTradeAcceptUpdate();
 }
 
+void InventoryHandler::takeBackTradeAccepts() {
+    // 0x00586930 (SMSG_TRADE_STATUS 7 BACK_TO_TRADE, and first thing of every
+    // offer 0x00586dc0): the player's own accept cleared - TRADE_ACCEPT_UPDATE
+    // (0, partner's) and CMSG_UNACCEPT_TRADE (0x00703fd0) - then the
+    // partner's - TRADE_ACCEPT_UPDATE (mine, 0); each only where it was set.
+    // (Its 0x005191c0(7) gate is the trial-account check; it lets a normal
+    // account through.)
+    if (tradeSelfAccepted_) {
+        tradeSelfAccepted_ = false;
+        fireTradeAcceptUpdate();
+        if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket())
+            owner_.getSocket()->send(UnacceptTradePacket::build());
+    }
+    if (tradePartnerAccepted_) {
+        tradePartnerAccepted_ = false;
+        fireTradeAcceptUpdate();
+    }
+    if (tradeStatus_ == TradeStatus::Accepted) tradeStatus_ = TradeStatus::Open;
+}
+
 void InventoryHandler::cancelTrade() {
     if (tradeStatus_ == TradeStatus::None) return;
     if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket()) {
@@ -7299,10 +7319,11 @@ void InventoryHandler::handleTradeStatus(network::Packet& packet) {
             error("ERR_GENERIC_NO_TARGET", "You have no target.");
             break;
         case 7:   // BACK_TO_TRADE - an acceptance was taken back
-            tradeStatus_ = TradeStatus::Open;
-            tradeSelfAccepted_ = false;
-            tradePartnerAccepted_ = false;
-            fireTradeAcceptUpdate();
+            // 0x005873e0 case 7 -> 0x00586930: each accept that was set is
+            // cleared and said on its own; the player's own is taken back
+            // with CMSG_UNACCEPT_TRADE. This cleared both and said (0, 0)
+            // once, also with nothing accepted.
+            takeBackTradeAccepts();
             break;
         case 8:   // TRADE_COMPLETE
             // Not reset immediately - SMSG_TRADE_STATUS_EXTENDED may arrive in
@@ -7605,6 +7626,10 @@ void InventoryHandler::handleTradeStatusExtended(network::Packet& packet) {
         for (size_t slot = 0; slot < TRADE_SLOT_COUNT; ++slot)
             if (rowsBefore[slot].itemId != 0 && slots[slot].itemId == 0) myTradeItemGuids_[slot] = 0;
     }
+
+    // 0x00704680 -> 0x00586dc0 begins with 0x00586930: an offer (either
+    // half) takes back both accepts before its rows are said.
+    takeBackTradeAccepts();
 
     if (owner_.addonEventCallbackRef()) {
         // No TRADE_UPDATE here: 12340 raises it only from the item cache's
