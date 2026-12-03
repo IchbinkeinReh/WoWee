@@ -11674,6 +11674,37 @@ TEST_CASE("an inventory refusal cancels the item's not started use (0x00806390)"
     CHECK(ui.is("#quiet == 1"));
 }
 
+// The item's own teardown (0x0070afc0 -> 0x00806390) puts its not started
+// use down too; another item's going leaves it.
+TEST_CASE("an item gone cancels its not started use (0x0070afc0)", "[replay][interface]") {
+    constexpr uint64_t kWater = 0x4000000000000B35ull, kOther = 0x4000000000000B36ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    auto& gh = s.handler();
+    carryForAuction(s, 0, kWater, 159, 5);
+    carryForAuction(s, 1, kOther, 2589, 5);
+    auto& info = gh.itemInfoCacheRef()[159];
+    info.spells[0].spellId = 430;
+    info.spells[0].spellTrigger = 0;
+    gh.spellNameCacheRef()[430].name = "Drink";
+    ui.run("quiet = {} local f = CreateFrame('Frame') f:RegisterEvent('UNIT_SPELLCAST_FAILED_QUIET') "
+           "f:SetScript('OnEvent', function(self, e, u, name) quiet[#quiet + 1] = u .. '/' .. name end)");
+    ui.run("UseContainerItem(0, 1)");
+    REQUIRE(s.sent().of(Opcode::CMSG_USE_ITEM).size() == 1);
+    const auto destroy = [&](uint64_t guid) {
+        wowee::network::Packet gone(wowee::game::wireOpcode(Opcode::SMSG_DESTROY_OBJECT));
+        gone.writeUInt64(guid);
+        gone.writeUInt8(0);
+        s.receive(gone);
+    };
+    destroy(kOther);
+    CHECK(ui.is("#quiet == 0"));
+    destroy(kWater);
+    CHECK(ui.is("#quiet == 1 and quiet[1] == 'player/Drink'"));
+}
+
 // T482: 0x00708c20 asks 0x006dc3f0 first; an unmet requirement is the
 // client's game error (0xa9 ERR_CANT_USE_ITEM), nothing sent.
 TEST_CASE("an item whose requirements are not met is not used (T482)", "[replay][interface]") {

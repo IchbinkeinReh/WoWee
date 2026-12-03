@@ -221,6 +221,8 @@ void EntityController::processOutOfRangeObjects(const std::vector<uint64_t>& gui
             const uint32_t entry = held->second.entry;
             owner_.onlineItemsRef().erase(held);
             inventoryChanged = true;
+            // 0x0070afc0 -> 0x00806390: each cast the item began is put down.
+            if (auto* spells = owner_.getSpellHandler()) spells->cancelCastsOfItem(guid);
             // 0x0070afc0 -> 0x005e1250: an item a quest of the log wants.
             if (auto* quests = owner_.getQuestHandler()) quests->questItemMoved(entry);
         }
@@ -4891,6 +4893,8 @@ void EntityController::handleDestroyObject(network::Packet& packet) {
         const uint32_t entry = held->second.entry;
         owner_.onlineItemsRef().erase(held);
         owner_.rebuildOnlineInventory();
+        // 0x0070afc0 -> 0x00806390: each cast the item began is put down.
+        if (auto* spells = owner_.getSpellHandler()) spells->cancelCastsOfItem(data.guid);
         // 0x0070afc0 -> 0x005e1250: an item a quest of the log wants.
         if (auto* quests = owner_.getQuestHandler()) quests->questItemMoved(entry);
     }
