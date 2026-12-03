@@ -5269,7 +5269,18 @@ void SocialHandler::handleFriendStatus(network::Packet& packet) {
         case 0x0F:          if (named) gameError(owner_, ErrTo::Chat, "ERR_IGNORE_ADDED_S", "%s is now being ignored.", who); break;
         case 0x10:          if (named) gameError(owner_, ErrTo::Chat, "ERR_IGNORE_REMOVED_S", "%s is no longer being ignored.", who); break;
         case 0x11:          gameError(owner_, ErrTo::Chat, "ERR_IGNORE_AMBIGUOUS", "That name is ambiguous, type more of the player's server name."); break;
-        default: break;
+        // The mute list's results that name nobody, at once (0x005216f0
+        // 0x236 / 0x237 / 0x238 / 0x23c). Its named ones (0x15-0x17) are not
+        // handled: the mute rows change only with SMSG_CONTACT_LIST here.
+        case 0x12:          gameError(owner_, ErrTo::Chat, "ERR_VOICE_IGNORE_FULL", "You cannot mute any more players."); break;
+        case 0x13:          gameError(owner_, ErrTo::Chat, "ERR_VOICE_IGNORE_SELF", "You can't mute yourself."); break;
+        case 0x14:          gameError(owner_, ErrTo::Chat, "ERR_VOICE_IGNORE_NOT_FOUND", "Player not found."); break;
+        case 0x18:          gameError(owner_, ErrTo::Chat, "ERR_VOICE_IGNORE_AMBIGUOUS", "That name is ambiguous, type more of the player's server name."); break;
+        // 0x19 says nothing, 0x1a / 0x1b only update a row; any result past
+        // them is ERR_FRIEND_ERROR (0x006b73a0's default, 0x005216f0(0x119)).
+        default:
+            if (status > 0x1B) gameError(owner_, ErrTo::Chat, "ERR_FRIEND_ERROR", "Unknown friend response from server.");
+            break;
     }
     };
     const bool namesPlayer = status == kOnline || status == kOffline || status == kRemoved ||

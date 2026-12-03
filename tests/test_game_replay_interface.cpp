@@ -3251,6 +3251,31 @@ TEST_CASE("friend and ignore indices round, friend names match without case", "[
 // T476: SMSG_FRIEND_STATUS 0x0f / 0x10 add and remove the ignore row
 // (0x006b73a0); a row the contact list brought before its name is named by
 // the name answer; DelIgnore / RemoveFriend find rows by name without case.
+// 0x006b73a0: the mute list's unnamed results 0x12 / 0x13 / 0x14 / 0x18 are
+// a line at once (0x005216f0 0x236 / 0x237 / 0x238 / 0x23c), 0x19 is
+// nothing, a result past 0x1b is ERR_FRIEND_ERROR (its default, 0x119).
+TEST_CASE("SMSG_FRIEND_STATUS's mute and unknown results say their lines (0x006b73a0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    Interface ui(s);
+    ui.run("lines = {} local f = CreateFrame('Frame') f:RegisterEvent('CHAT_MSG_SYSTEM') "
+           "f:SetScript('OnEvent', function(self, e, msg) lines[#lines + 1] = msg end)");
+    const auto status = [&](uint8_t result) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_FRIEND_STATUS));
+        p.writeUInt8(result);
+        p.writeUInt64(0xA);
+        s.receive(p);
+    };
+    for (const uint8_t result : {0x12, 0x13, 0x14, 0x18}) status(result);
+    CHECK(ui.is("#lines == 4"));
+    status(0x19);
+    CHECK(ui.is("#lines == 4"));
+    status(0x30);
+    CHECK(ui.is("#lines == 5"));
+    CHECK(ui.is("lines[1] ~= lines[2] and lines[2] ~= lines[4] and lines[5] ~= lines[4]"));
+}
+
 TEST_CASE("the ignore list follows SMSG_FRIEND_STATUS (0x006b73a0)", "[replay][interface]") {
     constexpr uint64_t kMuh = 0xA, kToti = 0xB;
     Session s;
