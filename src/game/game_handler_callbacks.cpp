@@ -7497,6 +7497,19 @@ void GameHandler::handleCalendarPacket(CalendarPacket which, network::Packet& pa
     ctx.nameKnown = [this](uint64_t guid) {
         return guid == playerGuid || !lookupName(guid).empty();
     };
+    // The event a removal names: 0x005c0ae0 reads it first, 0x005c0cf0 after
+    // its clear-pending byte.
+    const bool removal = which == CalendarPacket::EventRemovedAlert || which == CalendarPacket::InviteRemovedAlert;
+    uint64_t removedId = 0;
+    if (removal) {
+        const size_t at = packet.getReadPos();
+        const size_t lead = which == CalendarPacket::EventRemovedAlert ? 1 : 0;
+        if (packet.hasRemaining(lead + 8)) {
+            if (lead != 0) packet.readUInt8();
+            removedId = packet.readUInt64();
+        }
+        packet.setReadPos(at);
+    }
     if (!applyCalendarPacket(which, packet, ctx)) {
         LOG_WARNING("Calendar packet ", static_cast<int>(which),
                     " could not be read whole; the calendar is left as it was");
@@ -7504,13 +7517,18 @@ void GameHandler::handleCalendarPacket(CalendarPacket which, network::Packet& pa
         return;
     }
     // An event opened - not one just made - is the open row (0x005bed20), and
-    // one taken away is no more (0x005c0ae0, 0x005c0cf0).
+    // one taken away is no more: 0x005c0cf0 and 0x005c0ae0's path that drops
+    // the event clear the open row (0x00c20f78) when it is that event, and
+    // 0x005c0cf0 also the event CalendarContextEventCopy kept (0x00ad0350).
     if (which == CalendarPacket::SendEvent && calendarEventDetail_.sendType != 1 && calendarEventDetail_.sendType != 2) {
         calendarOpenRow_ = {};
         calendarOpenRow_.eventId = calendarEventDetail_.eventId;
-    } else if (calendarOpenRow_.eventId != 0 && calendarEventDetail_.eventId == 0 &&
-               (which == CalendarPacket::EventRemovedAlert || which == CalendarPacket::InviteRemovedAlert)) {
-        calendarOpenRow_ = {};
+    } else if (removal && removedId != 0) {
+        const bool dropped = std::none_of(calendarData_.events.begin(), calendarData_.events.end(),
+                                          [&](const CalendarEvent& e) { return e.eventId == removedId; });
+        if (dropped && calendarOpenRow_.eventId == removedId) calendarOpenRow_ = {};
+        if (which == CalendarPacket::EventRemovedAlert && calendarClipboard_.eventId == removedId)
+            calendarClipboard_ = {};
     }
     // The server sends the holidays it has changed; the rest are the table's.
     if (which == CalendarPacket::SendCalendar)

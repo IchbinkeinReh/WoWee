@@ -14331,3 +14331,40 @@ TEST_CASE("EnumerateFrames lists the interface's UIParent and WorldFrame once (T
     CHECK(ui.is("(function() local n = 0 local f = EnumerateFrames() "
                 "while f do n = n + 1 f = EnumerateFrames(f) end return n == GetNumFrames() end)()"));
 }
+
+// 0x005c0cf0: an event removed takes the copy CalendarContextEventCopy kept
+// (0x00ad0350) with it; another event's removal leaves it.
+TEST_CASE("an event removed takes its copied event with it (0x005c0cf0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    const uint32_t november22 = (10u << 24) | (10u << 20) | (21u << 14);
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_CALENDAR_SEND_CALENDAR));
+    p.writeUInt32(1);  // invites: the player's own, answered
+    p.writeUInt64(77);
+    p.writeUInt64(500);
+    p.writeUInt8(1);  // status
+    p.writeUInt8(2);  // rank
+    p.writeUInt8(0);
+    p.writePackedGuid(Session::kPlayerGuid);
+    p.writeUInt32(1);  // events
+    p.writeUInt64(77);
+    p.writeString("Raid");
+    for (uint32_t v : {0u, november22, 0u, 0xFFFFFFFFu}) p.writeUInt32(v);
+    p.writePackedGuid(Session::kPlayerGuid);
+    for (uint32_t v : {1290000000u, november22, 0u, 0u, 0u, 0u}) p.writeUInt32(v);
+    s.receive(p);
+    REQUIRE(s.handler().getCalendarData().events.size() == 1);
+    s.handler().calendarCopyEvent(77);
+    REQUIRE(s.handler().calendarHasCopiedEvent());
+    const auto removed = [](uint64_t id) {
+        wowee::network::Packet r(wowee::game::wireOpcode(Opcode::SMSG_CALENDAR_EVENT_REMOVED_ALERT));
+        r.writeUInt8(1);
+        r.writeUInt64(id);
+        r.writeUInt32(0);
+        return r;
+    };
+    s.receive(removed(78));
+    CHECK(s.handler().calendarHasCopiedEvent());
+    s.receive(removed(77));
+    CHECK_FALSE(s.handler().calendarHasCopiedEvent());
+}
