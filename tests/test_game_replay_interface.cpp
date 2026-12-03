@@ -12865,6 +12865,32 @@ TEST_CASE("a right-click offers a bag item to the trade, a bound one is refused 
     CHECK(offers().size() == 1);
 }
 
+// T605: GetInventoryItemsForSlot (0x005e95c0) offers only what fits the slot
+// and the player could put on (0x005e9250): proficiency, required level;
+// a carried item's location has the player bit (0x300000 | slot).
+TEST_CASE("the equipment flyout offers only what the player can wear (T605)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::UNIT_FIELD_LEVEL, 10}});
+    Interface ui(s);
+    wowee::network::Packet prof(wowee::game::wireOpcode(Opcode::SMSG_SET_PROFICIENCY));
+    prof.writeUInt8(4);
+    prof.writeUInt32(0x3);   // miscellaneous and cloth
+    s.receive(prof);
+    const auto head = [&](int slot, uint64_t guid, uint32_t entry, uint32_t subClass, uint32_t level) {
+        carryForAuction(s, slot, guid, entry, 1);
+        auto& info = s.handler().itemInfoCacheRef()[entry];
+        info.itemClass = 4;
+        info.subClass = subClass;
+        info.inventoryType = 1;
+        info.requiredLevel = level;
+    };
+    head(0, 0x4000000000000E01ull, 39496, 1, 1);    // cloth: offered
+    head(1, 0x4000000000000E02ull, 18718, 4, 1);    // plate: not
+    head(2, 0x4000000000000E03ull, 39497, 1, 80);   // cloth, level 80: not
+    ui.run("t = GetInventoryItemsForSlot(1) n = 0 for k, v in pairs(t) do n = n + 1 loc = k id = v end");
+    CHECK(ui.is("n == 1 and id == 39496 and loc == 3145729"));
+}
+
 // T553: the own half of the trade window is the item put there (0x005869a0
 // keeps its guid, 0x00587eb0 reads the item object) - the realm sends this
 // side's SMSG_TRADE_STATUS_EXTENDED to the partner only. The slot says

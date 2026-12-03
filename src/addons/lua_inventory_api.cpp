@@ -3035,37 +3035,48 @@ static int lua_GetInventoryItemsForSlot(lua_State* L) {
     constexpr uint32_t kLocationBags   = 0x00200000;
     constexpr int      kBagBitOffset   = 8;
 
-    // Which inventory types fit which slot. A flyout that is a little generous
-    // about weapons is better than one that hides a sword, so a one-handed
-    // weapon is offered for either hand.
-    auto fits = [](int slot, uint32_t t) { return game::inventoryTypeFitsSlot(slot, t); };
+    // An item is offered where its inventory type fits the slot (0x00708500)
+    // and the player could put it on (0x005e9250): the required level, the
+    // armour or weapon proficiency (0x006cde90), Dual Wield for a one-handed
+    // or off-hand weapon in the off hand (0x006ceb00), and the class and race
+    // masks. T605: this offered plate and two-handed maces to a warlock.
+    auto fits = [&](int slot, uint32_t itemId) {
+        const auto* info = gh->getItemInfo(itemId);
+        if (!info || !game::inventoryTypeFitsSlot(slot, info->inventoryType)) return false;
+        const game::ItemRequirementVerdict v = gh->judgeItemRequirements(*info);
+        if (!v.levelOk || !v.subclassOk || !v.classOk || !v.raceOk) return false;
+        constexpr uint32_t kInvTypeWeapon = 13;
+        return slot != 17 || (info->inventoryType != kInvTypeWeapon &&
+                              info->inventoryType != game::kInvTypeWeaponOffHand) ||
+               gh->playerCanDualWield();
+    };
     auto offer = [&](uint32_t location, uint32_t itemId) {
         lua_pushnumber(L, static_cast<double>(location));
         lua_pushnumber(L, static_cast<double>(itemId));
         lua_settable(L, 2);
     };
-    auto invTypeOf = [&](uint32_t itemId) -> uint32_t {
-        const auto* info = gh->getItemInfo(itemId);
-        return info ? info->inventoryType : 0u;
-    };
 
     const auto& inv = gh->getInventory();
-    const auto& worn = inv.getEquipSlot(static_cast<game::EquipSlot>(slotId - 1));
-    if (!worn.empty()) {
-        offer(kLocationPlayer + static_cast<uint32_t>(slotId), worn.item.itemId);
+    // Every worn item that would fit, not only this slot's (a ring worn on
+    // the other finger, a one-hander from the other hand).
+    for (int i = 0; i < kEquipSlots; ++i) {
+        const auto& worn = inv.getEquipSlot(static_cast<game::EquipSlot>(i));
+        if (worn.empty() || !fits(slotId, worn.item.itemId)) continue;
+        offer(kLocationPlayer + static_cast<uint32_t>(i + 1), worn.item.itemId);
     }
     // Bag zero is the backpack, and slots count from one, which is how the
-    // interface reads them back out with GetContainerItemInfo.
+    // interface reads them back out with GetContainerItemInfo. A carried
+    // item is the player's too (0x300000 | bag << 8 | slot).
     for (int i = 0; i < inv.getBackpackSize(); ++i) {
         const auto& sl = inv.getBackpackSlot(i);
-        if (sl.empty() || !fits(slotId, invTypeOf(sl.item.itemId))) continue;
-        offer(kLocationBags | static_cast<uint32_t>(i + 1), sl.item.itemId);
+        if (sl.empty() || !fits(slotId, sl.item.itemId)) continue;
+        offer(kLocationPlayer | kLocationBags | static_cast<uint32_t>(i + 1), sl.item.itemId);
     }
     for (int bag = 0; bag < game::Inventory::NUM_BAG_SLOTS; ++bag) {
         for (int i = 0; i < inv.getBagSize(bag); ++i) {
             const auto& sl = inv.getBagSlot(bag, i);
-            if (sl.empty() || !fits(slotId, invTypeOf(sl.item.itemId))) continue;
-            const uint32_t location = kLocationBags |
+            if (sl.empty() || !fits(slotId, sl.item.itemId)) continue;
+            const uint32_t location = kLocationPlayer | kLocationBags |
                 (static_cast<uint32_t>(bag + 1) << kBagBitOffset) |
                 static_cast<uint32_t>(i + 1);
             offer(location, sl.item.itemId);
