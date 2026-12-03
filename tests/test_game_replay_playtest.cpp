@@ -4173,6 +4173,63 @@ TEST_CASE("party stats events go to every token of the member and its pet (0x006
     gh.setAddonEventCallback({});
 }
 
+// 0x0074d070 -> 0x007498e0: a group member's player made in sight on no
+// vehicle while its group record says vehicle (status 0x200) is said to
+// leave it - EXITING to each token, then EXITED with no sound to each.
+TEST_CASE("a member made in sight off a vehicle its record names leaves it (0x007498e0)", "[replay][playtest]") {
+    constexpr uint64_t kMember = 0x1001;
+    Session s;
+    s.setConnected(true);
+    spawnPlayer(s);
+    auto& gh = s.handler();
+    wowee::network::Packet group(wowee::game::wireOpcode(Opcode::SMSG_GROUP_LIST));
+    group.writeUInt8(0);
+    for (int i = 0; i < 3; ++i) group.writeUInt8(0);
+    group.writeUInt64(0x1234);
+    group.writeUInt32(1);
+    group.writeUInt32(1);
+    group.writeString("Nahbert");
+    group.writeUInt64(kMember);
+    for (int i = 0; i < 4; ++i) group.writeUInt8(i == 0 ? 1 : 0);
+    group.writeUInt64(Session::kPlayerGuid);
+    for (int i = 0; i < 12; ++i) group.writeUInt8(0);
+    s.receive(group);
+    gh.setTarget(kMember);
+    std::vector<std::string> events;
+    gh.setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name.find("VEHICLE") != std::string::npos)
+            events.push_back(name + " " + (args.empty() ? "" : args[0]) + "|" + (args.size() > 1 ? args[1] : "-"));
+    });
+    const auto status = [&](uint16_t st) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_PARTY_MEMBER_STATS));
+        p.writePackedGuid(kMember);
+        p.writeUInt32(0x0001);
+        p.writeUInt16(st);
+        s.receive(p);
+    };
+    const auto made = [&]() {
+        events.clear();
+        s.receive(UpdateObject().create(kMember, wowee::game::ObjectType::PLAYER, {{UF::UNIT_FIELD_HEALTH, 50}}));
+        gh.raiseQueuedAddonEvents();
+        wowee::network::Packet d(wowee::game::wireOpcode(Opcode::SMSG_DESTROY_OBJECT));
+        d.writeUInt64(kMember);
+        d.writeUInt8(0);
+        s.receive(d);
+        gh.raiseQueuedAddonEvents();
+    };
+    status(0x0201);
+    made();
+    REQUIRE(events.size() == 4);
+    std::sort(events.begin(), events.begin() + 2);
+    std::sort(events.begin() + 2, events.end());
+    CHECK(events == std::vector<std::string>{"UNIT_EXITING_VEHICLE party1|-", "UNIT_EXITING_VEHICLE target|-",
+                                             "UNIT_EXITED_VEHICLE party1|", "UNIT_EXITED_VEHICLE target|"});
+    status(0x0001);
+    made();
+    CHECK(events.empty());
+    gh.setAddonEventCallback({});
+}
+
 // 0x006cf9b0: the full packet (0x2f2) reads into a zeroed block - what it
 // does not carry is nought; the other keeps it.
 TEST_CASE("a full party stats packet starts from nothing (0x006cf9b0)", "[replay][playtest]") {

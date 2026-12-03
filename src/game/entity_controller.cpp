@@ -4204,6 +4204,28 @@ void EntityController::handleCreateObject(const UpdateBlock& block, bool& newIte
 
     if (!keepsMoving) takeBlockSpline(block, entity);
 
+    // A player made or back in sight (0x0073fcc0 / 0x007402b0 -> 0x0074d070
+    // -> 0x007498e0) riding no vehicle and no player, whose group record
+    // (0x00513c30) still says it rides one (status 0x200): out of it -
+    // UNIT_EXITING_VEHICLE to each of its tokens, then UNIT_EXITED_VEHICLE
+    // with no sound to each.
+    if (block.objectType == ObjectType::PLAYER) {
+        const uint64_t t = block.onTransport ? block.transportGuid : 0;
+        const uint32_t hi = static_cast<uint32_t>(t >> 32), lo = static_cast<uint32_t>(t);
+        const bool rides = (hi & 0xF0F00000u) == 0xF0500000u ||
+                           ((hi & 0xF0000000u) == 0 && (lo != 0 || (hi & 0xF07FFFFFu) != 0));
+        if (!rides) {
+            const auto& members = owner_.getPartyData().members;
+            const auto m = std::find_if(members.begin(), members.end(),
+                                        [&](const auto& g) { return g.guid == block.guid; });
+            if (m != members.end() && (m->onlineStatus & 0x0200u) != 0) {
+                const auto units = owner_.unitTokensForGuid(block.guid);
+                for (const auto& uid : units) pendingEvents_.emit("UNIT_EXITING_VEHICLE", {uid});
+                for (const auto& uid : units) pendingEvents_.emit("UNIT_EXITED_VEHICLE", {uid, ""});
+            }
+        }
+    }
+
     // UNIT_PET for whoever charmed the unit, and for who summoned it
     // (0x0073fcc0): its owner's fields may have come before it.
     if (block.objectType == ObjectType::UNIT || block.objectType == ObjectType::PLAYER) {
