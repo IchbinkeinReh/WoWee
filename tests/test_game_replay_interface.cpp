@@ -3370,6 +3370,39 @@ TEST_CASE("ShowFriends asks for the friends; a list replaces only its mask's lis
     CHECK(ui.is("select(7, GetFriendInfo(1)) == 'hi'"));
 }
 
+// 0x006b7dd0: each ignore row of a contact list that takes a slot builds the
+// calendar again (0x005bff30(1): CALENDAR_UPDATE_EVENT_LIST) and says its
+// pending count (0x244) - a friend row, or an ignore row the mask leaves out,
+// does not.
+TEST_CASE("A contact list's ignore rows rebuild the calendar (0x006b7dd0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    Interface ui(s);
+    ui.run("cal = {} local c = CreateFrame('Frame') c:RegisterEvent('CALENDAR_UPDATE_EVENT_LIST') "
+           "c:RegisterEvent('CALENDAR_UPDATE_PENDING_INVITES') c:SetScript('OnEvent', function(_, e) "
+           "cal[#cal + 1] = e end)");
+    const auto list = [&](uint32_t mask, std::initializer_list<std::pair<uint64_t, uint32_t>> rows) {
+        wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_CONTACT_LIST));
+        p.writeUInt32(mask);
+        p.writeUInt32(static_cast<uint32_t>(rows.size()));
+        for (const auto& [guid, flags] : rows) {
+            p.writeUInt64(guid);
+            p.writeUInt32(flags);
+            p.writeString("");
+            if (flags & 0x1) p.writeUInt8(0);
+        }
+        s.receive(p);
+    };
+    list(7, {{0xA, 0x1}, {0xB, 0x2}, {0xC, 0x2}});
+    CHECK(ui.is("#cal == 4 and cal[1] == 'CALENDAR_UPDATE_EVENT_LIST' and "
+                "cal[2] == 'CALENDAR_UPDATE_PENDING_INVITES' and cal[3] == 'CALENDAR_UPDATE_EVENT_LIST' and "
+                "cal[4] == 'CALENDAR_UPDATE_PENDING_INVITES'"));
+    ui.run("cal = {}");
+    list(1, {{0xA, 0x1}, {0xB, 0x2}});
+    CHECK(ui.is("#cal == 0"));
+}
+
 // AddChatWindowChannel (0x00501db0) reads two arguments; a name with no
 // ChatChannels.dbc row is kept as given with id 0, and one the window holds
 // already - in any case - is not added again (0x00501a70).

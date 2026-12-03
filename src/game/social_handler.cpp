@@ -5008,8 +5008,19 @@ void SocialHandler::handleContactList(network::Packet& packet) {
         auto nit = owner_.getPlayerNameCache().find(guid);
         if (nit != owner_.getPlayerNameCache().end()) name = nit->second;
         if (flags & 0x2) {
+            // Each row that takes one of the ignore array's 50 slots builds the
+            // calendar again without the ignored players' invites
+            // (0x005bff30(1): CALENDAR_UPDATE_EVENT_LIST) and says its pending
+            // count (CALENDAR_UPDATE_PENDING_INVITES), as the ignore list's own
+            // add does (0x006b7dd0, the same pair as 0x006b7200).
+            constexpr size_t kIgnoreSlots = 50;
+            const bool slotFree = owner_.ignoreListGuidsRef().size() < kIgnoreSlots;
             owner_.ignoreListGuidsRef().insert(guid);
             if (!name.empty()) owner_.ignoreCacheRef()[name] = guid;
+            if (slotFree && owner_.addonEventCallbackRef()) {
+                owner_.addonEventCallbackRef()("CALENDAR_UPDATE_EVENT_LIST", {});
+                owner_.addonEventCallbackRef()("CALENDAR_UPDATE_PENDING_INVITES", {});
+            }
         }
         // One row per player: a list this packet did not name may still
         // hold them.
