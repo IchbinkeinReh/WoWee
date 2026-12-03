@@ -146,27 +146,6 @@ constexpr SettingGerman kGerman[] = {
      "Viertel bis ein Achtel des Speichers. Diese Häute verlieren etwas Detail. Gilt für ab jetzt "
      "geladene Texturen: alles nach dem nächsten Ladebildschirm.",
      nullptr, nullptr, nullptr},
-    {"terraintexture",
-     "Geländetexturdetails",
-     "Die Geländetexturdetails des ursprünglichen Clients (TerrainMip). Dieser Client zeichnet "
-     "die Texturen des Bodens immer voll; der Wert bleibt für Addons, die ihn lesen.",
-     "Hoch|Niedrig", nullptr, nullptr},
-    {"texturedetail",
-     "Texturauflösung",
-     "Die Texturauflösung des ursprünglichen Clients (BaseMip). Dieser Client lädt Texturen immer "
-     "voll; der Wert bleibt für Addons, die ihn lesen.",
-     "Hoch|Niedrig", nullptr, nullptr},
-    {"playertexture",
-     "Spielertexturdetails",
-     "Die Spielertexturdetails des ursprünglichen Clients (componentTextureLevel). Dieser Client "
-     "malt Charaktere immer voll; der Wert bleibt für Addons, die ihn lesen.",
-     "Niedrig|Hoch", nullptr, nullptr},
-    {"projectedtextures",
-     "Projizierte Texturen",
-     "Der Schalter für projizierte Texturen des ursprünglichen Clients. Dieser Client zeichnet "
-     "Zaubermarkierungen am Boden auf seine eigene Weise, was immer er sagt; der Wert bleibt für "
-     "Addons, die ihn lesen.",
-     nullptr, nullptr, nullptr},
     {"texturefiltering",
      "Texturenfilter",
      "Wie scharf Texturen bleiben, wenn man sie flach ansieht - eine Straße voraus, ein Boden "

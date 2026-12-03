@@ -819,31 +819,12 @@ constexpr SettingDesc kSchema[] = {
      "While you are a ghost the world is drawn grey, as the original\n"
      "client's death effect (ffxDeath). Off, a ghost sees it in colour.",
      "", 1, "", "cvar:ffxDeath"},
-    // The rest of the original client's Effects page, kept as its CVars
-    // (TerrainMip, BaseMip, componentTextureLevel, projectedTextures) now
-    // that the page is not offered (user, 2026-12-03). This renderer reads
-    // none of them: it draws every texture at full detail and its own spell
-    // markers on the ground. The values stay for the interface and addons.
-    // Here rather than on Detail, whose two columns are full.
-    {"terraintexture", "Terrain texture detail", SettingKind::Enum, 0, 1, 1, "Display", "",
-     "The original client's terrain texture detail (TerrainMip).\n"
-     "This client always draws the ground's textures in full; the\n"
-     "value is kept for addons that read it.",
-     "High|Low", 0, "", "cvar:TerrainMip"},
-    {"texturedetail", "Texture resolution", SettingKind::Enum, 0, 1, 1, "Display", "",
-     "The original client's texture resolution (BaseMip). This\n"
-     "client always loads textures in full; the value is kept for\n"
-     "addons that read it.",
-     "High|Low", 0, "", "cvar:BaseMip"},
-    {"playertexture", "Player texture detail", SettingKind::Enum, 0, 1, 1, "Display", "",
-     "The original client's player texture detail\n"
-     "(componentTextureLevel). This client always paints characters\n"
-     "in full; the value is kept for addons that read it.",
-     "Low|High", 0, "", "cvar:componentTextureLevel", "8|9"},
-    {"projectedtextures", "Projected textures", SettingKind::Bool, 0, 0, 0, "Display", "",
-     "The original client's projected textures switch. This client\n"
-     "draws spell markers on the ground its own way whatever it says;\n"
-     "the value is kept for addons that read it.", "", 0, "", "cvar:projectedTextures"},
+    // The rest of the original client's Effects page - terrain detail
+    // (TerrainMip / shadowLevel), texture resolution (BaseMip), player
+    // texture detail (componentTextureLevel) and projected textures - has no
+    // row: this renderer reads none of them, and an option that does nothing
+    // is not offered (user, 2026-12-03). The CVars stay registered for the
+    // interface and addons that read them.
     // Not the client's, which filters every magnified texture bilinearly -
     // the first choice. Smooth, the default, only changes a texture seen up
     // close, where one texel covers several pixels.
