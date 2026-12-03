@@ -1020,9 +1020,18 @@ VkDescriptorSet cursorTexture(pipeline::AssetManager* assets, core::Window* wind
     return VK_NULL_HANDLE;
 }
 
+namespace {
+/// The picture drawn in place of the pointer this frame - the last one drawn
+/// wins, as it covers the others - and the one the frame before settled on.
+/// Null is the glove.
+VkDescriptorSet cursorDrawnThisFrame = VK_NULL_HANDLE;
+VkDescriptorSet cursorDrawnLastFrame = VK_NULL_HANDLE;
+}  // namespace
+
 /// Draw one in place of the pointer. The tip sits at the mouse position, the
 /// way the art is authored.
 void drawCursorTexture(VkDescriptorSet tex) {
+    cursorDrawnThisFrame = tex;
     ImGui::SetMouseCursor(ImGuiMouseCursor_None);
     const ImVec2 at = ImGui::GetIO().MousePos;
     constexpr float kSize = 32.0f;
@@ -1765,6 +1774,7 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
     // shown (0x00ac80a8, SetUIVisibility, 0x00517c20) or the unitHighlights
     // cvar is set.
     uint64_t highlightGuid = 0;
+    cursorDrawnThisFrame = VK_NULL_HANDLE;
     // A spell waiting for a place (0x004f66c0, each frame the pointer is
     // over the world): the ground under the pointer, the circle there in the
     // spell's area held to 20, or the small one where the place is out of
@@ -1900,6 +1910,18 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
         // raises a Lua error over it, which is how floatingchatframe.xml's
         // SetCursor("UI-Cursor-Size") behaves - a texture name from a newer
         // interface's texture set, and there is no file for it in this one.
+    }
+    // CURSOR_UPDATE whenever the pointer's picture changes. The reference's
+    // three setters - a named kind (0x00616800), a texture path (0x00616830)
+    // and back to the world's own (0x00616920) - each raise it (0x113) when,
+    // and only when, the picture they keep (0x00c26de8 and its path) is a new
+    // one: the hover code over units and objects, the spell-target cursors and
+    // SetCursor/ResetCursor all go through them. WoWee raised it only for what
+    // the cursor carries; the picture here is settled anew each frame, so the
+    // change is found by comparing it with the last frame's.
+    if (cursorDrawnThisFrame != cursorDrawnLastFrame) {
+        cursorDrawnLastFrame = cursorDrawnThisFrame;
+        if (auto& fire = gameHandler.addonEventCallbackRef()) fire("CURSOR_UPDATE", {});
     }
     {
         auto entity = highlightGuid ? gameHandler.getEntityManager().getEntity(highlightGuid)
