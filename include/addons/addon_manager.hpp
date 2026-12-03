@@ -19,6 +19,11 @@ public:
     bool initialize(game::GameHandler* gameHandler, const LuaServices& services = {});
     void scanAddons(const std::string& addonsPath);
     void loadAllAddons();
+    /// The keys (UPDATE_BINDINGS) and the macros (UPDATE_MACROS, once for the
+    /// account's and once for the character's) as the client's interface load
+    /// takes them: right after VARIABLES_LOADED, before the chat cache
+    /// (0x0052a980: 0x005643b0, 0x00566140, 0x00567fd0).
+    void readBindingsAndMacros();
     /// The character's chat cache read in and its colours told to the
     /// interface (0x00508320): after the addons and VARIABLES_LOADED, right
     /// after UPDATE_CHAT_WINDOWS, as the client's interface load runs it last

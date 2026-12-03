@@ -569,8 +569,8 @@ void AddonManager::loadAllAddons() {
     // The character's CVars, where the realm has not begun them.
     if (lua_State* L = luaEngine_.getState())
         beginCharacterConfig(L, characterConfigCacheFile(core::getConfigRoot(), characterName_), true);
-    // The keys (0x00562d60): the character's own set, or the account's.
-    if (lua_State* L = luaEngine_.getState()) beginBindings(L, characterBindingsPath());
+    // The keys are not taken here: they come after VARIABLES_LOADED
+    // (readBindingsAndMacros, 0x005643b0 in 0x0052a980).
     // The frames the player placed, put back once the interface has loaded
     // (0x0052adbe reads layout-local.txt after it).
     if (const std::string path = layoutCachePath(); !path.empty()) {
@@ -1927,6 +1927,19 @@ bool AddonManager::unloadAll() {
     // nothing is loaded at all.
     if (!addonsPath_.empty()) scanAddons(addonsPath_);
     return true;
+}
+
+void AddonManager::readBindingsAndMacros() {
+    // 0x0052a980 after VARIABLES_LOADED (0x00518c80): 0x005643b0 reads the
+    // default keys and asks for account data 2 and 3, whose answers
+    // (0x00564310) take the character's own set or the account's
+    // (0x00562d60 -> 0x00562b80: UPDATE_BINDINGS); then 0x00566140 and
+    // 0x00567fd0 ask for 4 and 5, each answer (0x00567c10) reading its
+    // macros and saying UPDATE_MACROS (0x00566240). WoWee holds the macros
+    // already; the two events are what the interface hears of them.
+    if (lua_State* L = luaEngine_.getState()) beginBindings(L, characterBindingsPath());
+    fireEvent("UPDATE_MACROS");
+    fireEvent("UPDATE_MACROS");
 }
 
 void AddonManager::readChatCache() {

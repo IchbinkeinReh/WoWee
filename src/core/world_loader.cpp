@@ -1624,6 +1624,8 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
         addonManager_->loadAllAddons();
         app_.addonsLoaded_ = true;
         addonManager_->fireEvent("VARIABLES_LOADED");
+        // Then the keys and the macros (0x005643b0, 0x00567fd0).
+        addonManager_->readBindingsAndMacros();
         // After VARIABLES_LOADED, which is when the chat window
         // settings are available to be read. Every chat frame
         // answers this by applying its saved font, colour, size
