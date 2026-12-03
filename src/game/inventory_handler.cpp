@@ -3056,6 +3056,20 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
         const bool wantsUnit =
             (useSpellId != 0 && spellNeedsAUnit(owner_.getSpellImplicitTargetA(useSpellId))) ||
             (useSpellId != 0 && !owner_.isSpellKnownToClient(useSpellId));
+        // T625: the cursor holds the cast with its item as it does a spell's
+        // (0x00708c20 -> 0x0080cce0, 0x00d3f4e4): SpellIsTargeting, the cast
+        // cursor (CURSOR_UPDATE), SpellTargetUnit / a click sends it,
+        // SpellStopTargeting puts it down. A spell Spell.dbc does not give
+        // is parked here as before.
+        const auto holdForUnit = [&] {
+            if (auto* spells = owner_.getSpellHandler();
+                spells && spells->armUnitTargetForItem(useSpellId, wowBag, wowSlot, itemGuid, item.itemId)) {
+                pendingUnitTarget_.reset();
+                return;
+            }
+            pendingUnitTarget_ = PendingItemTarget{.bag = wowBag, .slot = wowSlot, .itemGuid = itemGuid, .spellId = useSpellId,
+                                                   .itemId = item.itemId, .itemName = item.name, .fromSpell = false};
+        };
         // A unit named that is not there, and "none": as a spell's
         // (0x0080cce0).
         if (unit_target::askedNoUnit(unitTarget)) {
@@ -3065,8 +3079,7 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
                 return;
             }
             if (wantsUnit) {
-                pendingUnitTarget_ = PendingItemTarget{.bag = wowBag, .slot = wowSlot, .itemGuid = itemGuid, .spellId = useSpellId,
-                                                       .itemId = item.itemId, .itemName = item.name, .fromSpell = false};
+                holdForUnit();
                 return;
             }
             unitTarget = 0;
@@ -3087,9 +3100,8 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
              itemInfo->subClass == ITEM_SUBCLASS_SCROLL);
         if (wantsUnit && !selfIsImplicit && chosen == owner_.getPlayerGuid() &&
             owner_.getTargetGuid() == 0) {
-            pendingUnitTarget_ = PendingItemTarget{.bag = wowBag, .slot = wowSlot, .itemGuid = itemGuid, .spellId = useSpellId,
-                                                   .itemId = item.itemId, .itemName = item.name, .fromSpell = false};
             // The targeting cursor, without words - as for the item target.
+            holdForUnit();
             return;
         }
     }
@@ -3195,17 +3207,21 @@ void InventoryHandler::completeItemUseOnUnit(uint64_t targetUnitGuid) {
     if (!isAwaitingUnitTarget()) return;
     const PendingItemTarget pending = *pendingUnitTarget_;
     pendingUnitTarget_.reset();
-    if (targetUnitGuid == 0) return;
+    useItemOnClickedUnit(pending.bag, pending.slot, pending.itemGuid, pending.spellId, pending.itemId,
+                         targetUnitGuid);
+}
 
+void InventoryHandler::useItemOnClickedUnit(uint8_t bag, uint8_t slot, uint64_t itemGuid, uint32_t spellId,
+                                            uint32_t itemId, uint64_t targetUnitGuid) {
+    if (targetUnitGuid == 0) return;
     // T623: the unit clicked goes through the cast routine's checks as the
     // use does (0x0080cce0 with the item: the reach 0x00809610, 0x00739650).
-    if (pending.spellId != 0 && owner_.getSpellHandler() &&
-        !owner_.getSpellHandler()->itemUseChecksPass(pending.spellId, targetUnitGuid, pending.itemGuid))
+    if (spellId != 0 && owner_.getSpellHandler() &&
+        !owner_.getSpellHandler()->itemUseChecksPass(spellId, targetUnitGuid, itemGuid))
         return;
-    const auto* itemInfo = owner_.getItemInfo(pending.itemId);
+    const auto* itemInfo = owner_.getItemInfo(itemId);
     if (isBandageItem(itemInfo)) synchronizeStationaryBandageCast(owner_);
-    sendUseItem(pending.bag, pending.slot, pending.itemGuid, pending.spellId,
-                targetUnitGuid, 0);
+    sendUseItem(bag, slot, itemGuid, spellId, targetUnitGuid, 0);
 }
 
 uint32_t InventoryHandler::getPendingItemTargetSpellId() const {

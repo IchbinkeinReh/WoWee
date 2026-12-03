@@ -220,6 +220,12 @@ public:
     /// and the click sends CMSG_USE_ITEM at that place. False where the
     /// spell wants none.
     bool armGroundTargetForItem(uint32_t spellId, uint8_t bag, uint8_t slot, uint64_t itemGuid);
+    /// The use of an item whose spell wants a unit and got none - asked at
+    /// "none" (0x0060abf0's guid -1) or with nothing to take: 0x00708c20 ->
+    /// 0x0080cce0 holds the cast with its item (0x00d3f4e4) for a unit to
+    /// be clicked or named (SpellTargetUnit 0x0080dc00), which sends
+    /// CMSG_USE_ITEM at it (0x0080ac90). False where the spell wants no unit.
+    bool armUnitTargetForItem(uint32_t spellId, uint8_t bag, uint8_t slot, uint64_t itemGuid, uint32_t itemId);
     /// The cast routine's checks for an item's use (0x0080cce0 with the
     /// item): tools and reagents, the unit's reach (0x00809610), then
     /// 0x00739650's item leg (moving, form, ...). False, said, where refused.
@@ -1143,6 +1149,10 @@ private:
         uint64_t caster = 0;
         uint32_t required = 0;
         uint8_t castCount = 0;  ///< taken as the cast was made (0x00805010(1))
+        uint64_t itemGuid = 0;  ///< the item used, its record's +0x8; 0 a spell
+        uint8_t itemBag = 0;
+        uint8_t itemSlot = 0;
+        uint32_t itemId = 0;
     };
     UnitTarget unitTarget_;
     uint64_t castItemGuid_ = 0;

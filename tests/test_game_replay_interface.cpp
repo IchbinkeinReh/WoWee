@@ -7506,6 +7506,54 @@ TEST_CASE("an item whose spell wants a place waits for the ground click (T622)",
     CHECK(use.readUInt32() == 0x40);  // TARGET_FLAG_DEST_LOCATION
 }
 
+// T625: an item whose spell wants a unit, used at "none" (0x0060abf0's guid
+// -1), is held by the spell cursor with its item as CastSpellByName(spell,
+// 'none') is (0x0051cd00 -> 0x00708c20 -> 0x0080cce0): SpellIsTargeting,
+// nothing sent; SpellStopTargeting puts it down; the unit taken
+// (SpellTargetUnit 0x0080dc00 -> 0x0080ac90) sends CMSG_USE_ITEM at it.
+TEST_CASE("an item used at 'none' waits on the spell cursor for a unit (T625)", "[replay][interface]") {
+    constexpr uint32_t kBandage = 1251, kFirstAid = 746;
+    constexpr uint64_t kGuid = 0x4000000000000912ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    auto& spell = s.handler().spellNameCacheRef()[kFirstAid];
+    spell.name = "First Aid";
+    spell.implicitTargetA = 21;  // TARGET_UNIT_TARGET_ALLY
+    spell.implicitTargetsA[0] = 21;
+    carryForAuction(s, 0, kGuid, kBandage, 5);
+    auto& info = s.handler().itemInfoCacheRef()[kBandage];
+    info.spells[0].spellId = kFirstAid;
+    info.spells[0].spellTrigger = 0;
+    std::vector<std::string> cursor;
+    s.handler().setAddonEventCallback([&](const std::string& e, const std::vector<std::string>&) {
+        if (e == "CURSOR_UPDATE") cursor.push_back(e);
+    });
+    ui.run("UseContainerItem(0, 1, 'none')");
+    REQUIRE(s.handler().isUnitTargeting());
+    CHECK(ui.is("SpellIsTargeting() == 1"));
+    CHECK(cursor.size() == 1);
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).empty());
+    ui.run("SpellStopTargeting()");
+    CHECK_FALSE(s.handler().isUnitTargeting());
+    CHECK(s.sent().of(Opcode::CMSG_USE_ITEM).empty());
+    ui.run("UseContainerItem(0, 1, 'none')");
+    REQUIRE(s.handler().isUnitTargeting());
+    s.handler().spellTargetUnit(Session::kPlayerGuid);
+    CHECK_FALSE(s.handler().isUnitTargeting());
+    CHECK(s.sent().of(Opcode::CMSG_CAST_SPELL).empty());
+    const auto uses = s.sent().of(Opcode::CMSG_USE_ITEM);
+    REQUIRE(uses.size() == 1);
+    auto use = uses[0];
+    CHECK(use.readUInt8() == 0xFF);  // the backpack
+    CHECK(use.readUInt8() == 23);    // its first slot
+    CHECK(use.readUInt8() != 0);     // the held cast's count
+    CHECK(use.readUInt32() == kFirstAid);
+    CHECK(use.readUInt64() == kGuid);
+    s.handler().setAddonEventCallback({});
+}
+
 // A cast the client turns down itself ('no target', out of reach) ends
 // through 0x00808200 like any: 0x007fecc0's event, then 0x008054f0 frees the
 // cast and redraws the bars' state (0x0053b480). Nothing goes out.

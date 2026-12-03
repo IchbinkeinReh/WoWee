@@ -1731,6 +1731,13 @@ void SpellHandler::spellTargetUnit(uint64_t unitGuid) {
     unitTarget_ = UnitTarget{};
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("CURSOR_UPDATE", {});
     reuseHeldCastCount(held.castCount);
+    // A held item's use (T625): 0x0080ac90 sends CMSG_USE_ITEM at the unit.
+    if (held.itemGuid != 0) {
+        if (auto* inventory = owner_.getInventoryHandler())
+            inventory->useItemOnClickedUnit(held.itemBag, held.itemSlot, held.itemGuid, held.spellId, held.itemId,
+                                            t.unit);
+        return;
+    }
     sendCastBy(held.spellId, held.caster, t.unit);
 }
 
@@ -4396,6 +4403,24 @@ bool SpellHandler::armGroundTargetForItem(uint32_t spellId, uint8_t bag, uint8_t
     groundTarget_.itemGuid = itemGuid;
     groundTarget_.itemBag = bag;
     groundTarget_.itemSlot = slot;
+    return true;
+}
+
+bool SpellHandler::armUnitTargetForItem(uint32_t spellId, uint8_t bag, uint8_t slot, uint64_t itemGuid,
+                                        uint32_t itemId) {
+    if (spellId == 0 || itemGuid == 0) return false;
+    loadSpellNameCache();
+    const auto it = owner_.spellNameCacheRef().find(spellId);
+    if (it == owner_.spellNameCacheRef().end()) return false;
+    // 0x0080c790: what the spell wants; a unit among it, no place.
+    const uint32_t required =
+        requiredTargetsOf(it->second.targetFlags, it->second.implicitTargetsA[0], it->second.spellMissileId);
+    if (required == 0 || ground_target::wantsLocation(required)) return false;
+    armUnitTarget(spellId, owner_.getPlayerGuid(), required);
+    unitTarget_.itemGuid = itemGuid;
+    unitTarget_.itemBag = bag;
+    unitTarget_.itemSlot = slot;
+    unitTarget_.itemId = itemId;
     return true;
 }
 

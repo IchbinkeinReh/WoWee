@@ -486,6 +486,11 @@ public:
     void cancelUnitTargeting();
     /// Sends the parked CMSG_USE_ITEM against the unit the player clicked.
     void completeItemUseOnUnit(uint64_t targetUnitGuid);
+    /// The use the spell cursor held (SpellHandler's unit target with its
+    /// item, T625) at the unit it took: the cast checks, then CMSG_USE_ITEM
+    /// (0x0080ac90).
+    void useItemOnClickedUnit(uint8_t bag, uint8_t slot, uint64_t itemGuid, uint32_t spellId, uint32_t itemId,
+                              uint64_t targetUnitGuid);
 
     /// Arm item targeting for a spell that must be cast at an item. The cast is
     /// sent once the player picks one.
