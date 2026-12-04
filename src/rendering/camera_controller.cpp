@@ -2400,8 +2400,11 @@ void CameraController::update(float deltaTime) {
     // the WALKING movement flag ToggleRun sets (0x00987570), not by a key held.
     bool ctrlDown = !useWoWSpeed && !uiWantsKeyboard &&
                     (input.isKeyPressed(SDL_SCANCODE_LCTRL) || input.isKeyPressed(SDL_SCANCODE_RCTRL));
-    // JumpOrAscendStart() presses it once, as the key does.
-    bool nowJump = !uiWantsKeyboard && !sitting && !jumpSuppressed &&
+    // JumpOrAscendStart() presses it once, as the key does. Sitting is no
+    // bar: 0x005fbf80 stands the player up (0x0071a360 -> 0x006dcb40(0)) and
+    // jumps in the same press (0x0072eb80); only a dead stand state (7,
+    // 0x005fa9e0) keeps it down (T638). The stand-up below goes out first.
+    bool nowJump = !uiWantsKeyboard && !jumpSuppressed &&
                    (input.isKeyJustPressed(SDL_SCANCODE_SPACE) || bindingJump_);
     bindingJump_ = false;
     // Swimming and flying need the held state, not the press edge: on land
