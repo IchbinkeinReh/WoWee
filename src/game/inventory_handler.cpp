@@ -5621,8 +5621,17 @@ void InventoryHandler::slotItemChanged(uint64_t before, uint64_t after) {
 }
 
 /// The item at a wire bag and slot with its entry, for notePendingItemMove.
+/// A withdraw's item sits in the bank - a main slot (kNoContainer, 39..) or a
+/// bank bag (67..) - which itemGuidAtWire does not know; 12340's 0x005d8650
+/// notes it for the autostore 0x006d2a40 as for the autobank (0x005a4780).
 static void notePendingMoveAt(InventoryHandler& inv, GameHandler& owner, uint8_t bag, uint8_t slot) {
-    const uint64_t guid = inv.itemGuidAtWire(bag, slot);
+    uint64_t guid = inv.itemGuidAtWire(bag, slot);
+    const int bankFirst = slots::kBankGeneralFirst;
+    const int bagFirst = slots::bankBagFirst();
+    if (bag == slots::kNoContainer && slot >= bankFirst && slot < bankFirst + slots::bankGeneralCount())
+        guid = inv.getBankSlotGuid(slot - bankFirst);
+    else if (bag >= bagFirst && bag < bagFirst + slots::bankBagCount())
+        guid = inv.getBankBagItemGuid(bag - bagFirst, slot);
     const auto found = owner.onlineItemsRef().find(guid);
     if (guid != 0 && found != owner.onlineItemsRef().end()) inv.notePendingItemMove(guid, found->second.entry);
 }
