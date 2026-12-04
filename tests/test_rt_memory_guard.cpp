@@ -82,6 +82,41 @@ TEST_CASE("switching on is refused where the graphics budget will not hold it", 
     CHECK(judgeEnable(s, n).what == Short::None);
 }
 
+TEST_CASE("a device heap the driver gives no budget is left out of the GPU sums", "[rt_memory]") {
+    // NVIDIA (vulkaninfo, a process that allocates nothing): heap 0 the card's
+    // 8 GB, heap 2 the 214 MB host-visible window with driver budget 0 and
+    // usage 214 MB; VMA shows that heap's budget as 80 % = 171 MB.
+    const uint64_t heap0Budget = 7000 * kMiB, heap0Usage = 1500 * kMiB;
+    const uint64_t heap2Budget = 171 * kMiB, heap2Usage = 214 * kMiB;
+    Snapshot s;
+    addDeviceHeap(s, heap0Budget, heap0Usage, true, 7000 * kMiB);
+    addDeviceHeap(s, heap2Budget, heap2Usage, true, 0);
+    CHECK(s.gpuBudget == heap0Budget);
+    CHECK(s.gpuUsage == heap0Usage);
+    // The 43 MB the window's figures took off the free memory are back.
+    Need n;
+    n.gpu = 5500 * kMiB;
+    CHECK(judgeEnable(s, n).what == Short::None);
+    Snapshot old;
+    old.gpuBudget = heap0Budget + heap2Budget;
+    old.gpuUsage = heap0Usage + heap2Usage;
+    CHECK(judgeEnable(old, n).what == Short::Gpu);
+    CHECK(judgeEnable(old, n).available == 5457 * kMiB);
+
+    // Without the driver's own figures (no VK_EXT_memory_budget: VMA's
+    // estimate) every device heap counts, as before.
+    Snapshot est;
+    addDeviceHeap(est, heap0Budget, heap0Usage, false, 0);
+    addDeviceHeap(est, heap2Budget, heap2Usage, false, 0);
+    CHECK(est.gpuBudget == heap0Budget + heap2Budget);
+    CHECK(est.gpuUsage == heap0Usage + heap2Usage);
+    // A heap the driver does give a budget counts with VMA's figures.
+    Snapshot two;
+    addDeviceHeap(two, 300 * kMiB, 100 * kMiB, true, 256 * kMiB);
+    CHECK(two.gpuBudget == 300 * kMiB);
+    CHECK(two.gpuUsage == 100 * kMiB);
+}
+
 TEST_CASE("on shared memory the GPU's share comes out of the RAM", "[rt_memory]") {
     Snapshot s;  // no budget known
     s.ramTotal = 8192 * kMiB;

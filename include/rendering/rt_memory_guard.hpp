@@ -43,6 +43,21 @@ struct Snapshot {
     bool systemLow = false;
 };
 
+/// Adds one device-local heap to the snapshot's GPU budget and use. A heap
+/// the driver itself gives a budget of 0 (VK_EXT_memory_budget, read before
+/// VMA's corrections: driverBudgetKnown) is left out. NVIDIA does that for
+/// its 214 MB host-visible video memory window and counts all of that heap
+/// as used by every process, one that allocates nothing included; VMA then
+/// shows 80 % of it as the budget, so the sum took 214 used against 171 -
+/// 43 MB less free than there is. Its use is not this process's, and what we
+/// put there fits it.
+inline void addDeviceHeap(Snapshot& s, uint64_t budget, uint64_t usage, bool driverBudgetKnown,
+                          uint64_t driverBudget) {
+    if (driverBudgetKnown && driverBudget == 0) return;
+    s.gpuBudget += budget;
+    s.gpuUsage += usage;
+}
+
 /// What switching the tracing on will take.
 struct Need {
     uint64_t gpu = 0;

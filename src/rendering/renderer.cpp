@@ -7827,10 +7827,20 @@ rt_memory::Snapshot Renderer::memorySnapshot() const {
         vmaGetMemoryProperties(vkCtx->getAllocator(), &props);
         VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
         vmaGetHeapBudgets(vkCtx->getAllocator(), budgets);
+        // The driver's own budgets, before VMA turns a 0 into 80 % of the
+        // heap: a heap given none is left out of the sums (addDeviceHeap).
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT raw{};
+        raw.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+        const bool haveRaw = vkCtx->memoryBudgetSupported();
+        if (haveRaw) {
+            VkPhysicalDeviceMemoryProperties2 props2{};
+            props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+            props2.pNext = &raw;
+            vkGetPhysicalDeviceMemoryProperties2(vkCtx->getPhysicalDevice(), &props2);
+        }
         for (uint32_t h = 0; props && h < props->memoryHeapCount; ++h) {
             if (!(props->memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
-            s.gpuBudget += budgets[h].budget;
-            s.gpuUsage += budgets[h].usage;
+            rt_memory::addDeviceHeap(s, budgets[h].budget, budgets[h].usage, haveRaw, raw.heapBudget[h]);
         }
         VkPhysicalDeviceProperties pdp{};
         vkGetPhysicalDeviceProperties(vkCtx->getPhysicalDevice(), &pdp);
