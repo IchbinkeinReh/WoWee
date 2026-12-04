@@ -12,6 +12,7 @@
 #include "core/appearance_composer.hpp"
 #include "core/window.hpp"
 #include "core/coordinates.hpp"
+#include "core/load_stage.hpp"
 #include "core/logger.hpp"
 #include "rendering/renderer.hpp"
 #include "rendering/animation_controller.hpp"
@@ -604,6 +605,7 @@ void WorldLoader::loadMapGeometry(uint32_t mapId, const std::string& mapName,
 
         // Load the initial terrain tile
         {
+            core::LoadStageScope stage("world load: renderers");
             RendererBar bar(showProgress, loadingScreen, 0.20f, 0.35f);
             terrainOk = renderer_->loadTestTerrain(assetManager_, adtPath);
         }
@@ -620,11 +622,13 @@ void WorldLoader::loadMapGeometry(uint32_t mapId, const std::string& mapName,
         // Character renderer is created inside loadTestTerrain(), so spawn the
         // player model now that the renderer actually exists.
         if (!app_.playerCharacterSpawned) {
+            core::LoadStageScope stage("world load: player model");
             app_.spawnPlayerCharacter();
             if (appearanceComposer_) appearanceComposer_->loadEquippedWeapons();
         }
 
         showProgress("Streaming terrain tiles...", 0.35f);
+        core::LoadStageScope streamStage("world load: terrain tiles (stream wait)");
 
         // Wait for surrounding terrain tiles to stream in
         if (terrainOk && renderer_->getTerrainManager() && renderer_->getCamera()) {
@@ -690,6 +694,7 @@ void WorldLoader::loadMapGeometry(uint32_t mapId, const std::string& mapName,
                 // the frames saved went into a longer upload wait per batch.)
                 {
                     const auto finStart = std::chrono::steady_clock::now();
+                    core::LoadStageScope finalizeStage("world load: terrain tile finalize");
                     // A long tile draws the screen as it goes (T460: 1.1-2.4 s
                     // tiles with no frame), with the bar and text it had.
                     finalizedTiles += terrainMgr->processOneReadyTile([&] {
@@ -792,6 +797,8 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
     loadingWorld_ = true;
     const auto entryStart = std::chrono::steady_clock::now();
     pendingWorldEntry_.reset();
+    // Named in the stall lines (core/load_stage.hpp); none once it returns.
+    core::LoadStageScope stageScope("world load: loading screen");
 
     // --- Loading screen for online mode ---
     auto loadingScreenOwned = std::make_unique<rendering::LoadingScreen>();
@@ -893,6 +900,7 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
 #endif
 
     showProgress("Entering world...", 0.0f);
+    core::setLoadStage("world load: old map cleanup");
 
     // --- Clean up previous map's state on map change ---
     // (Same cleanup as logout, but preserves player identity and renderer objects.)
@@ -1014,6 +1022,7 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
 
     // Resolve map folder name from Map.dbc (authoritative for world/instance maps).
     // This is required for instances like DeeprunTram (map 369) that are not Azeroth/Kalimdor.
+    core::setLoadStage("world load: Map.dbc");
     if (!mapNameCacheLoaded_ && assetManager_ && assetManager_->isInitialized()) {
         mapNameCacheLoaded_ = true;
         if (auto mapDbc = assetManager_->loadDBC("Map.dbc"); mapDbc && mapDbc->isLoaded()) {
@@ -1099,6 +1108,7 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
     showProgress("Loading character model...", 0.05f);
 
     // Build faction hostility map for this character's race
+    core::setLoadStage("world load: faction hostility map");
     if (gameHandler_) {
         const game::Character* activeChar = gameHandler_->getActiveCharacter();
         if (activeChar) {
@@ -1142,6 +1152,7 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
                 app_.playerGender_ = activeChar->gender;
                 app_.playerClass_ = activeChar->characterClass;
                 app_.spawnSnapToGround = false;
+                core::setLoadStage("world load: player model");
                 if (appearanceComposer_) appearanceComposer_->loadEquippedWeapons(); // will no-op until instance exists
                 app_.spawnPlayerCharacter();
             }
@@ -1153,6 +1164,7 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
     }
 
     showProgress("Loading terrain...", 0.20f);
+    core::setLoadStage("world load: map geometry");
 
     // The map's geometry, and the loading screen it takes with it.
     loadMapGeometry(mapId, mapName, spawnCanonical, spawnRender, loadingUi);
@@ -1250,6 +1262,7 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
     // Keep the loading screen visible until all spawn/equipment/gameobject queues
     // are fully drained. This ensures the player sees a fully populated world
     // (character clothed, NPCs placed, game objects loaded) when the screen drops.
+    core::setLoadStage("world load: warmup");
     {
         const float kMinWarmupSeconds = 2.0f;   // minimum time to drain network packets
         const float kMaxWarmupSeconds = 25.0f;  // hard cap to avoid infinite stall

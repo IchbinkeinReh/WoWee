@@ -1,4 +1,5 @@
 #include "core/test_frame_shot.hpp"
+#include "core/load_stage.hpp"
 #include "core/stall_report.hpp"
 #include "core/pointer_speed.hpp"
 #include "core/platform.hpp"
@@ -2526,8 +2527,11 @@ void Application::run() {
             if (stallMs > 1500) {
                 if (!signalledForCurrentStall) {
                     watchdogRequestRelease.store(true, std::memory_order_release);
+                    // The load step it is stuck in (core/load_stage.hpp), if any.
+                    const char* stage = core::loadStage();
                     LOG_WARNING("Main-loop stall detected (", stallMs,
-                                "ms) - requesting mouse capture release");
+                                "ms) - requesting mouse capture release",
+                                (stage && *stage) ? " - load stage: " : "", stage ? stage : "");
                     signalledForCurrentStall = true;
                 }
                 // What it was doing, without the logger - which the main

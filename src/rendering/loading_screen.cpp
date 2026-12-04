@@ -8,6 +8,7 @@
 
 #include <SDL3/SDL_vulkan.h>
 #include "rendering/vk_context.hpp"
+#include "core/load_stage.hpp"
 #include "core/logger.hpp"
 #include "pipeline/data_stream.hpp"
 #include "rendering/loading_tip.hpp"
@@ -59,9 +60,18 @@ long procKb(const char* path, const char* key) {
 // that ends with no crash report (the low-memory killer sends no signal).
 void logLoadingMemory(const char* when, float longestGapMs) {
     const long rss = procKb("/proc/self/status", "VmRSS:");
+    // What the resident set is made of: the heap and the like (anonymous),
+    // mapped files (the system may drop and read those again), shared memory.
+    const long anon = procKb("/proc/self/status", "RssAnon:");
+    const long file = procKb("/proc/self/status", "RssFile:");
+    const long shmem = procKb("/proc/self/status", "RssShmem:");
+    const long swap = procKb("/proc/self/status", "VmSwap:");
     const long avail = procKb("/proc/meminfo", "MemAvailable:");
-    LOG_WARNING("Loading memory (", when, "): RSS ", rss / 1024, " MB, available ", avail / 1024,
-                " MB, longest main-thread stall so far ", static_cast<int>(longestGapMs), " ms");
+    const char* stage = core::loadStage();
+    LOG_WARNING("Loading memory (", when, "): RSS ", rss / 1024, " MB (anon ", anon / 1024, ", file ", file / 1024,
+                ", shmem ", shmem / 1024, ", swapped ", swap / 1024, "), available ", avail / 1024,
+                " MB, longest main-thread stall so far ", static_cast<int>(longestGapMs), " ms, stage '",
+                stage ? stage : "", "'");
 }
 }  // namespace
 #endif
@@ -139,6 +149,7 @@ bool LoadingScreen::initialize(pipeline::AssetManager* assets, uint32_t mapId) {
 
 void LoadingScreen::setStatus(const std::string& status) {
     LOG_DEBUG("Loading: ", status);
+    status_ = status;
 }
 
 void LoadingScreen::setTip(const std::string& tip) { tip_ = loading_tip::trimmed(tip); }
@@ -158,7 +169,19 @@ void LoadingScreen::noteDrawn() {
     if (framesDrawn_ > 0) {
         const float gapMs = std::chrono::duration<float, std::milli>(now - lastDrawn_).count();
         if (gapMs > longestGapMs_) longestGapMs_ = gapMs;
-        if (gapMs >= 1000.0f) LOG_WARNING("Loading screen: no frame for ", static_cast<int>(gapMs), " ms");
+#ifdef __ANDROID__
+        // A phone answers no input meanwhile: from half a second.
+        constexpr float kReportGapMs = 500.0f;
+#else
+        constexpr float kReportGapMs = 1000.0f;
+#endif
+        if (gapMs >= kReportGapMs) {
+            // The step the gap was in when it ended (core/load_stage.hpp),
+            // and the status the screen showed through it.
+            const char* stage = core::loadStage();
+            LOG_WARNING("Loading screen: no frame for ", static_cast<int>(gapMs), " ms (status '", status_,
+                        "', stage '", stage ? stage : "", "')");
+        }
     }
 #ifdef __ANDROID__
     // Every ~2 s of the load (frame times; one loading screen at a time), at

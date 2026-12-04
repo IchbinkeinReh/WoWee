@@ -80,6 +80,8 @@ private:
     std::chrono::steady_clock::time_point lastDrawn_{};
     uint32_t framesDrawn_ = 0;
     float longestGapMs_ = 0.0f;
+    /// The last status set (setStatus), named with a long gap.
+    std::string status_;
     void noteDrawn();
 
     struct Texture {

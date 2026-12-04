@@ -23,6 +23,7 @@
 #include "pipeline/adt_tile_name.hpp"
 #include "rendering/msaa_memory.hpp"
 #include "core/env_flag.hpp"
+#include "core/load_stage.hpp"
 #include "rendering/sky_params_from_lighting.hpp"
 #include "core/coordinates.hpp"
 #include "rendering/camera.hpp"
@@ -5961,6 +5962,8 @@ bool Renderer::initializeRenderers(pipeline::AssetManager* assetManager, const s
     }
 
     LOG_INFO("Initializing renderers for map: ", mapName);
+    // Each step named for the stall lines; the caller's stage back at the end.
+    core::LoadStageScope stageScope("renderers");
 
     // Scan for custom zones on first initialization
     if (customZones_.empty()) {
@@ -5977,6 +5980,7 @@ bool Renderer::initializeRenderers(pipeline::AssetManager* assetManager, const s
     }
 
     // Create terrain renderer if not already created
+    core::setLoadStage("renderers: terrain renderer");
     if (!terrainRenderer) {
         terrainRenderer = std::make_unique<TerrainRenderer>();
         if (!terrainRenderer->initialize(vkCtx, perFrameSetLayout, assetManager)) {
@@ -6009,6 +6013,7 @@ bool Renderer::initializeRenderers(pipeline::AssetManager* assetManager, const s
     }
 
     // Create water renderer if not already created
+    core::setLoadStage("renderers: water renderer");
     if (!waterRenderer) {
         waterRenderer = std::make_unique<WaterRenderer>();
         if (!waterRenderer->initialize(vkCtx, perFrameSetLayout)) {
@@ -6029,6 +6034,7 @@ bool Renderer::initializeRenderers(pipeline::AssetManager* assetManager, const s
     }
 
     // Create minimap if not already created
+    core::setLoadStage("renderers: minimap");
     if (!minimap) {
         minimap = std::make_unique<Minimap>();
         if (!minimap->initialize(vkCtx, perFrameSetLayout)) {
@@ -6038,6 +6044,7 @@ bool Renderer::initializeRenderers(pipeline::AssetManager* assetManager, const s
     }
 
     // Create world map if not already created
+    core::setLoadStage("renderers: world map");
     if (!worldMap) {
         worldMap = std::make_unique<WorldMap>();
         if (!worldMap->initialize(vkCtx, assetManager)) {
@@ -6103,9 +6110,11 @@ bool Renderer::initializeRenderers(pipeline::AssetManager* assetManager, const s
                 LOG_ERROR("WMORenderer initialization failed");
             return made;
         });
+        core::setLoadStage("renderers: waiting for the WMO renderer");
         wmoRenderer = wmoBuilding.takeWaiting(pump);
         wmoRenderer->setRtScene(rtScene_.get());
         setWmoSurfaceDetail(wmoSurfaceDetail_.normalMaps, wmoSurfaceDetail_.strength);
+        core::setLoadStage("renderers: WMO shadow pipeline");
         if (shadowRenderPass != VK_NULL_HANDLE) {
             if (!wmoRenderer->initializeShadow(shadowRenderPass))
                 LOG_WARNING("WMO shadow pipeline initialization failed");
@@ -6113,6 +6122,7 @@ bool Renderer::initializeRenderers(pipeline::AssetManager* assetManager, const s
     }
 
     if (m2Building.started()) {
+        core::setLoadStage("renderers: waiting for the M2 renderer");
         m2Renderer = m2Building.takeWaiting(pump);
         m2Renderer->setRtScene(rtScene_.get());
         if (groundClutterDistance_ >= 0.0f) m2Renderer->setGroundDetailDistance(groundClutterDistance_);
@@ -6137,6 +6147,7 @@ bool Renderer::initializeRenderers(pipeline::AssetManager* assetManager, const s
     // all of their pipelines are its, from the driver's cache by then.
     if (!skyboxModelRenderer_) skyBuilding.begin(makeM2(true));
     if (!starsModelRenderer_) starsBuilding.begin(makeM2(true));
+    core::setLoadStage("renderers: waiting for the sky renderers");
     if (skyBuilding.started()) skyboxModelRenderer_ = skyBuilding.takeWaiting(pump);
     if (starsBuilding.started()) starsModelRenderer_ = starsBuilding.takeWaiting(pump);
 
@@ -6146,14 +6157,17 @@ bool Renderer::initializeRenderers(pipeline::AssetManager* assetManager, const s
     setSharpStars(sharpStars_);
 
     // Initialize shadow pipelines for M2 if not yet done
+    core::setLoadStage("renderers: M2 shadow pipeline");
     if (m2Renderer && shadowRenderPass != VK_NULL_HANDLE && !m2Renderer->hasShadowPipeline()) {
         if (!m2Renderer->initializeShadow(shadowRenderPass))
             LOG_WARNING("M2 shadow pipeline initialization failed");
     }
     if (characterBuilding.started()) {
+        core::setLoadStage("renderers: waiting for the character renderer");
         characterRenderer = characterBuilding.takeWaiting(pump);
         characterRenderer->setRtScene(rtScene_.get());
         characterRenderer->setTextureCompression(textureCompression_);
+        core::setLoadStage("renderers: character shadow pipeline");
         if (shadowRenderPass != VK_NULL_HANDLE) {
             if (!characterRenderer->initializeShadow(shadowRenderPass))
                 LOG_WARNING("Character shadow pipeline initialization failed");
@@ -6167,6 +6181,7 @@ bool Renderer::initializeRenderers(pipeline::AssetManager* assetManager, const s
     }
 
     // Create and initialize terrain manager
+    core::setLoadStage("renderers: terrain manager");
     if (!terrainManager) {
         terrainManager = std::make_unique<TerrainManager>();
         if (!terrainManager->initialize(assetManager, terrainRenderer.get())) {
@@ -6228,6 +6243,7 @@ bool Renderer::initializeRenderers(pipeline::AssetManager* assetManager, const s
     setActiveMapName(mapName);
 
     // Initialize audio managers
+    core::setLoadStage("renderers: audio managers, sky / footprint / blob-shadow textures");
     if (audioCoordinator_->getMusicManager() && assetManager && !cachedAssetManager) {
         audio::AudioEngine::instance().setAssetManager(assetManager);
         audioCoordinator_->getMusicManager()->initialize(assetManager);
