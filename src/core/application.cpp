@@ -7473,6 +7473,19 @@ void Application::releaseMemoryForSystem() {
                 soundBytes / (1024 * 1024), " MB");
 }
 
+int Application::stepLuaGarbageUntil(std::chrono::steady_clock::time_point until) {
+    if (!addonManager_) return 0;
+    auto* engine = addonManager_->getLuaEngine();
+    lua_State* L = engine ? engine->getState() : nullptr;
+    if (!L) return 0;
+    // One basic step each (data 0): a few thousand work units, well under a
+    // millisecond apart from the cycle's atomic phase.
+    while (std::chrono::steady_clock::now() < until) {
+        if (lua_gc(L, LUA_GCSTEP, 0) == 1) return 1;
+    }
+    return 0;
+}
+
 void Application::render() {
 #ifdef WOWEE_VR
     // However this returns, the headset's frame is ended - a begun frame

@@ -658,6 +658,7 @@ void WorldLoader::loadMapGeometry(uint32_t mapId, const std::string& mapName,
             double finalizeSec = 0.0;
             int finalizedTiles = 0;
             int waitFrames = 0;
+            int luaCyclesLeft = 2;  // the first may have begun before this load
 
             // Wait until all pending + ready-queue tiles are finalized
             while (terrainMgr->getRemainingTileCount() > 0) {
@@ -756,11 +757,22 @@ void WorldLoader::loadMapGeometry(uint32_t mapId, const std::string& mapName,
 
                 // Don't sleep if there are more tiles to finalize - keep processing
                 if (remaining > 0 && terrainMgr->getReadyQueueCount() == 0) {
-                    SDL_Delay(16);
+                    // The sleep's own time first goes to the interface's Lua
+                    // garbage (memory_round2 5): on a map change ~100 MB of it
+                    // waits for the incremental collector. Steps only, up to
+                    // 2 ms before the sleep would end, until two cycles ended
+                    // in this load - nothing here when a tile is ready.
+                    const auto sleepEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(16);
+                    if (luaCyclesLeft > 0)
+                        luaCyclesLeft -= app_.stepLuaGarbageUntil(sleepEnd - std::chrono::milliseconds(2));
+                    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        sleepEnd - std::chrono::steady_clock::now()).count();
+                    if (left > 0) SDL_Delay(static_cast<uint32_t>(left));
                 }
             }
 
-            LOG_INFO("Online terrain streaming complete: ", terrainMgr->getLoadedTileCount(), " tiles loaded");
+            LOG_INFO("Online terrain streaming complete: ", terrainMgr->getLoadedTileCount(), " tiles loaded; ",
+                     2 - luaCyclesLeft, " Lua GC cycle(s) ended in its idle time");
             // And the workers' side: what preparing the tiles cost them, and
             // how often they waited on a full ready queue. Many such waits
             // say the main thread's finalizing is what holds the entry back.

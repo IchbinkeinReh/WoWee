@@ -122,6 +122,11 @@ public:
     /// and from the world load's own loops, whose frames never reach
     /// Renderer::update. Not from inside a read (the stream pump).
     void releaseMemoryForSystem();
+    /// Incremental Lua garbage-collector steps (LUA_GCSTEP) until `until`, for
+    /// time the main thread would otherwise sleep away behind the loading
+    /// screen. Returns 1 when a collection cycle ended (it stops there), else
+    /// 0. Nothing without an interface state.
+    int stepLuaGarbageUntil(std::chrono::steady_clock::time_point until);
 
     // State management
     [[nodiscard]] AppState getState() const { return state; }
