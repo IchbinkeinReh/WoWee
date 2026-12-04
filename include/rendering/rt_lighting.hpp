@@ -119,9 +119,9 @@ public:
     void setPointLights(const std::vector<rt_lights::PointLight>& lights);
     [[nodiscard]] uint32_t pointLightCount() const { return static_cast<uint32_t>(pointLights_.size()); }
     [[nodiscard]] VkImageView neutralView() const { return neutral_.imageView; }
-    /// The image slot `slot` writes, in GENERAL layout, at the trace size.
-    /// For tools that read the result back (tools/rt_probe.cpp).
-    [[nodiscard]] VkImage lightImageWrittenBy(uint32_t slot) const { return slots_[slot].out.img.image; }
+    /// The image slot `slot` writes, in GENERAL layout, at the trace size -
+    /// one for both slots. For tools that read the result back (tools/rt_probe.cpp).
+    [[nodiscard]] VkImage lightImageWrittenBy(uint32_t /*slot*/) const { return out_.img.image; }
     [[nodiscard]] VkExtent2D traceExtent() const { return traceExtent_; }
     [[nodiscard]] const RtGiProbes& probes() const { return probes_; }
 
@@ -235,8 +235,7 @@ private:
         AllocatedImage img{};
     };
     struct Slot {
-        Target gbuf, hist, out;
-        Target point;              // the point lights unshadowed (rt_trace.comp)
+        Target gbuf, hist;
         AllocatedBuffer ubo{};
         AllocatedBuffer lights{};  // rt_lights::PointLightGPU[kMaxPointLights], mapped
         VkDescriptorSet sets[3] = {};  // one per filter pass; set 0 also runs the rest
@@ -269,7 +268,11 @@ private:
 
     VkExtent2D traceExtent_{};
     Slot slots_[MAX_FRAMES_IN_FLIGHT];
+    // One of each for both slots: a frame writes them after the last frame's
+    // fragment reads (record()'s first barrier). raw_ is RGBA8 (kRawFormat).
     Target raw_, tmp_;
+    Target out_;    // the filtered result the surfaces and the apply pass read
+    Target point_;  // the point lights unshadowed (rt_trace.comp)
     RtGiProbes probes_;
     AllocatedImage neutral_{};
 

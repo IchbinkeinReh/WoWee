@@ -43,7 +43,9 @@
 #endif
 
 layout(set = 0, binding = 3) uniform sampler2D uGbufCur;
-layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D uRaw;
+// sun, occlusion, the point lights' share and the unit flag, each 0 to 1:
+// RGBA8 (rt_lighting.cpp kRawFormat).
+layout(set = 0, binding = 4, rgba8) uniform writeonly image2D uRaw;
 // In: the normal the surface is lit by, and in z whether it is a building's
 // baked colour (rt_prepare). Out: the point lights' light; a = the baked
 // lights' part.

@@ -52,8 +52,10 @@ struct Need {
 /// The estimate, from the scene and the screen. Per triangle: its traced
 /// copy (48 bytes) and its acceleration structure (some 56 with the hardware
 /// tracer, 40 of nodes with the compute one). The G-buffer two 8-byte
-/// targets a sample; the trace, history and filter images some 82 bytes a
-/// trace texel (ten RGBA16F images and the rest), the texels being the
+/// targets a sample; the trace, history and filter images some 62 bytes a
+/// trace texel (seven RGBA16F images - G-buffer and history per frame slot,
+/// result, point lights and filter scratch once - one RGBA8 and the rest),
+/// the texels being the
 /// scene's pixels times the trace scale squared (traceScale, 0.1 to 1 per
 /// axis); the probe volume 61 MB in Full mode; the hit textures some 40 MB;
 /// and the upload's own peak, a chunk staged and built (uploadAllPending),
@@ -64,7 +66,7 @@ inline Need estimate(uint64_t triangles, uint32_t width, uint32_t height, uint32
     const double s = std::clamp(static_cast<double>(traceScale), 0.1, 1.0);
     Need n;
     n.gpu = triangles * (48 + (hardware ? 56 : 40)) + pixels * std::max(samples, 1u) * 16 +
-            static_cast<uint64_t>(static_cast<double>(pixels) * 82.0 * s * s) + (probes ? 61 * kMiB : 0) +
+            static_cast<uint64_t>(static_cast<double>(pixels) * 62.0 * s * s) + (probes ? 61 * kMiB : 0) +
             40 * kMiB;
     n.ram = 50 * kMiB;
     return n;

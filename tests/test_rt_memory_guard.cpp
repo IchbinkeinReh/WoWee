@@ -8,9 +8,11 @@ using namespace wowee::rendering::rt_memory;
 
 TEST_CASE("the estimate matches what /mem measured", "[rt_memory]") {
     // Orgrimmar at 1080p, 8x MSAA, Full mode, hardware tracer: 5.75 million
-    // triangles, and /mem said 1122 MB on the GPU.
+    // triangles, and /mem said 1122 MB on the GPU - before the trace's result
+    // and point images went to one for both frame slots and its raw image to
+    // RGBA8 (memory (6): 20 bytes a trace texel, some 40 MB here, less).
     const Need n = estimate(5'750'000, 1920, 1080, 8, 1.0f, true, true);
-    CHECK(n.gpu / kMiB > 1050);
+    CHECK(n.gpu / kMiB > 1000);
     CHECK(n.gpu / kMiB < 1200);
     // Half resolution, no MSAA, no probes: a phone's settings take far less.
     const Need phone = estimate(5'750'000, 1280, 720, 1, 0.5f, false, false);
@@ -20,11 +22,11 @@ TEST_CASE("the estimate matches what /mem measured", "[rt_memory]") {
 TEST_CASE("the trace images' share of the estimate goes with the trace scale squared", "[rt_memory]") {
     const uint64_t pixels = 1920ull * 1080ull;
     const uint64_t full = estimate(0, 1920, 1080, 1, 1.0f, false, false).gpu;
-    const uint64_t base = full - pixels * 82;  // what does not scale
-    CHECK(estimate(0, 1920, 1080, 1, 0.5f, false, false).gpu - base == pixels * 82 / 4);
+    const uint64_t base = full - pixels * 62;  // what does not scale
+    CHECK(estimate(0, 1920, 1080, 1, 0.5f, false, false).gpu - base == pixels * 62 / 4);
     const uint64_t tenth = estimate(0, 1920, 1080, 1, 0.1f, false, false).gpu - base;
-    CHECK(tenth > pixels * 82 / 101);
-    CHECK(tenth < pixels * 82 / 99);
+    CHECK(tenth > pixels * 62 / 101);
+    CHECK(tenth < pixels * 62 / 99);
     CHECK(estimate(0, 1920, 1080, 1, 0.73f, false, false).gpu > estimate(0, 1920, 1080, 1, 0.5f, false, false).gpu);
     // Out of the slider's range it is held to it.
     CHECK(estimate(0, 1920, 1080, 1, 2.0f, false, false).gpu == full);

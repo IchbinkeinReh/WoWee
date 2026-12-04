@@ -68,6 +68,9 @@ enum Binding : uint32_t {
 };
 
 constexpr VkFormat kFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+// The trace's raw result - sun, occlusion, the point lights' share and the
+// unit flag, each 0 to 1 (rt_trace.comp's uRaw, rgba8) - needs no more.
+constexpr VkFormat kRawFormat = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr float kAoRadius = 3.0f;         // yards
 constexpr float kShadowRayLength = 1500.0f;
 // The sun's angular radius is about a quarter of a degree. Twice that gives a
@@ -437,13 +440,13 @@ bool RtLighting::createImages(VkExtent2D e) {
     // destination to be cleared at creation.
     const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    auto make = [&](Target& t) {
-        t.img = createImage(dev, alloc, e.width, e.height, kFormat, usage);
+    auto make = [&](Target& t, VkFormat format = kFormat) {
+        t.img = createImage(dev, alloc, e.width, e.height, format, usage);
         return t.img.image != VK_NULL_HANDLE;
     };
-    bool ok = make(raw_) && make(tmp_);
+    bool ok = make(raw_, kRawFormat) && make(tmp_) && make(out_) && make(point_);
     for (auto& s : slots_) {
-        ok = ok && make(s.gbuf) && make(s.hist) && make(s.out) && make(s.point);
+        ok = ok && make(s.gbuf) && make(s.hist);
     }
     traceExtent_ = e;
     ++viewsGeneration_;
@@ -457,9 +460,9 @@ bool RtLighting::createImages(VkExtent2D e) {
             transitionImageLayout(cmd, t.img.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
             vkCmdClearColorImage(cmd, t.img.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
         };
-        for (const Target* t : {&raw_, &tmp_}) init(*t);
+        for (const Target* t : {&raw_, &tmp_, &out_, &point_}) init(*t);
         for (auto& sl : slots_) {
-            for (const Target* t : {&sl.gbuf, &sl.hist, &sl.out, &sl.point}) init(*t);
+            for (const Target* t : {&sl.gbuf, &sl.hist}) init(*t);
         }
     });
     return true;
@@ -468,9 +471,9 @@ bool RtLighting::createImages(VkExtent2D e) {
 void RtLighting::destroyImages() {
     VkDevice dev = ctx_->getDevice();
     VmaAllocator alloc = ctx_->getAllocator();
-    for (Target* t : {&raw_, &tmp_}) destroyImage(dev, alloc, t->img);
+    for (Target* t : {&raw_, &tmp_, &out_, &point_}) destroyImage(dev, alloc, t->img);
     for (auto& s : slots_) {
-        for (Target* t : {&s.gbuf, &s.hist, &s.out, &s.point}) destroyImage(dev, alloc, t->img);
+        for (Target* t : {&s.gbuf, &s.hist}) destroyImage(dev, alloc, t->img);
     }
     // The probes' sets bind the slots' G-buffer views.
     probes_.forgetSets();
@@ -617,14 +620,13 @@ bool RtLighting::prepare(VkExtent2D sceneExtent, VkSampleCountFlagBits samples) 
     return true;
 }
 
-VkImageView RtLighting::lightViewForSlot(uint32_t slot) const {
-    const Slot& s = slots_[slot];
-    return s.out.img.imageView ? s.out.img.imageView : neutral_.imageView;
+// Both slots name the one image.
+VkImageView RtLighting::lightViewForSlot(uint32_t /*slot*/) const {
+    return out_.img.imageView ? out_.img.imageView : neutral_.imageView;
 }
 
-VkImageView RtLighting::pointViewForSlot(uint32_t slot) const {
-    const Slot& s = slots_[slot];
-    return s.point.img.imageView ? s.point.img.imageView : neutral_.imageView;
+VkImageView RtLighting::pointViewForSlot(uint32_t /*slot*/) const {
+    return point_.img.imageView ? point_.img.imageView : neutral_.imageView;
 }
 
 void RtLighting::setPointLights(const std::vector<rt_lights::PointLight>& lights) {
@@ -745,8 +747,8 @@ void RtLighting::writeSlotSets(uint32_t slotIndex) {
 
     // Filter passes: history -> out, out -> tmp, tmp -> out. The apply pass
     // reads the result through the second set, whose input is out.
-    const Target* filterIn[3] = {&s.hist, &s.out, &tmp_};
-    const Target* filterOut[3] = {&s.out, &tmp_, &s.out};
+    const Target* filterIn[3] = {&s.hist, &out_, &tmp_};
+    const Target* filterOut[3] = {&out_, &tmp_, &out_};
 
     for (int pass = 0; pass < 3; ++pass) {
         std::array<VkDescriptorImageInfo, kBindingCount> img{};
@@ -760,7 +762,7 @@ void RtLighting::writeSlotSets(uint32_t slotIndex) {
         img[kHistStore] = storage(s.hist);
         img[kFilterIn] = sampled(*filterIn[pass]);
         img[kFilterOut] = storage(*filterOut[pass]);
-        img[kPointStore] = storage(s.point);
+        img[kPointStore] = storage(point_);
         img[kSceneGbuf0] = gbuf0;
         img[kSceneGbuf1] = gbuf1;
         s.giView = giViewForSlot(slotIndex);
@@ -874,7 +876,8 @@ void RtLighting::record(VkCommandBuffer cmd, const SceneTarget& target, const Fr
     std::memcpy(s.ubo.info.pMappedData, &d, sizeof(d));
 
     // This slot's images were last read by the blended surfaces and the apply
-    // pass of the frame two back; this frame overwrites them.
+    // pass of the frame two back, the shared ones (out_, point_, raw_, tmp_)
+    // by the frame before; this frame overwrites them.
     memoryBarrier(cmd, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                   VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
@@ -978,9 +981,9 @@ void RtLighting::recordApply(VkCommandBuffer cmd, const SceneTarget& target, Slo
 void RtLighting::memoryReport(std::vector<MemoryEntry>& out) const {
     VmaAllocator a = ctx_ ? ctx_->getAllocator() : nullptr;
     auto img = [a](const AllocatedImage& i) { return allocationBytes(a, i.allocation); };
-    uint64_t targets = img(raw_.img) + img(tmp_.img), buffers = 0;
+    uint64_t targets = img(raw_.img) + img(tmp_.img) + img(out_.img) + img(point_.img), buffers = 0;
     for (const Slot& s : slots_) {
-        targets += img(s.gbuf.img) + img(s.hist.img) + img(s.out.img) + img(s.point.img);
+        targets += img(s.gbuf.img) + img(s.hist.img);
         buffers += allocationBytes(a, s.ubo.allocation) + allocationBytes(a, s.lights.allocation);
     }
     out.push_back({"RT G-buffer", img(gbuf0_) + img(gbuf1_) + img(edge_), 0});
