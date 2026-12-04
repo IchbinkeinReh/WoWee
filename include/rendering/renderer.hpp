@@ -810,6 +810,11 @@ private:
     VkRenderPass shadowRenderPass = VK_NULL_HANDLE;
     VkFramebuffer shadowFramebuffer = VK_NULL_HANDLE;
     VkImageLayout shadowDepthLayout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+    /// The atlas was made 1x1 because dynamic shadows were off (memory item
+    /// (4)): nothing samples its content then - every reader checks
+    /// shadowParams.x, and the ray traced lighting casts the units itself
+    /// (unitMapRadius 0) - but it stays bound, so it has to exist.
+    bool shadowAtlasMinimal_ = false;
     /// The outer cascade's clip-space matrix, zero before the player has a
     /// position; the cascades themselves are in shadowCascades_.
     glm::mat4 lightSpaceMatrix = glm::mat4(1.0f);
@@ -861,7 +866,12 @@ public:
     /// Whether the lighting reads the shadow map. Off, as the client's
     /// extShadowQuality 0 is, the casters are still drawn - skipping them is
     /// the path that lost the device - and only the shaders stop applying it.
-    void setShadowsEnabled(bool enabled) { shadowsEnabled = enabled; }
+    /// A change remakes the atlas between frames: full size on, 1x1 off.
+    void setShadowsEnabled(bool enabled) {
+        if (enabled == shadowsEnabled) return;
+        shadowsEnabled = enabled;
+        requestShadowAtlas();
+    }
     bool areShadowsEnabled() const { return shadowsEnabled; }
     /// Rebuilds the atlas next frame where the distance gives the units a
     /// tile of their own, or takes it away (shadowUnitSideFor).

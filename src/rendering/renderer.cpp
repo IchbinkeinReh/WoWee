@@ -194,8 +194,11 @@ bool Renderer::createShadowMapImages() {
     // One for both frames in flight (user memory item (4)): frame N's write is
     // ordered after frame N-1's reads by the shadow pass's first barrier
     // (recordShadowPass, src FRAGMENT | COMPUTE on the one queue).
-    const uint32_t atlasW = shadowAtlasWidth(shadowCascadeCount_, SHADOW_MAP_SIZE);
-    const uint32_t atlasH = shadowAtlasHeight(shadowCascadeCount_, SHADOW_MAP_SIZE);
+    // 1x1 while dynamic shadows are off: it is bound but nothing reads what it
+    // holds (shadowAtlasMinimal_). setShadowsEnabled remakes it on a change.
+    shadowAtlasMinimal_ = !shadowsEnabled;
+    const uint32_t atlasW = shadowAtlasMinimal_ ? 1u : shadowAtlasWidth(shadowCascadeCount_, SHADOW_MAP_SIZE);
+    const uint32_t atlasH = shadowAtlasMinimal_ ? 1u : shadowAtlasHeight(shadowCascadeCount_, SHADOW_MAP_SIZE);
     VkImageCreateInfo imgCI{};
     imgCI.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     imgCI.imageType = VK_IMAGE_TYPE_2D;
@@ -6914,8 +6917,11 @@ void Renderer::planShadowPass() {
     // the ablation has done on every frame it measures, desktop and phone.
     // Drawing the casters regardless cost a phone 3 to 13 ms a frame for a
     // map no shader read.
+    // A 1x1 atlas has no room for the casters: until the rebuild a switch-on
+    // asked for (setShadowsEnabled, applied before the next frame's plan) it
+    // is only kept readable.
     const ShadowPassWork work = shadowPassWork(
-        true, shadowsEnabled,
+        true, shadowsEnabled && !shadowAtlasMinimal_,
         shadowDepthLayout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     if (work == ShadowPassWork::None) return;
     const bool drawCasters = (work == ShadowPassWork::DrawCasters);
@@ -6929,8 +6935,10 @@ void Renderer::planShadowPass() {
     plan.framebuffer = shadowFramebuffer;
     plan.renderPass = shadowRenderPass;
     plan.oldLayout = shadowDepthLayout_;
-    plan.atlas = {.width = shadowAtlasWidth(shadowCascadeCount_, SHADOW_MAP_SIZE),
-                  .height = shadowAtlasHeight(shadowCascadeCount_, SHADOW_MAP_SIZE)};
+    plan.atlas = shadowAtlasMinimal_
+        ? VkExtent2D{.width = 1, .height = 1}
+        : VkExtent2D{.width = shadowAtlasWidth(shadowCascadeCount_, SHADOW_MAP_SIZE),
+                     .height = shadowAtlasHeight(shadowCascadeCount_, SHADOW_MAP_SIZE)};
     // Copied, and the renderers' pointers with them: a worker reads nothing of
     // this object's that the main thread can change while it records.
     if (drawCasters) {
@@ -8162,9 +8170,11 @@ void Renderer::applyPendingShadowMapSize() {
     const int wantedCascades = pendingShadowCascades_;
     pendingShadowMapSize_ = 0;
     pendingShadowCascades_ = 0;
-    // Nothing to remake when the atlas is already this.
+    // Nothing to remake when the atlas is already this - its size, and 1x1
+    // exactly while dynamic shadows are off.
     if (wanted == SHADOW_MAP_SIZE && wantedCascades == shadowCascadeCount_ &&
-        shadowUnitSideFor(wantedCascades, wanted) == shadowUnitSide_) {
+        shadowUnitSideFor(wantedCascades, wanted) == shadowUnitSide_ &&
+        (shadowDepthImage == VK_NULL_HANDLE || shadowAtlasMinimal_ == !shadowsEnabled)) {
         return;
     }
     // Nor before the per-frame resources exist: they are built from these.
