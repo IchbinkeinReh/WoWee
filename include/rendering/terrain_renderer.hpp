@@ -343,12 +343,14 @@ private:
     // one indirect draw; see renderShadow.
     VkBuffer megaVB_ = VK_NULL_HANDLE;
     VmaAllocation megaVBAlloc_ = VK_NULL_HANDLE;
-    void* megaVBMapped_ = nullptr;
     VkBuffer megaIB_ = VK_NULL_HANDLE;
     VmaAllocation megaIBAlloc_ = VK_NULL_HANDLE;
-    void* megaIBMapped_ = nullptr;
     uint32_t megaVBUsed_ = 0;  // vertices used
     uint32_t megaIBUsed_ = 0;  // indices used
+    /// Copies into the mega buffers recorded since the last barrier.
+    bool megaCopiesPending_ = false;
+    /// The barrier that makes those copies visible to the draws after them.
+    void megaCopiesVisible();
     static constexpr uint32_t MEGA_VB_MAX_VERTS   = 1536 * 1024; // ~1.5M verts × 44B ≈ 64MB
     static constexpr uint32_t MEGA_IB_MAX_INDICES  = 6 * 1024 * 1024; // 6M indices × 4B = 24MB
 

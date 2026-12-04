@@ -198,9 +198,9 @@ AllocatedBuffer uploadBuffer(VkContext& ctx, const void* data, VkDeviceSize size
 /// the copy in patches that popped in and out as it was rebuilt.
 ///
 /// False when the staging buffer could not be made or mapped, in which case
-/// the target is untouched.
+/// the target is untouched. `targetOffset`: where in the target it lands.
 bool uploadIntoBuffer(VkContext& ctx, const void* data, VkDeviceSize size,
-    VkBuffer target);
+    VkBuffer target, VkDeviceSize targetOffset = 0);
 
 // Environment variable utility functions
 inline size_t envSizeMBOrDefault(const char* name, size_t defMb) {

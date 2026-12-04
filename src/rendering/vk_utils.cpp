@@ -412,7 +412,7 @@ AllocatedBuffer uploadBuffer(VkContext& ctx, const void* data, VkDeviceSize size
 }
 
 bool uploadIntoBuffer(VkContext& ctx, const void* data, VkDeviceSize size,
-                      VkBuffer target) {
+                      VkBuffer target, VkDeviceSize targetOffset) {
     if (target == VK_NULL_HANDLE || size == 0) return false;
 
     AllocatedBuffer staging = createBuffer(ctx.getAllocator(), size,
@@ -433,6 +433,7 @@ bool uploadIntoBuffer(VkContext& ctx, const void* data, VkDeviceSize size,
 
     ctx.immediateSubmit([&](VkCommandBuffer cmd) {
         VkBufferCopy region{};
+        region.dstOffset = targetOffset;
         region.size = size;
         vkCmdCopyBuffer(cmd, staging.buffer, target, 1, &region);
     });

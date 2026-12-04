@@ -243,35 +243,35 @@ bool TerrainRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameL
     {
         VmaAllocator allocator = vkCtx->getAllocator();
 
-        // Mega vertex buffer (host-visible for direct write during chunk upload)
+        // Mega vertex buffer, in device memory: each chunk's vertices are
+        // copied in through a staging buffer in the frame's upload batch
+        // (uploadChunk). Host-visible device memory (the BAR heap, a few
+        // hundred MB at most) held all 88 MB of it, read by every draw, and
+        // went over that heap's budget (/mem heap 2).
         VkBufferCreateInfo vbCI{};
         vbCI.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         vbCI.size = static_cast<VkDeviceSize>(MEGA_VB_MAX_VERTS) * sizeof(pipeline::TerrainVertex);
-        vbCI.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+        vbCI.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         VmaAllocationCreateInfo vbAllocCI{};
-        vbAllocCI.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
-        vbAllocCI.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
-        VmaAllocationInfo vbInfo{};
+        vbAllocCI.usage = VMA_MEMORY_USAGE_GPU_ONLY;
         if (vmaCreateBuffer(allocator, &vbCI, &vbAllocCI,
-                &megaVB_, &megaVBAlloc_, &vbInfo) == VK_SUCCESS) {
-            megaVBMapped_ = vbInfo.pMappedData;
-        } else {
+                &megaVB_, &megaVBAlloc_, nullptr) != VK_SUCCESS) {
+            megaVB_ = VK_NULL_HANDLE;
+            megaVBAlloc_ = VK_NULL_HANDLE;
             LOG_WARNING("TerrainRenderer: mega VB allocation failed, per-chunk fallback");
         }
 
-        // Mega index buffer
+        // Mega index buffer, the same way.
         VkBufferCreateInfo ibCI{};
         ibCI.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         ibCI.size = static_cast<VkDeviceSize>(MEGA_IB_MAX_INDICES) * sizeof(uint32_t);
-        ibCI.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+        ibCI.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         VmaAllocationCreateInfo ibAllocCI{};
-        ibAllocCI.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
-        ibAllocCI.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
-        VmaAllocationInfo ibInfo{};
+        ibAllocCI.usage = VMA_MEMORY_USAGE_GPU_ONLY;
         if (vmaCreateBuffer(allocator, &ibCI, &ibAllocCI,
-                &megaIB_, &megaIBAlloc_, &ibInfo) == VK_SUCCESS) {
-            megaIBMapped_ = ibInfo.pMappedData;
-        } else {
+                &megaIB_, &megaIBAlloc_, nullptr) != VK_SUCCESS) {
+            megaIB_ = VK_NULL_HANDLE;
+            megaIBAlloc_ = VK_NULL_HANDLE;
             LOG_WARNING("TerrainRenderer: mega IB allocation failed, per-chunk fallback");
         }
 
@@ -382,8 +382,8 @@ void TerrainRenderer::shutdown() {
     destroyShadowParamsSet(device, allocator, shadowParams_);
 
     // Destroy mega buffers and indirect draw buffer
-    if (megaVB_) { vmaDestroyBuffer(allocator, megaVB_, megaVBAlloc_); megaVB_ = VK_NULL_HANDLE; megaVBAlloc_ = VK_NULL_HANDLE; megaVBMapped_ = nullptr; }
-    if (megaIB_) { vmaDestroyBuffer(allocator, megaIB_, megaIBAlloc_); megaIB_ = VK_NULL_HANDLE; megaIBAlloc_ = VK_NULL_HANDLE; megaIBMapped_ = nullptr; }
+    if (megaVB_) { vmaDestroyBuffer(allocator, megaVB_, megaVBAlloc_); megaVB_ = VK_NULL_HANDLE; megaVBAlloc_ = VK_NULL_HANDLE; }
+    if (megaIB_) { vmaDestroyBuffer(allocator, megaIB_, megaIBAlloc_); megaIB_ = VK_NULL_HANDLE; megaIBAlloc_ = VK_NULL_HANDLE; }
     for (uint32_t f = 0; f < kIndirectFrames; ++f) {
         if (indirectBuffer_[f]) {
             vmaDestroyBuffer(allocator, indirectBuffer_[f], indirectAlloc_[f]);
@@ -455,6 +455,7 @@ bool TerrainRenderer::loadTerrain(const pipeline::TerrainMesh& mesh,
         }
     }
 
+    megaCopiesVisible();
     vkCtx->endUploadBatch();
 
     LOG_DEBUG("Loaded ", chunks.size(), " terrain chunks to GPU");
@@ -530,6 +531,7 @@ bool TerrainRenderer::loadTerrainIncremental(const pipeline::TerrainMesh& mesh,
         uploaded++;
     }
 
+    megaCopiesVisible();
     vkCtx->endUploadBatch();
 
     return chunkIndex >= 256;
@@ -667,23 +669,41 @@ TerrainChunkGPU TerrainRenderer::uploadChunk(const pipeline::ChunkMesh& chunk) {
     // Also copy into mega buffers for indirect drawing
     uint32_t vertCount = static_cast<uint32_t>(chunk.vertices.size());
     uint32_t idxCount = static_cast<uint32_t>(chunk.indices.size());
-    if (megaVBMapped_ && megaIBMapped_ &&
+    // Staged in the same upload batch as the chunk's own buffers above, so the
+    // ranges are filled by the time a draw that names them runs, as those are.
+    // A copy that could not be staged leaves the chunk on its own buffers.
+    static_assert(sizeof(pipeline::TerrainIndex) == sizeof(uint32_t), "the mega index buffer is 32-bit");
+    if (megaVB_ && megaIB_ && vertCount > 0 && idxCount > 0 &&
         megaVBUsed_ + vertCount <= MEGA_VB_MAX_VERTS &&
-        megaIBUsed_ + idxCount <= MEGA_IB_MAX_INDICES) {
-        // Copy vertices
-        auto* vbDst = static_cast<pipeline::TerrainVertex*>(megaVBMapped_) + megaVBUsed_;
-        std::memcpy(vbDst, chunk.vertices.data(), vertCount * sizeof(pipeline::TerrainVertex));
-        // Copy indices
-        auto* ibDst = static_cast<uint32_t*>(megaIBMapped_) + megaIBUsed_;
-        std::memcpy(ibDst, chunk.indices.data(), idxCount * sizeof(uint32_t));
-
+        megaIBUsed_ + idxCount <= MEGA_IB_MAX_INDICES &&
+        uploadIntoBuffer(*vkCtx, chunk.vertices.data(), VkDeviceSize(vertCount) * sizeof(pipeline::TerrainVertex),
+                         megaVB_, VkDeviceSize(megaVBUsed_) * sizeof(pipeline::TerrainVertex)) &&
+        uploadIntoBuffer(*vkCtx, chunk.indices.data(), VkDeviceSize(idxCount) * sizeof(uint32_t), megaIB_,
+                         VkDeviceSize(megaIBUsed_) * sizeof(uint32_t))) {
         gpuChunk.megaBaseVertex = static_cast<int32_t>(megaVBUsed_);
         gpuChunk.megaFirstIndex = megaIBUsed_;
         megaVBUsed_ += vertCount;
         megaIBUsed_ += idxCount;
+        megaCopiesPending_ = true;
     }
 
     return gpuChunk;
+}
+
+void TerrainRenderer::megaCopiesVisible() {
+    if (!megaCopiesPending_ || !vkCtx) return;
+    megaCopiesPending_ = false;
+    // The copies into the mega buffers made available to the vertex input of
+    // every later command on the queue - the frame's draws come after this
+    // batch in submission order, which a barrier's second scope reaches.
+    vkCtx->immediateSubmit([](VkCommandBuffer cmd) {
+        VkMemoryBarrier barrier{};
+        barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 1,
+                             &barrier, 0, nullptr, 0, nullptr);
+    });
 }
 
 bool TerrainRenderer::evictTexturesFor(size_t needBytes) {
