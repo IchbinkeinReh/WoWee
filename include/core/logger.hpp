@@ -43,6 +43,9 @@ public:
     /// The folder the session log was opened in - where the client's other
     /// logs (Logs\\taint.log) belong too. Empty before the log is opened.
     [[nodiscard]] std::filesystem::path logDirectory() const { return logDirectory_; }
+    /// The session log file itself, empty before it is opened (the Android
+    /// crash handler appends its report there, core/android_crash.hpp).
+    [[nodiscard]] std::filesystem::path logFilePath() const { return logFilePath_; }
     /// Told each line as it is written, on whatever thread logs it and with
     /// the logger's lock held, so it may not log itself (the MCP server's log
     /// tool). Null for nobody.
@@ -112,6 +115,7 @@ private:
     std::mutex mutex;
     std::ofstream fileStream;
     std::filesystem::path logDirectory_;
+    std::filesystem::path logFilePath_;
     bool fileReady = false;
     bool echoToStdout_ = true;
     std::chrono::steady_clock::time_point lastFlushTime_{};

@@ -691,28 +691,20 @@ function(compile_shaders TARGET_NAME)
     endforeach()
 
     # Extra builds of one source with different definitions: source, output,
-    # then the extra glslc arguments. Ray queries need SPIR-V 1.4 or later,
-    # hence the target environment on the hardware tracer.
-    set(SHADER_VARIANTS
-        "rt_prepare.comp.glsl|rt_prepare_ms.comp.spv|-DRT_MSAA"
-        # The sun shafts' sky mask over a multisampled depth left unresolved.
-        "sun_shafts_mask.comp.glsl|sun_shafts_mask_ms.comp.spv|-DSHAFTS_MSAA"
-        # The eye adaptation's clip mask, sky only, over the same depth.
-        "eye_highlight_mask.comp.glsl|eye_highlight_mask_ms.comp.spv|-DEYE_MSAA"
-        # The volumetric light's depth over a multisampled depth left
-        # unresolved, and its march through the compute tracer and through
-        # ray queries (volumetric_light.hpp).
-        "volumetric_light_depth.comp.glsl|volumetric_light_depth_ms.comp.spv|-DVL_MSAA"
-        "volumetric_light.comp.glsl|volumetric_light_sw.comp.spv|-DVL_TRACE"
-        "volumetric_light.comp.glsl|volumetric_light_hw.comp.spv|-DVL_TRACE -DRT_HARDWARE --target-env=vulkan1.2"
-        "rt_apply_ms.frag.glsl|rt_apply_msp.frag.spv|-DRT_MSAA_PIXEL"
-        "rt_trace.comp.glsl|rt_trace_hw.comp.spv|-DRT_HARDWARE --target-env=vulkan1.2"
-        "rt_gi_trace.comp.glsl|rt_gi_trace_hw.comp.spv|-DRT_HARDWARE --target-env=vulkan1.2"
-        "rt_gi_relocate.comp.glsl|rt_gi_relocate_hw.comp.spv|-DRT_HARDWARE --target-env=vulkan1.2"
-        # The ray traced water (water_rt.glsli) through ray queries; as it
-        # is, water.frag.spv, it goes through the software tracer.
-        "water.frag.glsl|water_rt_hw.frag.spv|-DRT_HARDWARE --target-env=vulkan1.2"
-    )
+    # then the extra glslc arguments, one per line of cmake/shader_variants.txt
+    # - the same file android/app/build.gradle reads, so the APK gets every
+    # variant the desktop does (the two lists had drifted apart).
+    set(SHADER_VARIANTS_FILE ${CMAKE_CURRENT_SOURCE_DIR}/cmake/shader_variants.txt)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${SHADER_VARIANTS_FILE})
+    file(STRINGS ${SHADER_VARIANTS_FILE} SHADER_VARIANT_LINES)
+    set(SHADER_VARIANTS)
+    foreach(VARIANT_LINE ${SHADER_VARIANT_LINES})
+        string(STRIP "${VARIANT_LINE}" VARIANT_LINE)
+        if(VARIANT_LINE STREQUAL "" OR VARIANT_LINE MATCHES "^#")
+            continue()
+        endif()
+        list(APPEND SHADER_VARIANTS "${VARIANT_LINE}")
+    endforeach()
     foreach(VARIANT ${SHADER_VARIANTS})
         string(REPLACE "|" ";" VARIANT_PARTS "${VARIANT}")
         list(GET VARIANT_PARTS 0 VARIANT_SRC)
@@ -784,6 +776,7 @@ set(WOWEE_SOURCES
     src/core/application.cpp
     src/core/application_unit_models.cpp
     src/core/stall_report.cpp
+    src/core/android_crash.cpp
     src/core/pointer_speed.cpp
     src/core/screen_recorder.cpp
     src/ui/movie_playback.cpp

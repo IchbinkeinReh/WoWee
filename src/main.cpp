@@ -1,4 +1,5 @@
 #include "core/dropin.hpp"
+#include "core/android_crash.hpp"
 #include "core/application.hpp"
 #include "core/config_paths.hpp"
 #include "core/logger.hpp"
@@ -280,7 +281,9 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
     // Android already has a crash reporter, and it is a far better one than
     // this: debuggerd writes a symbolised tombstone and the abort message to
     // logcat. Ours writes a backtrace to stderr, which on Android goes nowhere,
-    // and installing it costs the tombstone. So only the two exit signals here.
+    // and installing it costs the tombstone. So only the two exit signals here;
+    // the fault signals get core/android_crash.hpp once the log is open, which
+    // writes into the log and then hands each on to debuggerd.
     std::signal(SIGTERM, crashHandler);
     std::signal(SIGINT,  crashHandler);
 #else
@@ -371,6 +374,9 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
         constexpr const char* kArch = "unknown-arch";
 #endif
         LOG_WARNING("Wowee ", wowee::core::kVersionString, " ", kPlatform, " ", kArch);
+        // Android: a native crash appends its report to this log and then
+        // goes on to debuggerd (core/android_crash.hpp); the log is open now.
+        wowee::core::android_crash::install(wowee::core::Logger::getInstance().logFilePath());
         if (!dropInNote.empty()) LOG_WARNING(dropInNote);
         LOG_INFO("Starting application...");
 
