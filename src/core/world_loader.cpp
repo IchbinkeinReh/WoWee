@@ -667,6 +667,7 @@ void WorldLoader::loadMapGeometry(uint32_t mapId, const std::string& mapName,
                 // as a hung main loop.
                 app_.beatWatchdog();
                 app_.pumpMcpWhileLoading();
+                app_.releaseMemoryForSystem();
                 SDL_Event event;
                 while (SDL_PollEvent(&event)) {
                     if (event.type == SDL_EVENT_QUIT) {
@@ -852,6 +853,8 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
         // and force-release the player's mouse capture.
         app_.beatWatchdog();
         app_.pumpMcpWhileLoading(msg, progress);
+        // A phone's low-memory warning is acted on here too (memory_round2 4).
+        app_.releaseMemoryForSystem();
         // 0x0040a920 -> 0x00408520: each progress step, a keep-alive once the
         // thirty seconds are up.
         if (gameHandler_) gameHandler_->loadingKeepAlive(/*starting=*/false);
@@ -1929,6 +1932,7 @@ void WorldLoader::relocateOnLoadedMap(uint32_t mapId, float x, float y, float z)
         ++frames;
         app_.beatWatchdog();
         app_.pumpMcpWhileLoading();
+        app_.releaseMemoryForSystem();
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_EVENT_QUIT) {

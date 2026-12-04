@@ -945,6 +945,10 @@ public:
     /// warning). The next update frees what loads again on its own: the asset
     /// file cache and the creature models nothing draws.
     void noteSystemLowMemory();
+    /// When the last such warning came (seconds on the renderer's clock; far
+    /// in the past when none did). Application::releaseMemoryForSystem frees
+    /// the rest once per warning, the world load included.
+    [[nodiscard]] double systemLowMemoryAt() const { return systemLowAt_.load(); }
     uint32_t getShadowMapSize() const { return SHADOW_MAP_SIZE; }
     void setViewDistance(float distance);
     float getViewDistance() const { return viewDistance_; }

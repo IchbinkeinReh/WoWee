@@ -182,6 +182,20 @@ AudioEngine::DecodedCacheStats AudioEngine::decodedCacheStats() {
     return s;
 }
 
+uint64_t AudioEngine::clearDecodedCache() {
+    std::unordered_map<uint64_t, DecodedWavCacheEntry> gone;
+    {
+        std::lock_guard<std::shared_mutex> writeLock(gDecodedWavCacheMutex);
+        gone.swap(gDecodedWavCache);
+    }
+    uint64_t bytes = 0;
+    for (const auto& [key, e] : gone) {
+        (void)key;
+        if (e.pcmData) bytes += e.pcmData->capacity();
+    }
+    return bytes;  // freed here, outside the lock
+}
+
 AudioEngine& AudioEngine::instance() {
     static AudioEngine instance;
     return instance;

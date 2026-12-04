@@ -116,6 +116,12 @@ public:
     /// calls that answer then (`state`), with the screen's status line and
     /// progress (null / below 0 keep the last). Nothing without --mcp.
     void pumpMcpWhileLoading(const char* status = nullptr, float progress = -1.0f);
+    /// Once per SDL_EVENT_LOW_MEMORY (Renderer::noteSystemLowMemory): the
+    /// asset file cache, the Lua garbage (a full collect) and the decoded
+    /// sounds go - all of it read again when next needed. Each main-loop frame
+    /// and from the world load's own loops, whose frames never reach
+    /// Renderer::update. Not from inside a read (the stream pump).
+    void releaseMemoryForSystem();
 
     // State management
     [[nodiscard]] AppState getState() const { return state; }
@@ -437,6 +443,8 @@ private:
 #endif
 
     game::GameServices gameServices_;
+    /// The low-memory warning releaseMemoryForSystem last acted on.
+    double systemLowReleasedAt_ = -1e9;
     /// The pad family the interface's key names were written for.
     core::Gamepad::Kind padKeyNamesFor_ = core::Gamepad::Kind::Unknown;
 

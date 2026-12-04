@@ -49,6 +49,10 @@ public:
         uint64_t bytes = 0;
     };
     static DecodedCacheStats decodedCacheStats();
+    /// Lets go of the decoded sounds kept for replay (the system is short of
+    /// memory). A sound playing keeps its own reference; the next play of one
+    /// decodes it again. Returns the bytes the cache held.
+    static uint64_t clearDecodedCache();
 
     ~AudioEngine();
 

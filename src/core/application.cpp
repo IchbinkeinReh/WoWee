@@ -7333,6 +7333,8 @@ void Application::update(float deltaTime) {
             break;
     }
 
+    releaseMemoryForSystem();
+
     // Process any pending world entry request via WorldLoader
     updateCheckpoint = "world entry";
     if (worldLoader_ && state != AppState::DISCONNECTED) {
@@ -7442,6 +7444,33 @@ void Application::beatWatchdog() {
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count(),
         std::memory_order_release);
+}
+
+void Application::releaseMemoryForSystem() {
+    if (!renderer) return;
+    const double lowAt = renderer->systemLowMemoryAt();
+    if (!(lowAt > systemLowReleasedAt_)) return;  // one atomic read a frame otherwise
+    systemLowReleasedAt_ = lowAt;
+    // Renderer::update also drops the file cache (with the unused models) once
+    // it runs; behind a loading screen it does not, so this does it too.
+    uint64_t fileBytes = 0;
+    if (assetManager) {
+        fileBytes = assetManager->getFileCacheSize();
+        assetManager->clearFileCache();
+    }
+    uint64_t luaBefore = 0, luaAfter = 0;
+    if (addonManager_) {
+        if (auto* engine = addonManager_->getLuaEngine(); engine && engine->getState()) {
+            lua_State* L = engine->getState();
+            luaBefore = static_cast<uint64_t>(lua_gc(L, LUA_GCCOUNT, 0));
+            lua_gc(L, LUA_GCCOLLECT, 0);
+            luaAfter = static_cast<uint64_t>(lua_gc(L, LUA_GCCOUNT, 0));
+        }
+    }
+    const uint64_t soundBytes = audio::AudioEngine::clearDecodedCache();
+    LOG_WARNING("Low memory: released file cache ", fileBytes / (1024 * 1024), " MB, Lua ",
+                (luaBefore > luaAfter ? luaBefore - luaAfter : 0) / 1024, " MB, decoded sounds ",
+                soundBytes / (1024 * 1024), " MB");
 }
 
 void Application::render() {
