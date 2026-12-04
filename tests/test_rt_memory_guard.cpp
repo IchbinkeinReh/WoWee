@@ -88,9 +88,23 @@ TEST_CASE("a device heap the driver gives no budget is left out of the GPU sums"
     // usage 214 MB; VMA shows that heap's budget as 80 % = 171 MB.
     const uint64_t heap0Budget = 7000 * kMiB, heap0Usage = 1500 * kMiB;
     const uint64_t heap2Budget = 171 * kMiB, heap2Usage = 214 * kMiB;
+    auto heap = [](uint64_t size, bool largest, uint64_t budget, uint64_t usage, bool known, uint64_t driverBudget,
+                   uint64_t driverUsage) {
+        DeviceHeap h;
+        h.size = size;
+        h.largest = largest;
+        h.budget = budget;
+        h.usage = usage;
+        h.driverKnown = known;
+        h.driverBudget = driverBudget;
+        h.driverUsage = driverUsage;
+        return h;
+    };
+    const DeviceHeap card = heap(8192 * kMiB, true, heap0Budget, heap0Usage, true, 7000 * kMiB, heap0Usage);
+    const DeviceHeap window = heap(214 * kMiB, false, heap2Budget, heap2Usage, true, 0, heap2Usage);
     Snapshot s;
-    addDeviceHeap(s, heap0Budget, heap0Usage, true, 7000 * kMiB);
-    addDeviceHeap(s, heap2Budget, heap2Usage, true, 0);
+    addDeviceHeap(s, card);
+    addDeviceHeap(s, window);
     CHECK(s.gpuBudget == heap0Budget);
     CHECK(s.gpuUsage == heap0Usage);
     // The 43 MB the window's figures took off the free memory are back.
@@ -106,15 +120,65 @@ TEST_CASE("a device heap the driver gives no budget is left out of the GPU sums"
     // Without the driver's own figures (no VK_EXT_memory_budget: VMA's
     // estimate) every device heap counts, as before.
     Snapshot est;
-    addDeviceHeap(est, heap0Budget, heap0Usage, false, 0);
-    addDeviceHeap(est, heap2Budget, heap2Usage, false, 0);
+    addDeviceHeap(est, heap(8192 * kMiB, true, heap0Budget, heap0Usage, false, 0, 0));
+    addDeviceHeap(est, heap(214 * kMiB, false, heap2Budget, heap2Usage, false, 0, 0));
     CHECK(est.gpuBudget == heap0Budget + heap2Budget);
     CHECK(est.gpuUsage == heap0Usage + heap2Usage);
     // A heap the driver does give a budget counts with VMA's figures.
     Snapshot two;
-    addDeviceHeap(two, 300 * kMiB, 100 * kMiB, true, 256 * kMiB);
+    addDeviceHeap(two, heap(512 * kMiB, false, 300 * kMiB, 100 * kMiB, true, 256 * kMiB, 100 * kMiB));
     CHECK(two.gpuBudget == 300 * kMiB);
     CHECK(two.gpuUsage == 100 * kMiB);
+}
+
+TEST_CASE("after an RT switch the driver's small budget on the window heap still leaves it out", "[rt_memory]") {
+    // x8 (V895 (b)): right after ray tracing is switched the NVIDIA driver
+    // gives heap 2 (214 MB) a budget of 1 to 4 MB for a while, its usage
+    // still 210-213 MB - /mem '213 of 1 MB'. VMA passes a non-zero budget
+    // through, so the old budget-0 rule counted it again: 212 MB less free.
+    DeviceHeap card;
+    card.size = 8192 * kMiB;
+    card.largest = true;
+    card.budget = card.driverBudget = 7000 * kMiB;
+    card.usage = card.driverUsage = 1500 * kMiB;
+    card.driverKnown = true;
+    DeviceHeap window;
+    window.size = 214 * kMiB;
+    window.budget = window.driverBudget = 1 * kMiB;
+    window.usage = window.driverUsage = 213 * kMiB;
+    window.driverKnown = true;
+    CHECK(driverHeldHeap(window));
+    Snapshot s;
+    addDeviceHeap(s, card);
+    addDeviceHeap(s, window);
+    CHECK(s.gpuBudget == 7000 * kMiB);
+    CHECK(s.gpuUsage == 1500 * kMiB);
+    // At RT 0: 210 of 4 MB - the budget far below the usage.
+    window.budget = window.driverBudget = 4 * kMiB;
+    window.usage = window.driverUsage = 210 * kMiB;
+    CHECK(driverHeldHeap(window));
+    // The whole heap counted in use leaves it out whatever its budget.
+    window.budget = window.driverBudget = 180 * kMiB;
+    window.usage = window.driverUsage = 214 * kMiB;
+    CHECK(driverHeldHeap(window));
+    // A small heap this process really uses part of, with a fitting budget,
+    // still counts.
+    window.budget = window.driverBudget = 170 * kMiB;
+    window.usage = window.driverUsage = 120 * kMiB;
+    CHECK_FALSE(driverHeldHeap(window));
+    // The card's own memory (the largest heap) counts even when it is full
+    // and over its budget: that shortage is the guard's whole point.
+    card.budget = card.driverBudget = 1000 * kMiB;
+    card.usage = card.driverUsage = 8192 * kMiB;
+    CHECK_FALSE(driverHeldHeap(card));
+    Snapshot full;
+    addDeviceHeap(full, card);
+    CHECK(full.gpuUsage == 8192 * kMiB);
+    // Without the driver's figures nothing is left out.
+    window.driverKnown = false;
+    window.budget = 1 * kMiB;
+    window.usage = 213 * kMiB;
+    CHECK_FALSE(driverHeldHeap(window));
 }
 
 TEST_CASE("on shared memory the GPU's share comes out of the RAM", "[rt_memory]") {

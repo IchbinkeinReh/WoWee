@@ -7838,9 +7838,24 @@ rt_memory::Snapshot Renderer::memorySnapshot() const {
             props2.pNext = &raw;
             vkGetPhysicalDeviceMemoryProperties2(vkCtx->getPhysicalDevice(), &props2);
         }
+        uint64_t largestLocal = 0;
+        for (uint32_t h = 0; props && h < props->memoryHeapCount; ++h) {
+            if (props->memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                largestLocal = std::max<uint64_t>(largestLocal, props->memoryHeaps[h].size);
+        }
+        bool largestTaken = false;
         for (uint32_t h = 0; props && h < props->memoryHeapCount; ++h) {
             if (!(props->memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
-            rt_memory::addDeviceHeap(s, budgets[h].budget, budgets[h].usage, haveRaw, raw.heapBudget[h]);
+            rt_memory::DeviceHeap heap;
+            heap.size = props->memoryHeaps[h].size;
+            heap.largest = !largestTaken && heap.size == largestLocal;
+            largestTaken = largestTaken || heap.largest;
+            heap.budget = budgets[h].budget;
+            heap.usage = budgets[h].usage;
+            heap.driverKnown = haveRaw;
+            heap.driverBudget = raw.heapBudget[h];
+            heap.driverUsage = raw.heapUsage[h];
+            rt_memory::addDeviceHeap(s, heap);
         }
         VkPhysicalDeviceProperties pdp{};
         vkGetPhysicalDeviceProperties(vkCtx->getPhysicalDevice(), &pdp);

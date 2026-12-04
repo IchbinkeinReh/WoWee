@@ -43,19 +43,47 @@ struct Snapshot {
     bool systemLow = false;
 };
 
-/// Adds one device-local heap to the snapshot's GPU budget and use. A heap
-/// the driver itself gives a budget of 0 (VK_EXT_memory_budget, read before
-/// VMA's corrections: driverBudgetKnown) is left out. NVIDIA does that for
-/// its 214 MB host-visible video memory window and counts all of that heap
-/// as used by every process, one that allocates nothing included; VMA then
-/// shows 80 % of it as the budget, so the sum took 214 used against 171 -
-/// 43 MB less free than there is. Its use is not this process's, and what we
-/// put there fits it.
-inline void addDeviceHeap(Snapshot& s, uint64_t budget, uint64_t usage, bool driverBudgetKnown,
-                          uint64_t driverBudget) {
-    if (driverBudgetKnown && driverBudget == 0) return;
-    s.gpuBudget += budget;
-    s.gpuUsage += usage;
+/// One device-local heap as the driver reports it (VK_EXT_memory_budget, read
+/// before VMA's corrections) beside VMA's figures for it.
+struct DeviceHeap {
+    uint64_t size = 0;          ///< VkMemoryHeap::size
+    bool largest = false;       ///< the largest device-local heap (the card's own memory)
+    uint64_t budget = 0;        ///< VMA's budget (80 % of the heap where the driver gives 0)
+    uint64_t usage = 0;         ///< VMA's usage
+    bool driverKnown = false;   ///< the driver's own figures below were read
+    uint64_t driverBudget = 0;
+    uint64_t driverUsage = 0;
+};
+
+/// Whether a heap's figures are the driver's hold on the whole heap rather
+/// than a budget this process may fill. NVIDIA reports its 214 MB
+/// host-visible video memory window as all in use by every process, one that
+/// allocates nothing included (vulkaninfo), with a budget of 0 - or, for a
+/// while after the ray tracing is switched (x8, V895 (b)), of 1 to 4 MB.
+/// Counted, the sum took 213 used against a budget of 1 (or VMA's 80 %
+/// stand-in, 171): over 200 MB less free than there is, just when the
+/// tracing asks. Such a heap is left out when the driver gives it no budget,
+/// or when it is not the largest device heap and the driver counts it all
+/// in use (usage within a sixteenth of its size) or gives it a budget under
+/// a quarter of that usage. The card's own memory is the largest heap and
+/// counts unless its budget is 0; without the driver's figures every heap
+/// counts.
+inline bool driverHeldHeap(const DeviceHeap& h) {
+    if (!h.driverKnown) return false;
+    if (h.driverBudget == 0) return true;
+    if (h.largest) return false;
+    const bool wholeInUse = h.size > 0 && h.driverUsage >= h.size - h.size / 16;
+    const bool budgetFarBelowUse = h.driverBudget < h.driverUsage / 4;
+    return wholeInUse || budgetFarBelowUse;
+}
+
+/// Adds one device-local heap to the snapshot's GPU budget and use, unless
+/// its figures are the driver's hold on it (driverHeldHeap): its use is then
+/// not this process's, and what we put there fits it.
+inline void addDeviceHeap(Snapshot& s, const DeviceHeap& h) {
+    if (driverHeldHeap(h)) return;
+    s.gpuBudget += h.budget;
+    s.gpuUsage += h.usage;
 }
 
 /// What switching the tracing on will take.
