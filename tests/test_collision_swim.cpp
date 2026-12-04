@@ -50,35 +50,6 @@ TEST_CASE("a unit swims past three quarters of its height and stops a 36th short
     CHECK(m.falling);
 }
 
-TEST_CASE("a swim that ends in a fall carries the swimmer on as its keys moved it (0x0098bff0, T634)",
-          "[collision_swim]") {
-    std::vector<Facet> world;
-    addFloor(world, -10.0f);
-    auto solid = sweeperOver(world);
-    Mover m;
-    m.swimming = true;
-    // What an earlier fall left: standing straight down.
-    m.fallSpeed = 0.0f;
-    m.fallDir = glm::vec2(0.0f);
-    const float start = kPlayerHeight * 0.75f;
-    REQUIRE(updateSwimming(m, start - kSwimStopSlack - 0.01f, true, false));
-    REQUIRE(m.falling);
-    keepSwimMotionInFall(m, 4.72f, glm::vec2(2.0f, 0.0f));
-    CHECK(m.fallSpeed == Approx(4.72f));
-    CHECK(m.fallDir.x == Approx(1.0f));
-    CHECK(m.fallDir.y == Approx(0.0f).margin(1e-6f));
-    // The fall goes on across the ground, not straight down.
-    const float x0 = m.pos.x;
-    fallStep(m, 100, m.fallSpeed * 0.1f, m.fallDir, solid);
-    CHECK(m.pos.x - x0 == Approx(0.472f).margin(0.01f));
-    // No key: it drops where it is.
-    Mover still;
-    keepSwimMotionInFall(still, 0.0f, glm::vec2(1.0f, 0.0f));
-    CHECK(still.fallSpeed == 0.0f);
-    keepSwimMotionInFall(still, 4.72f, glm::vec2(0.0f));
-    CHECK(still.fallSpeed == 0.0f);
-}
-
 TEST_CASE("where a swim starts the fall it came in by is over (0x00989660 -> 0x00988490)", "[collision_swim]") {
     Mover m;
     startFallAt(m, kJumpSpeed);

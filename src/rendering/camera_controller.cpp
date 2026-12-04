@@ -708,20 +708,6 @@ glm::vec3 CameraController::moveFollowedCharacter(float /*deltaTime*/, FrameInpu
         if (!portSurfaceJump_) collision::updateSwimming(portMover_, liquidLevel, true, gravityDisabled_);
         const bool inWater = portMover_.swimming;
         portAscending_ = f.spaceHeld && !f.noAscendDescend;
-        const float swimSpeed =
-            (swimSpeedOverride_ > 0.0f && swimSpeedOverride_ < 100.0f && !std::isnan(swimSpeedOverride_))
-                ? swimSpeedOverride_ : f.speed * SWIM_SPEED_FACTOR;
-        const float swimBackSpeed = (swimBackSpeedOverride_ > 0.0f && swimBackSpeedOverride_ < 100.0f &&
-                                     !std::isnan(swimBackSpeedOverride_))
-                                        ? swimBackSpeedOverride_ : swimSpeed * 0.5f;
-        collision::SwimFlyKeys keys;
-        keys.forward = f.nowForward;
-        keys.backward = f.nowBackward;
-        keys.left = f.nowStrafeLeft;
-        keys.right = f.nowStrafeRight;
-        // Flags2 0x1 holds the rise and the dive (0x009898e0).
-        keys.rising = f.spaceHeld && !f.noAscendDescend;
-        keys.sinking = !keys.rising && f.xDown && !f.noAscendDescend;
 
         if (inWater) {
         // Where it starts to swim its fall is over (0x00989660 -> 0x00988490),
@@ -734,10 +720,24 @@ glm::vec3 CameraController::moveFollowedCharacter(float /*deltaTime*/, FrameInpu
         }
         swimming = true;
         jumpLocked_ = false;
+        const float swimSpeed =
+            (swimSpeedOverride_ > 0.0f && swimSpeedOverride_ < 100.0f && !std::isnan(swimSpeedOverride_))
+                ? swimSpeedOverride_ : f.speed * SWIM_SPEED_FACTOR;
+        const float swimBackSpeed = (swimBackSpeedOverride_ > 0.0f && swimBackSpeedOverride_ < 100.0f &&
+                                     !std::isnan(swimBackSpeedOverride_))
+                                        ? swimBackSpeedOverride_ : swimSpeed * 0.5f;
         // By its keys alone (0x00987b50): along its facing at its pitch, up
         // and down at the swim speed. A depth kept is a depth held - there is
         // no buoyancy, and one that logs in a yard under the surface drowns
         // there if nothing is pressed, as the server has it.
+        collision::SwimFlyKeys keys;
+        keys.forward = f.nowForward;
+        keys.backward = f.nowBackward;
+        keys.left = f.nowStrafeLeft;
+        keys.right = f.nowStrafeRight;
+        // Flags2 0x1 holds the rise and the dive (0x009898e0).
+        keys.rising = f.spaceHeld && !f.noAscendDescend;
+        keys.sinking = !keys.rising && f.xDown && !f.noAscendDescend;
         // The swim-up and swim-down keys held, which tilt the body 45
         // degrees as it swims (swim_pitch.hpp).
         swimRising_ = keys.rising;
@@ -756,20 +756,8 @@ glm::vec3 CameraController::moveFollowedCharacter(float /*deltaTime*/, FrameInpu
         } else {
         // Out of the water: the client starts a fall where the swimming
         // ended (0x0098bff0 -> 0x00988370, updateSwimming), so the step
-        // below is a fall's, not a walk's. That fall goes on across the
-        // ground as the swim's keys moved it (0x0098bff0 leaves +0x8c and
-        // +0x70 / +0x74 as they were): a swimmer pushed up a bank past the
-        // depth it stops swimming at lands further up it, not back in the
-        // water where it was (T634).
-        if (swimming) {
-            grounded = false;
-            if (portMover_.falling) {
-                glm::vec2 way(f.movement);
-                if (glm::dot(way, way) < 1e-6f && (keys.rising || keys.sinking)) way = glm::vec2(f.forward);
-                const float carry = keys.moves() ? collision::swimFlySpeed(keys, swimSpeed, swimBackSpeed) : 0.0f;
-                collision::keepSwimMotionInFall(portMover_, carry, way);
-            }
-        }
+        // below is a fall's, not a walk's.
+        if (swimming) grounded = false;
         swimming = false;
 
         // Taking off: space, on something allowed to fly. It climbs from the
