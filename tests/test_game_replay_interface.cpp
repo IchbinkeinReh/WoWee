@@ -6175,6 +6175,22 @@ TEST_CASE("TRAINER_UPDATE comes from what changes a trainer's services (0x00596b
     CHECK(updates(6));
 }
 
+// T626: GetContainerItemInfo (0x005d7a90) answers as its seventh value the
+// link GetContainerItemLink (0x005d7c80) answers - both 0x0061e3a0 - and as
+// its sixth 'lootable' the template's flag 0x4 (0x00707390: record +0x18).
+TEST_CASE("GetContainerItemInfo's link and lootable (0x005d7a90)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    carryForAuction(s, 0, 0x4000000000000B01ull, 7973, 1, 0x4);  // a clam
+    carryForAuction(s, 1, 0x4000000000000B02ull, 2589, 5);
+    s.handler().itemInfoCacheRef()[2589].quality = 9;  // past the colours
+    CHECK(ui.is("select(6, GetContainerItemInfo(0, 1)) == 1"));
+    CHECK(ui.is("select(6, GetContainerItemInfo(0, 2)) == nil"));
+    CHECK(ui.is("select(7, GetContainerItemInfo(0, 1)) == GetContainerItemLink(0, 1)"));
+    CHECK(ui.is("select(7, GetContainerItemInfo(0, 2)) == GetContainerItemLink(0, 2)"));
+}
+
 // T472: CanSendAuctionQuery (0x0059c740) asks the throttle alone - no open
 // auction house (0xc0f3e8) - so it answers 1 before any house was opened.
 TEST_CASE("CanSendAuctionQuery asks only the throttle (0x0059c740)", "[replay][interface]") {

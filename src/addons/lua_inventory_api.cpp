@@ -5086,6 +5086,33 @@ static int lua_GetContainerItemID(lua_State* L) {
     return 1;
 }
 
+// The link of a bag slot's item, as 0x0061e3a0 builds it for both
+// GetContainerItemLink and GetContainerItemInfo's seventh value.
+static std::string containerItemLink(game::GameHandler* gh, int container, int slot,
+                                     const game::ItemSlot& itemSlot) {
+    const auto* info = gh->getItemInfo(itemSlot.item.itemId);
+    std::string name = info ? info->name : ("Item #" + std::to_string(itemSlot.item.itemId));
+    uint32_t q = info ? info->quality : 0;
+    // The suffix is part of the name a player reads, and part of what the link
+    // says the item is. Both were dropped: a link to "Bracers of Arcane
+    // Protection" named plain bracers and carried a random-property id of zero,
+    // so anything reading the link back - a shift-click into chat, a comparison
+    // tooltip - described a different item from the one in the slot.
+    // The enchant on it goes in the link too, for the same reason the guild
+    // bank's does: a link written without one shows an enchanted item as plain.
+    // And it comes from the item object now, along with the gems in its sockets
+    // and the seed of its rolled property - the same block 0x0061e3a0 reads.
+    // The temporary enchant is deliberately out: an oil or a sharpening stone is
+    // not a property of the item, and the client has no slot for it in a link.
+    game::ItemLinkInstance inst =
+        gh->itemLinkInstance(containerSlotGuid(gh, container, slot));
+    const int32_t property = inst.randomPropertyId != 0 ? inst.randomPropertyId
+                                                        : itemSlot.item.randomPropertyId;
+    inst.randomPropertyId = property;
+    name = gh->itemNameWithProperty(name, property);
+    return game::itemChatLink(itemSlot.item.itemId, q, name, inst, gh->getPlayerLevel());
+}
+
 static int lua_GetContainerItemInfo(lua_State* L) {
     auto* gh = getGameHandler(L);
     int container = static_cast<int>(luaL_checknumber(L, 1));
@@ -5129,13 +5156,13 @@ static int lua_GetContainerItemInfo(lua_State* L) {
     constexpr uint32_t kItemFieldReadable = 0x200;
     const uint32_t pageText = itemSlot->item.pageTextId ? itemSlot->item.pageTextId : (info ? info->pageTextId : 0);
     luaPushOneOrNil(L, pageText != 0 || (gh->getItemFieldFlags(itemSlot->item.guid) & kItemFieldReadable));
-    luaPushOneOrNil(L, 0);  // lootable
-    // Build item link with quality color
-    std::string name = info ? info->name : ("Item #" + std::to_string(itemSlot->item.itemId));
-    uint32_t q = info ? info->quality : 0;
-
-    uint32_t qi = q < 8 ? q : 1u;
-    const std::string link = game::itemChatLink(itemSlot->item.itemId, qi, name, {}, gh->getPlayerLevel());
+    // lootable: the template's flag 0x4 (HAS_LOOT - clams, lockboxes). The
+    // accessor at item+0xd0 (0x00707390) answers the item cache record's
+    // +0x18, the template Flags; nil while the template is not known.
+    constexpr uint32_t kTemplateHasLoot = 0x4;
+    luaPushOneOrNil(L, info && (info->itemFlags & kTemplateHasLoot) != 0);
+    // The same link GetContainerItemLink answers (0x0061e3a0 in both, T626).
+    const std::string link = containerItemLink(gh, container, slot, *itemSlot);
     lua_pushstring(L, link.c_str());  // link
     return 7;
 }
@@ -5158,28 +5185,7 @@ static int lua_GetContainerItemLink(lua_State* L) {
 
     // An empty slot answers nothing (0x005d7c80).
     if (!itemSlot || itemSlot->empty()) { return 0; }
-    const auto* info = gh->getItemInfo(itemSlot->item.itemId);
-    std::string name = info ? info->name : ("Item #" + std::to_string(itemSlot->item.itemId));
-    uint32_t q = info ? info->quality : 0;
-    // The suffix is part of the name a player reads, and part of what the link
-    // says the item is. Both were dropped: a link to "Bracers of Arcane
-    // Protection" named plain bracers and carried a random-property id of zero,
-    // so anything reading the link back - a shift-click into chat, a comparison
-    // tooltip - described a different item from the one in the slot.
-    // The enchant on it goes in the link too, for the same reason the guild
-    // bank's does: a link written without one shows an enchanted item as plain.
-    // And it comes from the item object now, along with the gems in its sockets
-    // and the seed of its rolled property - the same block 0x0061e3a0 reads.
-    // The temporary enchant is deliberately out: an oil or a sharpening stone is
-    // not a property of the item, and the client has no slot for it in a link.
-    game::ItemLinkInstance inst =
-        gh->itemLinkInstance(containerSlotGuid(gh, container, slot));
-    const int32_t property = inst.randomPropertyId != 0 ? inst.randomPropertyId
-                                                        : itemSlot->item.randomPropertyId;
-    inst.randomPropertyId = property;
-    name = gh->itemNameWithProperty(name, property);
-    const std::string link = game::itemChatLink(itemSlot->item.itemId, q, name,
-                                                inst, gh->getPlayerLevel());
+    const std::string link = containerItemLink(gh, container, slot, *itemSlot);
     lua_pushstring(L, link.c_str());
     return 1;
 }
