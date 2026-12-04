@@ -149,6 +149,25 @@ constexpr bool kitSoundOwnVoice(bool kitHasModels, bool soundLoops, bool onListe
     return kitHasModels ? (onListener || onMover) : (onMover && !soundLoops);
 }
 
+/// SpellVisual Flags 0x10: 0x00745230 gives the visual's effects flag
+/// 0x200000, which keeps their sound at the unit (0x006f9840).
+inline constexpr uint32_t kVisualFlagSoundAtUnit = 0x10;
+/// The listener's volume share of a kit sound played there (0x006f9840:
+/// 0x3f266666).
+inline constexpr float kKitSoundListenerVolume = 0.65f;
+
+/// Whether a kit's sound plays where the listener is, with no position, at
+/// kKitSoundListenerVolume (0x006f9840): a one-shot the kit's effect plays
+/// (the kit has a model) on the listener object's unit (0x007450b0) while
+/// Sound_ListenerAtCharacter is on, unless the visual's Flags 0x10 keep it at
+/// the unit. A kit without a model plays through the unit (0x006f7e40),
+/// which has no such branch.
+constexpr bool kitSoundAtListener(bool kitHasModels, bool soundLoops, bool onListener, bool listenerAtCharacter,
+                                  uint32_t visualFlags) {
+    return kitHasModels && !soundLoops && onListener && listenerAtCharacter &&
+           (visualFlags & kVisualFlagSoundAtUnit) == 0;
+}
+
 /// One-shot timing (0x00744870): when a model's Stand has run once it plays
 /// its Decay, where it has one, and goes when that ends.
 struct OnceTiming {

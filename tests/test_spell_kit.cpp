@@ -221,6 +221,18 @@ TEST_CASE("0x00745230 sounds every kit it plays, looping only for some", "[spell
     CHECK_FALSE(sk::kitSoundOwnVoice(true, false, false, false));
     CHECK_FALSE(sk::kitSoundOwnVoice(false, false, true, false));
     CHECK_FALSE(sk::kitSoundOwnVoice(false, true, false, true));
+    // 0x006f9840: a one-shot of a kit with a model on the listener object's
+    // unit, Sound_ListenerAtCharacter on, plays at the listener at 0.65 -
+    // not where the visual's Flags 0x10 keep it at the unit, not a loop, not
+    // a kit without a model (0x006f7e40), not another unit, not with the CVar off.
+    CHECK(sk::kitSoundAtListener(true, false, true, true, 0));
+    CHECK(sk::kitSoundAtListener(true, false, true, true, 0x20));
+    CHECK_FALSE(sk::kitSoundAtListener(true, false, true, true, sk::kVisualFlagSoundAtUnit));
+    CHECK_FALSE(sk::kitSoundAtListener(true, true, true, true, 0));
+    CHECK_FALSE(sk::kitSoundAtListener(false, false, true, true, 0));
+    CHECK_FALSE(sk::kitSoundAtListener(true, false, false, true, 0));
+    CHECK_FALSE(sk::kitSoundAtListener(true, false, true, false, 0));
+    CHECK(sk::kKitSoundListenerVolume == Catch::Approx(0.65f));
 }
 
 TEST_CASE("a kit's models play once, repeat for the cast, or hold for the aura", "[spell_kit]") {

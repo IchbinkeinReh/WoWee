@@ -786,8 +786,13 @@ private:
     /// with; its handle comes back for that. Anywhere else the entry is unheard
     /// rather than left running, and a one-shot plays out on its own: both give
     /// back 0.
+    ///
+    /// `visualId` is the spell visual the kit belongs to (0: none known); its
+    /// Flags 0x10 keeps the listener branch of spell_kit::kitSoundAtListener off.
     uint32_t playKitSound(const KitRecord& kit, spell_kit::KitType type, uint32_t renderInstanceId,
-                          const glm::vec3& position, bool holds = false);
+                          const glm::vec3& position, bool holds = false, uint32_t visualId = 0);
+    /// SpellVisual Flags (castColumns_.flags) of a visual, 0 where unknown.
+    uint32_t visualFlags(uint32_t visualId);
     float kitSoundVolumeScale_ = 1.0f;  ///< The settings' "Spells" balance
     /// A kit's looping sound the caller holds only for a while: a precast
     /// kit's, for its cast's time. 3.3.5a's visuals give 1775 of them.

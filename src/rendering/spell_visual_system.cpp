@@ -777,7 +777,8 @@ std::vector<SpellVisualSystem::KitModelInstance> SpellVisualSystem::playKitOnUni
     // an area kit's at a place has no end here at all and stays unheard. A
     // state or channel kit's sound its aura holds, its own way.
     if (const uint32_t handle = playKitSound(kit, type, renderInstanceId, place ? *place : position,
-                                             type == spell_kit::KitType::Precast);
+                                             type == spell_kit::KitType::Precast,
+                                             spellId != 0 && spellVisualResolver_ ? spellVisualResolver_(spellId) : 0u);
         handle != 0)
         heldKitSounds_.push_back(
             {.handle = handle, .endsMs = colourClockMs_ + castTimeMs, .renderInstanceId = renderInstanceId});
@@ -816,15 +817,39 @@ void SpellVisualSystem::playSoundEntry(uint32_t soundId, const glm::vec3& worldP
     playKitSound(kit, spell_kit::KitType::Cast, 0, worldPosition, /*holds=*/false);
 }
 
+uint32_t SpellVisualSystem::visualFlags(uint32_t visualId) {
+    if (visualId == 0) return 0;
+    if (!spellVisualDbcLoaded_) loadSpellVisualDbc();
+    const auto row = visualRows_.find(visualId);
+    if (row == visualRows_.end() || castColumns_.flags >= row->second.size()) return 0;
+    return static_cast<uint32_t>(row->second[castColumns_.flags]);
+}
+
 uint32_t SpellVisualSystem::playKitSound(const KitRecord& kit, spell_kit::KitType type, uint32_t renderInstanceId,
-                                         const glm::vec3& position, bool holds) {
+                                         const glm::vec3& position, bool holds, uint32_t visualId) {
     const LoadedSound* sound = kit.soundId ? soundEntry(kit.soundId) : nullptr;
     if (!sound) return 0;
     const bool loops = spell_kit::kitSoundLoops(type, sound->loops, renderInstanceId);
     if (loops && !holds) return 0;  // Nothing here would stop it again with the kit.
-    const bool own = spell_kit::kitSoundOwnVoice(!kit.models.empty(), loops, instanceIsListener(renderInstanceId),
+    const bool onListener = instanceIsListener(renderInstanceId);
+    const bool own = spell_kit::kitSoundOwnVoice(!kit.models.empty(), loops, onListener,
                                                  instanceIsMover(renderInstanceId));
     const int priority = own ? audio::voice_priority::kActiveMover : audio::voice_priority::kDefault;
+    // 0x006f9840: the kit's effect on the listener object's unit, with
+    // Sound_ListenerAtCharacter on, plays a one-shot where the listener is,
+    // with no position, at 0.65 of its volume - unless the visual's Flags 0x10
+    // keep it at the unit. No position, so nothing near is asked about either.
+    if (onListener &&
+        spell_kit::kitSoundAtListener(!kit.models.empty(), loops, onListener,
+                                      addons::storedCVarValue("Sound_ListenerAtCharacter", "1") != "0",
+                                      visualFlags(visualId))) {
+        const float base = sound->volume * kitSoundVolumeScale_ * spell_kit::kKitSoundListenerVolume;
+        const float volume = audio::sound_entry::volumeForFlags(sound->flags, base, swingDraw());
+        const float pitch = audio::sound_entry::pitchForFlags(sound->flags, swingDraw());
+        audio::AudioEngine::instance().playSound2D(sound->data, volume, pitch, audio::Channel::Effects,
+                                                   audio::PlayLimit::None, priority);
+        return 0;
+    }
     const float base = sound->volume * kitSoundVolumeScale_;
     // And what the row asks the play to swing (audio/sound_entry.hpp) - the
     // impact and encounter one-offs of those Flags are spell sounds as often as
@@ -2038,7 +2063,7 @@ void SpellVisualSystem::askAuraKitSound(AuraKit& aura, const KitRecord& kit, uin
                                         const glm::vec3& unitPos) {
     if (aura.soundAsked) return;
     aura.soundAsked = true;
-    aura.soundHandle = playKitSound(kit, spell_kit::KitType::State, instance, unitPos, /*holds=*/true);
+    aura.soundHandle = playKitSound(kit, spell_kit::KitType::State, instance, unitPos, /*holds=*/true, aura.visualId);
 }
 
 void SpellVisualSystem::setUnitAuraSlot(uint64_t unitGuid, uint32_t slot, uint32_t spellId, uint64_t casterGuid) {
