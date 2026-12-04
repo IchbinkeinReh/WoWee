@@ -533,6 +533,10 @@ public:
     /// Off where the device samples no BC formats.
     void setTextureCompression(bool on) { textureCompression_ = on; }
     [[nodiscard]] bool textureCompressionActive() const;
+    /// Whether a texture at this key (lower case, back slashes) takes the
+    /// magenta colour key, which edits its pixels - so it is never uploaded
+    /// in its file's own blocks. Any thread.
+    [[nodiscard]] static bool takesMagentaKey(const std::string& normalizedKey);
 
     void setModelEvictable(uint32_t modelId, bool evictable) {
         if (evictable) {

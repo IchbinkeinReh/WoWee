@@ -1091,6 +1091,11 @@ VkTexture* CharacterRenderer::loadTexture(const std::string& path, uint32_t texF
     if (keepBlocks && blpImage.isValid() && !blpImage.isBlockCompressed()) {
         blpImage = pipeline::BLPImage{};  // decoded by a worker: read the blocks instead
     }
+    // The creature worker reads blocks when compression was on at its launch
+    // (EntitySpawner); switched off since, or magenta-keyed after all: decode.
+    if (!keepBlocks && blpImage.isValid() && blpImage.isBlockCompressed()) {
+        blpImage = pipeline::BLPImage{};
+    }
     if (!blpImage.isValid()) {
         blpImage = assetManager->loadTexture(key, keepBlocks);
     }
@@ -1482,6 +1487,7 @@ VkTexture* CharacterRenderer::compositeTextures(const std::vector<std::string>& 
             predecodedBLPCache_->erase(pit);
         }
     }
+    if (base.isBlockCompressed()) base = pipeline::BLPImage{};  // blocks cannot be blitted
     if (!base.isValid()) base = assetManager->loadTexture(layerPaths[0]);
     if (!base.isValid()) {
         core::Logger::getInstance().warning("Composite: failed to load base layer: ", layerPaths[0]);
@@ -1547,6 +1553,7 @@ VkTexture* CharacterRenderer::compositeTextures(const std::vector<std::string>& 
                 predecodedBLPCache_->erase(pit);
             }
         }
+        if (overlay.isBlockCompressed()) overlay = pipeline::BLPImage{};  // blocks cannot be blitted
         if (!overlay.isValid()) overlay = assetManager->loadTexture(layerPaths[layer]);
         if (!overlay.isValid()) {
             core::Logger::getInstance().warning("Composite: FAILED to load overlay: ",
@@ -1719,6 +1726,10 @@ VkTexture* CharacterRenderer::compositeTextures(const std::vector<std::string>& 
     return texPtr;
 }
 
+bool CharacterRenderer::takesMagentaKey(const std::string& normalizedKey) {
+    return shouldApplyMagentaKey(normalizedKey);
+}
+
 bool CharacterRenderer::textureCompressionActive() const {
     return textureCompression_ && vkCtx_ && vkCtx_->isBlockCompressionSupported();
 }
@@ -1823,6 +1834,7 @@ VkTexture* CharacterRenderer::compositeWithRegions(const std::string& basePath,
             predecodedBLPCache_->erase(pit);
         }
     }
+    if (base.isBlockCompressed()) base = pipeline::BLPImage{};  // blocks cannot be blitted
     if (!base.isValid()) base = assetManager->loadTexture(basePath);
     if (!base.isValid()) {
         return whiteTexture_.get();
@@ -1906,6 +1918,7 @@ VkTexture* CharacterRenderer::compositeWithRegions(const std::string& basePath,
                 predecodedBLPCache_->erase(pit);
             }
         }
+        if (overlay.isBlockCompressed()) overlay = pipeline::BLPImage{};  // blocks cannot be blitted
         if (!overlay.isValid()) overlay = assetManager->loadTexture(ul);
         if (!overlay.isValid()) continue;
         applyMagentaKeyIfNeeded(overlay, ul);
@@ -1987,6 +2000,7 @@ VkTexture* CharacterRenderer::compositeWithRegions(const std::string& basePath,
                 predecodedBLPCache_->erase(pit);
             }
         }
+        if (overlay.isBlockCompressed()) overlay = pipeline::BLPImage{};  // blocks cannot be blitted
         if (!overlay.isValid()) overlay = assetManager->loadTexture(rl.second);
         if (!overlay.isValid()) {
             core::Logger::getInstance().warning("compositeWithRegions: failed to load ", rl.second);

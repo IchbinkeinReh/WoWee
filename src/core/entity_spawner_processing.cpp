@@ -418,6 +418,16 @@ void EntitySpawner::processCreatureSpawnQueue(bool unlimited) {
 
             // Collect display skin texture paths for background pre-decode
             std::vector<std::string> displaySkinPaths;
+            size_t directSkinCount = 0;
+            // With texture compression on, CharacterRenderer::loadTexture
+            // uploads a file's own BC blocks and threw a worker's decoded
+            // pixels away (reading the file again on this thread). The worker
+            // reads the blocks itself for what is uploaded directly - never a
+            // magenta-keyed path or a composite input, which need pixels.
+            const bool workerBlocks = [this] {
+                auto* cr = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+                return cr && cr->textureCompressionActive();
+            }();
             {
                 auto itDD = displayDataMap_.find(s.displayId);
                 if (itDD != displayDataMap_.end()) {
@@ -451,6 +461,9 @@ void EntitySpawner::processCreatureSpawnQueue(bool unlimited) {
                     resolveForAsync(itDD->second.skin1);
                     resolveForAsync(itDD->second.skin2);
                     resolveForAsync(itDD->second.skin3);
+                    // Those three go up as they are; what follows (the humanoid
+                    // bake, CharSections, equipment regions) is composited.
+                    directSkinCount = displaySkinPaths.size();
 
                     // Pre-decode humanoid NPC textures (bake, skin, face, underwear, hair, equipment)
                     if (itDD->second.extraDisplayId != 0) {
@@ -532,7 +545,8 @@ void EntitySpawner::processCreatureSpawnQueue(bool unlimited) {
 
             AsyncCreatureLoad load;
             load.future = std::async(std::launch::async,
-                [am, m2Path, modelId, s, skinPaths = std::move(displaySkinPaths)]() -> PreparedCreatureModel {
+                [am, m2Path, modelId, s, skinPaths = std::move(displaySkinPaths), directSkinCount,
+                 workerBlocks]() -> PreparedCreatureModel {
                     PreparedCreatureModel result;
                     result.guid = s.guid;
                     result.displayId = s.displayId;
@@ -601,20 +615,23 @@ void EntitySpawner::processCreatureSpawnQueue(bool unlimited) {
                         std::transform(texKey.begin(), texKey.end(), texKey.begin(),
                                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
                         if (result.predecodedTextures.find(texKey) != result.predecodedTextures.end()) continue;
-                        auto blp = am->loadTexture(texKey);
+                        auto blp = am->loadTexture(
+                            texKey, workerBlocks && !rendering::CharacterRenderer::takesMagentaKey(texKey));
                         if (blp.isValid()) {
                             result.predecodedTextures[texKey] = std::move(blp);
                         }
                     }
 
                     // Pre-decode display skin textures (skin1/skin2/skin3 from CreatureDisplayInfo)
-                    for (const auto& sp : skinPaths) {
-                        std::string key = sp;
+                    for (size_t i = 0; i < skinPaths.size(); ++i) {
+                        std::string key = skinPaths[i];
                         std::replace(key.begin(), key.end(), '/', '\\');
                         std::transform(key.begin(), key.end(), key.begin(),
                                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
                         if (result.predecodedTextures.count(key)) continue;
-                        auto blp = am->loadTexture(key);
+                        const bool blocks = workerBlocks && i < directSkinCount &&
+                                            !rendering::CharacterRenderer::takesMagentaKey(key);
+                        auto blp = am->loadTexture(key, blocks);
                         if (blp.isValid()) {
                             result.predecodedTextures[key] = std::move(blp);
                         }
