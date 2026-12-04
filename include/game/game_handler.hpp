@@ -3791,7 +3791,8 @@ public:
     const GossipMessageData& getCurrentGossip() const;
     /// The gossip tables the Lua calls read (QuestHandler::gossipTables).
     const GossipMessageData& gossipTables() const;
-    const std::string& getNpcText(uint32_t textId) const;
+    /// GetGossipText's buffer (QuestHandler::gossipText).
+    const std::string& gossipText() const;
     /// What a quest giver says over its list of quests, when the window came
     /// from SMSG_QUESTGIVER_QUEST_LIST rather than from gossip.
     const std::string& getQuestGreeting() const;

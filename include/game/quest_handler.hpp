@@ -77,7 +77,10 @@ public:
     /// world (0x0058ab20); the window's close, SMSG_GOSSIP_COMPLETE and a quest
     /// giver's list leave them.
     [[nodiscard]] const GossipMessageData& gossipTables() const { return gossipTables_; }
-    [[nodiscard]] const std::string& getNpcText(uint32_t textId) const;
+    /// GetGossipText's buffer (0x00c00ef0): the text the last gossip window
+    /// shown was written with - tokens and language applied - kept after the
+    /// window closes and never emptied.
+    [[nodiscard]] const std::string& gossipText() const { return gossipText_; }
     /// What a quest giver says over its list of quests, from
     /// SMSG_QUESTGIVER_QUEST_LIST. Empty when the window came from gossip
     /// instead, which carries its text as an npc-text id rather than inline.
@@ -626,9 +629,13 @@ private:
 
     // NPC gossip text cache (textId → its eight options)
     std::unordered_map<uint32_t, npc_text::NpcText> npcTextCache_;
-    /// The greeting option chosen for the window now open (0x0058ac30).
+    /// The greeting option last chosen (0x0058ac30), as written to 0x00c00ef0.
     std::string gossipText_;
-    void chooseGossipText();
+    /// 0x0058ac30: false when the text has no option to show - the window
+    /// is then let go (0x0058a550(0)) and not shown.
+    bool chooseGossipText();
+    /// GOSSIP_SHOW for the window's text, or its close when there is none.
+    void showGossipWithText();
     /// 0x0071a260 on a quest giver that is a unit (and, without
     /// `playersToo`, not a player).
     void queueGiverEmotes(uint64_t guid, const std::vector<DialogEmote>& emotes, bool playersToo);

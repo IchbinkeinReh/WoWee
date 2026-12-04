@@ -271,6 +271,10 @@ public:
     /// tags and separators kept, at the player's skill in it (0x006e0640)
     /// when `withSkill`, else at none. Language 0 is the text as it is.
     std::string pageInLanguage(uint32_t language, const std::string& text, bool withSkill);
+    /// The gossip window's text in its option's `language` as 0x0058ac30
+    /// writes it: 0x00505930 at the player's skill in it (0x006e0640), what
+    /// lies between words kept, a <...> not. Language 0 is the text as it is.
+    std::string gossipInLanguage(uint32_t language, const std::string& text);
 
 private:
     std::string motd_;

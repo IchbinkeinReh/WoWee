@@ -3,6 +3,7 @@
 #include "ui/framexml_takeover.hpp"
 #include "game/item_text.hpp"
 #include "game/quest_handler.hpp"
+#include "game/chat_handler.hpp"
 #include "game/text_tokens.hpp"
 #include "game/quest_query_layout.hpp"
 #include "game/game_handler.hpp"
@@ -2528,10 +2529,7 @@ void QuestHandler::handleGossipMessage(network::Packet& packet) {
         }
     }
 
-    if (!gossipShowAwaitingText_) {
-        chooseGossipText();
-        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("GOSSIP_SHOW", {});
-    }
+    if (!gossipShowAwaitingText_) showGossipWithText();
     owner_.closeVendor(); // Close vendor if gossip opens
 
     // Classify gossip quests and update quest log + overhead NPC markers.
@@ -2759,9 +2757,18 @@ void QuestHandler::handleNpcTextUpdate(network::Packet& packet) {
     // the greeting is drawn on a first visit as on every later one.
     if (gossipWindowOpen_ && gossipShowAwaitingText_ && currentGossip_.titleTextId == textId) {
         gossipShowAwaitingText_ = false;
-        chooseGossipText();
-        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("GOSSIP_SHOW", {});
+        showGossipWithText();
     }
+}
+
+void QuestHandler::showGossipWithText() {
+    if (chooseGossipText()) {
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("GOSSIP_SHOW", {});
+        return;
+    }
+    // "Missing gossip text!": 0x0058a550(0) - the gossip let go, GOSSIP_CLOSED,
+    // and no GOSSIP_SHOW; the tables stay as the message wrote them.
+    closeGossip();
 }
 
 // 0x0058ac30, each time the gossip window is shown: one of the greeting's
@@ -2769,11 +2776,15 @@ void QuestHandler::handleNpcTextUpdate(network::Packet& packet) {
 // female unit (UNIT_FIELD_BYTES_0 byte 2 == 1) and the male one for any
 // other unit; anything that is not a unit takes the male text unless the
 // first option has none. No option with text is "Missing gossip text!" and
-// an empty window.
-void QuestHandler::chooseGossipText() {
-    gossipText_.clear();
+// no window (false). The chosen text is written to 0x00c00ef0 once, here:
+// its tokens first (0x00579590), then the option's language (0x00505930) -
+// and nothing empties that buffer, so GetGossipText still answers it after
+// the window has closed.
+bool QuestHandler::chooseGossipText() {
     const auto it = npcTextCache_.find(currentGossip_.titleTextId);
-    if (it == npcTextCache_.end()) return;
+    // Not cached: WoWee shows the window without a text (12340 waits on the
+    // npc cache's answer, which the server always gives).
+    if (it == npcTextCache_.end()) return true;
     const auto entity = owner_.getEntityManager().getEntity(currentGossip_.npcGuid);
     const bool isUnit = entity && entity->isUnit();
     uint8_t gender = 0;
@@ -2787,13 +2798,16 @@ void QuestHandler::chooseGossipText() {
     const int chosen = npc_text::choose(it->second, col, roll(rng));
     if (chosen < 0) {
         LOG_WARNING("Missing gossip text! (", currentGossip_.titleTextId, ")");
-        return;
+        return false;
     }
     const auto& option = it->second.options[static_cast<size_t>(chosen)];
-    gossipText_ = option.text[static_cast<size_t>(col)];
     // The option's emotes, played by the unit spoken to (0x0058ac30 ->
     // 0x007207c0 -> 0x0071a260).
     if (isUnit) owner_.queueDialogEmotes(currentGossip_.npcGuid, npc_text::optionEmotes(option));
+    std::string text = resolveTextTokens(option.text[static_cast<size_t>(col)], owner_);
+    if (auto* chat = owner_.getChatHandler()) text = chat->gossipInLanguage(option.language, text);
+    gossipText_ = std::move(text);
+    return true;
 }
 
 void QuestHandler::queueGiverEmotes(uint64_t guid, const std::vector<DialogEmote>& emotes, bool playersToo) {
@@ -2803,17 +2817,6 @@ void QuestHandler::queueGiverEmotes(uint64_t guid, const std::vector<DialogEmote
     if (!giver || !giver->isUnit()) return;
     if (!playersToo && giver->getType() == ObjectType::PLAYER) return;
     owner_.queueDialogEmotes(guid, emotes);
-}
-
-const std::string& QuestHandler::getNpcText(uint32_t textId) const {
-    static const std::string empty;
-    if (gossipWindowOpen_ && textId == currentGossip_.titleTextId) return gossipText_;
-    auto it = npcTextCache_.find(textId);
-    if (it == npcTextCache_.end()) return empty;
-    for (const auto& o : it->second.options)
-        for (const auto& t : o.text)
-            if (!t.empty()) return t;
-    return empty;
 }
 
 void QuestHandler::refreshQuestPois() {

@@ -7215,7 +7215,11 @@ TEST_CASE("creature, object, quest, npc and page answers are kept between runs",
         const auto* quest = s.handler().questCacheRecord(kQuest);
         REQUIRE(quest != nullptr);
         CHECK(quest->title == "Die Probe");
-        CHECK(s.handler().getNpcText(kText) == "Seid gegruesst.");
+        wowee::network::Packet gossip(wowee::game::wireOpcode(Opcode::SMSG_GOSSIP_MESSAGE));
+        gossip.writeUInt64(kSomeGuid);
+        for (uint32_t v : {0u, kText, 0u, 0u}) gossip.writeUInt32(v);
+        s.receive(gossip);
+        CHECK(s.handler().gossipText() == "Seid gegruesst.");
         CHECK(std::find(events.begin(), events.end(), "ITEM_TEXT_READY") != events.end());
 
         // Ones not kept are asked for.
@@ -7395,4 +7399,42 @@ TEST_CASE("the original client's creature, object and quest caches answer throug
     CHECK(s.sent().of(Opcode::CMSG_QUEST_QUERY).empty());
     CHECK(answered > 0);
     fs::remove_all(dir, ec);
+}
+
+// 0x0058ac30: the gossip text is written once, as the window is shown, into a
+// buffer nothing empties (0x00c00ef0, which GetGossipText 0x0058a900 reads);
+// a text with no option to show is "Missing gossip text!" and 0x0058a550(0) -
+// the gossip let go (GOSSIP_CLOSED), never shown.
+TEST_CASE("the gossip text outlives its window, and a missing one shows none", "[replay][playtest]") {
+    Session s;
+    spawnPlayer(s);
+    std::vector<std::string> events;
+    s.handler().setAddonEventCallback(
+        [&](const std::string& name, const std::vector<std::string>&) { events.push_back(name); });
+    const auto count = [&](const char* name) { return std::count(events.begin(), events.end(), name); };
+    constexpr uint32_t kText = 4711, kEmpty = 4712;
+    s.receive(wdbNpcTextAnswer(kText, "Seid gegruesst."));
+    s.receive(wdbNpcTextAnswer(kEmpty, ""));
+    const auto gossipWith = [](uint32_t textId) {
+        wowee::network::Packet gossip(wowee::game::wireOpcode(Opcode::SMSG_GOSSIP_MESSAGE));
+        gossip.writeUInt64(kGiver);
+        for (uint32_t v : {0u, textId, 0u, 0u}) gossip.writeUInt32(v);
+        return gossip;
+    };
+
+    s.receive(gossipWith(kText));
+    CHECK(count("GOSSIP_SHOW") == 1);
+    CHECK(s.handler().gossipText() == "Seid gegruesst.");
+    s.handler().closeGossip();
+    CHECK(count("GOSSIP_CLOSED") == 1);
+    CHECK(s.handler().gossipText() == "Seid gegruesst.");
+
+    events.clear();
+    s.receive(gossipWith(kEmpty));
+    CHECK(count("GOSSIP_SHOW") == 0);
+    CHECK(count("GOSSIP_CLOSED") == 1);
+    CHECK_FALSE(s.handler().isGossipWindowOpen());
+    // The buffer keeps the last text written.
+    CHECK(s.handler().gossipText() == "Seid gegruesst.");
+    s.handler().setAddonEventCallback({});
 }

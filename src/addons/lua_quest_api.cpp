@@ -4685,11 +4685,12 @@ static int lua_GetRewardText(lua_State* L) {
 
 // GetGossipText() → the body of the gossip window (0x0058a900: the buffer
 // 0x00c00ef0 the last gossip's text was written to, never cleared - it
-// outlives the window and a quest giver's list after it).
+// outlives the window and a quest giver's list after it). Pushed as it is:
+// its tokens and language were applied when it was written (0x0058ac30).
 static int lua_GetGossipText(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh) { lua_pushstring(L, ""); return 1; }
-    return pushQuestText(L, &gh->getNpcText(gh->gossipTables().titleTextId));
+    lua_pushstring(L, gh ? gh->gossipText().c_str() : "");
+    return 1;
 }
 
 // GetRewardMoney() → coin the quest pays out.

@@ -929,6 +929,14 @@ std::string ChatHandler::pageInLanguage(uint32_t language, const std::string& te
     return inLanguage(language, text, comprehension, true, true);
 }
 
+std::string ChatHandler::gossipInLanguage(uint32_t language, const std::string& text) {
+    // 0x0058ac30 -> 0x00505930(language, skill, text, 0x00c00ef0, 0x800, 0, 1).
+    if (language == 0 || !owner_.getEntityManager().getEntity(owner_.getPlayerGuid())) return text;
+    const uint32_t comprehension = languageComprehension(language);
+    if (comprehension > 299) return text;
+    return inLanguage(language, text, comprehension, false, true);
+}
+
 std::string ChatHandler::inLanguage(uint32_t language, const std::string& text, uint32_t comprehension,
                                     bool keepTags, bool keepSeparators) {
     if (!languageWordsLoaded_) {

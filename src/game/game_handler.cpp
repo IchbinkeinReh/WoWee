@@ -7181,9 +7181,9 @@ const QuestFrameRewards& GameHandler::questFrameRewards() const {
     static const QuestFrameRewards none;
     return questHandler_ ? questHandler_->questFrameRewards() : none;
 }
-const std::string& GameHandler::getNpcText(uint32_t textId) const {
+const std::string& GameHandler::gossipText() const {
     static const std::string empty;
-    if (questHandler_) return questHandler_->getNpcText(textId);
+    if (questHandler_) return questHandler_->gossipText();
     return empty;
 }
 bool GameHandler::isQuestDetailsOpen() {
