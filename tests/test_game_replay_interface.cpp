@@ -4341,6 +4341,45 @@ TEST_CASE("a merchant's stock packets name its rows by number", "[replay][interf
     CHECK(ui.is("GetCursorInfo() == nil"));
 }
 
+// The buyback ring reaches the merchant window through ONE watch over its
+// twelve prices and twelve timestamps (0x00585f60, registered 4, 0x1074, 0x60
+// at 00580000.c:4112): a sale's update block - the ring slot's guid, price and
+// timestamp together - raises MERCHANT_UPDATE once (TESTER b9, V909 (d): twice).
+TEST_CASE("a sale's buyback ring raises MERCHANT_UPDATE once", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    auto& gh = s.handler();
+    wowee::network::Packet list(wowee::game::wireOpcode(Opcode::SMSG_LIST_INVENTORY));
+    list.writeUInt64(0xF130000000000103ull);
+    list.writeUInt8(1);
+    for (uint32_t v : {1u, 2901u, 100u, 5u, 10u, 0u, 1u, 0u}) list.writeUInt32(v);
+    s.receive(list);
+    constexpr uint64_t kWater = 0x4000000000000a01ull;
+    constexpr uint32_t kWaterEntry = 159;
+    s.receive(UpdateObject().create(kWater, wowee::game::ObjectType::ITEM,
+                                    {{UF::OBJECT_FIELD_ENTRY, kWaterEntry}, {UF::ITEM_FIELD_STACK_COUNT, 5}}));
+    auto& water = gh.itemInfoCacheRef()[kWaterEntry];
+    water.entry = kWaterEntry;
+    water.valid = true;
+    water.name = "Refreshing Spring Water";
+    ui.run("updates = 0 local f = CreateFrame('Frame') f:RegisterEvent('MERCHANT_UPDATE') "
+           "f:SetScript('OnEvent', function() updates = updates + 1 end)");
+    const uint16_t bankBags = wowee::game::fieldIndex(UF::PLAYER_FIELD_BANKBAG_SLOT_1);
+    const uint16_t price = wowee::game::fieldIndex(UF::PLAYER_FIELD_BUYBACK_PRICE_1);
+    const uint16_t stamp = wowee::game::fieldIndex(UF::PLAYER_FIELD_BUYBACK_TIMESTAMP_1);
+    REQUIRE(bankBags != 0xFFFF);
+    REQUIRE(price != 0xFFFF);
+    REQUIRE(stamp != 0xFFFF);
+    const uint16_t ring = static_cast<uint16_t>(bankBags + 7 * 2);   // after the seven bank bags
+    s.receive(UpdateObject().valuesAt(Session::kPlayerGuid,
+                                      {{ring, static_cast<uint32_t>(kWater)},
+                                       {static_cast<uint16_t>(ring + 1), static_cast<uint32_t>(kWater >> 32)},
+                                       {price, 5},
+                                       {stamp, 1000}}));
+    CHECK(ui.is("updates == 1 and GetNumBuybackItems() == 1"));
+}
+
 // CloseTradeSkill (0x005da8b0) raises TRADE_SKILL_CLOSE whether or not a
 // trade skill window is open.
 TEST_CASE("CloseTradeSkill says the window closed each time (0x005da8b0)", "[replay][interface]") {

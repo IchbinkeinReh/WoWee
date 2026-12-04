@@ -1390,7 +1390,10 @@ private:
     uint32_t pendingBuyItemId_ = 0;
     uint32_t pendingBuyItemSlot_ = 0;
 
-    void reconcileBuybackSlots();
+    /// `notify`: raise MERCHANT_UPDATE when the rows changed. False from a
+    /// field update of a layout with the ring's prices / timestamps, whose
+    /// one watch (entity_controller, 12340's 0x00585f60) raises it already.
+    void reconcileBuybackSlots(bool notify = true);
 
     /// Tell the merchant window its buyback list changed.
     ///

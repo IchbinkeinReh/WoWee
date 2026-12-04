@@ -2185,7 +2185,7 @@ bool inBuybackRing(uint32_t wireSlot) {
     return wireSlot >= kBuybackWireSlotStart && wireSlot < kBuybackWireSlotEnd;
 }
 
-void InventoryHandler::reconcileBuybackSlots() {
+void InventoryHandler::reconcileBuybackSlots(bool notify) {
     // What the list looked like before, so this can say whether it changed.
     // The server owns the ring, and this is where a sale becomes a real
     // buyback row and where a purchase takes one away - both of which the
@@ -2293,7 +2293,7 @@ void InventoryHandler::reconcileBuybackSlots() {
     std::vector<std::pair<uint64_t, uint32_t>> after;
     after.reserve(buybackItems_.size());
     for (const auto& item : buybackItems_) after.emplace_back(item.itemGuid, item.wireSlot);
-    if (after != before) notifyBuybackChanged();
+    if (notify && after != before) notifyBuybackChanged();
 }
 
 uint32_t InventoryHandler::buybackFieldPrice(uint32_t wireSlot) const {
@@ -8591,7 +8591,12 @@ bool InventoryHandler::applyInventoryFields(const FlatFieldMap& fields, bool ini
     if (!initial) {
         for (const auto& [slot, before] : slotChanges) slotItemChanged(before, *slot);
     }
-    if (buybackSlotsChanged) reconcileBuybackSlots();
+    // MERCHANT_UPDATE for the ring comes from 12340's one watch over its
+    // prices and timestamps (0x00585f60, registered 4, 0x1074, 0x60 at
+    // 00580000.c:4112), raised by entity_controller for this same block - a
+    // sale was told twice when this said it as well (TESTER b9, V909 (d)). A
+    // layout without those fields has no such watch: the rows say it here.
+    if (buybackSlotsChanged) reconcileBuybackSlots(/*notify=*/buybackPriceBase == 0xFFFF);
     // 0x005d9960, run by each bag slot field's callback (0x005d9b40): a slot
     // whose bag is not the one it held says BAG_CLOSED with the bag's number
     // (worn bags 1-4, bank bags 5-11) for the bag that left - taken off, put
