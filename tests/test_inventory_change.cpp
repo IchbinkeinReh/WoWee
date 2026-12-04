@@ -62,6 +62,54 @@ TEST_CASE("what is worn is the character's, with no bag", "[inventory_change]") 
     const InventoryChange c = inventoryChange(carrying(), now);
     CHECK(c.worn);
     CHECK(c.bagNumbers().empty());
+    // The 3.3.5 layout: a slot change never says "player" - the item's own
+    // handlers (placeOfItem) and the visible items (0x0060c260) do.
+    CHECK_FALSE(inventoryChange(carrying(), now, true).worn);
+}
+
+TEST_CASE("a bag's contents moving says no 'player' (V889 (b))", "[inventory_change]") {
+    // Worn bag -> backpack, backpack -> worn bag, within a worn bag: only the
+    // slot fields change (0x005d9600 / 0x005d9790 -> BAG_UPDATE).
+    Inventory out = carrying();
+    out.setBagSlot(1, 5, ItemDef{});
+    out.setBackpackSlot(2, item(858, 3, "Potion"));
+    CHECK_FALSE(inventoryChange(carrying(), out, true).worn);
+    CHECK(inventoryChange(carrying(), out, true).bagNumbers() == std::vector<int>{0, -2, -4, 2});
+    CHECK_FALSE(inventoryChange(out, carrying(), true).worn);
+    Inventory within = carrying();
+    within.setBagSlot(1, 5, ItemDef{});
+    within.setBagSlot(1, 0, item(858, 3, "Potion"));
+    CHECK_FALSE(inventoryChange(carrying(), within, true).worn);
+}
+
+TEST_CASE("an item's own change says 'player' as 0x005e84c0 finds it", "[inventory_change]") {
+    Inventory inv = carrying();
+    // In a worn bag: found through its bag's slot (19..22).
+    CHECK(placeOfItem(inv, 3).worn);
+    CHECK(placeOfItem(inv, 2).worn);
+    // The backpack (slot 23 on) and the keyring: no.
+    CHECK_FALSE(placeOfItem(inv, 1).worn);
+    // The ammunition put in, wherever it is carried.
+    ItemDef arrows = item(2512, 7, "Arrow");
+    inv.setBackpackSlot(3, arrows);
+    CHECK_FALSE(placeOfItem(inv, 7).worn);
+    CHECK(placeOfItem(inv, 7, 2512).worn);
+    CHECK_FALSE(placeOfItem(inv, 7, 2515).worn);
+    CHECK(placeOfItem(inv, 7, 2512).bagNumbers() == std::vector<int>{0, -2, -4});
+}
+
+TEST_CASE("an item's own change does not repeat the bags the rebuild told", "[inventory_change]") {
+    InventoryChange told;
+    told.bags[1] = true;
+    InventoryChange c = placeOfItem(carrying(), 3);
+    c.dropBagsTold(told);
+    CHECK(c.bagNumbers().empty());
+    CHECK(c.worn);
+    InventoryChange stone = placeOfItem(carrying(), 1);
+    stone.dropBagsTold(told);
+    CHECK(stone.bagNumbers() == std::vector<int>{0, -2, -4});
+    told.merge(stone);
+    CHECK(told.bagNumbers() == std::vector<int>{0, -2, -4, 2});
 }
 
 TEST_CASE("an item moved is told where it was and where it is", "[inventory_change]") {

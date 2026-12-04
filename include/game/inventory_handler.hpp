@@ -66,6 +66,9 @@ public:
     /// A change of the item itself that its slot does not show - an
     /// enchantment, its flags: told as 0x00707f50 does, for the bag it is in.
     void announceItemChanged(uint64_t itemGuid);
+    /// An item object of the player's ends (0x0070afc0 -> 0x005e84c0): called
+    /// while the bags still hold it.
+    void announceItemDestroyed(uint64_t itemGuid);
     /// A vendor's row asked for an item not known yet (0x00584680): asked of
     /// the server, and counted until it is answered. MERCHANT_UPDATE goes out
     /// with the last of them (0x005844c0), not with each.
@@ -1143,6 +1146,9 @@ private:
     uint64_t currencySignatureNow() const;
     /// The inventory as the interface was last told of it (fireBagUpdates).
     Inventory announcedInventory_;
+    /// The bags the current rebuild's diff named (fireBagUpdates); the item's
+    /// own change announced right after it does not name them again.
+    InventoryChange diffTold_;
     void announceInventoryChange(const InventoryChange& change);
     std::set<uint32_t> merchantWaits_;
     /// askMerchantRecord's callbacks still waiting, per item.

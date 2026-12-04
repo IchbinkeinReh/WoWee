@@ -219,6 +219,8 @@ void EntityController::processOutOfRangeObjects(const std::vector<uint64_t>& gui
         owner_.forgetItemEnchantExpiry(guid);
         if (const auto held = owner_.onlineItemsRef().find(guid); held != owner_.onlineItemsRef().end()) {
             const uint32_t entry = held->second.entry;
+            // 0x0070afc0 -> 0x005e84c0, where the bags still hold it.
+            if (auto* inv = owner_.getInventoryHandler()) inv->announceItemDestroyed(guid);
             owner_.onlineItemsRef().erase(held);
             inventoryChanged = true;
             // 0x0070afc0 -> 0x00806390: each cast the item began is put down.
@@ -2508,6 +2510,11 @@ void EntityController::updateItemOnValuesUpdate(const UpdateBlock& block,
         return info && info->itemClass == kItemClassCurrency;
     };
     bool currencyTouched = inventoryChanged && isItemInInventory && isCurrencyItem(block.guid);
+    // The item's own fields moved (its handlers, 0x00707720 / 0x00707f50 /
+    // 0x007078e0). A bag's slot fields below are 0x005d9600's: BAG_UPDATE of
+    // that bag alone (the rebuild's diff), never 0x005e84c0 - the bag sits in
+    // a worn slot, and its contents changing said "player" (V889 (b)).
+    const bool itemFieldsMoved = inventoryChanged;
     // Update container slot GUIDs on bag content changes
     if (entity && entity->getType() == ObjectType::CONTAINER) {
         for (const auto& [key, _] : block.fields) {
@@ -2533,7 +2540,7 @@ void EntityController::updateItemOnValuesUpdate(const UpdateBlock& block,
         // The bags whose slots show something else, and the one the item
         // itself is in (0x00707f50).
         owner_.rebuildOnlineInventory();
-        if (auto* inventory = owner_.getInventoryHandler(); isItemInInventory && inventory)
+        if (auto* inventory = owner_.getInventoryHandler(); itemFieldsMoved && isItemInInventory && inventory)
             inventory->announceItemChanged(block.guid);
         // An item on the action bar shows how many are left, and nothing in
         // FrameXML recomputes that from a bag change: ActionButton_UpdateCount
@@ -4959,6 +4966,8 @@ void EntityController::handleDestroyObject(network::Packet& packet) {
     owner_.forgetItemEnchantExpiry(data.guid);
     if (const auto held = owner_.onlineItemsRef().find(data.guid); held != owner_.onlineItemsRef().end()) {
         const uint32_t entry = held->second.entry;
+        // 0x0070afc0 -> 0x005e84c0, where the bags still hold it.
+        if (auto* inv = owner_.getInventoryHandler()) inv->announceItemDestroyed(data.guid);
         owner_.onlineItemsRef().erase(held);
         owner_.rebuildOnlineInventory();
         // 0x0070afc0 -> 0x00806390: each cast the item began is put down.

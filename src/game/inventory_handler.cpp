@@ -42,6 +42,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <sstream>
+#include <utility>
 
 namespace wowee {
 namespace game {
@@ -3941,10 +3942,22 @@ void InventoryHandler::fireBagUpdates() {
     // item is in (inventory_change.hpp): the callers that reach here know the
     // inventory changed without knowing where. The bank's own twenty-eight
     // slots are not here: they are told through PLAYERBANKSLOTS_CHANGED.
-    const InventoryChange change = inventoryChange(announcedInventory_, owner_.inventoryRef());
+    const InventoryChange change =
+        inventoryChange(announcedInventory_, owner_.inventoryRef(), isActiveExpansion("wotlk"));
     if (!change.any()) return;
+    diffTold_.merge(change);
     announcedInventory_ = owner_.inventoryRef();
     announceInventoryChange(change);
+}
+
+void InventoryHandler::announceItemDestroyed(uint64_t itemGuid) {
+    // 0x0070afc0 -> 0x005e84c0 with the item still where it was: worn, a worn
+    // bag or in one, or the ammunition. No BAG_UPDATE of its own - the bag's
+    // slot field says that (0x005d9600 / 0x005d9790). Older layouts tell a
+    // worn slot's change from the diff (inventoryChange) instead.
+    auto& fire = owner_.addonEventCallbackRef();
+    if (fire && isActiveExpansion("wotlk") && placeOfItem(owner_.inventoryRef(), itemGuid, owner_.getAmmoId()).worn)
+        fire("UNIT_INVENTORY_CHANGED", {"player"});
 }
 
 void InventoryHandler::announceItemChanged(uint64_t itemGuid) {
@@ -3958,7 +3971,11 @@ void InventoryHandler::announceItemChanged(uint64_t itemGuid) {
             break;
         }
     }
-    const InventoryChange change = placeOfItem(owner_.inventoryRef(), itemGuid);
+    // One BAG_UPDATE per bag: the rebuild just before this told the bags whose
+    // slots show something else (a stack count among them), and 12340's
+    // handler says the item's bag once (0x00707720 -> 0x005d7320).
+    InventoryChange change = placeOfItem(owner_.inventoryRef(), itemGuid, owner_.getAmmoId());
+    change.dropBagsTold(std::exchange(diffTold_, InventoryChange{}));
     if (change.any()) announceInventoryChange(change);
 }
 
@@ -8721,6 +8738,8 @@ void InventoryHandler::rebuildOnlineInventory() {
         InventoryHandler& self;
         ~Announce() { self.fireBagUpdates(); }
     } announce{*this};
+    // What this rebuild's diff tells, for announceItemChanged right after it.
+    diffTold_ = InventoryChange{};
 
 
     uint8_t savedBankBagSlots = owner_.inventoryRef().getPurchasedBankBagSlots();
