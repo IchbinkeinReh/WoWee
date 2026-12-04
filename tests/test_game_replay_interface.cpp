@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <ctime>
 #include <filesystem>
+#include <initializer_list>
 #include <map>
 #include <string>
 #include <tuple>
@@ -7255,7 +7256,9 @@ TEST_CASE("SMSG handlers reviewed against 12340 (BX)", "[replay][interface]") {
     s.receive(UpdateObject().create(kAsleep, wowee::game::ObjectType::UNIT,
                                     {{UF::UNIT_FIELD_HEALTH, 10}, {UF::UNIT_FIELD_MAXHEALTH, 10},
                                      {UF::UNIT_FIELD_BYTES_1, 3}}, false));
-    for (uint64_t guid : {kAwake, kAsleep, 0xF130000000000403ull}) {
+    // An explicit element type: uint64_t is unsigned long on Linux and the
+    // literal unsigned long long, which GCC will not deduce one list from.
+    for (uint64_t guid : std::initializer_list<uint64_t>{kAwake, kAsleep, 0xF130000000000403ull}) {
         wowee::network::Packet e(wowee::game::wireOpcode(Opcode::SMSG_EMOTE));
         e.writeUInt32(0);   // ONESHOT_NONE
         e.writeUInt64(guid);
@@ -8075,8 +8078,11 @@ TEST_CASE("a chat line reported as spam sends its record once (0x0050dfd0)", "[r
     status.writeUInt8(0);
     s.receive(status);
     ui.run("ComplainChat('Hugo')");
-    REQUIRE(complaints().size() == 1);
-    const auto& b = complaints()[0].getData();
+    // Kept: complaints() returns a new vector, and a reference into it would
+    // outlive it (macOS read an emptied packet).
+    const auto sentComplaints = complaints();
+    REQUIRE(sentComplaints.size() == 1);
+    const auto& b = sentComplaints[0].getData();
     REQUIRE(b.size() > 1 + 8 + 16);
     CHECK(b[0] == 1);
     const auto u32 = [&](size_t at) {
@@ -14909,8 +14915,10 @@ TEST_CASE("buy and calendar status packets as 12340 writes them", "[replay][inte
     s.setConnected(true);
     s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
     s.handler().buyItem(0xF130000001000001ull, 25, 1, 1);
-    REQUIRE(s.sent().of(Opcode::CMSG_BUY_ITEM).size() == 1);
-    const auto& buy = s.sent().of(Opcode::CMSG_BUY_ITEM)[0];
+    // Kept: of() returns a new vector, and a reference into it would outlive it.
+    const auto buys = s.sent().of(Opcode::CMSG_BUY_ITEM);
+    REQUIRE(buys.size() == 1);
+    const auto& buy = buys[0];
     REQUIRE(buy.getSize() == 21);
     CHECK(buy.getData()[20] == 1);
     // CMSG_CHAR_CREATE (0x006b1620): the name, then nine bytes - the outfit
