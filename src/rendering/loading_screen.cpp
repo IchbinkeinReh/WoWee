@@ -25,6 +25,8 @@
 #include "vr/vr_runtime.hpp"
 #endif
 #include <cfloat>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 // The one definition of stb_image the other image readers link against.
@@ -33,6 +35,36 @@
 
 namespace wowee {
 namespace rendering {
+
+#ifdef __ANDROID__
+namespace {
+// The kB value of the line starting with `key` in a /proc file, -1 if none.
+long procKb(const char* path, const char* key) {
+    std::FILE* f = std::fopen(path, "r");
+    if (!f) return -1;
+    char line[256];
+    long kb = -1;
+    const size_t keyLen = std::strlen(key);
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::strncmp(line, key, keyLen) == 0) {
+            kb = std::strtol(line + keyLen, nullptr, 10);
+            break;
+        }
+    }
+    std::fclose(f);
+    return kb;
+}
+
+// The process's resident memory and what the system has left, for a log
+// that ends with no crash report (the low-memory killer sends no signal).
+void logLoadingMemory(const char* when, float longestGapMs) {
+    const long rss = procKb("/proc/self/status", "VmRSS:");
+    const long avail = procKb("/proc/meminfo", "MemAvailable:");
+    LOG_WARNING("Loading memory (", when, "): RSS ", rss / 1024, " MB, available ", avail / 1024,
+                " MB, longest main-thread stall so far ", static_cast<int>(longestGapMs), " ms");
+}
+}  // namespace
+#endif
 
 LoadingScreen::LoadingScreen() = default;
 
@@ -51,6 +83,9 @@ bool LoadingScreen::initialize(pipeline::AssetManager* assets, uint32_t mapId) {
         holdsWorldSound_ = true;
         // Behind it the main thread may wait for streamed data.
         pipeline::stream_wait::loadingScreenShown(true);
+#ifdef __ANDROID__
+        logLoadingMemory("start", 0.0f);
+#endif
     }
     namespace ls = loading_screen;
     // 0x0040ad50: a crossing that can be drawn is the whole screen - the
@@ -125,6 +160,20 @@ void LoadingScreen::noteDrawn() {
         if (gapMs > longestGapMs_) longestGapMs_ = gapMs;
         if (gapMs >= 1000.0f) LOG_WARNING("Loading screen: no frame for ", static_cast<int>(gapMs), " ms");
     }
+#ifdef __ANDROID__
+    // Every ~2 s of the load (frame times; one loading screen at a time), at
+    // most three minutes' worth per screen; the "end" line follows anyway.
+    static std::chrono::steady_clock::time_point lastMemoryLog{};
+    static int memoryLinesRemaining = 0;
+    if (framesDrawn_ == 0) {
+        memoryLinesRemaining = 90;
+        lastMemoryLog = now;
+    } else if (memoryLinesRemaining > 0 && now - lastMemoryLog >= std::chrono::seconds(2)) {
+        --memoryLinesRemaining;
+        logLoadingMemory("during", longestGapMs_);
+        lastMemoryLog = now;
+    }
+#endif
     lastDrawn_ = now;
     ++framesDrawn_;
 }
@@ -133,6 +182,9 @@ void LoadingScreen::shutdown() {
     if (framesDrawn_ > 0) {
         LOG_INFO("Loading screen: ", framesDrawn_, " frames drawn, longest wait between two ",
                  static_cast<int>(longestGapMs_), " ms");
+#ifdef __ANDROID__
+        logLoadingMemory("end", longestGapMs_);
+#endif
         framesDrawn_ = 0;
         longestGapMs_ = 0.0f;
     }

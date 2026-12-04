@@ -15,6 +15,7 @@
 #include <cstdio>
 #ifdef __ANDROID__
 #include <android/log.h>
+#include "pipeline/stream_wait.hpp"
 #endif
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -244,6 +245,12 @@ void Logger::emitLineLocked(LogLevel level, const std::string& rawMessage) {
         // on its own still goes out immediately, because the interval has long
         // since elapsed by the time it arrives.
         bool shouldFlush = (level >= kLogLevelError);
+#ifdef __ANDROID__
+        // Behind a loading screen a phone may end the app without a signal
+        // (the low-memory killer, an unresponsive app): no line of the load
+        // may wait in the buffer for an interval that never comes.
+        if (pipeline::stream_wait::loadingScreenUp()) shouldFlush = true;
+#endif
         if (!shouldFlush) {
             auto nowSteady = std::chrono::steady_clock::now();
             auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(nowSteady - lastFlushTime_).count();

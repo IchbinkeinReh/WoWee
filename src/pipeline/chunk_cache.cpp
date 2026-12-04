@@ -560,9 +560,27 @@ bool ChunkCache::ensure(uint64_t offset, uint64_t length) {
             try {
                 auto fetch = std::async(std::launch::async,
                                         [&] { return fetcher_(from, to - from, bytes, error); });
-                while (fetch.wait_for(kPumpEvery) != std::future_status::ready) pumpIfDue();
+                const auto waitStart = std::chrono::steady_clock::now();
+                bool said = false;
+                while (fetch.wait_for(kPumpEvery) != std::future_status::ready) {
+                    pumpIfDue();
+                    // A long one is said in the log while it lasts: a load
+                    // that ends with no crash report shows what it waited on.
+                    if (!said && std::chrono::steady_clock::now() - waitStart >= std::chrono::milliseconds(500)) {
+                        said = true;
+                        LOG_WARNING("Loading: waiting on stream fetch ", fs::path(path_).filename().string(),
+                                    " bytes ", from, "-", to, " (", Filler::get().pending(),
+                                    " background fetches pending)");
+                    }
+                }
                 ok = fetch.get();
                 fetched = true;
+                if (said) {
+                    LOG_WARNING("Loading: stream fetch ", fs::path(path_).filename().string(), " done after ",
+                                std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - waitStart).count(),
+                                " ms", ok ? "" : " (failed)");
+                }
             } catch (const std::system_error&) {
                 // No thread to be had: fetched here, as without a pump.
             }
