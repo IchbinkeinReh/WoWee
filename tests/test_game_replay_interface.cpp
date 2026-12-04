@@ -6191,6 +6191,28 @@ TEST_CASE("GetContainerItemInfo's link and lootable (0x005d7a90)", "[replay][int
     CHECK(ui.is("select(7, GetContainerItemInfo(0, 2)) == GetContainerItemLink(0, 2)"));
 }
 
+// Event review row 9a: 12340 never raises PLAYER_AURAS_CHANGED (0x9a); the
+// player's auras moving say UNIT_AURA 'player' only (0x006143f0).
+TEST_CASE("an aura update of the player says no PLAYER_AURAS_CHANGED (row 9a)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    ui.run("unitAura = 0 aurasChanged = 0 local f = CreateFrame('Frame') f:RegisterEvent('UNIT_AURA') "
+           "f:RegisterEvent('PLAYER_AURAS_CHANGED') f:SetScript('OnEvent', function(self, event, unit) "
+           "if event == 'UNIT_AURA' then if unit == 'player' then unitAura = unitAura + 1 end "
+           "else aurasChanged = aurasChanged + 1 end end)");
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_AURA_UPDATE));
+    p.writePackedGuid(Session::kPlayerGuid);
+    p.writeUInt8(0);
+    p.writeUInt32(20217);
+    p.writeUInt8(0x10 | 0x08 | 0x01);
+    p.writeUInt8(80);
+    p.writeUInt8(0);
+    s.receive(p);
+    CHECK(ui.is("unitAura >= 1"));
+    CHECK(ui.is("aurasChanged == 0"));
+}
+
 // T472: CanSendAuctionQuery (0x0059c740) asks the throttle alone - no open
 // auction house (0xc0f3e8) - so it answers 1 before any house was opened.
 TEST_CASE("CanSendAuctionQuery asks only the throttle (0x0059c740)", "[replay][interface]") {

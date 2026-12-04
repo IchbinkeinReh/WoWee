@@ -1612,7 +1612,8 @@ void SpellHandler::announceAuras(uint64_t guid) const {
     if (guid != owner_.getPlayerGuid()) return;
     // A 1.12 interface listens for this rather than for UNIT_AURA, and it carries
     // no unit: buffframe.lua re-reads the player's whole list when it arrives.
-    owner_.fireAddonEvent("PLAYER_AURAS_CHANGED", {});
+    // Only there: 12340 never raises event 0x9a (review row 9a).
+    if (isPreWotlk()) owner_.fireAddonEvent("PLAYER_AURAS_CHANGED", {});
     // Whether a companion is out is an aura on the player, so the tab's "active"
     // mark moves with one.
     owner_.announceCompanionChange();
