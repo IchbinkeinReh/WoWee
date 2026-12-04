@@ -17,11 +17,9 @@
 #include <vk_mem_alloc.h>
 #include <glm/glm.hpp>
 #include <memory>
-#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <string>
-#include <vector>
 #include <algorithm>
 
 namespace wowee {
@@ -86,18 +84,13 @@ struct TerrainChunkGPU {
     // Offsets into mega buffers for indirect drawing (-1 = not in mega buffer)
     int32_t megaBaseVertex = -1;
     uint32_t megaFirstIndex = 0;
-    /// Its slot in the mega buffers (-1: none - it has its own VB / IB).
-    int32_t megaSlot = -1;
     uint32_t vertexCount = 0;
 
     // The chunk as the ray traced lighting sees it (RtScene ids, or ~0u).
     uint32_t rtMesh = ~0u;
     uint32_t rtInstance = ~0u;
 
-    /// Its mesh is on the GPU: in a mega-buffer slot, or in buffers of its own.
-    [[nodiscard]] bool isValid() const {
-        return megaSlot >= 0 || (vertexBuffer != VK_NULL_HANDLE && indexBuffer != VK_NULL_HANDLE);
-    }
+    [[nodiscard]] bool isValid() const { return vertexBuffer != VK_NULL_HANDLE && indexBuffer != VK_NULL_HANDLE; }
 };
 
 /**
@@ -352,30 +345,14 @@ private:
     VmaAllocation megaVBAlloc_ = VK_NULL_HANDLE;
     VkBuffer megaIB_ = VK_NULL_HANDLE;
     VmaAllocation megaIBAlloc_ = VK_NULL_HANDLE;
+    uint32_t megaVBUsed_ = 0;  // vertices used
+    uint32_t megaIBUsed_ = 0;  // indices used
     /// Copies into the mega buffers recorded since the last barrier.
     bool megaCopiesPending_ = false;
     /// The barrier that makes those copies visible to the draws after them.
     void megaCopiesVisible();
-    // The mega buffers are fixed slots, one chunk each: a chunk's mesh is
-    // always 145 vertices and at most 768 indices (terrain_mesh.cpp). A slot
-    // freed with its chunk is used again once no frame in flight can still
-    // read it; the ranges were only ever appended before, and after ~32 tiles
-    // every later chunk drew from its own buffers with the mega ones full of
-    // tiles long gone.
-    static constexpr uint32_t kMegaSlotVerts = 145;
-    static constexpr uint32_t kMegaSlotIndices = 768;
-    static constexpr uint32_t kMegaSlots = 8192;  // 32 tiles of 256 chunks
-    static constexpr uint32_t MEGA_VB_MAX_VERTS = kMegaSlots * kMegaSlotVerts;
-    static constexpr uint32_t MEGA_IB_MAX_INDICES = kMegaSlots * kMegaSlotIndices;
-    struct MegaSlots {
-        std::mutex mutex;
-        std::vector<uint32_t> free;  ///< given back, ready again
-        uint32_t neverUsed = 0;      ///< slots from here on never handed out
-    };
-    /// Shared with the deferred frees that give slots back.
-    std::shared_ptr<MegaSlots> megaSlots_ = std::make_shared<MegaSlots>();
-    /// A free slot, or -1.
-    int32_t takeMegaSlot();
+    static constexpr uint32_t MEGA_VB_MAX_VERTS   = 1536 * 1024; // ~1.5M verts × 44B ≈ 64MB
+    static constexpr uint32_t MEGA_IB_MAX_INDICES  = 6 * 1024 * 1024; // 6M indices × 4B = 24MB
 
     // One per frame in flight (VkContext's MAX_FRAMES_IN_FLIGHT, checked where
     // they are made): the GPU may still be reading the previous frame's
