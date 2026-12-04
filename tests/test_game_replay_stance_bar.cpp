@@ -169,6 +169,9 @@ TEST_CASE("the stance bar changes as spells are learned and forgotten", "[replay
     // A higher rank: on the old one's button (0x005424c5).
     book.packet(Opcode::SMSG_SUPERCEDED_SPELL, kDevotion9, kDevotion10);
     CHECK(book.bar() == Bar{kDevotion10, kRetribution, kConcentration});
+    // The book's SPELLS_CHANGED from 0x0053fad0(old, 1), 0x00542030(new, 1,
+    // old) and 0x006e71d0's 0x0053fad0(old, 0) (row f2).
+    CHECK(std::count(book.events.begin(), book.events.end(), std::string("SPELLS_CHANGED")) == 3);
     CHECK(book.heard("UPDATE_SHAPESHIFT_FORMS") == 1);
     // The learned packet that may follow finds it there.
     book.packet(Opcode::SMSG_LEARNED_SPELL, kDevotion10);

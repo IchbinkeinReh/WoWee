@@ -7031,9 +7031,11 @@ void SpellHandler::handleSupercededSpell(network::Packet& packet) {
     rankUpActionButtons(oldSpellId, newSpellId);
 
     knownSpells_.erase(oldSpellId);
-    // 0x006e7e00: the old rank forgotten (0x0053fad0), the new one learned
-    // (0x00542030).
+    // 0x006e7e00 -> 0x00542eb0: the old rank forgotten (0x0053fad0(old, 1)),
+    // the new one learned (0x00542030(new, 1, old)).
     noteBookRemoved(oldSpellId, true);
+    // 0x0053fad0 always ends with the book's SPELLS_CHANGED (0x0053ca70).
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("SPELLS_CHANGED", {});
     // The new rank takes the old one's button (0x005424c5 -> event 0x178).
     const bool stanceBarChanged = noteBookLearned(newSpellId, oldSpellId);
     // The new rank takes the old one's place in the list.
@@ -7050,10 +7052,21 @@ void SpellHandler::handleSupercededSpell(network::Packet& packet) {
 
     LOG_INFO("Spell superceded: ", oldSpellId, " -> ", newSpellId);
 
-    // No line: 0x006e7e00 only swaps the rank in the book. The new rank is
-    // announced by the SMSG_LEARNED_SPELL that follows. This printed
-    // "Upgraded to X" in English.
+    // 0x00542030(new, 1, old): its second argument set, the new rank's learn
+    // line (ERR_LEARN_SPELL_S / _ABILITY_S with the rank; a trade spell's
+    // ERR_LEARN_RECIPE_S, which returns there), then SPELLS_CHANGED - not for
+    // a spell hidden from the book (Attributes 0x80) or a trade spell (0x20).
+    // An SMSG_LEARNED_SPELL for the same rank, if the realm sends one, says
+    // its line again, as 0x006e7d60 -> 0x00542030(new, 1, 0) does (row f2).
     (void)newSpellAlreadyAnnounced;
+    if (owner_.addonEventCallbackRef()) {
+        const std::string learned = learnedSpellText(owner_, newSpellId);
+        if (!learned.empty()) owner_.addSystemChatMessage(learned);
+        if (const auto attrs = owner_.getSpellAttributes(newSpellId); attrs && (*attrs & 0xA0u) == 0)
+            owner_.addonEventCallbackRef()("SPELLS_CHANGED", {});
+        // 0x006e71d0(old, 1) -> 0x0053fad0(old, 0): the book's again.
+        owner_.addonEventCallbackRef()("SPELLS_CHANGED", {});
+    }
     if (stanceBarChanged && owner_.addonEventCallbackRef())
         owner_.addonEventCallbackRef()("UPDATE_SHAPESHIFT_FORMS", {});
     // Once, at the end (0x006e7e00; its 0x006e71d0(old, 1) and
