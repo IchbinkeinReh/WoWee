@@ -207,6 +207,81 @@ TEST_CASE("a flyer slides along a wall and keeps its height", "[collision_swim]"
     CHECK_FALSE(m.falling);
 }
 
+namespace {
+// T634, 'SWIM DUMP 2' (tester y8, WOWEE_FLOOR_DEBUG, p-7084e4a6f, Ratchet
+// south beach, W held into the step out of the water, pitch 0): the terrain
+// faces within 2 yards of Locki where her swim stopped (0-11, the beach
+// rising north at 35-57 degrees) and the sea's surface at z 0 (12-19).
+struct DumpedFace {
+    glm::vec3 n, a, b, c;
+};
+const DumpedFace kRatchetBankSolid[] = {
+    {{-0.154925361f, -0.593230486f, 0.789984643f}, {-956.250671f, -3768.74927f, 2.59442735f}, {-958.333984f, -3770.83276f, 0.621285915f}, {-954.167297f, -3770.83276f, 1.43842268f}},
+    {{-0.235548362f, -0.533675671f, 0.812223673f}, {-956.250671f, -3768.74927f, 2.59442735f}, {-958.333984f, -3766.66602f, 3.35906887f}, {-958.333984f, -3770.83276f, 0.621285915f}},
+    {{-0.203851402f, -0.788141131f, 0.580756485f}, {-956.250671f, -3772.91602f, -1.65942669f}, {-958.333984f, -3774.99927f, -5.21785927f}, {-954.167297f, -3774.99927f, -3.75531006f}},
+    {{-0.175357953f, -0.801404417f, 0.571839631f}, {-956.250671f, -3772.91602f, -1.65942669f}, {-958.333984f, -3770.83276f, 0.621285915f}, {-958.333984f, -3774.99927f, -5.21785927f}},
+    {{-0.11924199f, -0.784907937f, 0.608030379f}, {-956.250671f, -3772.91602f, -1.65942669f}, {-954.167297f, -3770.83276f, 1.43842268f}, {-958.333984f, -3770.83276f, 0.621285915f}},
+    {{-0.203957021f, -0.537583947f, 0.818171799f}, {-960.417297f, -3768.74927f, 1.47092128f}, {-958.333984f, -3770.83276f, 0.621285915f}, {-958.333984f, -3766.66602f, 3.35906887f}},
+    {{-0.301928073f, -0.603011131f, 0.738388121f}, {-960.417297f, -3768.74927f, 1.47092128f}, {-962.500671f, -3770.83276f, -1.082479f}, {-958.333984f, -3770.83276f, 0.621285915f}},
+    {{-0.254865617f, -0.636875749f, 0.727621377f}, {-960.417297f, -3768.74927f, 1.47092128f}, {-962.500671f, -3766.66602f, 2.5646112f}, {-962.500671f, -3770.83276f, -1.082479f}},
+    {{-0.0914770812f, -0.810604751f, 0.578404546f}, {-960.417297f, -3772.91602f, -2.62777138f}, {-958.333984f, -3774.99927f, -5.21785927f}, {-958.333984f, -3770.83276f, 0.621285915f}},
+    {{-0.15742135f, -0.827497244f, 0.538949788f}, {-960.417297f, -3772.91602f, -2.62777138f}, {-962.500671f, -3774.99927f, -6.43490314f}, {-958.333984f, -3774.99927f, -5.21785927f}},
+    {{-0.316319525f, -0.748583376f, 0.582722008f}, {-960.417297f, -3772.91602f, -2.62777138f}, {-962.500671f, -3770.83276f, -1.082479f}, {-962.500671f, -3774.99927f, -6.43490314f}},
+    {{-0.259063274f, -0.729033113f, 0.633559048f}, {-960.417297f, -3772.91602f, -2.62777138f}, {-958.333984f, -3770.83276f, 0.621285915f}, {-962.500671f, -3770.83276f, -1.082479f}},
+};
+const DumpedFace kRatchetBankLiquid[] = {
+    {{0, 0, 1}, {-954.167236f, -3766.66724f, 0}, {-958.333923f, -3766.66724f, 0}, {-958.333923f, -3770.83398f, 0}},
+    {{0, 0, 1}, {-954.167236f, -3766.66724f, 0}, {-958.333923f, -3770.83398f, 0}, {-954.167236f, -3770.83398f, 0}},
+    {{0, 0, 1}, {-958.333923f, -3766.66724f, 0}, {-962.50061f, -3766.66724f, 0}, {-962.50061f, -3770.83398f, 0}},
+    {{0, 0, 1}, {-958.333923f, -3766.66724f, 0}, {-962.50061f, -3770.83398f, 0}, {-958.333923f, -3770.83398f, 0}},
+    {{0, 0, 1}, {-954.167236f, -3770.83398f, 0}, {-958.333923f, -3770.83398f, 0}, {-958.333923f, -3775.00073f, 0}},
+    {{0, 0, 1}, {-954.167236f, -3770.83398f, 0}, {-958.333923f, -3775.00073f, 0}, {-954.167236f, -3775.00073f, 0}},
+    {{0, 0, 1}, {-958.333923f, -3770.83398f, 0}, {-962.50061f, -3770.83398f, 0}, {-962.50061f, -3775.00073f, 0}},
+    {{0, 0, 1}, {-958.333923f, -3770.83398f, 0}, {-962.50061f, -3775.00073f, 0}, {-958.333923f, -3775.00073f, 0}},
+};
+}  // namespace
+
+TEST_CASE("T634: swimming level into the Ratchet bank slides the swimmer up past where swimming stops",
+          "[collision_swim]") {
+    // The swim step logged just before the swim stopped: level (pitch 0), W
+    // only, 20 ms. 0x00760b40 sweeps the body along the move and, on the
+    // beach face it meets, goes on along that face (the move less its part
+    // into the face, the slide after LAB_00760d66): the beach rises north at
+    // some 50 degrees, so most of the step turns upward. 1.530 deep before,
+    // 1.485 after - under the 1.523 - 1/36 swimming stops at (0x00730d10),
+    // so the swimmer falls, drops back under 1.523 in the next frame and
+    // swims again: the flapping, by the same rules as 12340.
+    std::vector<Facet> solidFaces, liquidFaces;
+    for (const auto& f : kRatchetBankSolid) solidFaces.push_back(makeFacet(f.n, f.a, f.b, f.c));
+    for (const auto& f : kRatchetBankLiquid) liquidFaces.push_back(underside(makeFacet(f.n, f.a, f.b, f.c)));
+    auto solid = sweeperOver(solidFaces);
+    auto liquid = sweeperOver(liquidFaces);
+    Mover m;
+    m.pos = {-958.649658f, -3772.3335f, -1.53026271f};
+    m.halfWidth = 0.305550009f;
+    m.height = 2.0309999f;
+    m.stepHeight = 1.0f;
+    m.swimming = true;
+    const glm::vec3 dir(0.0931825414f, 0.99564904f, 0.0f);
+    const bool jumped = swimFlyStep(m, 20, 0.0956309289f, dir, solid, &liquid, false, false);
+    CHECK_FALSE(jumped);
+    // Where the client logged it after the step.
+    CHECK(m.pos.x == Approx(-958.647949f).margin(1e-3f));
+    CHECK(m.pos.y == Approx(-3772.30225f).margin(1e-3f));
+    CHECK(m.pos.z == Approx(-1.48457062f).margin(1e-3f));
+    // Up by 0.046 for 0.031 north: the slide along the beach face.
+    CHECK(m.pos.z - (-1.53026271f) > 0.04f);
+    // And the swim check after it stops the swim (SWIM stop ... falling 1).
+    CHECK(updateSwimming(m, 0.0f, true, false));
+    CHECK_FALSE(m.swimming);
+    CHECK(m.falling);
+    // The next frame's fall takes it back past the start mark (SWIM start at
+    // depth 1.551): swimming again.
+    m.pos.z = -1.551019f;
+    CHECK(updateSwimming(m, 0.0f, true, false));
+    CHECK(m.swimming);
+}
+
 TEST_CASE("a flyer meets the ground like any face and does not keep to it", "[collision_swim]") {
     std::vector<Facet> world;
     addFloor(world, 0.0f);
