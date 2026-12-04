@@ -42,6 +42,8 @@
 #include "pipeline/wmo_doodad_light.hpp"
 #include "pipeline/wmo_group_path.hpp"
 #include "pipeline/wdt_loader.hpp"
+#include "pipeline/stream_wait.hpp"
+#include "core/platform.hpp"
 #include "game/game_handler.hpp"
 #include "game/inventory_handler.hpp"
 #include "game/transport_manager.hpp"
@@ -859,6 +861,36 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
     loadingUi.window = window_;
     loadingUi.ok = loadingScreenOk;
     loadingUi.showProgress = showProgress;
+
+#ifdef WOWEE_MOBILE
+    // With the streamed data a read on this thread may wait a second or more
+    // for the server (ChunkCache::ensure); on a phone that was a frozen,
+    // unanswering app. While it waits the screen goes on as between the
+    // steps here: events, the watchdog, the keep-alive and a frame - not
+    // inside an upload batch, whose command buffer is being recorded. A quit
+    // only marks the window; the step that waited ends the load as before.
+    pipeline::stream_wait::PumpWhileWaiting pumpWhileStreaming([&] {
+        SDL_Event event;
+        while (SDL_PollEvent(&event)) {
+            if (event.type == SDL_EVENT_QUIT) window_->setShouldClose(true);
+            if (event.type == SDL_EVENT_WINDOW_RESIZED) {
+                const int w = event.window.data1;
+                const int h = event.window.data2;
+                window_->setSize(w, h);
+                if (renderer_ && renderer_->getCamera() && h > 0)
+                    renderer_->getCamera()->setAspectRatio(static_cast<float>(w) / static_cast<float>(h));
+            }
+        }
+        app_.beatWatchdog();
+        if (gameHandler_) gameHandler_->loadingKeepAlive(/*starting=*/false);
+        auto* vk = window_->getVkContext();
+        if (!loadingScreenOk || window_->shouldClose() || (vk && vk->isInUploadBatch()) ||
+            !pipeline::stream_wait::loadingScreenUp())
+            return;
+        loadingScreen.render();
+        window_->swapBuffers();
+    });
+#endif
 
     showProgress("Entering world...", 0.0f);
 

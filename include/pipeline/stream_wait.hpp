@@ -18,7 +18,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <thread>
+#include <utility>
 
 namespace wowee::pipeline::stream_wait {
 
@@ -31,6 +33,8 @@ inline std::atomic<std::thread::id> g_mainThread{};
 inline std::atomic<uint64_t> g_mainWaits{0};
 inline std::atomic<uint64_t> g_mainWaitMs{0};
 inline thread_local uint64_t t_fetches = 0;
+inline thread_local const std::function<void()>* t_pump = nullptr;
+inline thread_local bool t_pumping = false;
 }  // namespace detail
 
 /// Fetches from the server this thread made (ChunkCache counts them): a
@@ -99,5 +103,38 @@ inline void loadingScreenShown(bool shown) {
     else detail::g_loadingScreens.fetch_sub(1, std::memory_order_relaxed);
 }
 [[nodiscard]] inline bool loadingScreenUp() { return detail::g_loadingScreens.load(std::memory_order_relaxed) > 0; }
+
+/// While alive, a read on this thread that waits for the network does not
+/// sit still: the fetch runs beside it and `pump` is called every so often
+/// (ChunkCache::ensure) - the loading screen's events and frame, so a long
+/// fetch behind it is no frozen app. The pump runs under a NoWait and never
+/// inside itself: a read it makes defers rather than waits.
+class PumpWhileWaiting {
+public:
+    explicit PumpWhileWaiting(std::function<void()> pump) : pump_(std::move(pump)), outer_(detail::t_pump) {
+        detail::t_pump = &pump_;
+    }
+    ~PumpWhileWaiting() { detail::t_pump = outer_; }
+    PumpWhileWaiting(const PumpWhileWaiting&) = delete;
+    PumpWhileWaiting& operator=(const PumpWhileWaiting&) = delete;
+
+private:
+    std::function<void()> pump_;
+    const std::function<void()>* outer_;
+};
+
+/// Whether a wait on this thread now would call a pump.
+[[nodiscard]] inline bool canPump() { return detail::t_pump && *detail::t_pump && !detail::t_pumping && !noWait(); }
+
+/// Calls this thread's pump, if it has one and is not in it already.
+inline void pump() {
+    if (!canPump()) return;
+    struct Pumping {
+        Pumping() { detail::t_pumping = true; }
+        ~Pumping() { detail::t_pumping = false; }
+    } pumping;
+    NoWait noWait;
+    (*detail::t_pump)();
+}
 
 }  // namespace wowee::pipeline::stream_wait

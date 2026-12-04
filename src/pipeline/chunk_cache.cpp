@@ -5,8 +5,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <future>
+#include <system_error>
 #include <thread>
 #include <cstring>
 #include <filesystem>
@@ -496,6 +499,23 @@ bool ChunkCache::ensure(uint64_t offset, uint64_t length) {
         }
         return true;
     }
+    // A thread with a pump (stream_wait::PumpWhileWaiting: the loading screen
+    // on a phone) does not sit in the wait: its fetch runs beside it, and the
+    // pump is called at least this often until the bytes are here.
+    constexpr auto kPumpEvery = std::chrono::milliseconds(33);
+    const bool pumps = stream_wait::canPump();
+    auto lastPump = std::chrono::steady_clock::now();
+    const auto pumpIfDue = [&] {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastPump < kPumpEvery) return;
+        // A frame that fails is no reason to leave the chunks claimed below
+        // in flight for ever (every other reader of them would hang).
+        try {
+            stream_wait::pump();
+        } catch (...) {
+        }
+        lastPump = std::chrono::steady_clock::now();
+    };
     for (;;) {
         // The first chunk still missing that nobody is fetching: claim the
         // run of missing chunks from there and fetch it without the lock, so
@@ -509,7 +529,14 @@ bool ChunkCache::ensure(uint64_t offset, uint64_t length) {
         }
         if (c > last) {
             if (!waiting) return true;
-            inFlightDone_.wait(lock);
+            if (pumps) {
+                (void)inFlightDone_.wait_for(lock, kPumpEvery);
+                lock.unlock();
+                pumpIfDue();
+                lock.lock();
+            } else {
+                inFlightDone_.wait(lock);
+            }
             // Another reader's fetch of these chunks failed: this read takes
             // them on itself (the loop claims them), a few times at most.
             if (failedEpoch_ - epoch0 > 2) return false;
@@ -527,7 +554,21 @@ bool ChunkCache::ensure(uint64_t offset, uint64_t length) {
 
         std::vector<uint8_t> bytes;
         std::string error;
-        bool ok = fetcher_ && fetcher_(from, to - from, bytes, error) && bytes.size() == to - from;
+        bool ok = false;
+        bool fetched = false;
+        if (pumps && fetcher_) {
+            try {
+                auto fetch = std::async(std::launch::async,
+                                        [&] { return fetcher_(from, to - from, bytes, error); });
+                while (fetch.wait_for(kPumpEvery) != std::future_status::ready) pumpIfDue();
+                ok = fetch.get();
+                fetched = true;
+            } catch (const std::system_error&) {
+                // No thread to be had: fetched here, as without a pump.
+            }
+        }
+        if (!fetched) ok = fetcher_ && fetcher_(from, to - from, bytes, error);
+        ok = ok && bytes.size() == to - from;
         // Past the disk limit: held in memory (memory_), not written to the
         // copy. Only chunks no reader has yet - they are in flight, so every
         // reader of them waits until they are in memory_ below.

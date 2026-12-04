@@ -540,3 +540,50 @@ TEST_CASE("A cache that goes away with background fetches queued is not touched 
     }
     CHECK(arrivesWithin(2000.0, [] { return ChunkCache::backgroundPending() == 0; }));
 }
+
+// The loading screen on a phone (world_loader.cpp): a read that waits for a
+// slow server calls the thread's pump meanwhile, gets its bytes all the same,
+// and a read made inside the pump defers instead of waiting.
+TEST_CASE("A waiting read calls the thread's pump while the fetch runs", "[chunks][nowait]") {
+    namespace sw = wowee::pipeline::stream_wait;
+    Dir d;
+    Remote r(16 * kChunk);
+    r.delayMs = 300;
+    ChunkCache cache;
+    const fs::path local = d.root / "p.MPQ";
+    REQUIRE(cache.open(local.string(), r.bytes.size(), kChunk, "v1", r.fetcher()));
+
+    // Without a pump: nothing to call.
+    CHECK_FALSE(sw::canPump());
+
+    int pumped = 0;
+    bool innerDeferred = false;
+    bool nested = false;
+    {
+        sw::PumpWhileWaiting pump([&] {
+            ++pumped;
+            CHECK(sw::noWait());
+            nested = nested || sw::canPump();   // never inside itself
+            // The chunk the outer read has claimed: not waited for here.
+            if (pumped == 1) innerDeferred = !cache.ensure(0, 10);
+        });
+        CHECK(sw::canPump());
+        REQUIRE(cache.ensure(0, 2 * kChunk));
+    }
+    CHECK_FALSE(sw::canPump());
+    CHECK(pumped >= 3);   // 300 ms in slices of ~33 ms
+    CHECK(innerDeferred);
+    CHECK_FALSE(nested);
+    CHECK(readLocal(local, 0, 2 * kChunk) ==
+          std::vector<uint8_t>(r.bytes.begin(), r.bytes.begin() + 2 * kChunk));
+    // Under a NoWait the pump is not called (the read does not wait at all).
+    {
+        int calls = 0;
+        sw::PumpWhileWaiting pump([&] { ++calls; });
+        sw::NoWait noWait;
+        CHECK_FALSE(sw::canPump());
+        CHECK_FALSE(cache.ensure(8 * kChunk, 10));
+        CHECK(calls == 0);
+    }
+    CHECK(arrivesWithin(5000.0, [] { return ChunkCache::backgroundPending() == 0; }));
+}
