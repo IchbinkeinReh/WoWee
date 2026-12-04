@@ -4229,6 +4229,46 @@ TEST_CASE("an item dropped on a merchant's item is sold", "[replay][interface]")
     CHECK(ui.is("GetCursorInfo() == 'merchant'"));
 }
 
+// BuyMerchantItem (0x005854c0) puts the cursor down first, takes the quantity
+// only when it is above 0 (else 1) and caps it at 255 (0x006d2de0's byte).
+TEST_CASE("buying from a merchant puts the cursor down and caps the quantity", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    constexpr uint64_t kVendor = 0xF130000000000104ull;
+    wowee::network::Packet list(wowee::game::wireOpcode(Opcode::SMSG_LIST_INVENTORY));
+    list.writeUInt64(kVendor);
+    list.writeUInt8(1);
+    for (uint32_t v : {1u, 2901u, 100u, 0xFFFFFFFFu, 10u, 0u, 1u, 0u}) list.writeUInt32(v);
+    s.receive(list);
+    REQUIRE(s.handler().getVendorItems().items.size() == 1);
+    carry(s, 15213, 13, 0, 0x4000000000000778ull, 100);
+    // The cursor outlives a session: what an earlier test left on it goes first.
+    ui.run("ClearCursor()");
+    ui.run("PickupContainerItem(0, 1)");
+    REQUIRE(ui.is("CursorHasItem() == 1"));
+    const auto lastCount = [&s]() -> uint32_t {
+        const auto buys = s.sent().of(Opcode::CMSG_BUY_ITEM);
+        if (buys.empty()) return 0;
+        const auto& d = buys.back().getData();
+        return static_cast<uint32_t>(d[16]) | (static_cast<uint32_t>(d[17]) << 8) |
+               (static_cast<uint32_t>(d[18]) << 16) | (static_cast<uint32_t>(d[19]) << 24);
+    };
+    ui.run("BuyMerchantItem(1, 0)");
+    CHECK(ui.is("GetCursorInfo() == nil"));
+    REQUIRE(s.sent().of(Opcode::CMSG_BUY_ITEM).size() == 1);
+    CHECK(lastCount() == 1);
+    ui.run("BuyMerchantItem(1, 300)");
+    CHECK(lastCount() == 255);
+    ui.run("BuyMerchantItem(1, 5)");
+    CHECK(lastCount() == 5);
+    ui.run("BuyMerchantItem(1, -3)");
+    CHECK(lastCount() == 1);
+    // A row that is not there sends nothing.
+    ui.run("BuyMerchantItem(2, 5)");
+    CHECK(s.sent().of(Opcode::CMSG_BUY_ITEM).size() == 4);
+}
+
 // The comparison's offset 3 builds its tooltip with the merchant as owner
 // (0x006277f0), whose extended-cost lines come from the merchant's first slot
 // selling that item id (0x00584150): the slot the tooltip is told.

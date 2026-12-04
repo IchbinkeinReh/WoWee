@@ -7668,12 +7668,32 @@ void registerInventoryLuaAPI(lua_State* L) {
                 {"BuyMerchantItem", [](lua_State* L) -> int {
             if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: BuyMerchantItem(index)");   // 0x005854c0
             auto* gh = getGameHandler(L);
-            int index = static_cast<int>(luaL_checknumber(L, 1));
-            int count = static_cast<int>(luaL_optnumber(L, 2, 1));
-            if (!gh || index < 1) return 0;
+            // Only with the player's object (0x004d4db0 type 0x10); then the
+            // cursor is put down before anything else (0x00519280(1, 1)).
+            if (!gh) return 0;
+            if (!gh->getEntityManager().getEntity(gh->getPlayerGuid())) {
+                LOG_WARNING("BuyMerchantItem: no player object - nothing done (0x005854c0)");
+                return 0;
+            }
+            clearCursor(L);
+            const lua_Integer index = lua_tointeger(L, 1);
+            // The quantity only when it is a number above 0, else 1; at most
+            // 255 - it goes on as a byte (0x006d2de0's count).
+            uint32_t count = 1;
+            if (lua_isnumber(L, 2)) {
+                const lua_Integer asked = lua_tointeger(L, 2);
+                if (asked > 0) count = asked > 0xFF ? 0xFFu : static_cast<uint32_t>(asked);
+            }
             const auto& items = gh->getVendorItems().items;
-            if (index > static_cast<int>(items.size())) return 0;
-            const auto& vi = items[index - 1];
+            // A row of the open merchant's list with an item (+4 non-zero).
+            const bool row = index >= 1 && index <= static_cast<lua_Integer>(items.size()) &&
+                             gh->getVendorGuid() != 0 &&
+                             items[static_cast<size_t>(index - 1)].itemId != 0;
+            if (!row) {
+                LOG_WARNING("BuyMerchantItem(", index, "): no such row of an open merchant - nothing sent");
+                return 0;
+            }
+            const auto& vi = items[static_cast<size_t>(index - 1)];
             gh->buyItem(gh->getVendorGuid(), vi.itemId, vi.slot, count);
             return 0;
         }},
