@@ -8024,6 +8024,21 @@ std::vector<std::string> Renderer::memoryReport(const std::vector<MemoryEntry>& 
         vmaGetMemoryProperties(vkCtx->getAllocator(), &props);
         VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
         vmaGetHeapBudgets(vkCtx->getAllocator(), budgets);
+        // The driver's own figures, as VMA read them before its corrections:
+        // a heap the driver gives budget 0 (NVIDIA's 214 MB host-visible
+        // video memory window) it also counts as wholly used, for any
+        // process - one that allocates nothing included (vulkaninfo) - and
+        // VMA then shows 80 % of the heap as its budget.
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT raw{};
+        raw.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+        bool haveRaw = false;
+        if (vkCtx->memoryBudgetSupported()) {
+            VkPhysicalDeviceMemoryProperties2 props2{};
+            props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+            props2.pNext = &raw;
+            vkGetPhysicalDeviceMemoryProperties2(vkCtx->getPhysicalDevice(), &props2);
+            haveRaw = true;
+        }
         for (uint32_t h = 0; props && h < props->memoryHeapCount; ++h) {
             const bool local = (props->memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
             std::snprintf(buf, sizeof(buf),
@@ -8033,7 +8048,12 @@ std::vector<std::string> Renderer::memoryReport(const std::vector<MemoryEntry>& 
                           mb(budgets[h].statistics.allocationBytes), mb(budgets[h].statistics.blockBytes),
                           mb(budgets[h].usage), mb(budgets[h].budget),
                           vkCtx->memoryBudgetSupported() ? "" : " (estimated)");
-            lines.emplace_back(buf);
+            std::string line(buf);
+            if (haveRaw && raw.heapBudget[h] == 0) {
+                line += " - the driver's figure: it gives this heap no budget and counts all of it as used by "
+                        "every process (the budget shown is 80 % of the heap)";
+            }
+            lines.push_back(std::move(line));
         }
     }
     const std::vector<MemoryEntry> world = memoryOfWorld(extra);
