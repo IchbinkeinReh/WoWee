@@ -1317,12 +1317,25 @@ bool AddonManager::loadFrameXml(const std::string& frameXmlDir) {
         "      taken[string.lower(v)] = true\n"
         "    end\n"
         "  end\n"
+        // 12340's own CONSOLE commands (FUN_00769100's table; see
+        // consoleCommandHere in lua_social_api.cpp) are not chat commands
+        // there: a bare /togglehelm in 12340's chat gets HELP_TEXT_SIMPLE from
+        // ChatEdit_ParseText, and the name is reached through /console
+        // (/konsole) -> ConsoleExec, which runs them here too. Only this
+        // client's own names are bridged.
+        "  local console = {\n"
+        "    cvarlist = true, cvar_reset = true, cvar_default = true, set = true, ver = true,\n"
+        "    pitchlimit = true, togglehelm = true, togglecloak = true, memusage = true,\n"
+        "    heapusage2 = true, setmap = true, worldport = true, charmport = true,\n"
+        "    setrawpos = true, showdetaildoodads = true, updatepoi = true,\n"
+        "    changeplayerdifficulty = true,\n"
+        "  }\n"
         "  for _, name in ipairs(__WoweeClientCommandNames()) do\n"
         "    local slash = '/' .. name\n"
         // A channel number is FrameXML's own (ChatEdit_HandleChatType); one
         // not joined falls through to HELP_TEXT_SIMPLE, not to the registry's
         // English 'You are not in channel' line (T487).
-        "    if not taken[slash] and not string.find(name, '^%d+$') then\n"
+        "    if not taken[slash] and not console[string.lower(name)] and not string.find(name, '^%d+$') then\n"
         "      local key = 'WOWEE_' .. string.upper(name)\n"
         "      _G['SLASH_' .. key .. '1'] = slash\n"
         // Straight to the registry. Going back through the chat path would
