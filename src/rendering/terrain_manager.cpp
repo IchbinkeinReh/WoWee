@@ -953,6 +953,13 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
     // this worker and any idle one. Blocks for the upload; the normal map
     // decodes a copy here on the worker thread and lets it go, which is
     // where that cost already was.
+    //
+    // Only while normal mapping is on (off by default): the upload uses the
+    // maps only then (WMORenderer::loadTexture), and a texture uploaded
+    // without one is made one by the renderer's backfill once it is switched
+    // on. Prepared anyway, each texture was decoded to RGBA and Sobel-filtered
+    // for nothing, its map held until the tile was finalized.
+    const bool wantNormalMaps = wmoRenderer && wmoRenderer->isNormalMappingEnabled();
     {
         struct LoadedTexture {
             pipeline::BLPImage blp;
@@ -964,14 +971,16 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
             auto blp = assetManager->loadTexture(wmoTextureKeys[i], true);
             if (!blp.isValid()) return;
             LoadedTexture& out = loaded[i];
-            const std::vector<uint8_t> decoded =
-                blp.isBlockCompressed()
-                    ? pipeline::BLPLoader::decodeBaseLevel(blp)
-                    : blp.data;
-            if (!decoded.empty()) {
-                out.normal = WMORenderer::generateNormalMapPixels(
-                    decoded.data(), static_cast<uint32_t>(blp.width),
-                    static_cast<uint32_t>(blp.height));
+            if (wantNormalMaps) {
+                const std::vector<uint8_t> decoded =
+                    blp.isBlockCompressed()
+                        ? pipeline::BLPLoader::decodeBaseLevel(blp)
+                        : blp.data;
+                if (!decoded.empty()) {
+                    out.normal = WMORenderer::generateNormalMapPixels(
+                        decoded.data(), static_cast<uint32_t>(blp.width),
+                        static_cast<uint32_t>(blp.height));
+                }
             }
             out.blp = std::move(blp);
         });

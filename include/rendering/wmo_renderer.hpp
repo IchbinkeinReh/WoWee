@@ -1315,7 +1315,9 @@ private:
     bool initialized_ = false;
 
     // Normal mapping settings
-    bool normalMappingEnabled_ = false;  // off by default: the client has none
+    // off by default: the client has none. Atomic: the terrain workers read
+    // it to skip preparing maps nothing would use (TerrainManager).
+    std::atomic<bool> normalMappingEnabled_{false};
     bool deferNormalMaps_ = false;       // skip normal map gen during streaming
     float normalMapStrength_ = 0.3f;     // 0.0 = flat, 1.0 = full, 2.0 = exaggerated
     bool materialSettingsDirty_ = false; // rebuild UBOs when settings change
