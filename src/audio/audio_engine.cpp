@@ -224,6 +224,12 @@ void reverbProcess(ma_node* node, const float** in, ma_uint32* inFrames, float**
 
 ma_node_vtable kReverbVtable = {reverbProcess, nullptr, 1, 1, 0};
 
+#ifdef __ANDROID__
+// A context made for one backend when the default refused (initialize); the
+// engine does not own a context it was handed.
+ma_context* g_androidContext = nullptr;
+#endif
+
 }  // namespace
 
 AudioEngine::AudioEngine() = default;
@@ -246,6 +252,34 @@ bool AudioEngine::initialize() {
     ma_engine_config engineConfig = ma_engine_config_init();
     engineConfig.dataCallback = &AudioEngine::deviceDataCallback;
     ma_result result = ma_engine_init(&engineConfig, engine_);
+#ifdef __ANDROID__
+    // A phone that refused the default (AAudio, then OpenSL ES, picked inside
+    // one context): each backend on its own, with its own answer in the log,
+    // so a silent session says which one failed and why.
+    if (result != MA_SUCCESS) {
+        LOG_WARNING("miniaudio engine: default backends failed: ", result, " (", ma_result_description(result),
+                    "); trying each on its own");
+        for (const ma_backend backend : {ma_backend_aaudio, ma_backend_opensl}) {
+            ma_context* context = new ma_context();
+            ma_result made = ma_context_init(&backend, 1, nullptr, context);
+            if (made == MA_SUCCESS) {
+                engineConfig.pContext = context;
+                made = ma_engine_init(&engineConfig, engine_);
+                if (made == MA_SUCCESS) {
+                    g_androidContext = context;
+                    result = MA_SUCCESS;
+                    LOG_WARNING("miniaudio engine: backend ", ma_get_backend_name(backend), " works");
+                    break;
+                }
+                engineConfig.pContext = nullptr;
+                ma_context_uninit(context);
+            }
+            delete context;
+            LOG_WARNING("miniaudio engine: backend ", ma_get_backend_name(backend), " failed: ", made, " (",
+                        ma_result_description(made), ")");
+        }
+    }
+#endif
     if (result != MA_SUCCESS) {
         LOG_ERROR("Failed to initialize miniaudio engine: ", result);
         delete engine_;
@@ -431,6 +465,15 @@ void AudioEngine::shutdown() {
         delete engine_;
         engine_ = nullptr;
     }
+#ifdef __ANDROID__
+    // The context of a backend picked on its own (initialize), after the
+    // engine that used it.
+    if (g_androidContext) {
+        ma_context_uninit(g_androidContext);
+        delete g_androidContext;
+        g_androidContext = nullptr;
+    }
+#endif
     // The device is gone, so nothing writes to the ring any more.
     if (captureRing_) {
         auto* ring = static_cast<ma_pcm_rb*>(captureRing_);
