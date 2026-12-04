@@ -3955,9 +3955,13 @@ void InventoryHandler::announceItemDestroyed(uint64_t itemGuid) {
     // bag or in one, or the ammunition. No BAG_UPDATE of its own - the bag's
     // slot field says that (0x005d9600 / 0x005d9790). Older layouts tell a
     // worn slot's change from the diff (inventoryChange) instead.
+    // In the bank, its slot or its bag's slot says PLAYERBANKSLOTS_CHANGED
+    // there (the same routine's bank branch).
     auto& fire = owner_.addonEventCallbackRef();
-    if (fire && isActiveExpansion("wotlk") && placeOfItem(owner_.inventoryRef(), itemGuid, owner_.getAmmoId()).worn)
-        fire("UNIT_INVENTORY_CHANGED", {"player"});
+    if (!fire || !isActiveExpansion("wotlk")) return;
+    const InventoryChange place = placeOfItem(owner_.inventoryRef(), itemGuid, owner_.getAmmoId());
+    for (const int slot : place.bankSlotNumbers()) fire("PLAYERBANKSLOTS_CHANGED", {std::to_string(slot)});
+    if (place.worn) fire("UNIT_INVENTORY_CHANGED", {"player"});
 }
 
 void InventoryHandler::announceItemChanged(uint64_t itemGuid) {
@@ -4011,6 +4015,10 @@ void InventoryHandler::announceInventoryChange(const InventoryChange& change) {
     auto& fire = owner_.addonEventCallbackRef();
     if (!fire) return;
     for (const int bag : change.bagNumbers()) fire("BAG_UPDATE", {std::to_string(bag)});
+    // An item's own change in the bank: the bank window's slot (0x005e84c0,
+    // after the bag's BAG_UPDATE; BankFrame hears no BAG_UPDATE for its own
+    // slots).
+    for (const int slot : change.bankSlotNumbers()) fire("PLAYERBANKSLOTS_CHANGED", {std::to_string(slot)});
     // The character sheet redraws from this one rather than from BAG_UPDATE.
     if (change.worn) fire("UNIT_INVENTORY_CHANGED", {"player"});
     // ...and the token counters beside the bags, which no bag event reaches:

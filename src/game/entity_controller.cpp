@@ -2360,14 +2360,23 @@ void EntityController::updateItemOnValuesUpdate(const UpdateBlock& block,
     bool isItemInInventory = (it != owner_.onlineItemsRef().end());
     bool enchantMoved = false;
     bool chargesMoved = false;
+    // A field one of the item's own watchers that tell the bags and the
+    // character sheet sits on (0x00709440): the stack count (0x00707720), the
+    // enchantments (0x00708bd0 -> 0x00707f50), the entry (0x00707960). Its
+    // wear (0x00707ae0) and flags (0x00707a30) say neither, and its maximum
+    // wear and roll have no watcher.
+    bool ownWatcherMoved = false;
 
     const uint16_t itemEntryField = fieldIndex(UF::OBJECT_FIELD_ENTRY);
     for (const auto& [key, val] : block.fields) {
         // Every enchantment slot's id, the five the branches below read
         // included - the bind check walks all twelve (0x007073e0).
         if (isItemInInventory && itemEnchBase != 0xFFFF && key >= itemEnchBase &&
-            key < itemEnchBase + 36u && (key - itemEnchBase) % 3u == 0)
-            it->second.enchantIds[(key - itemEnchBase) / 3u] = val;
+            key < itemEnchBase + 36u && (key - itemEnchBase) % 3u == 0) {
+            uint32_t& id = it->second.enchantIds[(key - itemEnchBase) / 3u];
+            if (id != val) ownWatcherMoved = true;
+            id = val;
+        }
         if (key == itemEntryField && isItemInInventory && val != 0) {
             // T569: the realm turns an item into another in place - a wrap
             // makes the item the gift (5042 paper -> 5043 ...), opening it
@@ -2379,11 +2388,13 @@ void EntityController::updateItemOnValuesUpdate(const UpdateBlock& block,
                 it->second.entry = val;
                 owner_.queryItemInfo(val, block.guid);
                 inventoryChanged = true;
+                ownWatcherMoved = true;
             }
         } else if (key == itemStackField && isItemInInventory) {
             if (it->second.stackCount != val) {
                 it->second.stackCount = val;
                 inventoryChanged = true;
+                ownWatcherMoved = true;
                 if (auto* inv = owner_.getInventoryHandler()) {
                     const auto* info = owner_.getItemInfo(it->second.entry);
                     inv->itemStackChanged(block.guid, it->second.entry, info && info->maxStack > 1);
@@ -2428,12 +2439,14 @@ void EntityController::updateItemOnValuesUpdate(const UpdateBlock& block,
                 enchantMoved = true;
             }
         } else if (isItemInInventory && itemTempEnchField != 0xFFFF && key == itemTempEnchField + 1u) {
+            if (it->second.temporaryEnchantMs != val) ownWatcherMoved = true;
             it->second.temporaryEnchantMs = val;
             inventoryChanged = true;
         } else if (isItemInInventory && itemTempEnchField != 0xFFFF && key == itemTempEnchField + 2u) {
             if (it->second.temporaryEnchantCharges != val) {
                 it->second.temporaryEnchantCharges = val;
                 inventoryChanged = true;
+                ownWatcherMoved = true;
             }
         } else if (isItemInInventory && itemSock1EnchField != 0xFFFF && key == itemSock1EnchField) {
             if (it->second.socketEnchantIds[0] != val) {
@@ -2519,8 +2532,9 @@ void EntityController::updateItemOnValuesUpdate(const UpdateBlock& block,
     // The item's own fields moved (its handlers, 0x00707720 / 0x00707f50 /
     // 0x007078e0). A bag's slot fields below are 0x005d9600's: BAG_UPDATE of
     // that bag alone (the rebuild's diff), never 0x005e84c0 - the bag sits in
-    // a worn slot, and its contents changing said "player" (V889 (b)).
-    const bool itemFieldsMoved = inventoryChanged;
+    // a worn slot, and its contents changing said "player" (V889 (b)). Wear,
+    // flags and roll rebuild the model but tell nobody (row 93).
+    const bool itemFieldsMoved = ownWatcherMoved;
     // Update container slot GUIDs on bag content changes
     if (entity && entity->getType() == ObjectType::CONTAINER) {
         for (const auto& [key, _] : block.fields) {

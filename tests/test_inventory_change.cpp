@@ -112,6 +112,55 @@ TEST_CASE("an item's own change does not repeat the bags the rebuild told", "[in
     CHECK(told.bagNumbers() == std::vector<int>{0, -2, -4, 2});
 }
 
+TEST_CASE("wear, flags and roll are no bag's news on 3.3.5 (0x00707ae0, 0x00707a30, row 93)",
+          "[inventory_change]") {
+    Inventory now = carrying();
+    ItemDef potion = item(858, 3, "Potion");
+    potion.curDurability = 3;
+    potion.maxDurability = 10;
+    potion.soulbound = true;
+    potion.randomPropertyId = 7;
+    potion.suffixFactor = 12;
+    now.setBagSlot(1, 5, potion);
+    CHECK_FALSE(inventoryChange(carrying(), now, true).any());
+    // Older layouts still tell the bag.
+    CHECK(inventoryChange(carrying(), now).bagNumbers() == std::vector<int>{2});
+    // The count is (0x00707720).
+    potion.stackCount = 4;
+    now.setBagSlot(1, 5, potion);
+    CHECK(inventoryChange(carrying(), now, true).bagNumbers() == std::vector<int>{2});
+}
+
+TEST_CASE("an item's own change in the bank says its bank slot (0x005e84c0)", "[inventory_change]") {
+    Inventory inv = carrying();
+    inv.setBankSlot(4, item(2589, 20, "Linen"));
+    inv.setBankBagItem(2, item(4500, 21, "Bag"));
+    inv.setBankBagSize(2, 10);
+    inv.setBankBagSlot(2, 3, item(2592, 22, "Wool"));
+    // A bank slot: 1 to 28, no bag, no 'player'.
+    const InventoryChange slot = placeOfItem(inv, 20);
+    CHECK(slot.bankSlotNumbers() == std::vector<int>{5});
+    CHECK(slot.bagNumbers().empty());
+    CHECK_FALSE(slot.worn);
+    // In a bank bag: that bag's BAG_UPDATE and its slot, 29 to 35.
+    const InventoryChange inBag = placeOfItem(inv, 22);
+    CHECK(inBag.bagNumbers() == std::vector<int>{7});
+    CHECK(inBag.bankSlotNumbers() == std::vector<int>{31});
+    CHECK_FALSE(inBag.worn);
+    // The bank bag itself.
+    CHECK(placeOfItem(inv, 21).bankSlotNumbers() == std::vector<int>{31});
+    // Carried items have none.
+    CHECK(placeOfItem(inv, 3).bankSlotNumbers().empty());
+    // Not dropped with the bags told.
+    InventoryChange told;
+    told.bags[6] = true;
+    InventoryChange c = inBag;
+    c.dropBagsTold(told);
+    CHECK(c.bagNumbers().empty());
+    CHECK(c.bankSlotNumbers() == std::vector<int>{31});
+    CHECK(c.any());
+}
+
 TEST_CASE("an item moved is told where it was and where it is", "[inventory_change]") {
     Inventory now = carrying();
     now.setBagSlot(1, 5, ItemDef{});
