@@ -6864,7 +6864,11 @@ void SpellHandler::handleLearnedSpell(network::Packet& packet) {
         if (isTalentSpell) break;
     }
 
-    if (!alreadyKnown && owner_.addonEventCallbackRef()) {
+    // 0x006e7b00 asks the book nothing before 0x00542030 (no "already
+    // known" test anywhere on the way): a spell the realm sends again - the
+    // new rank after its SMSG_SUPERCEDED_SPELL - goes through it all again,
+    // SPELLS_CHANGED and the tab's flash included. WoWee skipped the lot.
+    if (owner_.addonEventCallbackRef()) {
         // 0x00542030: a companion goes to its list - tutorial 0x33 for a
         // critter, 0x34 for a mount, and COMPANION_LEARNED, which the mounts
         // and critters tab redraws on. Any other spell goes to its

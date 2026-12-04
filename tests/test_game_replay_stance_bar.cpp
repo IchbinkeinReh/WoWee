@@ -176,6 +176,9 @@ TEST_CASE("the stance bar changes as spells are learned and forgotten", "[replay
     // The learned packet that may follow finds it there.
     book.packet(Opcode::SMSG_LEARNED_SPELL, kDevotion10);
     CHECK(book.bar().size() == 3);
+    // ...and goes through 0x00542030 again all the same (0x006e7b00 has no
+    // "already known" test): SPELLS_CHANGED once more.
+    CHECK(std::count(book.events.begin(), book.events.end(), std::string("SPELLS_CHANGED")) == 1);
     CHECK(book.heard("UPDATE_SHAPESHIFT_FORMS") == 0);
 
     book.packet(Opcode::SMSG_REMOVED_SPELL, kRetribution);
