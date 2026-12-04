@@ -5099,15 +5099,34 @@ void SocialHandler::sayContactList(int list) {
     owner_.oweToInterface(event);
 }
 
-void SocialHandler::contactNameAnswered(uint64_t guid) {
+void SocialHandler::contactNameAnswered(uint64_t guid, bool found) {
     // Each row's callback counts one off, found or not (0x006b6760 /
     // 0x006b68b0 / 0x006b69d0), and the one that reaches zero sorts the list
-    // and raises its event.
+    // and raises its event. A name that came back as nobody, in the world,
+    // marks the row deleted (0x006b38d0 / 0x006b3ea0 / 0x006b3f40) and asks
+    // the realm to drop it (CMSG_DEL_FRIEND 0x6a, CMSG_DEL_IGNORE 0x6d,
+    // CMSG_DEL_VOICE_IGNORE 0x3dc) - the friend list after its count is
+    // taken off, the ignore and mute lists before. The realm's removal then
+    // says ERR_FRIEND_DELETED / ERR_IGNORE_DELETED (handleFriendStatus).
+    const auto dropRow = [this, guid](int list) {
+        const uint8_t bit = static_cast<uint8_t>(1u << list);
+        for (auto& c : owner_.contactsRef())
+            if (c.guid == guid && (c.flags & bit) != 0) c.deleted |= bit;
+        if (!owner_.getSocket()) return;
+        auto packet = list == 0   ? DelFriendPacket::build(guid)
+                      : list == 1 ? DelIgnorePacket::build(guid)
+                                  : DelVoiceIgnorePacket::build(guid);
+        owner_.getSocket()->send(packet);
+    };
+    const bool drop = !found && owner_.isInWorld();
     for (int list = 0; list < 3; ++list) {
         auto& waits = contactNameWaits_[static_cast<size_t>(list)];
         const auto before = waits.size();
         waits.erase(std::remove(waits.begin(), waits.end(), guid), waits.end());
-        if (waits.size() != before && waits.empty()) sayContactList(list);
+        if (waits.size() == before) continue;
+        if (drop && list != 0) dropRow(list);
+        if (waits.empty()) sayContactList(list);
+        if (drop && list == 0) dropRow(list);
     }
 }
 

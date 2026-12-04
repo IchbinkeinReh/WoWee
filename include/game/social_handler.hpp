@@ -604,8 +604,9 @@ public:
     void forgetCalendarAsked() { calendarAsked_ = false; }
     /// A name query answered, found or not: a contact list holding its event
     /// back for that row counts it off and says the list when none is left
-    /// (0x006b3d90 friends, 0x006b3dd0 ignore, 0x006b3e10 mute).
-    void contactNameAnswered(uint64_t guid);
+    /// (0x006b3d90 friends, 0x006b3dd0 ignore, 0x006b3e10 mute). A row whose
+    /// name was not found is marked deleted and its removal asked for.
+    void contactNameAnswered(uint64_t guid, bool found = true);
     /// The session's contact lists go; their waits with them.
     void forgetContactNameWaits() { for (auto& w : contactNameWaits_) w.clear(); }
     /// Invite someone: CMSG_CALENDAR_EVENT_INVITE. A pre-invite belongs to an

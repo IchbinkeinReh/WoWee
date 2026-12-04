@@ -3705,9 +3705,37 @@ TEST_CASE("A contact list's event waits for the names it asked for (row 158)", "
     CHECK(ui.is("#ev == 1"));
     name(0x21, "Eins");
     CHECK(ui.is("#ev == 2 and ev[2] == 'IGNORELIST_UPDATE'"));
-    // Not found counts off too.
+    // Not found counts off too - and the row is dropped (0x006b69d0 ->
+    // 0x006b3f40, CMSG_DEL_VOICE_IGNORE).
+    CHECK(s.sent().of(Opcode::CMSG_DEL_VOICE_IGNORE).empty());
     name(0x23, "", false);
     CHECK(ui.is("#ev == 3 and ev[3] == 'MUTELIST_UPDATE'"));
+    {
+        auto dels = s.sent().of(Opcode::CMSG_DEL_VOICE_IGNORE);
+        REQUIRE(dels.size() == 1);
+        CHECK(dels[0].readUInt64() == 0x23u);
+    }
+    // Found: nothing dropped.
+    CHECK(s.sent().of(Opcode::CMSG_DEL_IGNORE).empty());
+    // A friend whose name is nobody: counted off, said, then dropped
+    // (0x006b6760: 0x006b3d90, then 0x006b38d0 / 0x006b54c0).
+    {
+        ui.run("ev = {}");
+        wowee::network::Packet f(wowee::game::wireOpcode(Opcode::SMSG_CONTACT_LIST));
+        f.writeUInt32(1);
+        f.writeUInt32(1);
+        f.writeUInt64(0x24);
+        f.writeUInt32(0x1);
+        f.writeString("");
+        f.writeUInt8(0);
+        s.receive(f);
+        CHECK(ui.is("#ev == 0"));
+        name(0x24, "", false);
+        CHECK(ui.is("#ev == 1 and ev[1] == 'FRIENDLIST_UPDATE'"));
+        auto dels = s.sent().of(Opcode::CMSG_DEL_FRIEND);
+        REQUIRE(dels.size() == 1);
+        CHECK(dels[0].readUInt64() == 0x24u);
+    }
     // Names known: at the list's end.
     ui.run("ev = {}");
     wowee::network::Packet again(wowee::game::wireOpcode(Opcode::SMSG_CONTACT_LIST));

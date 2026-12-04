@@ -7640,8 +7640,8 @@ bool GameHandler::playerNameQueryPending(uint64_t guid) const {
     return entityController_ && entityController_->playerNameQueryPending(guid);
 }
 
-void GameHandler::onContactNameAnswered(uint64_t guid) {
-    if (socialHandler_) socialHandler_->contactNameAnswered(guid);
+void GameHandler::onContactNameAnswered(uint64_t guid, bool found) {
+    if (socialHandler_) socialHandler_->contactNameAnswered(guid, found);
 }
 
 void GameHandler::onCalendarNameKnown(uint64_t guid) {

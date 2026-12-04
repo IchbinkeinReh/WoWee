@@ -1281,7 +1281,7 @@ public:
     void onCalendarNameKnown(uint64_t guid);
     /// A name query answered, found or not: the contact lists' waits
     /// (SocialHandler::contactNameAnswered).
-    void onContactNameAnswered(uint64_t guid);
+    void onContactNameAnswered(uint64_t guid, bool found = true);
     /// A name the calendar's lists show (CalendarGetDayEvent's invitedBy,
     /// CalendarGetEventInfo's creator): known, or "" and asked for, its
     /// arrival then queueing CALENDAR_UPDATE_EVENT_LIST (0x0067d770 with the
