@@ -8498,6 +8498,17 @@ bool InventoryHandler::applyInventoryFields(const FlatFieldMap& fields, bool ini
             owner_.equipSlotGuidsRef()[static_cast<size_t>(game::Inventory::FIRST_BAG_EQUIP_SLOT + i)];
     for (size_t i = 0; i < bankBagSlotGuids_.size(); ++i)
         bagsBefore[game::Inventory::NUM_BAG_SLOTS + i] = bankBagSlotGuids_[i];
+    // 12340's slot callback (0x005d9790) runs once per 64-bit slot with its
+    // whole old and new guid. A guid arrives as two fields, so each slot keeps
+    // its value from before its first half and is handed on after the block,
+    // in field order - a half-written guid matched no pending move and threw
+    // it away, losing the put-down of an item landing in a slot (T643).
+    std::vector<std::pair<uint64_t*, uint64_t>> slotChanges;
+    auto noteSlot = [&slotChanges](uint64_t& slot, uint64_t before) {
+        for (const auto& change : slotChanges)
+            if (change.first == &slot) return;
+        slotChanges.emplace_back(&slot, before);
+    };
     for (const auto& [key, val] : fields) {
         if (key >= equipBase && key <= equipBase + (game::Inventory::NUM_EQUIP_SLOTS * 2 - 1)) {
             int slotIndex = (key - equipBase) / 2;
@@ -8505,9 +8516,9 @@ bool InventoryHandler::applyInventoryFields(const FlatFieldMap& fields, bool ini
             if (slotIndex < static_cast<int>(owner_.equipSlotGuidsRef().size())) {
                 uint64_t& guid = owner_.equipSlotGuidsRef()[slotIndex];
                 const uint64_t before = guid;
+                noteSlot(guid, before);
                 if (isLow) guid = (guid & 0xFFFFFFFF00000000ULL) | val;
                 else guid = (guid & 0x00000000FFFFFFFFULL) | (uint64_t(val) << 32);
-                if (!initial) slotItemChanged(before, guid);
                 slotsChanged = true;
                 // Only the nineteen worn slots, not the four bag slots that
                 // share this region of the field block.
@@ -8519,10 +8530,9 @@ bool InventoryHandler::applyInventoryFields(const FlatFieldMap& fields, bool ini
             bool isLow = ((key - packBase) % 2 == 0);
             if (slotIndex < static_cast<int>(owner_.backpackSlotGuidsRef().size())) {
                 uint64_t& guid = owner_.backpackSlotGuidsRef()[slotIndex];
-                const uint64_t before = guid;
+                noteSlot(guid, guid);
                 if (isLow) guid = (guid & 0xFFFFFFFF00000000ULL) | val;
                 else guid = (guid & 0x00000000FFFFFFFFULL) | (uint64_t(val) << 32);
-                if (!initial) slotItemChanged(before, guid);
                 slotsChanged = true;
             }
         } else if (keyringBase != 0xFFFF &&
@@ -8532,12 +8542,11 @@ bool InventoryHandler::applyInventoryFields(const FlatFieldMap& fields, bool ini
             bool isLow = ((key - keyringBase) % 2 == 0);
             if (slotIndex < static_cast<int>(owner_.keyringSlotGuidsRef().size())) {
                 uint64_t& guid = owner_.keyringSlotGuidsRef()[slotIndex];
-                const uint64_t before = guid;
-                if (isLow) guid = (guid & 0xFFFFFFFF00000000ULL) | val;
-                else guid = (guid & 0x00000000FFFFFFFFULL) | (uint64_t(val) << 32);
                 // The keyring is part of the same slot array (0x006dedd0's
                 // callback): a key moved there is let go too (T420).
-                if (!initial) slotItemChanged(before, guid);
+                noteSlot(guid, guid);
+                if (isLow) guid = (guid & 0xFFFFFFFF00000000ULL) | val;
+                else guid = (guid & 0x00000000FFFFFFFFULL) | (uint64_t(val) << 32);
                 slotsChanged = true;
             }
         }
@@ -8548,9 +8557,9 @@ bool InventoryHandler::applyInventoryFields(const FlatFieldMap& fields, bool ini
             if (slotIndex < static_cast<int>(bankSlotGuids_.size())) {
                 uint64_t& guid = bankSlotGuids_[slotIndex];
                 const uint64_t before = guid;
+                noteSlot(guid, before);
                 if (isLow) guid = (guid & 0xFFFFFFFF00000000ULL) | val;
                 else guid = (guid & 0x00000000FFFFFFFFULL) | (uint64_t(val) << 32);
-                if (!initial) slotItemChanged(before, guid);
                 slotsChanged = true;
                 // Counted as the bank window counts: its general slots first,
                 // from one. A guid arrives as two fields, so this is a set.
@@ -8602,6 +8611,9 @@ bool InventoryHandler::applyInventoryFields(const FlatFieldMap& fields, bool ini
         }
     }
 
+    if (!initial) {
+        for (const auto& [slot, before] : slotChanges) slotItemChanged(before, *slot);
+    }
     if (buybackSlotsChanged) reconcileBuybackSlots();
     // 0x005d9960, run by each bag slot field's callback (0x005d9b40): a slot
     // whose bag is not the one it held says BAG_CLOSED with the bag's number
@@ -8645,7 +8657,10 @@ void InventoryHandler::extractContainerFields(uint64_t containerGuid, const Flat
         info.numSlots = std::min(numIt->second, 36u);
     }
 
-    // Read slot GUIDs (each is 2 uint32 fields: lo + hi)
+    // Read slot GUIDs (each is 2 uint32 fields: lo + hi). 0x005d9600 sees a
+    // slot once with its whole old and new guid, so the change is handed on
+    // after both halves are in (see applyInventoryFields).
+    std::vector<std::pair<int, uint64_t>> slotChanges;
     for (const auto& [key, val] : fields) {
         if (key < slot1Idx) continue;
         int offset = key - slot1Idx;
@@ -8653,11 +8668,13 @@ void InventoryHandler::extractContainerFields(uint64_t containerGuid, const Flat
         if (slotIndex >= 36) continue;
         bool isLow = (offset % 2 == 0);
         uint64_t& guid = info.slotGuids[slotIndex];
-        const uint64_t before = guid;
+        if (slotChanges.empty() || slotChanges.back().first != slotIndex)
+            slotChanges.emplace_back(slotIndex, guid);
         if (isLow) guid = (guid & 0xFFFFFFFF00000000ULL) | val;
         else guid = (guid & 0x00000000FFFFFFFFULL) | (uint64_t(val) << 32);
-        slotItemChanged(before, guid);
     }
+    for (const auto& [slotIndex, before] : slotChanges)
+        slotItemChanged(before, info.slotGuids[static_cast<size_t>(slotIndex)]);
 }
 
 // Builds an ItemDef from an OnlineItemInfo by merging server field data (stack
