@@ -232,6 +232,11 @@ TEST_CASE("0x00745230 sounds every kit it plays, looping only for some", "[spell
     CHECK_FALSE(sk::kitSoundAtListener(false, false, true, true, 0));
     CHECK_FALSE(sk::kitSoundAtListener(true, false, false, true, 0));
     CHECK_FALSE(sk::kitSoundAtListener(true, false, true, false, 0));
+    // 0x006f9840 under 0x005124d0: no sound of a kit's effect in a cinematic.
+    CHECK(sk::kitSoundPlays(true, false));
+    CHECK_FALSE(sk::kitSoundPlays(true, true));
+    CHECK(sk::kitSoundPlays(false, true));
+    CHECK(sk::kitSoundPlays(false, false));
     CHECK(sk::kKitSoundListenerVolume == Catch::Approx(0.65f));
 }
 

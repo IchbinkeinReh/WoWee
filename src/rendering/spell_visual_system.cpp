@@ -827,6 +827,9 @@ uint32_t SpellVisualSystem::visualFlags(uint32_t visualId) {
 
 uint32_t SpellVisualSystem::playKitSound(const KitRecord& kit, spell_kit::KitType type, uint32_t renderInstanceId,
                                          const glm::vec3& position, bool holds, uint32_t visualId) {
+    // 0x006f9840: a kit's effect asks 0x005124d0 first - nothing of its sound
+    // while a cinematic runs.
+    if (!spell_kit::kitSoundPlays(!kit.models.empty(), cinematicQuery_ && cinematicQuery_())) return 0;
     const LoadedSound* sound = kit.soundId ? soundEntry(kit.soundId) : nullptr;
     if (!sound) return 0;
     const bool loops = spell_kit::kitSoundLoops(type, sound->loops, renderInstanceId);

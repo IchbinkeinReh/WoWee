@@ -4096,6 +4096,8 @@ void Application::connectSpellVisualHooks() {
         svs->setActivePlayerResolver([this]() -> uint64_t {
             return gameHandler ? gameHandler->getPlayerGuid() : 0;
         });
+        // 0x006f9840 -> 0x005124d0: a kit's effect is silent in a cinematic.
+        svs->setCinematicQuery([this]() -> bool { return gameHandler && gameHandler->inCinematic(); });
         svs->setMountDisplayResolver([this](uint32_t spellId) -> std::optional<uint32_t> {
             if (!gameHandler) return std::nullopt;
             const uint32_t entry = gameHandler->getSpellMountCreature(spellId);

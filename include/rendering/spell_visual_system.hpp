@@ -370,6 +370,10 @@ public:
     void setActivePlayerResolver(ActivePlayerResolver resolver) { activePlayerResolver_ = std::move(resolver); }
     /// The active player's rider pose.
     uint32_t activePlayerRiderPose() const { return riderPose(activePlayerResolver_ ? activePlayerResolver_() : 0); }
+    /// Whether a cinematic runs (0x005124d0, DAT_00bd07fc): a kit's effect
+    /// plays no sound then (0x006f9840).
+    using CinematicQuery = std::function<bool()>;
+    void setCinematicQuery(CinematicQuery query) { cinematicQuery_ = std::move(query); }
     /// SMSG_SPELL_GO for a unit (0x0080e1b0): where its kits' chains go -
     /// the hit list less the unit itself (0x00724f50), and the place it was
     /// cast at (target flag 0x40), unless the visual has Flags 0x1 and there
@@ -639,6 +643,7 @@ private:
     /// unitGuid → its rider pose (+0xb7c) where not Mount.
     std::unordered_map<uint64_t, uint32_t> riderPoses_;
     ActivePlayerResolver activePlayerResolver_;
+    CinematicQuery cinematicQuery_;
     /// 0x00724820 and 0x0071e930: a mount aura on or off the unit sets its
     /// rider pose.
     void stepRiderPose(uint64_t unitGuid, uint32_t spellId, bool on);

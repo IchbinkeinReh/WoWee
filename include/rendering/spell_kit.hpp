@@ -168,6 +168,12 @@ constexpr bool kitSoundAtListener(bool kitHasModels, bool soundLoops, bool onLis
            (visualFlags & kVisualFlagSoundAtUnit) == 0;
 }
 
+/// Whether a kit's sound plays at all. The effect of a kit with a model plays
+/// it only while no cinematic runs (0x006f9840: its whole sound part sits under
+/// 0x005124d0, DAT_00bd07fc, one-shot and loop alike); a kit without a model
+/// plays through the unit (0x006f7e40), which does not ask.
+constexpr bool kitSoundPlays(bool kitHasModels, bool inCinematic) { return !(kitHasModels && inCinematic); }
+
 /// One-shot timing (0x00744870): when a model's Stand has run once it plays
 /// its Decay, where it has one, and goes when that ends.
 struct OnceTiming {
