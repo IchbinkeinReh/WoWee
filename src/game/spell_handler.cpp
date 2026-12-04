@@ -6645,6 +6645,14 @@ void SpellHandler::handleAuraUpdate(network::Packet& packet, bool isAll) {
             (*auraList)[slot] = aura;
         }
         mirrorAurasByGuid(data.guid, *auraList);
+        // 0x0072f5d0, after the slots and before the cast lock: the cast
+        // check rescan 0x0053cf10 for the player's auras, its pet's or
+        // charm's, its target's or its focus's (an aura state, a form's
+        // aura, a target's immunity) - the bars' usability with
+        // ACTIONBAR_UPDATE_USABLE where it moved, SPELL_UPDATE_USABLE.
+        if (data.guid != 0 && (data.guid == owner_.getPlayerGuid() || data.guid == owner_.getPetGuid() ||
+                               data.guid == owner_.getTargetGuid() || data.guid == owner_.getFocusGuid()))
+            owner_.castCheckRescan();
         reevaluateCastLockAfterAuras(data.guid, aurasCameOrWent);
 
         // Aura 48 (PERIODIC_TRIGGER_SPELL_FROM_CLIENT): a spell gone from a

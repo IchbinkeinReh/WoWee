@@ -8999,6 +8999,10 @@ void InventoryHandler::fireEquipSlotEvents() {
     std::sort(slots.begin(), slots.end());
     slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
     if (!owner_.addonEventCallbackRef()) return;
+    // The item-change routine (0x006e1e10) for the player starts with the
+    // bars' usability rewritten (0x005aa470): ACTIONBAR_UPDATE_USABLE where a
+    // slot's answer moved with what is worn.
+    owner_.rewriteActionUsability();
     bool handsMoved = false;
     bool rangedMoved = false;
     for (int slot : slots) {

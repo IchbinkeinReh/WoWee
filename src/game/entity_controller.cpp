@@ -1091,9 +1091,11 @@ void EntityController::applyPlayerShapeshiftForm(const UpdateBlock& block) {
     if (bytes2 == 0xFFFF) return;
     const auto it = block.fields.find(bytes2);
     if (it == block.fields.end()) return;
-    for (const char* event : owner_.setPlayerShapeshiftForm(static_cast<uint8_t>(it->second >> 24))) {
-        pendingEvents_.emit(event);
-    }
+    const auto events = owner_.setPlayerShapeshiftForm(static_cast<uint8_t>(it->second >> 24));
+    // A form changed: its 0x0053cf10 starts with the bars' usability
+    // (0x005aa470), ahead of SPELL_UPDATE_USABLE.
+    if (!events.empty()) pendingEvents_.emit(GameHandler::kNoticeActionUsability);
+    for (const char* event : events) pendingEvents_.emit(event);
 }
 
 void EntityController::notePlayerPvpByte(const UpdateBlock& block, bool isCreate) {
@@ -1349,6 +1351,8 @@ EntityController::UnitFieldUpdateResult EntityController::applyUnitFieldsOnUpdat
                 // names UPDATE_SHAPESHIFT_USABLE (0x17a) if any button changed
                 // its mind, and only then SPELL_UPDATE_USABLE (0xf5). The
                 // watcher's own 0x15e comes last, after the rescan returns.
+                // Ahead of all of it the bars' usability (0x005aa470).
+                pendingEvents_.emit(GameHandler::kNoticeActionUsability);
                 for (const std::string& name : owner_.reactiveSpellsRescan())
                     pendingEvents_.emit("COMBAT_TEXT_UPDATE", {"SPELL_ACTIVE", name});
                 if (owner_.shapeshiftCastabilityChanged())
@@ -1387,15 +1391,17 @@ EntityController::UnitFieldUpdateResult EntityController::applyUnitFieldsOnUpdat
             // rogue's macro bar kept its old answers across going into or out
             // of stealth. SPELL_UPDATE_USABLE is what the client's rescan
             // leaves behind; FrameXML's buttons re-ask on the numbered
-            // ACTIONBAR_UPDATE_USABLE instead, which WoWee fires with the power
-            // half of that rescan (0x0053d1b0) from predictedPowerUsability.
+            // ACTIONBAR_UPDATE_USABLE instead, which the same rescan raises
+            // first where a slot's answer moved (0x005aa470).
             if (((oldVisibilityFlags ^ newVisibilityFlags) & 0x2) != 0 &&
                 block.guid == owner_.getPlayerGuid()) {
                 pendingEvents_.emit("UPDATE_STEALTH", {});
                 // Going quiet or loud changes what the stance bar can cast -
                 // the rescan the client runs answers that too, and names the
                 // bar when it changes. Same order as the watcher: the bar
-                // first, then SPELL_UPDATE_USABLE.
+                // first, then SPELL_UPDATE_USABLE - and before both the bars'
+                // usability (0x005aa470).
+                pendingEvents_.emit(GameHandler::kNoticeActionUsability);
                 for (const std::string& name : owner_.reactiveSpellsRescan())
                     pendingEvents_.emit("COMBAT_TEXT_UPDATE", {"SPELL_ACTIVE", name});
                 if (owner_.shapeshiftCastabilityChanged())
@@ -1597,9 +1603,16 @@ EntityController::UnitFieldUpdateResult EntityController::applyUnitFieldsOnUpdat
         owner_.powerFieldsChanged(*unit, block.guid, powerTypeMoved, powersMoved, maxPowersMoved);
 
     applyPlayerShapeshiftForm(block);
-    // The rescan 0x0053cf10 where the player's flags, its health or its
-    // PLAYER_FLAGS decide what may be cast (0x0073c330, 0x0073f330,
-    // 0x006e0fd0): the stance bar, when a button of it changed.
+    // The rescan 0x0053cf10 where the player's flags, its flags 2, its health
+    // or its PLAYER_FLAGS decide what may be cast (0x0073c330 / 0x00728f70,
+    // 0x0073c5d0, 0x0073f330, 0x006e0fd0): the bars' usability first
+    // (0x005aa470, ACTIONBAR_UPDATE_USABLE only where a slot's answer moved),
+    // then the stance bar, when a button of it changed.
+    if (block.guid == owner_.getPlayerGuid() &&
+        (block.fields.find(ufi.flags) != block.fields.end() || block.fields.find(ufi.health) != block.fields.end() ||
+         block.fields.find(fieldIndex(UF::UNIT_FIELD_FLAGS_2)) != block.fields.end() ||
+         block.fields.find(fieldIndex(UF::PLAYER_FLAGS)) != block.fields.end()))
+        pendingEvents_.emit(GameHandler::kNoticeActionUsability);
     if (block.guid == owner_.getPlayerGuid() && !isPreWotlk() &&
         (block.fields.find(ufi.flags) != block.fields.end() || block.fields.find(ufi.health) != block.fields.end() ||
          block.fields.find(fieldIndex(UF::PLAYER_FLAGS)) != block.fields.end()) &&

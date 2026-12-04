@@ -3507,6 +3507,10 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
         if (groupIsRaid(partyData.groupType))
             owner_.addonEventCallbackRef()("RAID_ROSTER_UPDATE", {});
     }
+    // After PLAYER_ROLES_ASSIGNED, before 0x00574880: the bars' usability
+    // rewritten (0x005aa470) - a spell that wants
+    // a party or a raid - with ACTIONBAR_UPDATE_USABLE where it moved.
+    owner_.rewriteActionUsability();
     // The handler's last call, 0x00574880 (also the raid roster's,
     // 0x00574f10): with no raid roster held, no first party slot, or a leader
     // other than the one before this list, any ready check ends - its

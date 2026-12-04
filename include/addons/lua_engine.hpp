@@ -466,8 +466,9 @@ private:
     /// How many events are being dispatched inside one another right now.
     /// Guards against two handlers triggering each other without end.
     int eventDepth_ = 0;
-    /// Time since the action bars' usability was last rescanned (dispatchOnUpdate).
-    float usabilityRescanTimer_ = 0.0f;
+    /// The action bars' 144 usability answers rewritten (0x005aa470), and
+    /// ACTIONBAR_UPDATE_USABLE raised when one moved; only in the world.
+    void rewriteActionUsability();
     /// One element: `body`, from `offset` on of what the emitter wrote, behind `before`. The
     /// scripts in it that do not compile are reported and left unset.
     bool executeElement(const std::string& before, const std::string& body, const std::string& name,

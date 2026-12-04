@@ -5031,6 +5031,17 @@ public:
     void fireAddonEvent(const std::string& event, const std::vector<std::string>& args = {}) {
         if (addonEventCallback_) addonEventCallback_(event, args);
     }
+    /// This client's own notices to the interface for the action bars'
+    /// usability store, which lives with the Lua API (macros are shown
+    /// there). Sent down the event route so they keep their place among the
+    /// events around them; the interface takes them in and raises no event of
+    /// that name. kNoticeActionUsability: the whole rewrite (0x005aa470,
+    /// ACTIONBAR_UPDATE_USABLE when a slot's answer moved);
+    /// kNoticeActionPower: its power leg (0x005a8d30).
+    static constexpr const char* kNoticeActionUsability = "WOWEE_ACTION_USABILITY";
+    static constexpr const char* kNoticeActionPower = "WOWEE_ACTION_POWER";
+    /// 0x005aa470 asked for, where the client asks for it outside 0x0053cf10.
+    void rewriteActionUsability() { fireAddonEvent(kNoticeActionUsability); }
     /// The same, with arguments that keep the type the client's format string
     /// gives them. It matters for an event the interface *compares*:
     /// COMBAT_TEXT_UPDATE's payload is tested as `arg3 > 0`, and Lua 5.1
@@ -8570,7 +8581,6 @@ private:
     /// to the power again (0x008017e0); ACTIONBAR_UPDATE_USABLE and
     /// UPDATE_SHAPESHIFT_USABLE where one of them flipped.
     void predictedPowerUsability();
-    std::array<bool, 144> actionShortOfPower_{};             ///< 0x00c1dc98
     std::map<uint32_t, reactive_spell::State> reactiveSpells_;   ///< 0x00be8e5c
     std::unordered_map<uint32_t, bool> formShortOfPower_;   ///< 0x00be8e2c's +5
     /// The same stance-bar buttons, as the castability rescan last saw them.

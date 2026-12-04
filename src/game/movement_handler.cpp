@@ -673,6 +673,22 @@ void MovementHandler::setFlightAirborne(bool airborne) {
     sendMovement(Opcode::CMSG_MOVE_SET_FLY);
 }
 
+namespace {
+/// 0x00730d10: the player's swimming moved - a swim's start or stop, a
+/// control loss's stop - and the cast check rescan 0x0053cf10 runs (a mount
+/// or a form the water bars; the bars' usability, ACTIONBAR_UPDATE_USABLE
+/// where it moved). Asked once the movement is written.
+struct SwimWatch {
+    GameHandler& gh;
+    const MovementInfo& m;
+    bool player;
+    bool before;
+    ~SwimWatch() {
+        if (player && before != m.hasFlag(MovementFlags::SWIMMING)) gh.castCheckRescan();
+    }
+};
+}  // namespace
+
 void MovementHandler::sendMovement(Opcode opcode, std::optional<uint32_t> trailer) {
     if (owner_.getState() != WorldState::IN_WORLD) {
         LOG_WARNING("Cannot send movement in state: ", (int)owner_.getState());
@@ -715,12 +731,9 @@ void MovementHandler::sendMovement(Opcode opcode, std::optional<uint32_t> traile
 
     // Block manual movement while taxi is active/mounted, but always allow
     // stop/heartbeat opcodes so stuck states can be recovered.
-    bool taxiAllowed =
-        (opcode == Opcode::MSG_MOVE_HEARTBEAT) ||
-        (opcode == Opcode::MSG_MOVE_STOP) ||
-        (opcode == Opcode::MSG_MOVE_STOP_STRAFE) ||
-        (opcode == Opcode::MSG_MOVE_STOP_TURN) ||
-        (opcode == Opcode::MSG_MOVE_STOP_SWIM);
+    bool taxiAllowed = (opcode == Opcode::MSG_MOVE_HEARTBEAT) || (opcode == Opcode::MSG_MOVE_STOP) ||
+                       (opcode == Opcode::MSG_MOVE_STOP_STRAFE) || (opcode == Opcode::MSG_MOVE_STOP_TURN) ||
+                       (opcode == Opcode::MSG_MOVE_STOP_SWIM);
     // Held back, and said: a packet not sent leaves the server with the last
     // position it was told, while the player walks on here - so every NPC the
     // player then walks up to is out of the server's reach, and refuses in
@@ -730,6 +743,7 @@ void MovementHandler::sendMovement(Opcode opcode, std::optional<uint32_t> traile
     // the player, or the unit the client controls in its stead.
     const uint64_t mover = activeMover();
     const bool moverIsPlayer = mover == owner_.getPlayerGuid();
+    const SwimWatch swimWatch{owner_, movementInfo, moverIsPlayer, movementInfo.hasFlag(MovementFlags::SWIMMING)};
     if (mover == 0) {
         heldReason = "no unit is the active mover";
     } else if (!isPreWotlk() && !(moverIsPlayer && onTaxiFlight_) && onMoveSpline(mover) &&

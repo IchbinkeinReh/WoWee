@@ -91,6 +91,9 @@ namespace wowee::addons {
 /// Rewrites the bars' 144 IsUsableAction answers and says whether any
 /// changed since the last time (0x005aa470; lua_action_api.cpp).
 bool rescanActionUsability(lua_State* L);
+/// The same store's power leg (0x005a8d30): the usable slots' power asked
+/// again; whether any flipped (lua_action_api.cpp).
+bool rescanActionPower(lua_State* L);
 /// What an action slot casts (0x005a8c30): its spell, a pet slot's, an
 /// item's use spell, or what a macro shows; 0 for nothing (lua_action_api.cpp).
 uint32_t actionSlotSpell(lua_State* L, game::GameHandler* gh, int slot);

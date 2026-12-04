@@ -4760,12 +4760,15 @@ void GameHandler::sayVehicleOnEntry() {
     // its +0xc row): PLAYER_GAINS_VEHICLE_DATA with VehicleUIIndicatorID.
     fireAddonEvent("VEHICLE_ANGLE_SHOW", {});
     fireAddonEvent("VEHICLE_POWER_SHOW", {});
-    if (vehicleId_ == 0) return;
-    const auto* tables = vehicleRoster_.tables();
-    const auto* row = tables ? tables->vehicle(vehicleId_) : nullptr;
-    if (!row) return;
-    for (const auto& token : unitTokensForGuid(playerGuid))
-        fireAddonEvent("PLAYER_GAINS_VEHICLE_DATA", {token, std::to_string(row->uiIndicatorId)});
+    const auto* tables = vehicleId_ != 0 ? vehicleRoster_.tables() : nullptr;
+    if (const auto* row = tables ? tables->vehicle(vehicleId_) : nullptr)
+        for (const auto& token : unitTokensForGuid(playerGuid))
+            fireAddonEvent("PLAYER_GAINS_VEHICLE_DATA", {token, std::to_string(row->uiIndicatorId)});
+    // 0x00528010's next call, 0x005ac0e0: the bars' usability rewritten
+    // (0x005aa470, ACTIONBAR_UPDATE_USABLE where it moved since the last
+    // look); its other calls (0x005abac0 / 0x005abb40 preset bar flags,
+    // 0x005a83c0 the bonus bar's page) say nothing on a plain entry.
+    rewriteActionUsability();
 }
 
 void GameHandler::onLeaveWorld(bool worldport) {
@@ -4904,6 +4907,11 @@ void GameHandler::updateOverrideSpellBar() {
             }
         }
     }
+    // The field's watcher (0x006d1c30, PLAYER_FIELD_BYTES2's low half)
+    // starts with the cast check rescan 0x0053cf10: the bars' usability under
+    // the new row (0x005aa470), the reactive spells, the forms,
+    // SPELL_UPDATE_USABLE.
+    castCheckRescan();
     const uint32_t before = getBonusActionBarOffset();
     if (any) {
         // 0x005ab800 with 0x005a7cf0: twelve slots from 121, the row's ten

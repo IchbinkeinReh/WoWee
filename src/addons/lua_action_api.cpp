@@ -1388,16 +1388,43 @@ static int lua_IsUsableAction(lua_State* L) {
 // are compared with the last ones instead, and a change is announced the same
 // way. Without it a button went grey or bright again only when the power
 // changed - entering Metamorphosis left its spells grey.
+//
+// The answers last announced, one per slot: bit 1 usable, bit 2 its power
+// short - the client's DAT_00c1ded8 / DAT_00c1dc98 pair as its three shapes.
+static uint8_t s_usableAnnounced[0x90] = {};
+
+static uint8_t usableBits(const UsableState& u) {
+    return static_cast<uint8_t>((u.usable ? 1u : 0u) | (u.noMana ? 2u : 0u));
+}
+
 bool rescanActionUsability(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!gh) return false;
-    static uint8_t last[0x90] = {};
     bool changed = false;
     for (int slot = 0; slot < 0x90; ++slot) {
-        const UsableState u = actionUsable(L, gh, slot);
-        const uint8_t now = static_cast<uint8_t>((u.usable ? 1u : 0u) | (u.noMana ? 2u : 0u));
-        if (now != last[slot]) {
-            last[slot] = now;
+        const uint8_t now = usableBits(actionUsable(L, gh, slot));
+        if (now != s_usableAnnounced[slot]) {
+            s_usableAnnounced[slot] = now;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+// The power leg alone (0x005a8d30, from every change of the player's or its
+// pet's predicted power, 0x0053d1b0): only a slot whose action is there to be
+// used (DAT_00c1ded8 set) has its power asked again, against the same store,
+// and ACTIONBAR_UPDATE_USABLE goes out when one flipped. A slot that stopped
+// being usable for another reason keeps its answer until a rewrite of its own.
+bool rescanActionPower(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    if (!gh) return false;
+    bool changed = false;
+    for (int slot = 0; slot < 0x90; ++slot) {
+        if (s_usableAnnounced[slot] == 0) continue;
+        const uint8_t now = usableBits(actionUsable(L, gh, slot));
+        if (now != 0 && now != s_usableAnnounced[slot]) {
+            s_usableAnnounced[slot] = now;
             changed = true;
         }
     }

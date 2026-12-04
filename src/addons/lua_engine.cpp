@@ -17243,6 +17243,18 @@ void pushEventArg(lua_State* L, const std::string& arg) {
 
 void LuaEngine::fireEvent(const std::string& eventName,
                            const std::vector<std::string>& args) {
+    // The game's notices for the bars' usability store (GameHandler::
+    // kNoticeActionUsability / kNoticeActionPower): taken in here, never
+    // raised as events of their own.
+    if (eventName == game::GameHandler::kNoticeActionUsability) {
+        rewriteActionUsability();
+        return;
+    }
+    if (eventName == game::GameHandler::kNoticeActionPower) {
+        if (L_ && gameHandler_ && gameHandler_->isInWorld() && wowee::addons::rescanActionPower(L_))
+            fireEvent("ACTIONBAR_UPDATE_USABLE", {});
+        return;
+    }
     if (mcp::gate::heardEvent) mcp::gate::heardEvent(eventName, args);
     fireEventWith(eventName, static_cast<int>(args.size()),
                   [&args, &eventName](lua_State* L) {
@@ -17358,18 +17370,33 @@ void LuaEngine::fireEventWith(const std::string& eventName, int nargs,
     const bool swapErrorFollows = inventory && inventory->equipmentSwapErrorFollows();
     struct UsableAfter {
         LuaEngine* engine;
-        lua_State* L;
-        game::GameHandler* gh;
         ~UsableAfter() {
-            if (engine && L && gh && gh->isInWorld() && wowee::addons::rescanActionUsability(L))
-                engine->fireEvent("ACTIONBAR_UPDATE_USABLE", {});
+            if (engine) engine->rewriteActionUsability();
         }
     } usableAfter{eventName == "EQUIPMENT_SWAP_PENDING" ||
                           (eventName == "EQUIPMENT_SWAP_FINISHED" && !swapErrorFollows) ||
                           (eventName == "UI_ERROR_MESSAGE" && swapErrorFollows)
                       ? this
-                      : nullptr,
-                  L_, gameHandler_};
+                      : nullptr};
+    // The player's area set (0x005204c0, from the area check 0x0078f020 when
+    // it found a change) ends, after its ZONE_CHANGED / _INDOORS / _NEW_AREA,
+    // with the whole cast check rescan 0x0053cf10 - the bars' usability
+    // (ACTIONBAR_UPDATE_USABLE where it moved), the reactive spells, the
+    // forms, SPELL_UPDATE_USABLE: an area can bar a mount or a flight form.
+    struct RescanAfter {
+        game::GameHandler* gh;
+        ~RescanAfter() {
+            if (gh) gh->castCheckRescan();
+        }
+    } rescanAfter{(eventName == "ZONE_CHANGED" || eventName == "ZONE_CHANGED_INDOORS" ||
+                   eventName == "ZONE_CHANGED_NEW_AREA") && gameHandler_ && gameHandler_->isInWorld()
+                      ? gameHandler_
+                      : nullptr};
+    // A bag's contents changed (0x005d7070): the bars' usability first
+    // (0x005aa470 - an item's count, a reagent), then BAG_UPDATE for the
+    // backpack (with -2 and -4 after it) or for the bag 1-11 that holds it.
+    if (eventName == "BAG_UPDATE" && !traceArg.empty() && traceArg != "-2" && traceArg != "-4")
+        rewriteActionUsability();
 
     // The event and its payload go out secure, and finding who is listening
     // taints nothing (0x0081ac90): each handler is run tainted by whoever set
@@ -20774,10 +20801,17 @@ void LuaEngine::noteItemLocks() {
         fireEvent("ITEM_LOCK_CHANGED", args);
         fireEvent(locked ? "ITEM_LOCKED" : "ITEM_UNLOCKED", args);
         // ...and the action bars' usability rewritten at once (0x00513740 /
-        // 0x00513770 -> 0x005aa470), not at the next rescan.
-        if (gh && gh->isInWorld() && wowee::addons::rescanActionUsability(L_)) fireEvent("ACTIONBAR_UPDATE_USABLE", {});
+        // 0x00513770 -> 0x005aa470).
+        rewriteActionUsability();
     }
     lockedItems_ = std::move(now);
+}
+
+void LuaEngine::rewriteActionUsability() {
+    // 0x005aa470: the 144 answers rewritten, ACTIONBAR_UPDATE_USABLE (0xb2)
+    // when one moved.
+    if (L_ && gameHandler_ && gameHandler_->isInWorld() && wowee::addons::rescanActionUsability(L_))
+        fireEvent("ACTIONBAR_UPDATE_USABLE", {});
 }
 
 void LuaEngine::dispatchOnUpdate(float elapsed) {
@@ -20809,15 +20843,11 @@ void LuaEngine::dispatchOnUpdate(float elapsed) {
     tickCooldowns(L_);
     tickDestructibleBar(L_);
 
-    // The action bars' usability, rewritten and announced on a change
-    // (0x005aa470): see rescanActionUsability. Ten times a second, which is
-    // as often as a button's range is looked at (TOOLTIP_UPDATE_TIME 0.2).
-    usabilityRescanTimer_ += elapsed;
-    if (usabilityRescanTimer_ >= 0.1f) {
-        usabilityRescanTimer_ = 0.0f;
-        if (auto* gh = getGameHandler(L_); gh && gh->isInWorld() && rescanActionUsability(L_))
-            fireEvent("ACTIONBAR_UPDATE_USABLE", {});
-    }
+    // The action bars' usability is not looked at here: 12340 rewrites it
+    // (0x005aa470) only where something asks for it - every cast check
+    // rescan 0x0053cf10, the power leg 0x005a8d30, a lock, a bag's or a worn
+    // slot's change, the group list, the world entry - and so does this
+    // client (rewriteActionUsability, GameHandler::kNoticeActionUsability).
 
     // The MovieFrame's movie: subtitle lines and its end, to the frame that
     // started it (CSimpleMovieFrame's scripts, 0x0095db80).

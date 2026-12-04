@@ -290,6 +290,10 @@ void GameHandler::runeListChanged(uint8_t before, uint8_t after, const std::arra
     const int n = playerRunes_.changed(before, after, progress.data(),
                                        static_cast<int64_t>(core::appTimeSeconds() * 1000.0), runeRegen(), out);
     fireRunePowerUpdates(out, n);
+    // 0x005ee240 ends, for a player there, with the cast check rescan
+    // 0x0053cf10: what the runes left pay for (the bars' usability,
+    // the reactive spells, the forms, SPELL_UPDATE_USABLE).
+    if (getUnitByGuid(playerGuid)) castCheckRescan();
 }
 
 void GameHandler::updateRunes() {
@@ -319,15 +323,11 @@ void GameHandler::predictedPowerUsability() {
     if (!spellHandler_) return;
     const Unit* player = getUnitByGuid(playerGuid);
     if (!player) return;
-    // 0x005a8d30: the spell each action slot holds against the player's
-    // power; ACTIONBAR_UPDATE_USABLE (0xb2) where any flipped.
-    bool actions = false;
-    for (size_t i = 0; i < actionBar.size(); ++i) {
-        const auto& a = actionBar[i];
-        const bool held = a.type == ActionBarSlot::SPELL && a.id != 0;
-        actions |= power_prediction::noteShort(actionShortOfPower_[i], held && !spellHandler_->enoughPower(a.id, *player));
-    }
-    if (actions) fireAddonEvent("ACTIONBAR_UPDATE_USABLE", {});
+    // 0x005a8d30: what each usable action slot casts (0x005a8c30 - a spell,
+    // an item's or a macro's) against the power of whoever casts it, in the
+    // bars' one usability store; ACTIONBAR_UPDATE_USABLE (0xb2) where any
+    // flipped. The store is the interface's (rescanActionPower).
+    fireAddonEvent(kNoticeActionPower);
     // 0x0053d1b0: a reactive spell there is the power for again, which is not a sound
     // (0x0074d520(0x23, its name)) but COMBAT_TEXT_UPDATE (0x1e4) with the type's name
     // of 0x00adb820: blizzard_combattext.lua draws it.
@@ -399,11 +399,13 @@ std::vector<std::string> GameHandler::reactiveSpellsRescan() {
 }
 
 void GameHandler::castCheckRescan() {
-    // 0x0053cf10 whole: the action slots (0x005aa470 - polled here, see
+    // 0x0053cf10 whole: the action slots first (0x005aa470:
+    // ACTIONBAR_UPDATE_USABLE where a slot's answer moved - the interface's
     // rescanActionUsability), the reactive spells (COMBAT_TEXT_UPDATE
     // SPELL_ACTIVE, 0x0074d520(0x23)), the forms (UPDATE_SHAPESHIFT_USABLE
     // 0x17a once for the bar), then SPELL_UPDATE_USABLE (0xf5) whatever was
     // found.
+    rewriteActionUsability();
     for (const std::string& name : reactiveSpellsRescan())
         fireAddonEvent("COMBAT_TEXT_UPDATE", {"SPELL_ACTIVE", name});
     if (shapeshiftCastabilityChanged()) fireAddonEvent("UPDATE_SHAPESHIFT_USABLE", {});

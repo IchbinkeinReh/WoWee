@@ -1675,6 +1675,8 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
             const uint8_t form = gameHandler_->getShapeshiftFormId();
             const auto* formRow = form != 0 ? gameHandler_->shapeshiftFormRow(form) : nullptr;
             if (form != 0 && (!formRow || (formRow->flags & 0x1u) == 0)) {
+                // 0x0053cf10 starts with the bars' usability (0x005aa470).
+                addonManager_->fireEvent(game::GameHandler::kNoticeActionUsability);
                 addonManager_->fireEvent("UPDATE_SHAPESHIFT_USABLE");
                 addonManager_->fireEvent("SPELL_UPDATE_USABLE");
                 addonManager_->fireEvent("ACTIONBAR_UPDATE_STATE");
