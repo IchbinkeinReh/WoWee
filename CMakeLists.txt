@@ -1,5 +1,15 @@
 cmake_minimum_required(VERSION 3.15)
 project(wowee VERSION 1.0.0 LANGUAGES C CXX)
+# iOS: Objective-C and Objective-C++ from the top, before anything else. SDL3
+# (FetchContent, its own directory scope) enables OBJC there, and the client
+# needs OBJCXX (audio_engine.cpp, data_folder_picker_ios.mm). A language
+# enabled later or only in a sub-scope leaves its compile / link rule
+# variables unset in the other scopes; Xcode never asked for them, but Ninja
+# does ("required internal CMake variable not set" at configure).
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    enable_language(OBJC)
+    enable_language(OBJCXX)
+endif()
 include(GNUInstallDirs)
 
 set(CMAKE_CXX_STANDARD 20)
