@@ -32,6 +32,8 @@ void TransportCallbackHandler::setupCallbacks() {
         if (mountDisplayId == 0) {
             // Dismount is instant (no loading needed)
             if (renderer_.getCharacterRenderer() && entitySpawner_.getMountInstanceId() != 0) {
+                // The mount let go (0x00740450 -> 0x0073d940): its sound.
+                entitySpawner_.playDismountSound(0, true);
                 renderer_.getCharacterRenderer()->removeInstance(entitySpawner_.getMountInstanceId());
                 entitySpawner_.clearMountState();
             }

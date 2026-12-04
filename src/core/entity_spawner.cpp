@@ -407,6 +407,7 @@ uint32_t EntitySpawner::loadMountModel(uint32_t displayId) {
 void EntitySpawner::mountUnitNow(uint64_t guid, uint32_t displayId, bool localPlayer) {
     if (localPlayer) {
         if (displayId == 0) {
+            if (mountInstanceId_ != 0) playDismountSound(guid, true);
             clearMountState();
             if (renderer_)
                 if (auto* ac = renderer_->getAnimationController()) ac->clearMount();
@@ -528,6 +529,39 @@ void EntitySpawner::removeRemotePlayerMount(uint64_t guid) {
         }
     }
     remotePlayerMounts_.erase(it);
+}
+
+void EntitySpawner::playDismountSound(uint64_t guid, bool activePlayer) {
+    if (!renderer_ || !assetManager_) return;
+    auto* svs = renderer_->getSpellVisualSystem();
+    if (!svs) return;
+    // The row is found by its name once (DAT_00ca12cc, set where the client
+    // registers FootstepSounds): SoundEntries column 2.
+    static uint32_t soundId = 0;
+    static bool looked = false;
+    if (!looked) {
+        looked = true;
+        if (auto dbc = assetManager_->loadDBCOptional("SoundEntries.dbc"); dbc && dbc->getFieldCount() > 2) {
+            for (uint32_t i = 0; i < dbc->getRecordCount(); ++i) {
+                if (dbc->getString(i, 2) == "SpiritWolf (DONOTRENAME)") {
+                    soundId = dbc->getUInt32(i, 0);
+                    break;
+                }
+            }
+        }
+    }
+    if (soundId == 0) return;
+    if (activePlayer) {
+        // 0x007470d0 on the active player: with Sound_ListenerAtCharacter at
+        // the listener at 0.65, else where the character is.
+        svs->playOwnSoundAt(soundId, renderer_->getCharacterPosition());
+        return;
+    }
+    auto* cr = renderer_->getCharacterRenderer();
+    const uint32_t instance = characterInstanceIdForGuid(guid);
+    glm::vec3 at(0.0f);
+    if (!cr || instance == 0 || !cr->getInstancePosition(instance, at)) return;
+    svs->playSoundAt(soundId, at);
 }
 
 void EntitySpawner::queueTransportRegistration(uint64_t guid, uint32_t entry, uint32_t displayId,

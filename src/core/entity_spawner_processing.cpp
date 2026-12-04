@@ -1721,6 +1721,8 @@ void EntitySpawner::processPendingMount() {
     // on another, which goes first.
     if (mountInstanceId_ != 0) {
         if (mountDisplayId_ == mountDisplayId) return;
+        // The old mount let go (0x00740450 -> 0x0073d940): its sound.
+        playDismountSound(0, true);
         removeMountParticleTwin(mountInstanceId_);
         if (renderer_ && renderer_->getCharacterRenderer())
             renderer_->getCharacterRenderer()->removeInstance(mountInstanceId_);
@@ -2335,6 +2337,8 @@ bool EntitySpawner::applyRemotePlayerMount(uint64_t guid, uint32_t displayId) {
     auto* cr = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
     if (!cr) return true;
     if (displayId == 0) {
+        // Its mount let go (0x00740450 -> 0x0073d940): the sound first.
+        if (remotePlayerMounts_.count(guid) != 0) playDismountSound(guid, false);
         removeRemotePlayerMount(guid);
         return true;
     }
@@ -2361,6 +2365,8 @@ bool EntitySpawner::applyRemotePlayerMount(uint64_t guid, uint32_t displayId) {
                     std::dec, " displayId=", displayId);
         return true;
     }
+    // Another mount for one it rides: the old one let go, with its sound.
+    if (current != remotePlayerMounts_.end()) playDismountSound(guid, false);
     removeRemotePlayerMount(guid);
     glm::vec3 pos(0.0f);
     cr->getInstancePosition(riderInstance, pos);

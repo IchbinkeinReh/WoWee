@@ -650,6 +650,10 @@ public:
 
     // Mount state management
     void clearMountState();
+    /// A unit's mount model let go as its mount changes or goes (0x0073d940 ->
+    /// 0x007470d0): SoundEntries "SpiritWolf (DONOTRENAME)" where the unit
+    /// is - the active player's at the listener with it at the character.
+    void playDismountSound(uint64_t guid, bool activePlayer);
 
     // Transport registration API (used by setupUICallbacks transport spawn callback)
     void queueTransportRegistration(uint64_t guid, uint32_t entry, uint32_t displayId,
