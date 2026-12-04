@@ -1596,6 +1596,15 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
     // It is the one loading screen: a difficulty change's ends here too.
     app_.difficultyLoadingScreen_.reset();
 
+    // The pipelines of the first world are all made by now: the pipeline
+    // cache is written once here, not only at a clean shutdown - which a
+    // phone's app never gets, so each start there compiled everything cold.
+    static bool pipelineCacheSaved = false;
+    if (!pipelineCacheSaved && renderer_ && renderer_->getVkContext()) {
+        pipelineCacheSaved = true;
+        renderer_->getVkContext()->savePipelineCache();
+    }
+
     // Track which map we actually loaded (used by same-map teleport check).
     loadedMapId_ = mapId;
 

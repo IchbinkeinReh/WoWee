@@ -533,6 +533,11 @@ public:
     VkDescriptorSet uploadImGuiTexture(const uint8_t* rgba, int width, int height, bool repeatU = false,
                                        bool repeatV = false);
 
+public:
+    /// Writes the pipeline cache to its file (also done at shutdown, and on
+    /// a phone when the app goes to the background). No-op without a cache.
+    void savePipelineCache();
+
 private:
     bool createInstance(SDL_Window* window);
     bool createSurface(SDL_Window* window);
@@ -545,7 +550,6 @@ private:
     bool createCommandPools();
     bool createSyncObjects();
     bool createPipelineCache();
-    void savePipelineCache();
     /// Depth buffer, MSAA images, the main render pass and the swapchain
     /// framebuffers: everything that depends on the swapchain's size and
     /// sample count.

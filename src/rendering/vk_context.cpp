@@ -1338,7 +1338,12 @@ bool VkContext::createAllocator() {
 // ---------------------------------------------------------------------------
 
 static std::string getPipelineCachePath() {
-#ifdef _WIN32
+#if defined(__ANDROID__)
+    // No HOME there; the activity gives the app's own config folder.
+    if (const char* root = std::getenv("WOWEE_CONFIG_ROOT"); root && *root)
+        return std::string(root) + "/pipeline_cache.bin";
+    return "./pipeline_cache.bin";
+#elif defined(_WIN32)
     if (const char* appdata = std::getenv("APPDATA"))
         return std::string(appdata) + "\\wowee\\pipeline_cache.bin";
     return ".\\pipeline_cache.bin";
@@ -3078,6 +3083,11 @@ bool VkContext::restoreSurface() {
 void VkContext::enterBackground(const char* why) {
     if (lifecycle_.enterBackground()) {
         LOG_WARNING("App to the background (", why, "): rendering and uploads stop");
+#ifdef WOWEE_MOBILE
+        // A phone's app is ended in the background rather than shut down,
+        // and shutdown is where the pipeline cache is written otherwise.
+        savePipelineCache();
+#endif
     }
     gpuPark().park();
     (void)syncSurface();
