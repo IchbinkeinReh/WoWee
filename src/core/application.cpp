@@ -2517,18 +2517,30 @@ void Application::run() {
     std::thread watchdogThread([&watchdogRunning, &watchdogHeartbeatMs, &watchdogRequestRelease]() {
         bool signalledForCurrentStall = false;
         int stallReports = 0;
+        // The last load step seen while the main loop had not beaten since
+        // lastBeatMs: a step that ends just before the report (its scope
+        // restoring '') is still the one the stall was in.
+        int64_t stageSeenForBeat = -1;
+        const char* stageSeen = "";
         while (watchdogRunning.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
             const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
             const int64_t lastBeatMs = watchdogHeartbeatMs.load(std::memory_order_acquire);
             const int64_t stallMs = nowMs - lastBeatMs;
+            if (stageSeenForBeat != lastBeatMs) {
+                stageSeenForBeat = lastBeatMs;
+                stageSeen = "";
+            }
+            if (const char* now = core::loadStage(); now && *now) stageSeen = now;
 
             if (stallMs > 1500) {
                 if (!signalledForCurrentStall) {
                     watchdogRequestRelease.store(true, std::memory_order_release);
-                    // The load step it is stuck in (core/load_stage.hpp), if any.
+                    // The load step it is stuck in (core/load_stage.hpp), if
+                    // any - or the last one seen in this stall.
                     const char* stage = core::loadStage();
+                    if (!stage || !*stage) stage = stageSeen;
                     LOG_WARNING("Main-loop stall detected (", stallMs,
                                 "ms) - requesting mouse capture release",
                                 (stage && *stage) ? " - load stage: " : "", stage ? stage : "");

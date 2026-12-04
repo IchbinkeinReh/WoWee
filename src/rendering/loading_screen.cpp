@@ -166,6 +166,10 @@ void LoadingScreen::release(Texture& tex) {
 
 void LoadingScreen::noteDrawn() {
     const auto now = std::chrono::steady_clock::now();
+    // The longest load step since the frame before (core/load_stage.hpp);
+    // taken every frame so each gap counts only its own steps.
+    int64_t longestStepMs = 0;
+    const char* longestStep = core::takeLongestStep(longestStepMs);
     if (framesDrawn_ > 0) {
         const float gapMs = std::chrono::duration<float, std::milli>(now - lastDrawn_).count();
         if (gapMs > longestGapMs_) longestGapMs_ = gapMs;
@@ -180,7 +184,8 @@ void LoadingScreen::noteDrawn() {
             // and the status the screen showed through it.
             const char* stage = core::loadStage();
             LOG_WARNING("Loading screen: no frame for ", static_cast<int>(gapMs), " ms (status '", status_,
-                        "', stage '", stage ? stage : "", "')");
+                        "', stage '", stage ? stage : "", "', longest step '", longestStep, "' ",
+                        longestStepMs, " ms)");
         }
     }
 #ifdef __ANDROID__

@@ -1080,6 +1080,7 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
 
     // Cancel any stale preload (if it was for a different map, the file cache
     // still retains whatever was loaded - it doesn't hurt).
+    core::setLoadStage("world load: world preload cancel");
     if (worldPreload_) {
         if (worldPreload_->mapId == mapId) {
             LOG_INFO("World preload: cache-warm hit for map '", mapName, "'");
@@ -1091,7 +1092,9 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
     cancelWorldPreload();
 
     // Save this world info for next session's early preload
+    core::setLoadStage("world load: last world info save");
     saveLastWorldInfo(mapId, mapName, x, y);
+    core::setLoadStage("world load: camera / map name to the renderers");
 
     // Convert server coordinates to canonical WoW coordinates
     // Server sends: X=West (canonical.Y), Y=North (canonical.X), Z=Up
@@ -1680,6 +1683,9 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
 
     // Load addons once per session on first world entry
     if (addonManager_ && !app_.addonsLoaded_) {
+        // FrameXML, the AddOns and the login's events to them: the first
+        // entry's longest main-thread step (V915 (c)).
+        core::LoadStageScope interfaceStage("world load: interface (FrameXML / AddOns, login events)");
         // Set character name for per-character SavedVariables
         if (gameHandler_) {
             const std::string& charName = gameHandler_->lookupName(gameHandler_->getPlayerGuid());
