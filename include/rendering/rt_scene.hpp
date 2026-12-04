@@ -288,6 +288,7 @@ private:
         AllocatedBuffer blasBuffer{};
         VkAccelerationStructureKHR blas = VK_NULL_HANDLE;
         VkDeviceAddress blasAddress = 0;
+        uint64_t blasBuild = 0;  ///< which build made blas (blasBuilds_), for compactBlases
         bool hasTranslucent = false;
         // The detail slots its triangles use, each once, and its terrain
         // record: references held until the mesh goes.
@@ -495,6 +496,24 @@ private:
     PFN_vkGetAccelerationStructureBuildSizesKHR pfnGetAsBuildSizes_ = nullptr;
     PFN_vkCmdBuildAccelerationStructuresKHR pfnCmdBuildAs_ = nullptr;
     PFN_vkGetAccelerationStructureDeviceAddressKHR pfnGetAsAddress_ = nullptr;
+    // Compaction (optional: without them the BLASes stay as built).
+    PFN_vkCmdWriteAccelerationStructuresPropertiesKHR pfnCmdWriteAsProps_ = nullptr;
+    PFN_vkCmdCopyAccelerationStructureKHR pfnCmdCopyAs_ = nullptr;
+    /// BLASes built for compaction whose compacted sizes the GPU was asked
+    /// for; read once every frame in flight has passed (ready), then each is
+    /// copied into a structure of that size and the built one let go.
+    struct CompactBatch {
+        VkQueryPool pool = VK_NULL_HANDLE;
+        std::vector<MeshId> ids;
+        std::vector<VkAccelerationStructureKHR> blas;
+        std::vector<uint64_t> builds;  ///< each one's Mesh::blasBuild
+        std::shared_ptr<bool> ready;
+        uint64_t epoch = 0;
+    };
+    std::vector<CompactBatch> compactBatches_;
+    uint64_t blasBuilds_ = 0;
+    void compactBlases(VkCommandBuffer cmd);
+    void dropCompactBatches();
 };
 
 }  // namespace wowee::rendering

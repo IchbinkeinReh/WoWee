@@ -144,6 +144,10 @@ bool RtScene::loadHardwareEntryPoints() {
         !pfnCmdBuildAs_ || !pfnGetAsAddress_) {
         return false;
     }
+    pfnCmdWriteAsProps_ = reinterpret_cast<PFN_vkCmdWriteAccelerationStructuresPropertiesKHR>(
+        load("vkCmdWriteAccelerationStructuresPropertiesKHR"));
+    pfnCmdCopyAs_ = reinterpret_cast<PFN_vkCmdCopyAccelerationStructureKHR>(
+        load("vkCmdCopyAccelerationStructureKHR"));
 
     VkPhysicalDeviceAccelerationStructurePropertiesKHR asProps{};
     asProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
@@ -241,6 +245,7 @@ void RtScene::shutdown() {
     VmaAllocator alloc = ctx_->getAllocator();
     ::wowee::rendering::deviceWaitIdle(dev);
     alive_.reset();
+    dropCompactBatches();
 
     for (auto& m : meshes_) destroyMeshGpu(m);
     meshes_.clear();
@@ -572,6 +577,7 @@ void RtScene::uploadAllPending(const std::function<void()>& betweenChunks) {
 void RtScene::releaseGpu() {
     VmaAllocator alloc = ctx_->getAllocator();
     ++gpuEpoch_;
+    dropCompactBatches();
     for (auto& m : meshes_) {
         destroyMeshGpu(m);
         m.uploaded = false;
@@ -1042,7 +1048,22 @@ void RtScene::buildPendingBlas(VkCommandBuffer cmd, const std::vector<MeshId>& i
     VkDevice dev = ctx_->getDevice();
     VmaAllocator alloc = ctx_->getAllocator();
     const VkDeviceAddress poolAddress = bufferAddress(triPool_.buffer.buffer);
+    // Built to be compacted once the GPU says how small each comes out
+    // (compactBlases), where the device can.
+    const bool compact = pfnCmdWriteAsProps_ && pfnCmdCopyAs_;
+    auto alignUp = [this](VkDeviceSize v) { return (v + scratchAlignment_ - 1) & ~(scratchAlignment_ - 1); };
 
+    // First each mesh's structure and its share of one scratch for the whole
+    // chunk (each build its own range, so they need no barrier between them).
+    struct Build {
+        MeshId id;
+        VkAccelerationStructureGeometryKHR geom;
+        VkAccelerationStructureBuildGeometryInfoKHR info;
+        VkDeviceSize scratchOffset;
+    };
+    std::vector<Build> builds;
+    builds.reserve(ids.size());
+    VkDeviceSize scratchTotal = 0;
     for (MeshId id : ids) {
         Mesh& m = meshes_[id];
 
@@ -1063,7 +1084,8 @@ void RtScene::buildPendingBlas(VkCommandBuffer cmd, const std::vector<MeshId>& i
         VkAccelerationStructureBuildGeometryInfoKHR build{};
         build.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
         build.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-        build.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        build.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
+                      (compact ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR : 0);
         build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
         build.geometryCount = 1;
         build.pGeometries = &geom;
@@ -1078,14 +1100,7 @@ void RtScene::buildPendingBlas(VkCommandBuffer cmd, const std::vector<MeshId>& i
                                         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                                     VMA_MEMORY_USAGE_GPU_ONLY,
                                     sizes.accelerationStructureSize < kDedicatedBytes ? blasPool() : VK_NULL_HANDLE);
-        AllocatedBuffer scratch = createBuffer(alloc, sizes.buildScratchSize + scratchAlignment_,
-                                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                                   VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                                               VMA_MEMORY_USAGE_GPU_ONLY);
-        if (!m.blasBuffer.buffer || !scratch.buffer) {
-            destroyBuffer(alloc, scratch);
-            continue;
-        }
+        if (!m.blasBuffer.buffer) continue;
 
         VkAccelerationStructureCreateInfoKHR ci{};
         ci.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
@@ -1093,31 +1108,57 @@ void RtScene::buildPendingBlas(VkCommandBuffer cmd, const std::vector<MeshId>& i
         ci.size = sizes.accelerationStructureSize;
         ci.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
         if (pfnCreateAs_(dev, &ci, nullptr, &m.blas) != VK_SUCCESS) {
-            destroyBuffer(alloc, scratch);
+            m.blas = VK_NULL_HANDLE;
             continue;
         }
+        builds.push_back({id, geom, build, scratchTotal});
+        scratchTotal += alignUp(sizes.buildScratchSize);
+    }
 
-        const VkDeviceAddress scratchAddr = bufferAddress(scratch.buffer);
-        build.dstAccelerationStructure = m.blas;
-        build.scratchData.deviceAddress =
-            (scratchAddr + scratchAlignment_ - 1) & ~(scratchAlignment_ - 1);
-        VkAccelerationStructureBuildRangeInfoKHR range{};
-        range.primitiveCount = m.triCount;
-        const VkAccelerationStructureBuildRangeInfoKHR* ranges = &range;
-        pfnCmdBuildAs_(cmd, 1, &build, &ranges);
+    // One scratch for the chunk, let go of as each scratch was.
+    AllocatedBuffer scratch{};
+    if (!builds.empty()) {
+        scratch = createBuffer(alloc, std::max<VkDeviceSize>(scratchTotal, 256) + scratchAlignment_,
+                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                               VMA_MEMORY_USAGE_GPU_ONLY);
+    }
+    if (!builds.empty() && !scratch.buffer) {
+        // No room to build in: none of them gets a structure, as a mesh
+        // whose own scratch failed had none.
+        for (const Build& b : builds) {
+            Mesh& m = meshes_[b.id];
+            pfnDestroyAs_(dev, m.blas, nullptr);
+            m.blas = VK_NULL_HANDLE;
+        }
+        builds.clear();
+    }
+    if (scratch.buffer) {
+        const VkDeviceAddress scratchBase = alignUp(bufferAddress(scratch.buffer));
+        for (Build& b : builds) {
+            Mesh& m = meshes_[b.id];
+            b.info.pGeometries = &b.geom;
+            b.info.dstAccelerationStructure = m.blas;
+            b.info.scratchData.deviceAddress = scratchBase + b.scratchOffset;
+            m.blasBuild = ++blasBuilds_;
+            VkAccelerationStructureBuildRangeInfoKHR range{};
+            range.primitiveCount = m.triCount;
+            const VkAccelerationStructureBuildRangeInfoKHR* ranges = &range;
+            pfnCmdBuildAs_(cmd, 1, &b.info, &ranges);
+
+            VkAccelerationStructureDeviceAddressInfoKHR ai{};
+            ai.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
+            ai.accelerationStructure = m.blas;
+            m.blasAddress = pfnGetAsAddress_(dev, &ai);
+        }
         if (immediate_) {
             immediateGarbage_.push_back({scratch, 0});
         } else {
             ctx_->deferAfterFrameFence([alloc, scratch]() mutable { destroyBuffer(alloc, scratch); });
         }
-
-        VkAccelerationStructureDeviceAddressInfoKHR ai{};
-        ai.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
-        ai.accelerationStructure = m.blas;
-        m.blasAddress = pfnGetAsAddress_(dev, &ai);
     }
 
-    // BLAS builds must finish before the TLAS build that references them.
+    // BLAS builds must finish before the TLAS build that references them,
+    // and before their compacted sizes are written.
     VkMemoryBarrier2 mb{};
     mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
     mb.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
@@ -1129,6 +1170,135 @@ void RtScene::buildPendingBlas(VkCommandBuffer cmd, const std::vector<MeshId>& i
     dep.memoryBarrierCount = 1;
     dep.pMemoryBarriers = &mb;
     cmdPipelineBarrier2(cmd, dep);
+
+    if (!compact || builds.empty()) return;
+    // Their compacted sizes, read back once every frame in flight has passed.
+    VkQueryPoolCreateInfo qi{};
+    qi.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    qi.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+    qi.queryCount = static_cast<uint32_t>(builds.size());
+    CompactBatch batch;
+    if (vkCreateQueryPool(dev, &qi, nullptr, &batch.pool) != VK_SUCCESS) return;
+    batch.ids.reserve(builds.size());
+    batch.blas.reserve(builds.size());
+    batch.builds.reserve(builds.size());
+    for (const Build& b : builds) {
+        batch.ids.push_back(b.id);
+        batch.blas.push_back(meshes_[b.id].blas);
+        batch.builds.push_back(meshes_[b.id].blasBuild);
+    }
+    vkCmdResetQueryPool(cmd, batch.pool, 0, qi.queryCount);
+    pfnCmdWriteAsProps_(cmd, qi.queryCount, batch.blas.data(),
+                        VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, batch.pool, 0);
+    batch.ready = std::make_shared<bool>(false);
+    ctx_->deferAfterAllFrameFences([ready = batch.ready]() { *ready = true; });
+    batch.epoch = gpuEpoch_;
+    compactBatches_.push_back(std::move(batch));
+}
+
+void RtScene::compactBlases(VkCommandBuffer cmd) {
+    if (compactBatches_.empty()) return;
+    VkDevice dev = ctx_->getDevice();
+    VmaAllocator alloc = ctx_->getAllocator();
+    bool copied = false;
+    bool staticMoved = false;
+    std::vector<VkDeviceSize> sizes;
+    size_t kept = 0;
+    for (size_t b = 0; b < compactBatches_.size(); ++b) {
+        CompactBatch& batch = compactBatches_[b];
+        const uint32_t count = static_cast<uint32_t>(batch.ids.size());
+        sizes.assign(count, 0);
+        VkResult r = VK_NOT_READY;
+        if (*batch.ready) {
+            r = vkGetQueryPoolResults(dev, batch.pool, 0, count, count * sizeof(VkDeviceSize), sizes.data(),
+                                      sizeof(VkDeviceSize), VK_QUERY_RESULT_64_BIT);
+        }
+        if (r == VK_NOT_READY) {
+            if (kept != b) compactBatches_[kept] = std::move(batch);
+            ++kept;
+            continue;
+        }
+        const VkQueryPool pool = batch.pool;
+        ctx_->deferAfterAllFrameFences([dev, pool]() { vkDestroyQueryPool(dev, pool, nullptr); });
+        if (r != VK_SUCCESS || batch.epoch != gpuEpoch_) continue;
+        for (uint32_t i = 0; i < count; ++i) {
+            const MeshId id = batch.ids[i];
+            if (id >= meshes_.size()) continue;
+            Mesh& m = meshes_[id];
+            // Gone, or built again since (a handle can come back for another
+            // structure; the build number cannot): its own batch has it.
+            if (!m.live || !m.blas || m.blasBuild != batch.builds[i] || m.blas != batch.blas[i]) continue;
+            const VkDeviceSize size = sizes[i];
+            if (size == 0 || size >= m.blasBuffer.info.size) continue;
+            AllocatedBuffer buf = createBuffer(alloc, size,
+                                               VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                                                   VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                                               VMA_MEMORY_USAGE_GPU_ONLY,
+                                               size < kDedicatedBytes ? blasPool() : VK_NULL_HANDLE);
+            if (!buf.buffer) continue;
+            VkAccelerationStructureCreateInfoKHR ci{};
+            ci.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
+            ci.buffer = buf.buffer;
+            ci.size = size;
+            ci.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+            VkAccelerationStructureKHR small = VK_NULL_HANDLE;
+            if (pfnCreateAs_(dev, &ci, nullptr, &small) != VK_SUCCESS) {
+                destroyBuffer(alloc, buf);
+                continue;
+            }
+            VkCopyAccelerationStructureInfoKHR copy{};
+            copy.sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR;
+            copy.src = m.blas;
+            copy.dst = small;
+            copy.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
+            pfnCmdCopyAs_(cmd, &copy);
+            // The frames in flight trace the built one through their top
+            // levels until they are fenced.
+            const VkAccelerationStructureKHR oldAs = m.blas;
+            AllocatedBuffer oldBuf = m.blasBuffer;
+            auto destroyAs = pfnDestroyAs_;
+            ctx_->deferAfterAllFrameFences([dev, alloc, oldAs, oldBuf, destroyAs]() mutable {
+                destroyAs(dev, oldAs, nullptr);
+                destroyBuffer(alloc, oldBuf);
+            });
+            m.blas = small;
+            m.blasBuffer = buf;
+            VkAccelerationStructureDeviceAddressInfoKHR ai{};
+            ai.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
+            ai.accelerationStructure = small;
+            m.blasAddress = pfnGetAsAddress_(dev, &ai);
+            copied = true;
+            staticMoved = staticMoved || m.staticRefs > 0;
+        }
+    }
+    compactBatches_.resize(kept);
+    if (copied) {
+        // The copies before the top levels that name them, and the traces.
+        VkMemoryBarrier2 mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+        mb.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+        VkDependencyInfo dep{};
+        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &mb;
+        cmdPipelineBarrier2(cmd, dep);
+    }
+    // The static level names the structures by address: built again.
+    if (staticMoved) ++sceneVersion_;
+}
+
+void RtScene::dropCompactBatches() {
+    if (!ctx_) return;
+    VkDevice dev = ctx_->getDevice();
+    for (const CompactBatch& batch : compactBatches_) {
+        const VkQueryPool pool = batch.pool;
+        ctx_->deferAfterAllFrameFences([dev, pool]() { vkDestroyQueryPool(dev, pool, nullptr); });
+    }
+    compactBatches_.clear();
 }
 
 bool RtScene::ensureMapped(AllocatedBuffer& buf, uint32_t& capacity, uint32_t needed,
@@ -1506,6 +1676,9 @@ void RtScene::writeDescriptors(FrameResources& fr) {
 
 void RtScene::update(VkCommandBuffer cmd) {
     if (!ctx_ || !active_) return;
+    // The structures built a few frames back, compacted - before anything is
+    // built this frame, and before the top levels that name them.
+    compactBlases(cmd);
     uploadMasks(cmd);
     details_.collect();
     uploadSlots(cmd, details_, detailBuffer_, detailCapacity_);
