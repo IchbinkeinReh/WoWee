@@ -33,6 +33,9 @@ struct Remote {
     std::atomic<bool> broken{false};
     // A slow server: each request takes this long (a throttled connection).
     std::atomic<int> delayMs{0};
+    // A server that answers only once the test lets it: while held, a
+    // request waits (at most 10 s, so a broken test fails instead of hanging).
+    std::atomic<bool> held{false};
     std::vector<std::pair<uint64_t, uint64_t>> asked;
     std::mutex askedMutex;
 
@@ -46,6 +49,9 @@ struct Remote {
                 return false;
             }
             if (delayMs > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delayMs.load()));
+            const auto giveUp = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (held && std::chrono::steady_clock::now() < giveUp)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
             ++requests;
             sent += len;
             {
@@ -548,7 +554,6 @@ TEST_CASE("A waiting read calls the thread's pump while the fetch runs", "[chunk
     namespace sw = wowee::pipeline::stream_wait;
     Dir d;
     Remote r(16 * kChunk);
-    r.delayMs = 300;
     ChunkCache cache;
     const fs::path local = d.root / "p.MPQ";
     REQUIRE(cache.open(local.string(), r.bytes.size(), kChunk, "v1", r.fetcher()));
@@ -556,12 +561,15 @@ TEST_CASE("A waiting read calls the thread's pump while the fetch runs", "[chunk
     // Without a pump: nothing to call.
     CHECK_FALSE(sw::canPump());
 
+    // The server answers only once the waiting read has pumped three times -
+    // no wall clock (a slow runner once saw two slices of 300 ms).
     int pumped = 0;
     bool innerDeferred = false;
     bool nested = false;
+    r.held = true;
     {
         sw::PumpWhileWaiting pump([&] {
-            ++pumped;
+            if (++pumped >= 3) r.held = false;
             CHECK(sw::noWait());
             nested = nested || sw::canPump();   // never inside itself
             // The chunk the outer read has claimed: not waited for here.
@@ -571,7 +579,8 @@ TEST_CASE("A waiting read calls the thread's pump while the fetch runs", "[chunk
         REQUIRE(cache.ensure(0, 2 * kChunk));
     }
     CHECK_FALSE(sw::canPump());
-    CHECK(pumped >= 3);   // 300 ms in slices of ~33 ms
+    CHECK(pumped >= 3);   // the fetch was held until the third call
+    CHECK_FALSE(r.held);
     CHECK(innerDeferred);
     CHECK_FALSE(nested);
     CHECK(readLocal(local, 0, 2 * kChunk) ==
