@@ -75,9 +75,17 @@ struct MapChunk {
     // chunk is drawn as its textures are.
     std::array<uint8_t, 145 * 4> vertexShading{};
     bool hasVertexShading = false;
-    // MCSH: the baked shadow map, 64x64, one byte a texel - 1 shadowed, 0
-    // lit. Empty when the chunk has none (MCNK flag 0x1 clear).
-    std::vector<uint8_t> shadowMap;
+    // MCSH: the baked shadow map, 64x64, kept as the file has it - 64 rows of
+    // 8 bytes, bit x % 8 of byte y * 8 + x / 8 set where texel (x, y) is
+    // shadowed (edges already fixed, see parseMCSH). 512 bytes, not one a
+    // texel. Empty when the chunk has none (MCNK flag 0x1 clear).
+    static constexpr size_t kShadowBitsBytes = 64 * 64 / 8;
+    std::vector<uint8_t> shadowBits;
+    [[nodiscard]] bool hasShadowMap() const { return shadowBits.size() == kShadowBitsBytes; }
+    /// Texel (x, y), 0..63 each, of a chunk that hasShadowMap().
+    [[nodiscard]] bool shadowedAt(int x, int y) const {
+        return ((shadowBits[static_cast<size_t>(y * 8 + x / 8)] >> (x % 8)) & 1u) != 0;
+    }
 
     [[nodiscard]] bool hasHeightMap() const { return heightMap.isLoaded(); }
     [[nodiscard]] bool hasLayers() const { return !layers.empty(); }
@@ -264,9 +272,9 @@ private:
     static void parseMCNR(std::span<const uint8_t> data, MapChunk& chunk);
     static void parseMCLY(std::span<const uint8_t> data, MapChunk& chunk);
 public:
-    /// MCSH's 64 rows of 8 bytes, bit i of byte j being texel j * 8 + i, into
-    /// one byte a texel. Without MCNK flag 0x8000 the last row and column are
-    /// the ones before them, as the alpha maps' are.
+    /// MCSH's 64 rows of 8 bytes, bit i of byte j being texel j * 8 + i, kept
+    /// as bits (MapChunk::shadowBits). Without MCNK flag 0x8000 the last row
+    /// and column are the ones before them, as the alpha maps' are.
     static void parseMCSH(std::span<const uint8_t> data, bool fixEdges, MapChunk& chunk);
 private:
     static void parseMCAL(std::span<const uint8_t> data, MapChunk& chunk);

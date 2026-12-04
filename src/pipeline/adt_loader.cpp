@@ -535,18 +535,21 @@ void ADTLoader::parseMCNK(std::span<const uint8_t> data, int chunkIndex, ADTTerr
 }
 
 void ADTLoader::parseMCSH(std::span<const uint8_t> data, bool fixEdges, MapChunk& chunk) {
-    if (data.size() < 512) return;
-    chunk.shadowMap.assign(64 * 64, 0);
-    for (int y = 0; y < 64; ++y) {
-        for (int x = 0; x < 64; ++x) {
-            const uint8_t byte = data[static_cast<size_t>(y * 8 + x / 8)];
-            chunk.shadowMap[static_cast<size_t>(y * 64 + x)] = (byte >> (x % 8)) & 1u;
-        }
-    }
+    if (data.size() < MapChunk::kShadowBitsBytes) return;
+    // Kept as bits (MapChunk::shadowBits): 512 bytes a chunk, not 4096.
+    chunk.shadowBits.assign(data.begin(), data.begin() + MapChunk::kShadowBitsBytes);
     if (fixEdges) {
+        auto& bits = chunk.shadowBits;
+        const auto set = [&bits](int x, int y, bool on) {
+            uint8_t& byte = bits[static_cast<size_t>(y * 8 + x / 8)];
+            const auto mask = static_cast<uint8_t>(1u << (x % 8));
+            byte = on ? static_cast<uint8_t>(byte | mask) : static_cast<uint8_t>(byte & ~mask);
+        };
+        // In the order the one-byte-a-texel copy did it: column 63 of row i,
+        // then row 63's texel i.
         for (int i = 0; i < 64; ++i) {
-            chunk.shadowMap[static_cast<size_t>(i * 64 + 63)] = chunk.shadowMap[static_cast<size_t>(i * 64 + 62)];
-            chunk.shadowMap[static_cast<size_t>(63 * 64 + i)] = chunk.shadowMap[static_cast<size_t>(62 * 64 + i)];
+            set(63, i, chunk.shadowedAt(62, i));
+            set(i, 63, chunk.shadowedAt(i, 62));
         }
     }
 }

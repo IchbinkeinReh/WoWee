@@ -68,12 +68,12 @@ inline DetailDoodadShade detailDoodadShade(const MapChunk& chunk, float fracX, f
         s.color = glm::vec3(channel(2), channel(1), channel(0));
     }
 
-    if (chunk.shadowMap.size() >= 64 * 64) {
+    if (chunk.hasShadowMap()) {
         // The MCSH texel under it: 1.92 texels a yard, round(t - 0.5) - the
         // texel it is in (0x007d3390).
         const int tx = std::clamp(static_cast<int>(std::floor(fracX * unitSize * 1.92f)), 0, 63);
         const int ty = std::clamp(static_cast<int>(std::floor(fracY * unitSize * 1.92f)), 0, 63);
-        if (chunk.shadowMap[static_cast<size_t>(ty) * 64 + tx] != 0) s.lit = 0.0f;
+        if (chunk.shadowedAt(tx, ty)) s.lit = 0.0f;
     }
 
     // The triangle's face normal. World X runs against grid rows and world Y

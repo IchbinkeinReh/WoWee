@@ -50,15 +50,15 @@ TEST_CASE("ground cover takes the terrain's colour doubled", "[clutter]") {
 
 TEST_CASE("ground cover in the baked shadow has alpha 0", "[clutter]") {
     MapChunk c = chunkWhere(0.0f);
-    c.shadowMap.assign(64 * 64, 0);
-    // 1.92 texels a yard: the middle of texel (20, 10).
-    c.shadowMap[10 * 64 + 20] = 1;
+    c.shadowBits.assign(MapChunk::kShadowBitsBytes, 0);
+    // 1.92 texels a yard: the middle of texel (20, 10) - bit 20 % 8 of byte 10 * 8 + 20 / 8.
+    c.shadowBits[10 * 8 + 20 / 8] = static_cast<uint8_t>(1u << (20 % 8));
     const float fx = 20.5f / (1.92f * kUnit);
     const float fy = 10.5f / (1.92f * kUnit);
     CHECK(detailDoodadShade(c, fx, fy, kUnit, true).lit == 0.0f);
     CHECK(detailDoodadShade(c, fy, fx, kUnit, true).lit == 1.0f);
     // No MCSH: lit.
-    c.shadowMap.clear();
+    c.shadowBits.clear();
     CHECK(detailDoodadShade(c, fx, fy, kUnit, true).lit == 1.0f);
 }
 

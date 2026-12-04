@@ -156,10 +156,12 @@ ChunkMesh TerrainMeshGenerator::generateChunkMesh(const MapChunk& chunk, int chu
     mesh.weightedLayers = chunk.bigAlpha == 1;
 
     // The baked shadow, as a texture's bytes: how lit each texel is.
-    if (chunk.shadowMap.size() == 64 * 64) {
+    if (chunk.hasShadowMap()) {
         mesh.shadowMap.resize(64 * 64);
-        for (size_t i = 0; i < mesh.shadowMap.size(); ++i) {
-            mesh.shadowMap[i] = chunk.shadowMap[i] ? 0 : 255;
+        for (int y = 0; y < 64; ++y) {
+            for (int x = 0; x < 64; ++x) {
+                mesh.shadowMap[static_cast<size_t>(y * 64 + x)] = chunk.shadowedAt(x, y) ? 0 : 255;
+            }
         }
     }
 

@@ -459,14 +459,33 @@ TEST_CASE("MCSH's bits are read low bit first, edges fixed", "[adt][mcsh]") {
     bits[62 * 8 + 7] = 0x40;  // texel 62 of row 62
     wowee::pipeline::MapChunk chunk;
     wowee::pipeline::ADTLoader::parseMCSH(bits, true, chunk);
-    REQUIRE(chunk.shadowMap.size() == 64u * 64u);
-    CHECK(chunk.shadowMap[0] == 1);
-    CHECK(chunk.shadowMap[1] == 0);
-    CHECK(chunk.shadowMap[2] == 1);
-    CHECK(chunk.shadowMap[62 * 64 + 62] == 1);
+    // Kept as the file's 512 bytes of bits, not one byte a texel.
+    REQUIRE(chunk.hasShadowMap());
+    CHECK(chunk.shadowBits.size() == 512u);
+    CHECK(chunk.shadowedAt(0, 0));
+    CHECK_FALSE(chunk.shadowedAt(1, 0));
+    CHECK(chunk.shadowedAt(2, 0));
+    CHECK(chunk.shadowedAt(62, 62));
     // The last column and row repeat the ones before them.
-    CHECK(chunk.shadowMap[62 * 64 + 63] == 1);
-    CHECK(chunk.shadowMap[63 * 64 + 62] == 1);
+    CHECK(chunk.shadowedAt(63, 62));
+    CHECK(chunk.shadowedAt(62, 63));
+    CHECK(chunk.shadowedAt(63, 63));  // row 63's 63 copies column 63's, set just before
+    CHECK_FALSE(chunk.shadowedAt(63, 0));
+}
+
+TEST_CASE("MCSH without edge fixing keeps the last row and column", "[adt][mcsh]") {
+    std::vector<uint8_t> bits(512, 0);
+    bits[5 * 8 + 7] = 0x80;  // texel 63 of row 5
+    wowee::pipeline::MapChunk chunk;
+    wowee::pipeline::ADTLoader::parseMCSH(bits, false, chunk);
+    REQUIRE(chunk.hasShadowMap());
+    CHECK(chunk.shadowedAt(63, 5));
+    CHECK_FALSE(chunk.shadowedAt(62, 5));
+    // Too short: none.
+    wowee::pipeline::MapChunk shortChunk;
+    const std::vector<uint8_t> shortBits(511, 0xFF);
+    wowee::pipeline::ADTLoader::parseMCSH(shortBits, true, shortChunk);
+    CHECK_FALSE(shortChunk.hasShadowMap());
 }
 
 TEST_CASE("MCVP, a transport's convex volume, is read (0x007d7470)", "[wmo][mcvp]") {

@@ -101,7 +101,7 @@ inline uint64_t adtBytes(const pipeline::ADTTerrain& t) {
                  vectorBytes(t.doodadIds) + vectorBytes(t.wmoNames) + vectorBytes(t.wmoIds) +
                  vectorBytes(t.doodadPlacements) + vectorBytes(t.wmoPlacements);
     for (const auto& c : t.chunks) {
-        b += vectorBytes(c.layers) + vectorBytes(c.alphaMap) + vectorBytes(c.shadowMap);
+        b += vectorBytes(c.layers) + vectorBytes(c.alphaMap) + vectorBytes(c.shadowBits);
     }
     return b;
 }
