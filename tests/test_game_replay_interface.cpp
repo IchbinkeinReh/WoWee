@@ -121,6 +121,15 @@ TEST_CASE("GetTime answers whole milliseconds (0x006081f0)", "[replay][interface
                 "if math.abs(t - math.floor(t + 0.5)) > 1e-6 then return false end end return true end)()"));
 }
 
+// T639: C_Timer is a 6.0 table 12340 does not have (no string of it in the
+// client), so an addon testing for it takes its OnUpdate fallback.
+TEST_CASE("there is no C_Timer, as in 12340 (T639)", "[replay][interface]") {
+    Session s;
+    Interface ui(s);
+    CHECK(ui.is("C_Timer == nil"));
+    CHECK(ui.is("_G['__WoweeTimerFrame'] == nil"));
+}
+
 // P51: the wheel goes down the frames that take the wheel (0x00494890), to
 // one with the script (0x0048fdb0): a button over the list covers nothing.
 // P52: and a scroll bar that is not shown is the handler's to leave alone.
