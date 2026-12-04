@@ -194,6 +194,8 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CMAKE_C_COMPILER_LAUNCHER: ccache
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      # 1.5 GB was full (99.9 %) and evicted ~180 of ~1570 objects a run.
+      CCACHE_MAXSIZE: 3G
     strategy:
       fail-fast: false
       matrix:
@@ -227,8 +229,18 @@ jobs:
       uses: actions/cache/restore@v6
       with:
         path: ${{ github.workspace }}/.ccache
-        key: ccache-macos-${{ matrix.arch }}-${{ github.sha }}
-        restore-keys: ccache-macos-${{ matrix.arch }}-
+        key: ccache-macos-v2-${{ matrix.arch }}-${{ github.sha }}
+        restore-keys: ccache-macos-v2-${{ matrix.arch }}-
+
+    # ld64's ThinLTO cache (CMakeLists.txt, -cache_path_lto): wowee and
+    # test_game_replay are ThinLTO links, and with ccache's objects unchanged
+    # their modules come out of this cache instead of being re-optimised.
+    - name: Restore ThinLTO cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ github.workspace }}/build/thinlto-cache
+        key: thinlto-macos-v1-${{ matrix.arch }}-${{ github.sha }}
+        restore-keys: thinlto-macos-v1-${{ matrix.arch }}-
 
     - name: Reset compiler cache statistics
       run: ccache -z
@@ -280,7 +292,26 @@ jobs:
       uses: actions/cache/save@v6
       with:
         path: ${{ github.workspace }}/.ccache
-        key: ccache-macos-${{ matrix.arch }}-${{ github.sha }}
+        key: ccache-macos-v2-${{ matrix.arch }}-${{ github.sha }}
+
+    - name: Bound the ThinLTO cache
+      if: always() && !cancelled()
+      run: |
+        # ld64 keeps adding entries; start it over once it passes 1.5 GB.
+        # Made when missing (a build that stopped before linking), so the
+        # save below always has its path.
+        D=build/thinlto-cache
+        mkdir -p "$D"
+        KB=$(du -sk "$D" | cut -f1)
+        echo "ThinLTO cache: $((KB / 1024)) MB"
+        if [ "$KB" -gt 1572864 ]; then rm -rf "$D"; mkdir -p "$D"; fi
+
+    - name: Save ThinLTO cache
+      if: always() && !cancelled()
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ github.workspace }}/build/thinlto-cache
+        key: thinlto-macos-v1-${{ matrix.arch }}-${{ github.sha }}
 
     - name: Configure Developer ID signing
       env:
@@ -1093,6 +1124,18 @@ jobs:
     # MoltenVK. Unsigned: CODE_SIGNING_ALLOWED=NO, so the .ipa installs only
     # once something re-signs it (a developer account, AltStore, Sideloadly).
     # Not in the release's needs until it has run green for a while.
+    #
+    # Ninja, not Xcode: the Xcode generator spent ~10 min configuring (every
+    # try_compile an xcodebuild of its own) and xcodebuild compiled without
+    # ccache. CMake builds the app bundle itself (MACOSX_BUNDLE, Info.plist
+    # from ios/Info.plist.in, the assets / Data post-build copies).
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 3G
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CMAKE_OBJC_COMPILER_LAUNCHER: ccache
+      CMAKE_OBJCXX_COMPILER_LAUNCHER: ccache
     steps:
     - name: Checkout
       uses: actions/checkout@v6
@@ -1103,7 +1146,17 @@ jobs:
     - name: Install host tools
       # glslc for the shaders; the rest of the dependencies are built for iOS
       # below, not taken from Homebrew.
-      run: brew install shaderc
+      run: brew install shaderc ninja ccache
+
+    - name: Restore compiler cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ccache-ios-v1-arm64-${{ github.sha }}
+        restore-keys: ccache-ios-v1-arm64-
+
+    - name: Reset compiler cache statistics
+      run: ccache -z
 
     - name: Cache OpenSSL and MoltenVK for iOS
       id: cache-ios-deps
@@ -1118,8 +1171,10 @@ jobs:
     - name: Configure
       run: |
         set -a; . build-ios-deps/paths.env; set +a
-        cmake -S . -B build-ios -G Xcode \
+        cmake -S . -B build-ios -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release \
           -DCMAKE_SYSTEM_NAME=iOS \
+          -DCMAKE_OSX_SYSROOT=iphoneos \
           -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
           -DCMAKE_OSX_ARCHITECTURES=arm64 \
           -DWOWEE_BUILD_TESTS=OFF \
@@ -1129,13 +1184,20 @@ jobs:
           -DWOWEE_VULKAN_INCLUDE_DIR="$WOWEE_VULKAN_INCLUDE_DIR"
 
     - name: Build
-      run: |
-        # Every file's errors in one run, not the first file's only.
-        defaults write com.apple.dt.Xcode IDEBuildingContinueBuildingAfterErrors -bool YES
-        xcodebuild -project build-ios/wowee.xcodeproj -target wowee \
-          -configuration Release -sdk iphoneos \
-          CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-          -quiet
+      # Every file's errors in one run (-k 0), not the first file's only.
+      # Unsigned as before: nothing here signs the bundle.
+      run: cmake --build build-ios --target wowee --parallel "$(sysctl -n hw.logicalcpu)" -- -k 0
+
+    - name: Compiler cache statistics
+      if: always()
+      run: ccache -s
+
+    - name: Save compiler cache
+      if: always() && !cancelled()
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ccache-ios-v1-arm64-${{ github.sha }}
 
     - name: Package the .ipa
       run: |
@@ -1148,6 +1210,12 @@ jobs:
           exit 1
         fi
         echo "App bundle: $APP"
+        # Written by CMake from ios/Info.plist.in (Xcode used to process it).
+        if ! plutil -lint "$APP/Info.plist" ||
+           [ "$(plutil -extract CFBundleExecutable raw "$APP/Info.plist")" != "Wowee" ]; then
+          echo "Info.plist missing, malformed or not naming Wowee in $APP" >&2
+          exit 1
+        fi
         # assets/ and Data/ are copied in by the target's post-build steps;
         # the addons go beside them, where the addon search looks.
         if [ ! -d "$APP/assets" ] || [ ! -d "$APP/Data" ]; then

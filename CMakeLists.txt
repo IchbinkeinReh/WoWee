@@ -1784,6 +1784,11 @@ if(IOS)
         XCODE_EXPLICIT_FILE_TYPE sourcecode.cpp.objcpp
         SKIP_PRECOMPILE_HEADERS ON
         COMPILE_OPTIONS "-Wno-unused-parameter;-Wno-deprecated-declarations")
+    # Xcode reads the file type above; Ninja and Makefiles (CI builds iOS with
+    # Ninja) need the language.
+    if(NOT CMAKE_GENERATOR STREQUAL "Xcode")
+        set_source_files_properties(src/audio/audio_engine.cpp PROPERTIES LANGUAGE OBJCXX)
+    endif()
     target_link_libraries(wowee PRIVATE
         "-framework AVFoundation" "-framework AudioToolbox" "-framework CoreAudio"
         "-framework UniformTypeIdentifiers")

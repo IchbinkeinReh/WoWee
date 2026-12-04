@@ -33,6 +33,17 @@
     <true/>
     <key>MinimumOSVersion</key>
     <string>15.0</string>
+    <!-- Xcode added these two from its build settings; CI now builds with
+         Ninja, where nothing does. iPhone (1) and iPad (2). -->
+    <key>CFBundleSupportedPlatforms</key>
+    <array>
+        <string>iPhoneOS</string>
+    </array>
+    <key>UIDeviceFamily</key>
+    <array>
+        <integer>1</integer>
+        <integer>2</integer>
+    </array>
 
     <!-- The data folder, in the Files app and in Finder. -->
     <key>UIFileSharingEnabled</key>
