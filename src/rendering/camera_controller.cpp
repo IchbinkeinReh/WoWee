@@ -231,6 +231,11 @@ glm::vec3 CameraController::portMove(const glm::vec3& from, const glm::vec3& wan
             // a STOP_SWIM (0x00988370 clears SWIMMING).
             swimJumpPending_ = true;
             grounded = false;
+            // The jump's fall is timed from here (0x00988370: +0x80 = 0). A
+            // swim begun in this very frame - fallen back in and jumped out
+            // again - never stood at a frame's end, and the hops' times in
+            // the air added up across them (V896 (b)).
+            airborneSeconds_ = 0.0f;
             verticalVelocity = -m.fallV0;
             m.fallSpeed = dt > 0.0f ? dist / dt : 0.0f;
             m.fallDir = dist > 1e-6f ? horiz / dist : glm::vec2(0.0f);
