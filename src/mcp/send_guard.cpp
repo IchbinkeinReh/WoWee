@@ -461,6 +461,13 @@ bool gmWordsAllowed(const std::vector<std::string>& w, const std::string& ownNam
         return args >= 1 && isNumberOrLink(sub) && (args == 1 || !isNumber(sub));
     }
     if (verb == "morph") return args == 1 && isNumber(sub);
+    // A cinematic shown to the character's own client (tester b9's wish, for
+    // V908: kit sounds and zone music while one runs): `.debug play cinematic
+    // ID`, nothing else of .debug.
+    if (verb == "debug") {
+        return args == 3 && sub == "play" && w[2] == "cinematic" && isNumber(w[3]) && w[3][0] != '-' &&
+               w[3].find('.') == std::string::npos;
+    }
     // The zone's weather (`.wchange TYPE GRADE`: type 0 fine, 1 rain, 2 snow,
     // 3 storm; grade 0..1), for V670 - set back to the zone's own after.
     if (verb == "wchange") return args == 2 && isNumber(sub) && isNumber(w[2]) && sub[0] != '-' && w[2][0] != '-';

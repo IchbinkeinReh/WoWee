@@ -356,7 +356,7 @@ TEST_CASE("the commands that are about the character itself are given", "[mcp][g
          {".revive", ".gps", ".go xyz 1 2 3 0 1.5", ".go creature 1234", ".tele mulgore", ".gm on", ".gm off",
           ".gm fly on", ".modify speed 5", ".modify hp 100", ".additem 6948", ".learn 6603", ".levelup", ".die",
           ".dismount", ".cooldown", ".aura 12345", ".unaura all", ".lookup item Hearth", ".quest add 783",
-          ".server info", ".revive Locki", "!gps"}) {
+          ".server info", ".revive Locki", "!gps", ".debug play cinematic 21", ".DEBUG PLAY CINEMATIC 2"}) {
         INFO(command);
         CHECK(gives(command));
     }
@@ -372,7 +372,10 @@ TEST_CASE("the commands that reach further are not", "[mcp][gm]") {
           ".lookup player account x", ".lookup player ip 1.2.3.4", ".guild invite", ".group leader Other",
           ".character delete", ".character rename", ".mute Other", ".gm list", ".gm ingame", ".whispers on",
           ".cast dist 1", ".wchange", ".wchange 1", ".wchange 1 1 Other", ".wchange -1 1", ".event start 1", ".instance reset", ".quest add 1 Other", ".modify gender 1",
-          ".bf start 1", ".groupsummon Other", ".recall Other", ".unknown"}) {
+          ".bf start 1", ".groupsummon Other", ".recall Other", ".unknown", ".debug", ".debug play",
+          ".debug play cinematic", ".debug play cinematic -1", ".debug play cinematic 1.5", ".debug play cinematic 21 Other",
+          ".debug play movie 1", ".debug play sound 1", ".debug play music 1", ".debug send opcode", ".debug setvalue 1 1",
+          ".debug anim 1"}) {
         INFO(command);
         CHECK_FALSE(gives(command));
     }
