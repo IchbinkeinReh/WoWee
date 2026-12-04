@@ -4210,6 +4210,11 @@ public:
     void runeListChanged(uint8_t before, uint8_t after, const std::array<uint8_t, runes::kMax>& progress);
     /// PLAYER_RUNE_REGEN by rune type, per second (+0x1008 +0x1214).
     std::array<float, 4> runeRegen() const;
+    /// 0x006da8f0: PLAYER_RUNE_REGEN of type `t` moved from `was` (the
+    /// fields hold the new rate already). The cooling runes of that type are
+    /// put on the new rate; returns how many (each its
+    /// ACTIONBAR_UPDATE_COOLDOWN, which the caller raises).
+    int runeRegenChanged(uint8_t t, float was);
 
     /// 0x0071c2e0: a unit's power of `type` as UnitPower and the cast see it -
     /// the predicted one while the CVar predictedPower is on, else its field.

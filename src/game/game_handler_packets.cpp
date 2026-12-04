@@ -279,6 +279,12 @@ std::array<float, 4> GameHandler::runeRegen() const {
     return regen;
 }
 
+int GameHandler::runeRegenChanged(uint8_t t, float was) {
+    if (t >= 4) return 0;
+    const std::array<float, 4> regen = runeRegen();
+    return playerRunes_.regenChanged(t, was, regen[t], static_cast<int64_t>(core::appTimeSeconds() * 1000.0), regen);
+}
+
 void GameHandler::runeListChanged(uint8_t before, uint8_t after, const std::array<uint8_t, runes::kMax>& progress) {
     std::array<runes::PowerUpdate, runes::kMax> out{};
     const int n = playerRunes_.changed(before, after, progress.data(),

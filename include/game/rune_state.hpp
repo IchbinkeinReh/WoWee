@@ -116,6 +116,32 @@ struct Runes {
         return mask;
     }
 
+    /// 0x006da8f0, the watcher on PLAYER_RUNE_REGEN of type `t`: the rate
+    /// moved from `was` to `now` (both at least 0.01, else nothing). Each
+    /// cooling rune of that type keeps how far along it is at the old rate,
+    /// its cooldown put back to have begun that far along at the new one,
+    /// and is ready after the rest at the new rate (0x005ee140; `regen`
+    /// holds the new rates). Returns how many it moved - each one an
+    /// ACTIONBAR_UPDATE_COOLDOWN (0x005a7cc0).
+    int regenChanged(uint8_t t, float was, float now, int64_t clock, const std::array<float, 4>& regen) {
+        if (!(was >= 0.01f) || !(now >= 0.01f)) return 0;
+        const uint32_t readyBefore = ready;
+        int n = 0;
+        for (int i = 0; i < kMax; ++i) {
+            if (type[i] != t || (readyBefore & (1u << i)) != 0 || start[i] == 0) continue;
+            // The time since it began, as the client's unsigned difference.
+            int64_t elapsed = clock - start[i];
+            if (elapsed < 0) elapsed += 4294967296ll;
+            float f = static_cast<float>(elapsed) * was * 0.001f;
+            if (f > 1.0f) f = 1.0f;
+            else if (!(f >= 0.0f)) f = 0.0f;
+            start[i] = clock - static_cast<int64_t>(std::nearbyint(f * 1000.0f / now));
+            restAt(i, f, clock, regen);
+            ++n;
+        }
+        return n;
+    }
+
     /// 0x005ee3d0: the ready runes of a type.
     [[nodiscard]] int readyOf(uint8_t t) const {
         int n = 0;

@@ -3591,6 +3591,22 @@ void EntityController::onValuesUpdatePlayer(const UpdateBlock& block, std::share
                 }
             }
         }
+        // The four rune regen rates, one watcher each (0x006e0000: `4, 0x1214
+        // .. 0x1220, 4, 0x006da8f0`; the watcher gets the old value, the fields
+        // hold the new one): the cooling runes of that type go on the new
+        // rate, each with an ACTIONBAR_UPDATE_COOLDOWN (0x005a7cc0).
+        if (const uint16_t regenIdx = fieldIndex(UF::PLAYER_RUNE_REGEN_1); regenIdx != 0xFFFF) {
+            for (uint16_t t = 0; t < 4; ++t) {
+                const uint16_t key = static_cast<uint16_t>(regenIdx + t);
+                const auto now = block.fields.find(key);
+                if (now == block.fields.end()) continue;
+                const auto was = lastFields.find(key);
+                const uint32_t old = was == lastFields.end() ? 0u : was->second;
+                if (old == now->second) continue;
+                const int moved = owner_.runeRegenChanged(static_cast<uint8_t>(t), std::bit_cast<float>(old));
+                for (int k = 0; k < moved; ++k) pendingEvents_.emit("ACTIONBAR_UPDATE_COOLDOWN");
+            }
+        }
         // What it costs to take the ring back, and when each piece of it was
         // sold, watched as one block: 0x00585f80 puts `4, 0x1074, 0x60` -
         // twenty-four dwords, which the client's own descriptor table names
