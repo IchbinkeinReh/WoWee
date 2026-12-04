@@ -65,6 +65,17 @@ void startSwimJump(Mover& m);
 /// falling. True when the state changed.
 bool updateSwimming(Mover& m, const std::optional<float>& liquidLevel, bool canSwim, bool gravityDisabled);
 
+/// 0x0098bff0 after 0x00988370(0): a swim that ends in a fall leaves the
+/// speed across the ground (+0x8c) and its way (+0x70 / +0x74) as the swim's
+/// last move had them (0x00987570 / 0x00987e30 at the last change of keys:
+/// the swim speed, the back speed going backward, none with no key; the
+/// facing turned for the strafe), so the fall carries the swimmer on. `speed`
+/// and the horizontal `dir` are those; a zero `dir` or speed is no move. Left
+/// as an earlier fall had them, a swimmer pushed up a bank past the depth
+/// swimming stops at dropped straight back into the water, swam up the bank
+/// again, and swam / fell in one place several times a second (T634).
+void keepSwimMotionInFall(Mover& m, float speed, const glm::vec2& dir);
+
 /// 0x00760b40: the swim or flight step over `ms`, `dist` yards along the
 /// unit direction `dir`. `liquid` sweeps against the liquid's surface
 /// (facets facing down, gathered only while swimming); null for a flyer.

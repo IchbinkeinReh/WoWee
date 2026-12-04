@@ -54,6 +54,17 @@ bool updateSwimming(Mover& m, const std::optional<float>& liquidLevel, bool canS
     return false;
 }
 
+void keepSwimMotionInFall(Mover& m, float speed, const glm::vec2& dir) {
+    const float len = glm::length(dir);
+    if (len < kEps || !(speed > 0.0f)) {
+        m.fallSpeed = 0.0f;
+        m.fallDir = glm::vec2(0.0f);
+        return;
+    }
+    m.fallSpeed = speed;
+    m.fallDir = dir / len;
+}
+
 bool swimFlyStep(Mover& m, uint32_t ms, float dist, const glm::vec3& dirIn, Sweeper& solid, Sweeper* liquid,
                  bool gravityDisabled, bool ascending) {
     if (ms == 0 || std::abs(dist) < kEps) return false;
