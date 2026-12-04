@@ -2851,8 +2851,14 @@ void SpellHandler::castSpell(uint32_t spellId, uint64_t targetGuid) {
     if (casting_ && currentCastSpellId_ == spellId) {
         const auto it = owner_.spellNameCacheRef().find(spellId);
         if (cast_check::dropsPendingPress(true, playerCooldown(spellId).running,
-                                          it != owner_.spellNameCacheRef().end() ? it->second.attr : 0u))
+                                          it != owner_.spellNameCacheRef().end() ? it->second.attr : 0u)) {
+            // With Character Speech on (DAT_00d397b0 = Sound_EnableErrorSpeech)
+            // the drop says igPlayerInviteDecline (0x0080cce0, 00800000.c:10413).
+            if (addons::storedCVarValue("Sound_EnableErrorSpeech", "1") != "0")
+                if (auto* ac = owner_.services().audioCoordinator)
+                    if (auto* sfx = ac->getUiSoundManager()) sfx->playByName("igPlayerInviteDecline");
             return;
+        }
     }
 
     // 0x0080cce0: what the cursor holds is put down (0x00809a60), then the

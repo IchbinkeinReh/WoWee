@@ -3367,6 +3367,23 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
                       {partyData.members.back().name});
         }
     }
+    // 0x006d8870 (006d0000.c:6997): igPlayerInviteAccept when someone came
+    // into the player's party slots (its subgroup, the first four besides
+    // the player) - anyone, for a player in no group before (no party slot
+    // and no raid roster, local_28); else one not in the slots before, in a
+    // group that is not a raid.
+    {
+        const std::vector<uint64_t> nowSlots = partySlotsOf(partyData, owner_.getPlayerGuid());
+        const bool hadGroup = !prevSlots.empty() || raidHeldBefore;
+        const bool raidList = groupIsRaid(partyData.groupType);
+        const bool welcomed = std::any_of(nowSlots.begin(), nowSlots.end(), [&](uint64_t guid) {
+            return !hadGroup ||
+                   (!raidList && std::find(prevSlots.begin(), prevSlots.end(), guid) == prevSlots.end());
+        });
+        if (welcomed)
+            if (auto* ac = owner_.services().audioCoordinator)
+                if (auto* sfx = ac->getUiSoundManager()) sfx->playByName("igPlayerInviteAccept");
+    }
     // A raid's are its own lines, said by the raid roster's rebuild
     // (0x00574f10 -> 0x00572d90, 0x00572490) once the raid already had a
     // roster: ERR_RAID_MEMBER_ADDED_S and ERR_RAID_MEMBER_REMOVED_S, system
