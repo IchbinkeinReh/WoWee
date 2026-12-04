@@ -604,9 +604,12 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
     // Mega bone SSBO - consolidates all animated instance bones into one buffer per frame.
     // Slot 0 = identity matrix (for non-animated instances), slots 1..N = animated instances.
     {
-        const VkDeviceSize megaSize = VkDeviceSize(boneCapacity_) * sizeof(glm::mat4);
+        // Each slot starts small and grows on demand (growSlotBuffers).
+        const uint32_t boneStart = std::min(boneCapacity_, kBoneStartCapacity);
+        const VkDeviceSize megaSize = VkDeviceSize(boneStart) * sizeof(glm::mat4);
         glm::mat4 identity(1.0f);
         for (int i = 0; i < 2; i++) {
+            boneSlotCapacity_[i] = boneStart;
             VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
             bci.size = megaSize;
             bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
@@ -651,7 +654,12 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
     // Shader reads instanceData[push.instanceDataOffset + gl_InstanceIndex].
     {
         static_assert(sizeof(M2InstanceGPU) == 192, "M2InstanceGPU must be 192 bytes (std430)");
-        const VkDeviceSize instBufSize = VkDeviceSize(instanceCapacity_) * sizeof(M2InstanceGPU);
+        // Each slot starts small and grows on demand (growSlotBuffers).
+        const uint32_t instanceStart = std::min(instanceCapacity_, kInstanceStartCapacity);
+        const VkDeviceSize instBufSize = VkDeviceSize(instanceStart) * sizeof(M2InstanceGPU);
+        instanceSlotCapacity_[0] = instanceSlotCapacity_[1] = instanceStart;
+        instanceDemandPeak_ = 0;
+        instanceShort_ = 0;
 
         // Descriptor pool for 2 sets (double-buffered), four buffers each
         VkDescriptorPoolSize poolSize{.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 8};

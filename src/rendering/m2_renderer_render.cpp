@@ -854,6 +854,87 @@ void M2Renderer::stepPosedParticles(float deltaTime) {
 // drawn by the particle or ribbon systems.
 static const bool kM2NoSkinning = envFlagEnabled("WOWEE_M2_NO_SKINNING");
 
+void M2Renderer::growSlotBuffers(uint32_t slot, uint32_t boneNeed, uint32_t instanceNeed) {
+    if (slot >= 2 || !vkCtx_) return;
+    VkDevice device = vkCtx_->getDevice();
+    VmaAllocator alloc = vkCtx_->getAllocator();
+    // By half again, or to the need with a quarter to spare, whichever is more,
+    // and never past the most it may hold.
+    const auto grown = [](uint32_t have, uint32_t need, uint32_t most) {
+        const uint64_t byHalf = uint64_t(have) + have / 2;
+        const uint64_t byNeed = uint64_t(need) + need / 4;
+        return static_cast<uint32_t>(std::min<uint64_t>(most, std::max(byHalf, byNeed)));
+    };
+    // The slot's last frame is fenced, so nothing reads its buffers or sets; a
+    // retired buffer still goes only once every frame in flight is done.
+    const auto retire = [this, alloc](::VkBuffer buffer, VmaAllocation a) {
+        if (buffer) vkCtx_->deferAfterAllFrameFences([alloc, buffer, a]() { vmaDestroyBuffer(alloc, buffer, a); });
+    };
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+    aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+
+    if (boneNeed > boneSlotCapacity_[slot] && boneSlotCapacity_[slot] < boneCapacity_ && megaBoneSet_[slot]) {
+        const uint32_t cap = grown(boneSlotCapacity_[slot], boneNeed, boneCapacity_);
+        VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = VkDeviceSize(cap) * sizeof(glm::mat4);
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        ::VkBuffer buffer = VK_NULL_HANDLE;
+        VmaAllocation a = VK_NULL_HANDLE;
+        VmaAllocationInfo info{};
+        if (vmaCreateBuffer(alloc, &bci, &aci, &buffer, &a, &info) == VK_SUCCESS && info.pMappedData) {
+            retire(megaBoneBuffer_[slot], megaBoneAlloc_[slot]);
+            megaBoneBuffer_[slot] = buffer;
+            megaBoneAlloc_[slot] = a;
+            megaBoneMapped_[slot] = info.pMappedData;
+            boneSlotCapacity_[slot] = cap;
+            // Slot 0: the identity, for what has no bones.
+            const glm::mat4 identity(1.0f);
+            std::memcpy(info.pMappedData, &identity, sizeof(identity));
+            const VkDescriptorBufferInfo bufInfo{buffer, 0, bci.size};
+            VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            write.dstSet = megaBoneSet_[slot];
+            write.dstBinding = 0;
+            write.descriptorCount = 1;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            write.pBufferInfo = &bufInfo;
+            vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+            // The new buffer holds none of them yet.
+            for (auto& inst : instances) inst.megaBoneUploadedSlot[slot] = 0;
+        } else if (buffer) {
+            vmaDestroyBuffer(alloc, buffer, a);
+        }
+    }
+
+    if (instanceNeed > instanceSlotCapacity_[slot] && instanceSlotCapacity_[slot] < instanceCapacity_ &&
+        instanceSet_[slot]) {
+        const uint32_t cap = grown(instanceSlotCapacity_[slot], instanceNeed, instanceCapacity_);
+        VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = VkDeviceSize(cap) * sizeof(M2InstanceGPU);
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        ::VkBuffer buffer = VK_NULL_HANDLE;
+        VmaAllocation a = VK_NULL_HANDLE;
+        VmaAllocationInfo info{};
+        if (vmaCreateBuffer(alloc, &bci, &aci, &buffer, &a, &info) == VK_SUCCESS && info.pMappedData) {
+            retire(instanceBuffer_[slot], instanceAlloc_[slot]);
+            instanceBuffer_[slot] = buffer;
+            instanceAlloc_[slot] = a;
+            instanceMapped_[slot] = info.pMappedData;
+            instanceSlotCapacity_[slot] = cap;
+            const VkDescriptorBufferInfo bufInfo{buffer, 0, bci.size};
+            VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            write.dstSet = instanceSet_[slot];
+            write.dstBinding = 0;
+            write.descriptorCount = 1;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            write.pBufferInfo = &bufInfo;
+            vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+        } else if (buffer) {
+            vmaDestroyBuffer(alloc, buffer, a);
+        }
+    }
+}
+
 void M2Renderer::prepareRender(uint32_t frameIndex) {
     if (!initialized_) return;
     // The chunked ground cover's store and this frame's list (main thread,
@@ -875,6 +956,22 @@ void M2Renderer::prepareRender(uint32_t frameIndex) {
     }
     ensureClutterList(frameIndex, clutterLive_);
     bindClutterBuffers(frameIndex);
+
+    // This slot's buffers sized for the frame (memory item (5)): the bones
+    // for every animated instance below, counted first so none goes short;
+    // the instance entries for the most a recorded frame asked for. The last
+    // frame's count is still in instanceDataCount_ (reset when it draws).
+    if (frameIndex < 2) {
+        instanceDemandPeak_ = std::max(instanceDemandPeak_, instanceDataCount_ + instanceShort_);
+        instanceShort_ = 0;
+        uint32_t boneNeed = 1;
+        for (size_t idx : animatedInstanceIndices_) {
+            if (idx < instances.size()) boneNeed += static_cast<uint32_t>(instances[idx].boneMatrices.size());
+        }
+        growSlotBuffers(frameIndex, boneNeed, instanceDemandPeak_);
+        boneRoom_ = boneSlotCapacity_[frameIndex];
+        instanceRoom_ = instanceSlotCapacity_[frameIndex];
+    }
     if (instances.empty()) return;
     WOWEE_PROFILE_SCOPE("prepare: m2 bones", Cpu);
 
@@ -940,7 +1037,7 @@ void M2Renderer::prepareRender(uint32_t frameIndex) {
         }
 
         const uint32_t boneCount = static_cast<uint32_t>(instance.boneMatrices.size());
-        if (boneCount > boneCapacity_ - nextOffset) {
+        if (boneCount > boneRoom_ - std::min(nextOffset, boneRoom_)) {
             instance.megaBoneOffset = 0;  // Overflow - use identity
             continue;
         }
@@ -1435,9 +1532,13 @@ void M2Renderer::renderOpaque(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, 
             // nearest tufts when that is not all of them.
             if (model.isGroundDetail) {
                 const size_t reserved = transparentVisible_.size();
-                const size_t room = instanceCapacity_ > instanceDataCount_ + reserved
-                                        ? instanceCapacity_ - instanceDataCount_ - reserved : 0;
+                const size_t room = instanceRoom_ > instanceDataCount_ + reserved
+                                        ? instanceRoom_ - instanceDataCount_ - reserved : 0;
                 if (pending.size() > room) {
+                    // Only the slot's room, not the most it may grow to: asked
+                    // for again, the next frames' slots grow to hold it.
+                    if (instanceRoom_ < instanceCapacity_)
+                        instanceShort_ += static_cast<uint32_t>(pending.size() - room);
                     std::nth_element(pending.begin(), pending.begin() + static_cast<std::ptrdiff_t>(room), pending.end(),
                                      [&](const PendingInstance& a, const PendingInstance& b) {
                                          const glm::vec3 da = instances[a.instanceIdx].cachedCullCenter - camPos;
@@ -1461,7 +1562,7 @@ void M2Renderer::renderOpaque(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, 
             uint32_t baseSSBOOffset = instanceDataCount_;
             size_t writtenInstances = 0;
             for (const auto& p : pending) {
-                if (instanceDataCount_ >= instanceCapacity_) break;
+                if (instanceDataCount_ >= instanceRoom_) break;
                 auto& inst = instances[p.instanceIdx];
                 auto& e = instSSBO[instanceDataCount_];
                 e.model = inst.drawMatrix();
@@ -1494,8 +1595,12 @@ void M2Renderer::renderOpaque(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, 
             // same order, so cutting the tail cuts whole instances rather than
             // splitting a range.
             if (writtenInstances < pending.size()) {
+                // Short of the slot's room only: the slot grows to it for the
+                // next frames (prepareRender), and that is no warning.
+                const bool slotCanGrow = instanceRoom_ < instanceCapacity_;
+                if (slotCanGrow) instanceShort_ += static_cast<uint32_t>(pending.size() - writtenInstances);
                 static bool warnedInstanceCap = false;
-                if (!warnedInstanceCap) {
+                if (!warnedInstanceCap && !slotCanGrow) {
                     warnedInstanceCap = true;
                     LOG_WARNING("M2Renderer: instance buffer full at ", instanceCapacity_,
                                 "; dropping ", pending.size() - writtenInstances,
@@ -1585,7 +1690,11 @@ void M2Renderer::renderOpaque(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, 
                     bool hasBatchTexAnim = (batch.textureAnimIndex != 0xFFFF && model.hasTextureAnimation)
                                            || batch.colorAnimated;
                     uint32_t drawOffset = groupSSBOOffset;
-                    if (hasBatchTexAnim && instanceDataCount_ + groupSize <= instanceCapacity_) {
+                    if (hasBatchTexAnim && instanceDataCount_ + groupSize > instanceRoom_ &&
+                        instanceRoom_ < instanceCapacity_) {
+                        instanceShort_ += static_cast<uint32_t>(groupSize);
+                    }
+                    if (hasBatchTexAnim && instanceDataCount_ + groupSize <= instanceRoom_) {
                         drawOffset = instanceDataCount_;
                         // Hoist per-batch lookups: the transform pointer is fixed for
                         // every instance in this group; only the sampled translation
@@ -2066,7 +2175,10 @@ void M2Renderer::renderBlended(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
             }
 
             // Write single instance entry to SSBO
-            if (instanceDataCount_ >= instanceCapacity_) continue;
+            if (instanceDataCount_ >= instanceRoom_) {
+                if (instanceRoom_ < instanceCapacity_) ++instanceShort_;
+                continue;
+            }
             uint32_t drawOffset = instanceDataCount_;
             auto& e = instSSBO[instanceDataCount_];
             e.model = instance.drawMatrix();

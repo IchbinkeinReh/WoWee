@@ -1349,7 +1349,15 @@ private:
     // budget matches the old 4096 x 128 slots; models under the old stride
     // now leave room for the ones above it.
     static constexpr uint32_t MEGA_BONE_MATRIX_CAPACITY = MEGA_BONE_MAX_INSTANCES * 128;
-    uint32_t boneCapacity_ = MEGA_BONE_MATRIX_CAPACITY;   ///< what there is room for
+    uint32_t boneCapacity_ = MEGA_BONE_MATRIX_CAPACITY;   ///< the most a slot's buffer grows to
+    /// Sized on demand (user memory item (5)): each slot's buffer starts
+    /// small and grows by half again, or to what a frame asked for with a
+    /// quarter to spare, never past boneCapacity_. Grown in prepareRender,
+    /// where the slot's last frame is fenced and the frame's whole need is
+    /// known before a matrix is written, so a frame never runs short.
+    static constexpr uint32_t kBoneStartCapacity = 32u * 1024u;   // 2 MB a slot
+    uint32_t boneSlotCapacity_[2] = {};
+    uint32_t boneRoom_ = 0;   ///< this frame's slot's, for the writers
     ::VkBuffer megaBoneBuffer_[2] = {};
     VmaAllocation megaBoneAlloc_[2] = {};
     void* megaBoneMapped_[2] = {};
@@ -1412,7 +1420,19 @@ private:
     // verge looked down a road, which reached 65536 with clutter alone; so
     // twice that, and the clutter is what gives way should even that fill.
     static constexpr uint32_t MAX_INSTANCE_DATA = 131072;
-    uint32_t instanceCapacity_ = MAX_INSTANCE_DATA;   ///< what there is room for
+    uint32_t instanceCapacity_ = MAX_INSTANCE_DATA;   ///< the most a slot's buffer grows to
+    /// Sized on demand as the bones are (user memory item (5)). How many a
+    /// frame writes is known only while it draws, so a slot grows in
+    /// prepareRender to the most any recorded frame asked for
+    /// (instanceDemandPeak_: what it wrote plus what found no room).
+    static constexpr uint32_t kInstanceStartCapacity = 8192;   // 1.5 MB a slot
+    uint32_t instanceSlotCapacity_[2] = {};
+    uint32_t instanceRoom_ = 0;        ///< this frame's slot's, for the writers
+    uint32_t instanceShort_ = 0;       ///< entries this frame found no room for
+    uint32_t instanceDemandPeak_ = 0;
+    /// Grows slot `slot`'s bone and instance buffers to hold boneNeed matrices
+    /// and instanceNeed entries (prepareRender, the slot fenced).
+    void growSlotBuffers(uint32_t slot, uint32_t boneNeed, uint32_t instanceNeed);
 
     // Ground cover by chunk (registerDetailChunk).
     //
