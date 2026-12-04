@@ -92,7 +92,24 @@ public:
 
     void setAssetManager(pipeline::AssetManager* am) { assetManager = am; }
 
+    /// Takes the model as it is; shared with no other id (a copy is made).
     bool loadModel(const pipeline::M2Model& model, uint32_t id);
+    /// Keeps the model by reference: ids loaded from the same file hold one
+    /// copy (see shareModel). The model is never written after this.
+    bool loadModel(std::shared_ptr<const pipeline::M2Model> model, uint32_t id);
+
+    /// One parsed model per file for the whole process: the M2 read with its
+    /// .skin and every external .anim (pipeline::loadM2WithAllAnimations or
+    /// the same steps), keyed by its path (case and slashes do not matter).
+    /// Answers the one already kept for the path while anything still holds
+    /// it - `parsed` is then dropped - and keeps `parsed` otherwise. Only
+    /// complete, unaltered parses may go in: every holder sees the same one.
+    [[nodiscard]] static std::shared_ptr<const pipeline::M2Model> shareModel(
+        const std::string& m2Path, std::shared_ptr<const pipeline::M2Model> parsed);
+    /// The one kept for the path, if anything still holds it.
+    [[nodiscard]] static std::shared_ptr<const pipeline::M2Model> sharedModel(const std::string& m2Path);
+    /// Distinct models in that registry still alive.
+    [[nodiscard]] static size_t sharedModelCount();
 
     uint32_t createInstance(uint32_t modelId, const glm::vec3& position,
                            const glm::vec3& rotation = glm::vec3(0.0f),
@@ -658,6 +675,8 @@ public:
 
 private:
     std::unordered_map<std::string, pipeline::BLPImage>* predecodedBLPCache_ = nullptr;
+    /// What a model id with no model reads (models[] made one up).
+    static const pipeline::M2Model& emptyM2Model();
     // GPU representation of M2 model
     struct M2ModelGPU {
         VkBuffer vertexBuffer = VK_NULL_HANDLE;
@@ -667,7 +686,10 @@ private:
         uint32_t indexCount = 0;
         uint32_t vertexCount = 0;
 
-        pipeline::M2Model data;  // Original model data
+        /// The parsed model, never written after load and shared by every
+        /// model id (and renderer) loaded from the same file (shareModel).
+        std::shared_ptr<const pipeline::M2Model> dataPtr;
+        const pipeline::M2Model& data() const { return dataPtr ? *dataPtr : emptyM2Model(); }
         /// A model with a light of its own and a pulsing glow card (a held
         /// torch, a lantern): the card's bone, whose pulse the light follows
         /// while its own tracks hold still (rt_glow_pulse.hpp); ~0 for none.

@@ -159,7 +159,11 @@ void EntitySpawner::processAsyncCreatureResults(bool unlimited) {
         // Use pre-decoded BLP cache to skip main-thread texture decode
         auto uploadStart = std::chrono::steady_clock::now();
         charRenderer->setPredecodedBLPCache(&result.predecodedTextures);
-        if (!charRenderer->loadModel(*result.model, result.modelId)) {
+        // One parsed model per file (the worker's parse is the full one: M2,
+        // .skin, every .anim) - another display of the same file keeps it.
+        if (!charRenderer->loadModel(rendering::CharacterRenderer::shareModel(
+                                         getModelPathForDisplayId(result.displayId), std::move(result.model)),
+                                     result.modelId)) {
             charRenderer->setPredecodedBLPCache(nullptr);
             nonRenderableCreatureDisplayIds_.insert(result.displayId);
             creaturePermanentFailureGuids_.insert(result.guid);
@@ -747,7 +751,9 @@ void EntitySpawner::processAsyncPlayerModelResults() {
         // before the renderer sees it, so no animation worker ever samples a
         // track that is still being filled in.
         const uint32_t modelId = nextPlayerModelId_++;
-        if (!charRenderer->loadModel(*result.model, modelId)) {
+        // The same file as a humanoid NPC's display: one parsed model for both.
+        if (!charRenderer->loadModel(rendering::CharacterRenderer::shareModel(result.m2Path, std::move(result.model)),
+                                     modelId)) {
             LOG_WARNING("Player model failed to upload: ", result.m2Path);
             failedPlayerModelKeys_.insert(result.cacheKey);
             continue;
@@ -1766,38 +1772,49 @@ void EntitySpawner::processPendingMount() {
     } else {
         modelId = nextCreatureModelId_++;
 
-        auto m2Data = assetManager_->readFile(m2Path);
-        if (m2Data.empty()) {
-            LOG_WARNING("Failed to read mount M2: ", m2Path);
-            return;
-        }
-
-        pipeline::M2Model model = pipeline::M2Loader::load(m2Data);
-        if (model.name.empty()) model.name = m2Path;
-        if (!model.hasContent()) {
+        // Another display of the same file has it parsed whole already
+        // (CharacterRenderer::shareModel): that one, not a second parse.
+        auto shared = rendering::CharacterRenderer::sharedModel(m2Path);
+        if (shared && !shared->hasContent()) {
             LOG_WARNING("Failed to parse mount M2: ", m2Path);
             return;
         }
-
-        // Load skin file (only for WotLK M2s - vanilla has embedded skin)
-        if (model.version >= 264) {
-            std::string skinPath = pipeline::skinPathForM2(m2Path);
-            auto skinData = assetManager_->readFile(skinPath);
-            if (!skinData.empty()) {
-                pipeline::M2Loader::loadSkin(skinData, model);
-            } else {
-                LOG_WARNING("Missing skin file for WotLK mount M2: ", skinPath);
+        if (!shared) {
+            auto m2Data = assetManager_->readFile(m2Path);
+            if (m2Data.empty()) {
+                LOG_WARNING("Failed to read mount M2: ", m2Path);
+                return;
             }
+
+            pipeline::M2Model model = pipeline::M2Loader::load(m2Data);
+            if (model.name.empty()) model.name = m2Path;
+            if (!model.hasContent()) {
+                LOG_WARNING("Failed to parse mount M2: ", m2Path);
+                return;
+            }
+
+            // Load skin file (only for WotLK M2s - vanilla has embedded skin)
+            if (model.version >= 264) {
+                std::string skinPath = pipeline::skinPathForM2(m2Path);
+                auto skinData = assetManager_->readFile(skinPath);
+                if (!skinData.empty()) {
+                    pipeline::M2Loader::loadSkin(skinData, model);
+                } else {
+                    LOG_WARNING("Missing skin file for WotLK mount M2: ", skinPath);
+                }
+            }
+
+            // Every external .anim, not just Stand/Walk/Run: a mount also
+            // jumps, backs up, swims and rears, and those sequences sampled
+            // the bind pose. A mount model has a few dozen at most, loaded once
+            // per display; and the model is shared with every display of the
+            // file (shareModel), which must not hold a trimmed copy.
+            pipeline::loadExternalAnimations(*assetManager_, m2Path, m2Data, model);
+            shared = rendering::CharacterRenderer::shareModel(
+                m2Path, std::make_shared<const pipeline::M2Model>(std::move(model)));
         }
 
-        // Every external .anim, not just Stand/Walk/Run: a mount also jumps,
-        // backs up, swims and rears, and those sequences sampled the bind
-        // pose. A mount model has a few dozen at most, loaded once per display;
-        // and the model lands in the display cache creatures share, which must
-        // not hold a trimmed copy.
-        pipeline::loadExternalAnimations(*assetManager_, m2Path, m2Data, model);
-
-        if (!charRenderer->loadModel(model, modelId)) {
+        if (!charRenderer->loadModel(std::move(shared), modelId)) {
             LOG_WARNING("Failed to load mount model: ", m2Path);
             return;
         }
@@ -2134,19 +2151,25 @@ uint32_t EntitySpawner::createDisplayInstance(uint32_t displayId, const glm::vec
         cached != displayIdModelCache_.end() && cr->getModelData(cached->second)) {
         modelId = cached->second;
     } else {
-        auto m2Data = assetManager_->readFile(modelPath);
-        if (m2Data.empty()) return 0;
-        pipeline::M2Model model = pipeline::M2Loader::load(m2Data);
-        if (model.name.empty()) model.name = modelPath;
-        if (!model.hasContent() && !model.hasUnitContent()) return 0;
-        if (model.version >= 264) {
-            auto skinData = assetManager_->readFile(pipeline::skinPathForM2(modelPath));
-            if (!skinData.empty()) pipeline::M2Loader::loadSkin(skinData, model);
+        // The file parsed whole for another display already (shareModel).
+        auto shared = rendering::CharacterRenderer::sharedModel(modelPath);
+        if (!shared) {
+            auto m2Data = assetManager_->readFile(modelPath);
+            if (m2Data.empty()) return 0;
+            pipeline::M2Model model = pipeline::M2Loader::load(m2Data);
+            if (model.name.empty()) model.name = modelPath;
+            if (!model.hasContent() && !model.hasUnitContent()) return 0;
+            if (model.version >= 264) {
+                auto skinData = assetManager_->readFile(pipeline::skinPathForM2(modelPath));
+                if (!skinData.empty()) pipeline::M2Loader::loadSkin(skinData, model);
+            }
+            if (!model.hasUnitContent()) return 0;
+            pipeline::loadExternalAnimations(*assetManager_, modelPath, m2Data, model);
+            shared = rendering::CharacterRenderer::shareModel(
+                modelPath, std::make_shared<const pipeline::M2Model>(std::move(model)));
         }
-        if (!model.hasUnitContent()) return 0;
-        pipeline::loadExternalAnimations(*assetManager_, modelPath, m2Data, model);
         modelId = nextCreatureModelId_++;
-        if (!cr->loadModel(model, modelId)) return 0;
+        if (!cr->loadModel(std::move(shared), modelId)) return 0;
         displayIdModelCache_[displayId] = modelId;
     }
     // Kept while the player wears it.
@@ -2251,25 +2274,32 @@ bool EntitySpawner::loadRemoteMountModel(uint32_t displayId, uint32_t& modelId,
         modelId = cached->second;
         cr->setModelEvictable(modelId, false);  // a mount: kept (see above)
     } else {
-        auto m2Data = assetManager_->readFile(modelPath);
-        if (m2Data.empty()) return false;
-        pipeline::M2Model model = pipeline::M2Loader::load(m2Data);
-        if (model.name.empty()) model.name = modelPath;
-        if (!model.hasContent()) return false;
+        // The file parsed whole for another display already (shareModel).
+        auto shared = rendering::CharacterRenderer::sharedModel(modelPath);
+        if (shared && (!shared->hasContent() || !shared->hasDrawableContent())) return false;
+        if (!shared) {
+            auto m2Data = assetManager_->readFile(modelPath);
+            if (m2Data.empty()) return false;
+            pipeline::M2Model model = pipeline::M2Loader::load(m2Data);
+            if (model.name.empty()) model.name = modelPath;
+            if (!model.hasContent()) return false;
 
-        if (model.version >= 264 && modelPath.size() >= 3) {
-            std::string skinPath = pipeline::skinPathForM2(modelPath);
-            auto skinData = assetManager_->readFile(skinPath);
-            if (!skinData.empty()) pipeline::M2Loader::loadSkin(skinData, model);
+            if (model.version >= 264 && modelPath.size() >= 3) {
+                std::string skinPath = pipeline::skinPathForM2(modelPath);
+                auto skinData = assetManager_->readFile(skinPath);
+                if (!skinData.empty()) pipeline::M2Loader::loadSkin(skinData, model);
+            }
+            if (!model.hasDrawableContent()) return false;
+
+            // Every external .anim, as above: the model is shared with every
+            // display of the file, and a mount does more than stand, run and fly.
+            pipeline::loadExternalAnimations(*assetManager_, modelPath, m2Data, model);
+            shared = rendering::CharacterRenderer::shareModel(
+                modelPath, std::make_shared<const pipeline::M2Model>(std::move(model)));
         }
-        if (!model.hasDrawableContent()) return false;
-
-        // Every external .anim, as above: the display cache is shared with
-        // creatures, and a mount does more than stand, run and fly.
-        pipeline::loadExternalAnimations(*assetManager_, modelPath, m2Data, model);
 
         modelId = nextCreatureModelId_++;
-        if (!cr->loadModel(model, modelId)) return false;
+        if (!cr->loadModel(std::move(shared), modelId)) return false;
         displayIdModelCache_[displayId] = modelId;
 
         // CreatureDisplayInfo supplies the replaceable mount skins. Mount model

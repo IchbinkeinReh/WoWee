@@ -1018,11 +1018,23 @@ bool CharacterPreview::loadCreature(
         instanceId_ = 0;
     }
 
-    pipeline::M2Model model;
-    if (!loadPreviewM2(m2Path, model)) {
+    // The world's own parse of the file while it holds one (a portrait shows
+    // what is in the world): the same model, kept once (shareModel). Else
+    // this preview's own, which the world never takes - it has no .anim.
+    std::shared_ptr<const pipeline::M2Model> shared = CharacterRenderer::sharedModel(m2Path);
+    if (shared && !shared->hasDrawableContent()) {
         LOG_WARNING("CharacterPreview: could not read creature model: ", m2Path);
         return false;
     }
+    if (!shared) {
+        pipeline::M2Model parsed;
+        if (!loadPreviewM2(m2Path, parsed)) {
+            LOG_WARNING("CharacterPreview: could not read creature model: ", m2Path);
+            return false;
+        }
+        shared = std::make_shared<const pipeline::M2Model>(std::move(parsed));
+    }
+    const pipeline::M2Model& model = *shared;
 
     if (camera_) {
         // The declared bounds where there are any, and the vertices where
@@ -1060,7 +1072,7 @@ bool CharacterPreview::loadCreature(
     // The artist's own portrait framing, where the model carries one.
     readModelCameras(model, false);
 
-    if (!charRenderer_->loadModel(model, PREVIEW_MODEL_ID)) {
+    if (!charRenderer_->loadModel(std::move(shared), PREVIEW_MODEL_ID)) {
         LOG_WARNING("CharacterPreview: failed to upload creature model");
         return false;
     }

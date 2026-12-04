@@ -91,7 +91,7 @@ uint64_t mixHash(uint64_t h, uint64_t v) {
 const std::vector<glm::mat4>& CharacterRenderer::rtStandPose(M2ModelGPU& gm) {
     if (gm.rtStandPoseDone) return gm.rtStandPose;
     gm.rtStandPoseDone = true;
-    const auto& model = gm.data;
+    const auto& model = gm.data();
     gm.rtStandPose.assign(model.bones.size(), glm::mat4(1.0f));
     // Stand (animation 0), its first variation; with none, the bind pose.
     int stand = -1;
@@ -121,7 +121,7 @@ uint64_t CharacterRenderer::rtShapeKey(const CharacterInstance& inst, const M2Mo
     // fades: the same geoset filter and its fallback, nothing blended or
     // without a shader, and hair and alpha keys cut by their texture.
     batches.clear();
-    const auto& data = gm.data;
+    const auto& data = gm.data();
     bool applyGeosetFilter = !inst.activeGeosets.empty();
     if (applyGeosetFilter) {
         applyGeosetFilter = std::any_of(data.batches.begin(), data.batches.end(), [&](const pipeline::M2Batch& b) {
@@ -172,7 +172,7 @@ void CharacterRenderer::rtAcquireShape(uint64_t key, const CharacterInstance& in
     ++shape.refs;
     if (shape.refs > 1) return;
     shape.modelId = inst.modelId;
-    const auto& data = gm.data;
+    const auto& data = gm.data();
 
     // The triangles and what each is made of, kept for the pieces.
     for (const auto& [bi, mask] : batches) {
@@ -236,7 +236,7 @@ void CharacterRenderer::rtAcquireShape(uint64_t key, const CharacterInstance& in
 
 void CharacterRenderer::rtBuildPieces(RtShape& shape, const M2ModelGPU& gm) {
     shape.partsTried = true;
-    const auto& data = gm.data;
+    const auto& data = gm.data();
     if (data.bones.size() < 2 || shape.triangles.empty()) return;
     std::vector<std::array<uint8_t, 4>> idx(data.vertices.size()), wgt(data.vertices.size());
     for (size_t i = 0; i < data.vertices.size(); ++i) {
@@ -487,14 +487,14 @@ void CharacterRenderer::syncRtScene(const glm::vec3& cameraPos) {
 void CharacterRenderer::collectRtLights(const glm::vec3& eye, float range,
                                         std::vector<rt_lights::PointLight>& out) const {
     for (const auto& [id, inst] : instances) {
-        if (!inst.cachedModel || inst.cachedModel->data.lights.empty()) continue;
+        if (!inst.cachedModel || inst.cachedModel->data().lights.empty()) continue;
         if (!inst.visible || inst.heldBack || inst.isSceneModel) continue;
         if (!inst.posedOnce && !inst.hasOverrideModelMatrix) continue;
         const glm::mat4 modelMat = inst.hasOverrideModelMatrix ? inst.overrideModelMatrix : getModelMatrix(inst);
         const glm::vec3 at(modelMat[3]);
         const float reach = range + inst.cachedModel->visualBoundRadius * std::max(inst.scale, 1.0f) + 30.0f;
         if (glm::dot(at - eye, at - eye) > reach * reach) continue;
-        const auto& data = inst.cachedModel->data;
+        const auto& data = inst.cachedModel->data();
         const float fade = std::clamp(inst.opacity * inst.kitAlpha, 0.0f, 1.0f);
         // The light's tracks read the sequence where the bones do: from its end
         // when it plays reversed (0x00826b00), not forwards from its start.
@@ -530,11 +530,11 @@ void CharacterRenderer::addVertexLights(m2_vertex_lights::Grid& grid) const {
     // the client steps): each point light while its visibility track holds,
     // its diffuse colour times its intensity times the model's alpha.
     for (const auto& [id, inst] : instances) {
-        if (!inst.cachedModel || inst.cachedModel->data.lights.empty()) continue;
+        if (!inst.cachedModel || inst.cachedModel->data().lights.empty()) continue;
         if (!inst.visible || inst.heldBack) continue;
         if (!inst.posedOnce && !inst.hasOverrideModelMatrix) continue;
         const glm::mat4 modelMat = inst.hasOverrideModelMatrix ? inst.overrideModelMatrix : getModelMatrix(inst);
-        const auto& data = inst.cachedModel->data;
+        const auto& data = inst.cachedModel->data();
         const float alpha = std::clamp(inst.opacity * inst.kitAlpha, 0.0f, 1.0f);
         const int seq = inst.currentSequenceIndex;
         const float t = seq >= 0 && static_cast<size_t>(seq) < data.sequences.size()

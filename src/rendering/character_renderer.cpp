@@ -65,6 +65,9 @@
 #include <numeric>
 #include <thread>
 #include <functional>
+#include <iterator>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <chrono>
@@ -2096,13 +2099,14 @@ void CharacterRenderer::setModelTexture(uint32_t modelId, uint32_t textureSlot, 
     gpuModel.textureIds[textureSlot] = texture;
     core::Logger::getInstance().debug("Replaced model ", modelId, " texture slot ", textureSlot, " with composited texture");
 }
-bool CharacterRenderer::loadModel(const pipeline::M2Model& model, uint32_t id) {
+bool CharacterRenderer::loadModel(std::shared_ptr<const pipeline::M2Model> shared, uint32_t id) {
     // Emitters alone are taken: nothing of it is drawn here (no vertex buffer),
     // and its particle twin is posed from its bones. Bones alone too (T320).
-    if (!model.hasUnitContent()) {
+    if (!shared || !shared->hasUnitContent()) {
         core::Logger::getInstance().error("Cannot load invalid M2 model");
         return false;
     }
+    const pipeline::M2Model& model = *shared;
 
     auto existingIt = models.find(id);
     if (existingIt != models.end()) {
@@ -2112,7 +2116,7 @@ bool CharacterRenderer::loadModel(const pipeline::M2Model& model, uint32_t id) {
     }
 
     M2ModelGPU gpuModel;
-    gpuModel.data = model;
+    gpuModel.dataPtr = std::move(shared);
     if (!model.lights.empty()) {
         gpuModel.glowPulseBone = rt_lights::cardPulseBone(model, rt_lights::pulsingBones(model.bones));
     }
@@ -2198,10 +2202,10 @@ bool CharacterRenderer::loadModel(const pipeline::M2Model& model, uint32_t id) {
     // Precompute batch render order (priorityPlane, materialLayer). The result
     // depends only on the model, so caching it here removes the per-frame
     // per-instance allocate + sort from render().
-    gpuModel.sortedBatchIndices.resize(gpuModel.data.batches.size());
+    gpuModel.sortedBatchIndices.resize(gpuModel.data().batches.size());
     std::iota(gpuModel.sortedBatchIndices.begin(), gpuModel.sortedBatchIndices.end(), 0);
     std::stable_sort(gpuModel.sortedBatchIndices.begin(), gpuModel.sortedBatchIndices.end(),
-        [&batches = gpuModel.data.batches](size_t a, size_t b) {
+        [&batches = gpuModel.data().batches](size_t a, size_t b) {
             const auto& ba = batches[a];
             const auto& bb = batches[b];
             if (ba.priorityPlane != bb.priorityPlane)
@@ -2209,12 +2213,12 @@ bool CharacterRenderer::loadModel(const pipeline::M2Model& model, uint32_t id) {
             return ba.materialLayer < bb.materialLayer;
         });
 
-    for (const auto& bone : gpuModel.data.bones) {
+    for (const auto& bone : gpuModel.data().bones) {
         gpuModel.hasBillboardBones = gpuModel.hasBillboardBones || (bone.flags & kM2BoneSphericalBillboard) != 0;
     }
 
     {
-        std::string lowerName = gpuModel.data.name;
+        std::string lowerName = gpuModel.data().name;
         std::transform(lowerName.begin(), lowerName.end(), lowerName.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         gpuModel.isKoboldFlame =
@@ -2233,8 +2237,83 @@ bool CharacterRenderer::loadModel(const pipeline::M2Model& model, uint32_t id) {
     return true;
 }
 
+bool CharacterRenderer::loadModel(const pipeline::M2Model& model, uint32_t id) {
+    return loadModel(std::make_shared<const pipeline::M2Model>(model), id);
+}
+
+const pipeline::M2Model& CharacterRenderer::emptyM2Model() {
+    static const pipeline::M2Model kEmpty{};
+    return kEmpty;
+}
+
+namespace {
+
+// The process-wide registry behind CharacterRenderer::shareModel: one parsed
+// model per file while anything holds it. A humanoid NPC's display and every
+// other display of the same body (and the players of that race and sex) read
+// one Character\...\*.m2 - each had kept a whole copy of it, bones and all.
+struct SharedM2Registry {
+    std::mutex mutex;
+    std::unordered_map<std::string, std::weak_ptr<const pipeline::M2Model>> byPath;
+    size_t insertsSinceSweep = 0;
+};
+
+SharedM2Registry& sharedM2Registry() {
+    static SharedM2Registry registry;
+    return registry;
+}
+
+std::string sharedM2Key(const std::string& m2Path) {
+    std::string key = m2Path;
+    for (char& c : key) {
+        c = c == '/' ? '\\' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return key;
+}
+
+}  // namespace
+
+std::shared_ptr<const pipeline::M2Model> CharacterRenderer::shareModel(
+    const std::string& m2Path, std::shared_ptr<const pipeline::M2Model> parsed) {
+    if (m2Path.empty() || !parsed) return parsed;
+    std::string key = sharedM2Key(m2Path);
+    auto& registry = sharedM2Registry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    auto& slot = registry.byPath[key];
+    if (auto kept = slot.lock()) return kept;
+    slot = parsed;
+    // Entries whose model went with its last holder, swept now and then.
+    if (++registry.insertsSinceSweep >= 256) {
+        registry.insertsSinceSweep = 0;
+        for (auto it = registry.byPath.begin(); it != registry.byPath.end();) {
+            it = it->second.expired() ? registry.byPath.erase(it) : std::next(it);
+        }
+    }
+    return parsed;
+}
+
+std::shared_ptr<const pipeline::M2Model> CharacterRenderer::sharedModel(const std::string& m2Path) {
+    if (m2Path.empty()) return nullptr;
+    const std::string key = sharedM2Key(m2Path);
+    auto& registry = sharedM2Registry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    const auto it = registry.byPath.find(key);
+    return it == registry.byPath.end() ? nullptr : it->second.lock();
+}
+
+size_t CharacterRenderer::sharedModelCount() {
+    auto& registry = sharedM2Registry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    size_t alive = 0;
+    for (const auto& [key, model] : registry.byPath) {
+        (void)key;
+        if (!model.expired()) ++alive;
+    }
+    return alive;
+}
+
 void CharacterRenderer::setupModelBuffers(M2ModelGPU& gpuModel) {
-    auto& model = gpuModel.data;
+    const auto& model = gpuModel.data();
 
     if (model.vertices.empty() || model.indices.empty()) return;
 
@@ -2347,7 +2426,7 @@ void CharacterRenderer::setupModelBuffers(M2ModelGPU& gpuModel) {
 }
 
 void CharacterRenderer::calculateBindPose(M2ModelGPU& gpuModel) {
-    auto& bones = gpuModel.data.bones;
+    auto& bones = gpuModel.data().bones;
     size_t numBones = bones.size();
     gpuModel.bindPose.resize(numBones);
 
@@ -2382,7 +2461,7 @@ uint32_t CharacterRenderer::createInstance(uint32_t modelId, const glm::vec3& po
 
     // Initialize bone matrices to identity
     auto& gpuRef = modelIt->second;
-    instance.boneMatrices.resize(std::max(static_cast<size_t>(1), gpuRef.data.bones.size()), glm::mat4(1.0f));
+    instance.boneMatrices.resize(std::max(static_cast<size_t>(1), gpuRef.data().bones.size()), glm::mat4(1.0f));
     instance.cachedModel = &gpuRef;
 
     uint32_t id = instance.id;
@@ -2492,7 +2571,7 @@ void CharacterRenderer::playAnimation(uint32_t instanceId, uint32_t animationId,
     // The animation of its tier the model it shows has (0x007385c0 ->
     // 0x007176f0): its mount's while it rides.
     const CharacterInstance* mount = ridden(it->second);
-    animationId = tierAnimationFor(models[mount ? mount->modelId : it->second.modelId].data, animationId,
+    animationId = tierAnimationFor(models[mount ? mount->modelId : it->second.modelId].data(), animationId,
                                    it->second.animationTier);
     // A seated passenger's body is its vehicle's where it mirrors it
     // (0x007385c0 asks 0x007487e0), else its seat's (0x007385c0,
@@ -2568,7 +2647,7 @@ CharacterRenderer::CharacterInstance* CharacterRenderer::ridden(const CharacterI
 void CharacterRenderer::playOnMount(const CharacterInstance& rider, uint32_t animationId, bool loop) {
     CharacterInstance* mount = ridden(rider);
     if (!mount) return;
-    const auto& model = models[mount->modelId].data;
+    const auto& model = models[mount->modelId].data();
     // A state kit animating the unit has the mount play its animation,
     // whatever was asked but a death (0x0071e400).
     const bool kit = rider.unit.kitAnim && !upper_body::isDeath(anim::animationData().behavior(animationId));
@@ -2592,7 +2671,7 @@ bool CharacterRenderer::endMountOneShot(CharacterInstance& mount) {
     auto it = instances.find(mount.mountRider);
     if (it == instances.end() || ridden(it->second) != &mount) return false;
     const CharacterInstance& rider = it->second;
-    const auto& model = models[mount.modelId].data;
+    const auto& model = models[mount.modelId].data();
     const uint8_t tier = rider.animationTier;
     if (rider.unit.kitAnim) {
         playAnimationNow(mount.id,
@@ -2643,7 +2722,7 @@ int32_t CharacterRenderer::unitPlaying(uint32_t instanceId) const {
 
 int32_t CharacterRenderer::upperBodyBone(CharacterInstance& instance) {
     if (instance.upperBodyBone == -2) {
-        const auto& bones = models[instance.modelId].data.bones;
+        const auto& bones = models[instance.modelId].data().bones;
         const auto has = [&bones](int32_t key) {
             return std::any_of(bones.begin(), bones.end(), [key](const auto& b) { return b.keyBoneId == key; });
         };
@@ -2657,7 +2736,7 @@ void CharacterRenderer::playUnitAnimation(uint32_t instanceId, uint32_t animatio
     auto it = instances.find(instanceId);
     if (it == instances.end()) return;
     auto& instance = it->second;
-    const auto& model = models[instance.modelId].data;
+    const auto& model = models[instance.modelId].data();
     const int32_t bone = upperBodyBone(instance);
     // What each plays now (0x007173f0): the body - nothing once its one-shot
     // has ended - and the upper body's own.
@@ -2805,7 +2884,7 @@ void CharacterRenderer::playAskedAnimation(uint32_t instanceId, uint32_t animati
 
 base_animation::Pick CharacterRenderer::pickBaseAnimation(CharacterInstance& instance,
                                                           const base_animation::Ask& ask) {
-    const auto& model = models[instance.modelId].data;
+    const auto& model = models[instance.modelId].data();
     const int32_t bone = upperBodyBone(instance);
     // What plays: the body's (0x007172b0), and the upper body's own over it
     // (0x00717260).
@@ -2850,7 +2929,7 @@ void CharacterRenderer::playBaseAnimation(uint32_t instanceId) {
     // Riding, with what it is asked none of a mount's: the mount's own.
     const CharacterInstance* mount = ridden(it->second);
     if (!mount || rider_mount::takes(anim::animationData(), p.anim)) return;
-    const auto& model = models[mount->modelId].data;
+    const auto& model = models[mount->modelId].data();
     const uint8_t tier = it->second.animationTier;
     upper_body::Unit unit = it->second.unit;
     unit.speed = mount->locomotionSpeed;
@@ -2885,7 +2964,7 @@ std::optional<upper_body::Wound> CharacterRenderer::woundFor(uint32_t instanceId
     auto it = instances.find(instanceId);
     if (it == instances.end() || !it->second.unitAnimation) return std::nullopt;
     auto& instance = it->second;
-    const auto& model = models[instance.modelId].data;
+    const auto& model = models[instance.modelId].data();
     const int32_t bone = upperBodyBone(instance);
     const int32_t body = instance.currentSequenceIndex >= 0 ? static_cast<int32_t>(instance.currentAnimationId) : -1;
     int32_t shown = body;
@@ -2916,7 +2995,7 @@ void CharacterRenderer::playWound(uint32_t instanceId, const upper_body::Wound& 
 }
 
 void CharacterRenderer::endUpperBodyOneShot(CharacterInstance& instance) {
-    const auto& model = models[instance.modelId].data;
+    const auto& model = models[instance.modelId].data();
     const auto& data = anim::animationData();
     const int32_t bone = upperBodyBone(instance);
     // The base animation as the unit is put in it (0x00724500 ->
@@ -2968,7 +3047,7 @@ void CharacterRenderer::playAnimationNow(uint32_t instanceId, uint32_t animation
 
 void CharacterRenderer::startAnimation(CharacterInstance& instance, uint32_t animationId, bool loop,
                                        uint32_t oneShotReturnAnim, bool blend) {
-    auto& model = models[instance.modelId].data;
+    auto& model = models[instance.modelId].data();
     instance.oneShotReturnAnim = loop ? 0 : oneShotReturnAnim;
     instance.bodyRateSet = 0.0f;
 
@@ -3171,7 +3250,7 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos, cons
         // event and its end, and then follows the body again.
         for (int arm = 0; arm < 2 && inst.cachedModel && !inst.animationFrozen; ++arm) {
             const int seq = inst.armSequenceIndex[arm];
-            if (seq < 0 || static_cast<size_t>(seq) >= inst.cachedModel->data.sequences.size()) continue;
+            if (seq < 0 || static_cast<size_t>(seq) >= inst.cachedModel->data().sequences.size()) continue;
             // Held where it stands in, it neither runs nor ends.
             if (heldMode(inst.armMode[arm])) continue;
             const float before = inst.armTime[arm];
@@ -3180,7 +3259,7 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos, cons
             if (eventTime >= 0.0f && before <= eventTime && inst.armTime[arm] > eventTime) {
                 inst.armEvents |= arm == 0 ? kArmEventLeft : kArmEventRight;
             }
-            if (inst.armTime[arm] >= static_cast<float>(inst.cachedModel->data.sequences[seq].duration)) {
+            if (inst.armTime[arm] >= static_cast<float>(inst.cachedModel->data().sequences[seq].duration)) {
                 inst.armSequenceIndex[arm] = -1;
                 inst.armEvents |= arm == 0 ? kArmEndLeft : kArmEndRight;
             }
@@ -3199,11 +3278,11 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos, cons
                     : -1;
             bool upperEnded = false;
             for (auto& k : inst.keyBoneAnimations) {
-                if (k.sequence < 0 || static_cast<size_t>(k.sequence) >= inst.cachedModel->data.sequences.size())
+                if (k.sequence < 0 || static_cast<size_t>(k.sequence) >= inst.cachedModel->data().sequences.size())
                     continue;
                 // Back to the body's once its blend there is done (0x00832840).
                 if (k.returning) {
-                    if (m2_track::currentBlend(k.blend, inst.globalSequenceTime, inst.cachedModel->data.sequences, -1,
+                    if (m2_track::currentBlend(k.blend, inst.globalSequenceTime, inst.cachedModel->data().sequences, -1,
                                                0.0f).weight <= 0.0f) {
                         k.sequence = -1;
                         ended = true;
@@ -3212,7 +3291,7 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos, cons
                 }
                 // Held where it stands in, it neither runs nor ends.
                 if (heldMode(k.mode)) continue;
-                const float duration = static_cast<float>(inst.cachedModel->data.sequences[k.sequence].duration);
+                const float duration = static_cast<float>(inst.cachedModel->data().sequences[k.sequence].duration);
                 k.time += deltaTime * 1000.0f * k.rate;
                 // Its events as the body's (0x00832260 goes through every bone
                 // with a sequence of its own): a swing's on the upper body of
@@ -3233,7 +3312,7 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos, cons
                         k.sequence = std::exchange(k.thenSequence, -1);
                         k.animationId = k.thenAnimationId;
                         k.mode = k.thenMode;
-                        k.time = startTime(inst.cachedModel->data, k.sequence, k.mode);
+                        k.time = startTime(inst.cachedModel->data(), k.sequence, k.mode);
                         k.eventsFrom = k.time > 0.0f ? k.time : -1.0f;
                         k.once = false;
                         k.rate = 1.0f;
@@ -3249,7 +3328,7 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos, cons
                         continue;
                     }
                     // Back to following the body, blended (0x00832840).
-                    returnKeyBoneState(k, inst.globalSequenceTime, inst.cachedModel->data);
+                    returnKeyBoneState(k, inst.globalSequenceTime, inst.cachedModel->data());
                 } else if (duration > 0.0f) {
                     k.time = std::fmod(k.time, duration);
                 }
@@ -3259,17 +3338,17 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos, cons
                 auto& anims = inst.keyBoneAnimations;
                 anims.erase(std::remove_if(anims.begin(), anims.end(), [](const auto& k) { return k.sequence < 0; }),
                             anims.end());
-                assignKeyBoneAnimations(inst.cachedModel->data, anims, inst.boneKeyBoneAnimation);
+                assignKeyBoneAnimations(inst.cachedModel->data(), anims, inst.boneKeyBoneAnimation);
             }
         }
 
         // Always advance animation time (cheap)
-        if (inst.cachedModel && !inst.cachedModel->data.sequences.empty() && !inst.animationFrozen) {
+        if (inst.cachedModel && !inst.cachedModel->data().sequences.empty() && !inst.animationFrozen) {
             if (inst.currentSequenceIndex < 0) {
                 inst.currentSequenceIndex = 0;
-                inst.currentAnimationId = inst.cachedModel->data.sequences[0].id;
+                inst.currentAnimationId = inst.cachedModel->data().sequences[0].id;
             }
-            const auto& seq = inst.cachedModel->data.sequences[inst.currentSequenceIndex];
+            const auto& seq = inst.cachedModel->data().sequences[inst.currentSequenceIndex];
             // The events the animation passes on its way (0x00830fb0): once
             // each, from where the last update left off - or from where a
             // sequence just started - to where this one gets, and on into
@@ -3299,7 +3378,7 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos, cons
                 if (!held) stepEvents(eventsSequence, eventsFrom, inst.animationTime);
             } else {
                 stepEvents(eventsSequence, eventsFrom, static_cast<float>(seq.duration));
-                const auto& seqs = inst.cachedModel->data.sequences;
+                const auto& seqs = inst.cachedModel->data().sequences;
                 const int primary = inst.primarySequenceIndex;
                 const bool hasVariations = inst.animationLoop && primary >= 0 &&
                     static_cast<size_t>(primary) < seqs.size() &&
@@ -3373,7 +3452,7 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos, cons
                                 const uint32_t shown =
                                     (p.flags & 0x6) != 0
                                         ? p.anim
-                                        : tierAnimationFor(inst.cachedModel->data, p.anim, inst.animationTier);
+                                        : tierAnimationFor(inst.cachedModel->data(), p.anim, inst.animationTier);
                                 playUnitAnimation(pair.first, shown, p.loop, 0, upper_body::Pass::BodyEnded);
                             }
                         } else {
@@ -3385,7 +3464,7 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos, cons
                             // Asked again as any other is (0x0073b510 ->
                             // 0x007385c0 -> 0x007176f0).
                             const uint32_t resume =
-                                tierAnimationFor(inst.cachedModel->data, resumeAnim, inst.animationTier);
+                                tierAnimationFor(inst.cachedModel->data(), resumeAnim, inst.animationTier);
                             if (unitDriven) {
                                 playUnitAnimation(pair.first, resume, true, 0, upper_body::Pass::BodyEnded);
                             } else {
@@ -3475,7 +3554,7 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos, cons
         const auto it = instances.find(stepped.instanceId);
         if (it == instances.end() || !it->second.cachedModel) continue;
         const CharacterInstance& inst = it->second;
-        const auto& events = inst.cachedModel->data.events;
+        const auto& events = inst.cachedModel->data().events;
         if (stepped.eventIndex >= events.size()) continue;
         const auto& event = events[stepped.eventIndex];
         glm::mat4 bone(1.0f);
@@ -3530,7 +3609,7 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos, cons
                 constexpr float kMaxPush = 0.35f;
 
                 const glm::mat4 weaponInv = glm::inverse(weaponMat);
-                const auto& wm = weapIt->second.cachedModel->data;
+                const auto& wm = weapIt->second.cachedModel->data();
 
                 glm::vec3 joints[3];
                 int jointCount = 0;
@@ -3616,7 +3695,7 @@ bool CharacterRenderer::playArmAnimationNow(uint32_t instanceId, int arm, uint32
     auto it = instances.find(instanceId);
     if (it == instances.end() || arm < 0 || arm > 1) return false;
     auto& instance = it->second;
-    const auto& model = models[instance.modelId].data;
+    const auto& model = models[instance.modelId].data();
     if (!hasKeyBone(instanceId, arm == 0 ? kKeyBoneShoulderL : kKeyBoneShoulderR)) return false;
     // The arm's sequence for it, or the stand-in along its Fallbacks
     // (0x00735820 -> 0x00832ab0 -> 0x00826350, for a bone as for the body).
@@ -3787,7 +3866,7 @@ void CharacterRenderer::setSeatAnimation(uint32_t instanceId,
     // animation of its tier the model has. One that comes out a stand
     // (BehaviorID 0) is none - 0x007385c0 gives a standing upper body the
     // body's.
-    const auto& model = models[instance.modelId].data;
+    const auto& model = models[instance.modelId].data();
     const auto asked = [&](std::optional<uint32_t> a) -> std::optional<uint32_t> {
         if (!a) return std::nullopt;
         const uint32_t id = tierAnimationFor(model, *a, instance.animationTier);
@@ -3930,7 +4009,7 @@ bool CharacterRenderer::playKeyBoneAnimation(uint32_t instanceId, int32_t keyBon
 
 bool CharacterRenderer::startKeyBoneAnimation(CharacterInstance& instance, int32_t keyBoneId, uint32_t animationId,
                                               bool once, std::optional<uint32_t> then, float startMs, bool blend) {
-    const auto& model = models[instance.modelId].data;
+    const auto& model = models[instance.modelId].data();
     // The bone's sequence for it, or the stand-in along its Fallbacks
     // (0x00832ab0 -> 0x00826350, for a bone as for the body).
     const auto sequenceOf = [&model](uint32_t id) {
@@ -3978,7 +4057,7 @@ void CharacterRenderer::returnKeyBone(CharacterInstance& instance, int32_t keyBo
     auto& anims = instance.keyBoneAnimations;
     auto a = std::find_if(anims.begin(), anims.end(), [&](const auto& k) { return k.keyBoneId == keyBoneId; });
     if (a == anims.end() || a->sequence < 0 || a->returning) return;
-    returnKeyBoneState(*a, instance.globalSequenceTime, models[instance.modelId].data);
+    returnKeyBoneState(*a, instance.globalSequenceTime, models[instance.modelId].data());
 }
 
 bool CharacterRenderer::playVehicleKeyBoneAnimation(uint32_t instanceId, int32_t keyBoneId, uint32_t animationId,
@@ -3998,7 +4077,7 @@ bool CharacterRenderer::stopKeyBoneAnimation(uint32_t instanceId, int32_t keyBon
     auto a = std::find_if(anims.begin(), anims.end(), [&](const auto& k) { return k.keyBoneId == keyBoneId; });
     if (a == anims.end()) return false;
     anims.erase(a);
-    assignKeyBoneAnimations(models[instance.modelId].data, anims, instance.boneKeyBoneAnimation);
+    assignKeyBoneAnimations(models[instance.modelId].data(), anims, instance.boneKeyBoneAnimation);
     return true;
 }
 
@@ -4023,7 +4102,7 @@ bool CharacterRenderer::hasKeyBone(uint32_t instanceId, int32_t keyBoneId) const
     if (it == instances.end()) return false;
     auto modelIt = models.find(it->second.modelId);
     if (modelIt == models.end()) return false;
-    for (const auto& bone : modelIt->second.data.bones) {
+    for (const auto& bone : modelIt->second.data().bones) {
         if (bone.keyBoneId == keyBoneId) return true;
     }
     return false;
@@ -4040,7 +4119,7 @@ std::optional<CharacterRenderer::HeldModelEvent> CharacterRenderer::heldModelEve
         const auto& weapon = weaponIt->second;
         auto modelIt = models.find(weapon.modelId);
         if (modelIt == models.end()) return std::nullopt;
-        const auto* event = modelIt->second.data.findEvent(eventId);
+        const auto* event = modelIt->second.data().findEvent(eventId);
         if (!event) return std::nullopt;
         // 0x008317e0: the event's position through its bone, then the
         // model's own placement.
@@ -4063,7 +4142,7 @@ uint8_t CharacterRenderer::takeArmAnimationEvents(uint32_t instanceId) {
 
 void CharacterRenderer::calculateBoneMatrices(CharacterInstance& instance) {
     if (!instance.cachedModel) return;
-    auto& model = instance.cachedModel->data;
+    auto& model = instance.cachedModel->data();
 
     if (model.bones.empty()) {
         instance.posedOnce = true;  // nothing to pose: as it is, it is right
@@ -4438,8 +4517,8 @@ float characterRenderRadiusSq() {
 /// Whether any batch of the model is blended (blend mode 2 and up).
 template <class Model>
 bool modelHasBlendedBatch(const Model& gpuModel) {
-    const auto& mats = gpuModel.data.materials;
-    return std::any_of(gpuModel.data.batches.begin(), gpuModel.data.batches.end(),
+    const auto& mats = gpuModel.data().materials;
+    return std::any_of(gpuModel.data().batches.begin(), gpuModel.data().batches.end(),
                        [&mats](const pipeline::M2Batch& b) {
                            return b.materialIndex < mats.size() && mats[b.materialIndex].blendMode >= 2;
                        });
@@ -4760,7 +4839,7 @@ void CharacterRenderer::renderPass(VkCommandBuffer cmd, VkDescriptorSet perFrame
         // as the bias. Shadows from anything farther up the ray - buildings,
         // trees, terrain - land as before.
         {
-            float extent = 2.0f * gpuModel.data.boundRadius * std::max(instance.scale, 0.001f);
+            float extent = 2.0f * gpuModel.data().boundRadius * std::max(instance.scale, 0.001f);
             charPush.lightFlags.z = glm::clamp(extent, kSelfShadowMinExtent, kSelfShadowMaxExtent);
             charPush.lightFlags.w = instance.highlighted ? 1.0f : 0.0f;
         }
@@ -4785,11 +4864,11 @@ void CharacterRenderer::renderPass(VkCommandBuffer cmd, VkDescriptorSet perFrame
         vkCmdBindVertexBuffers(cmd, 0, 1, &gpuModel.vertexBuffer, &offset);
         vkCmdBindIndexBuffer(cmd, gpuModel.indexBuffer, 0, VK_INDEX_TYPE_UINT16);
 
-        if (!gpuModel.data.batches.empty()) {
+        if (!gpuModel.data().batches.empty()) {
             bool applyGeosetFilter = !instance.activeGeosets.empty();
             if (applyGeosetFilter) {
                 bool hasRenderableGeoset = false;
-                for (const auto& batch : gpuModel.data.batches) {
+                for (const auto& batch : gpuModel.data().batches) {
                     if (instance.activeGeosets.find(batch.submeshId) != instance.activeGeosets.end()) {
                         hasRenderableGeoset = true;
                         break;
@@ -4816,8 +4895,8 @@ void CharacterRenderer::renderPass(VkCommandBuffer cmd, VkDescriptorSet perFrame
             // alpha-key/blend after.  This ensures capes and body parts write
             // depth before hair overlay, preventing hair→cape z-fight.
             auto getBatchBlendMode = [&](const pipeline::M2Batch& b) -> uint16_t {
-                if (b.materialIndex < gpuModel.data.materials.size())
-                    return gpuModel.data.materials[b.materialIndex].blendMode;
+                if (b.materialIndex < gpuModel.data().materials.size())
+                    return gpuModel.data().materials[b.materialIndex].blendMode;
                 return 0;
             };
 
@@ -4827,7 +4906,7 @@ void CharacterRenderer::renderPass(VkCommandBuffer cmd, VkDescriptorSet perFrame
 
             for (int pass = 0; pass < 2; pass++) {
             for (size_t bi : sortedBatchIndices) {
-                const auto& batch = gpuModel.data.batches[bi];
+                const auto& batch = gpuModel.data().batches[bi];
                 uint16_t bm = getBatchBlendMode(batch);
                 if (pass == 0 && bm != 0) continue;  // pass 0: opaque only
                 if (pass == 1 && bm == 0) continue;   // pass 1: non-opaque only
@@ -4869,10 +4948,10 @@ void CharacterRenderer::renderPass(VkCommandBuffer cmd, VkDescriptorSet perFrame
                 if (batch.submeshId == 0 && worldCharacter && headBatchCanaryCount_.load(std::memory_order_relaxed) < 24 &&
                     headBatchCanaryCount_.fetch_add(1) < 24) {
                     uint32_t chosenType = 0;
-                    if (batch.textureIndex != 0xFFFF && !gpuModel.data.textureLookup.empty()) {
-                        uint16_t sl = gpuModel.data.textureLookup[batch.textureIndex];
-                        if (sl < gpuModel.data.textures.size())
-                            chosenType = gpuModel.data.textures[sl].type;
+                    if (batch.textureIndex != 0xFFFF && !gpuModel.data().textureLookup.empty()) {
+                        uint16_t sl = gpuModel.data().textureLookup[batch.textureIndex];
+                        if (sl < gpuModel.data().textures.size())
+                            chosenType = gpuModel.data().textures[sl].type;
                     }
                     VkTexture* rt = resolveBatchTexture(instance, gpuModel, batch);
                     // At debug: this canary was for heads resolving to the
@@ -4886,7 +4965,7 @@ void CharacterRenderer::renderPass(VkCommandBuffer cmd, VkDescriptorSet perFrame
                         " ptr=", static_cast<const void*>(rt),
                         " overrides=", instance.textureSlotOverrides.size(),
                         " drawSkinExtra=", (instance.drawSkinExtra ? 1 : 0),
-                        " verts=", gpuModel.data.vertices.size());
+                        " verts=", gpuModel.data().vertices.size());
                 }
                 // Note on the Skin Extra batch, since it has been misread twice:
                 // it is NOT a layer over the head. On an HD character model it
@@ -4902,14 +4981,14 @@ void CharacterRenderer::renderPass(VkCommandBuffer cmd, VkDescriptorSet perFrame
                 // Opaque batches can't express alpha in the shader, so cull
                 // batches whose track evaluates to ~0 for the current sequence.
                 const float batchColorAlpha = glm::clamp(
-                    evalBatchColorAlpha(gpuModel.data, batch,
+                    evalBatchColorAlpha(gpuModel.data(), batch,
                                         instance.currentSequenceIndex,
-                                        sampledTime(gpuModel.data, instance.currentSequenceIndex,
+                                        sampledTime(gpuModel.data(), instance.currentSequenceIndex,
                                                     instance.animationTime, instance.playMode),
                                         instance.globalSequenceTime) *
-                    evalBatchTextureWeight(gpuModel.data, batch,
+                    evalBatchTextureWeight(gpuModel.data(), batch,
                                            instance.currentSequenceIndex,
-                                           sampledTime(gpuModel.data, instance.currentSequenceIndex,
+                                           sampledTime(gpuModel.data(), instance.currentSequenceIndex,
                                                        instance.animationTime, instance.playMode),
                                            instance.globalSequenceTime),
                     0.0f, 1.0f);
@@ -4927,21 +5006,21 @@ void CharacterRenderer::renderPass(VkCommandBuffer cmd, VkDescriptorSet perFrame
                 // Respect M2 material blend mode for creature/character submeshes.
                 uint16_t blendMode = 0;
                 uint16_t materialFlags = 0;
-                if (batch.materialIndex < gpuModel.data.materials.size()) {
-                    blendMode = gpuModel.data.materials[batch.materialIndex].blendMode;
-                    materialFlags = gpuModel.data.materials[batch.materialIndex].flags;
+                if (batch.materialIndex < gpuModel.data().materials.size()) {
+                    blendMode = gpuModel.data().materials[batch.materialIndex].blendMode;
+                    materialFlags = gpuModel.data().materials[batch.materialIndex].flags;
                 }
 
-                const bool hairMaterial = batchIsHairCard(gpuModel.data, batch, blendMode,
+                const bool hairMaterial = batchIsHairCard(gpuModel.data(), batch, blendMode,
                                                           instance.isSceneModel);
 
                 // The batch's shader (0x00836980, 0x00836c90): how many
                 // textures it combines, by what, and where each one's
                 // coordinates come from - an attached weapon's additive and
                 // env-mapped passes included, which the client draws.
-                const uint16_t shaderId = m2ShaderIdOf(gpuModel.data, batch);
-                const uint16_t firstCoord = batch.textureUnit < gpuModel.data.textureCoordCombos.size()
-                    ? gpuModel.data.textureCoordCombos[batch.textureUnit] : 0;
+                const uint16_t shaderId = m2ShaderIdOf(gpuModel.data(), batch);
+                const uint16_t firstCoord = batch.textureUnit < gpuModel.data().textureCoordCombos.size()
+                    ? gpuModel.data().textureCoordCombos[batch.textureUnit] : 0;
                 const M2BatchCombiner combiner = m2ResolveCombiner(shaderId, batch.textureCount, firstCoord);
                 // Shader id 0x8000 gets no shader, and a batch with none is
                 // not drawn (0x00821e97).
@@ -4959,10 +5038,10 @@ void CharacterRenderer::renderPass(VkCommandBuffer cmd, VkDescriptorSet perFrame
                                         group == 8 || group == 9 || group == 13);
                     if (isSkinGroup) {
                         uint32_t texType = 0;
-                        if (batch.textureIndex < gpuModel.data.textureLookup.size()) {
-                            uint16_t lk = gpuModel.data.textureLookup[batch.textureIndex];
-                            if (lk < gpuModel.data.textures.size()) {
-                                texType = gpuModel.data.textures[lk].type;
+                        if (batch.textureIndex < gpuModel.data().textureLookup.size()) {
+                            uint16_t lk = gpuModel.data().textureLookup[batch.textureIndex];
+                            if (lk < gpuModel.data().textures.size()) {
+                                texType = gpuModel.data().textures[lk].type;
                             }
                         }
                         // Do NOT apply skin composite to hair (type 6) batches
@@ -4974,8 +5053,8 @@ void CharacterRenderer::renderPass(VkCommandBuffer cmd, VkDescriptorSet perFrame
                                     candidate = itO->second;
                                 }
                                 if (candidate != whiteTexture_.get() && candidate != nullptr) {
-                                    if (ti < gpuModel.data.textures.size() &&
-                                        (gpuModel.data.textures[ti].type == 1 || gpuModel.data.textures[ti].type == 11)) {
+                                    if (ti < gpuModel.data().textures.size() &&
+                                        (gpuModel.data().textures[ti].type == 1 || gpuModel.data().textures[ti].type == 11)) {
                                         texPtr = candidate;
                                         break;
                                     }
@@ -5134,22 +5213,22 @@ void CharacterRenderer::renderPass(VkCommandBuffer cmd, VkDescriptorSet perFrame
                 matData.normalMapStrength = normalMapStrength_;
                 matData.hairMaterial = hairMaterial ? 1 : 0;
                 // Texture animation, which this renderer did not do at all.
-                if (const auto* tt = m2_track::batchTextureTransform(gpuModel.data,
+                if (const auto* tt = m2_track::batchTextureTransform(gpuModel.data(),
                                                                      batch.textureAnimIndex)) {
                     const glm::mat4 uvm = m2_track::textureTransformMatrix(
                         *tt, instance.currentSequenceIndex,
-                        sampledTime(gpuModel.data, instance.currentSequenceIndex, instance.animationTime,
+                        sampledTime(gpuModel.data(), instance.currentSequenceIndex, instance.animationTime,
                                     instance.playMode),
-                        instance.globalSequenceTime, gpuModel.data.globalSequenceDurations);
+                        instance.globalSequenceTime, gpuModel.data().globalSequenceDurations);
                     matData.uvM00 = uvm[0][0]; matData.uvM01 = uvm[1][0];
                     matData.uvM10 = uvm[0][1]; matData.uvM11 = uvm[1][1];
                     matData.uvTx = uvm[3][0];  matData.uvTy = uvm[3][1];
                 }
                 matData.combiners = m2PackCombinerModes(combiner);
                 matData.coordSources = m2PackCoordSources(combiner);
-                const glm::vec3 batchRGB = evalBatchColorRGB(gpuModel.data, batch,
+                const glm::vec3 batchRGB = evalBatchColorRGB(gpuModel.data(), batch,
                                                              instance.currentSequenceIndex,
-                                                             sampledTime(gpuModel.data,
+                                                             sampledTime(gpuModel.data(),
                                                                          instance.currentSequenceIndex,
                                                                          instance.animationTime, instance.playMode),
                                                              instance.globalSequenceTime);
@@ -5163,12 +5242,12 @@ void CharacterRenderer::renderPass(VkCommandBuffer cmd, VkDescriptorSet perFrame
                     secondTex = resolveStageTexture(instance, gpuModel, batch, 1);
                     if (batch.textureAnimIndex != 0xFFFF) {
                         if (const auto* tt2 = m2_track::batchTextureTransform(
-                                gpuModel.data, static_cast<uint16_t>(batch.textureAnimIndex + 1))) {
+                                gpuModel.data(), static_cast<uint16_t>(batch.textureAnimIndex + 1))) {
                             const glm::mat4 uvm = m2_track::textureTransformMatrix(
                                 *tt2, instance.currentSequenceIndex,
-                                sampledTime(gpuModel.data, instance.currentSequenceIndex, instance.animationTime,
+                                sampledTime(gpuModel.data(), instance.currentSequenceIndex, instance.animationTime,
                                             instance.playMode),
-                                instance.globalSequenceTime, gpuModel.data.globalSequenceDurations);
+                                instance.globalSequenceTime, gpuModel.data().globalSequenceDurations);
                             matData.uv2M00 = uvm[0][0]; matData.uv2M01 = uvm[1][0];
                             matData.uv2M10 = uvm[0][1]; matData.uv2M11 = uvm[1][1];
                             matData.uv2Tx = uvm[3][0];  matData.uv2Ty = uvm[3][1];
@@ -5214,10 +5293,10 @@ void CharacterRenderer::renderPass(VkCommandBuffer cmd, VkDescriptorSet perFrame
                 static std::atomic<int> sceneDiagLines{0};
                 if (instance.isSceneModel && sceneDiagEnabled() && sceneDiagLines.fetch_add(1) < 40) {
                     std::string texName = "<white>";
-                    if (batch.textureIndex < gpuModel.data.textureLookup.size()) {
-                        uint16_t lk = gpuModel.data.textureLookup[batch.textureIndex];
-                        if (lk < gpuModel.data.textures.size())
-                            texName = gpuModel.data.textures[lk].filename;
+                    if (batch.textureIndex < gpuModel.data().textureLookup.size()) {
+                        uint16_t lk = gpuModel.data().textureLookup[batch.textureIndex];
+                        if (lk < gpuModel.data().textures.size())
+                            texName = gpuModel.data().textures[lk].filename;
                     }
                     // Warning level: the diagnostic is opt-in already, and the file log
                     // filters info out by default.
@@ -5490,7 +5569,7 @@ void CharacterRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& light
         // out to the farthest corner of its box, half as far again for a pose
         // past it (a swing, a mount's stride) and half a yard over.
         if (tileFilter) {
-            const float reach = shadow_unit_tile::reach(gpuModel.data.boundMin, gpuModel.data.boundMax,
+            const float reach = shadow_unit_tile::reach(gpuModel.data().boundMin, gpuModel.data().boundMax,
                                                         glm::length(glm::vec3(modelMat[0]))) * 1.5f + 0.5f;
             const shadow_unit_tile::Cover c = shadow_unit_tile::cover(
                 tileFilter->lightSpace, glm::vec3(modelMat[3]), reach, tileFilter->halfExtent);
@@ -5540,13 +5619,13 @@ void CharacterRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& light
         bool applyGeosetFilter = !inst.activeGeosets.empty();
         if (applyGeosetFilter) {
             applyGeosetFilter = std::any_of(
-                gpuModel.data.batches.begin(), gpuModel.data.batches.end(),
+                gpuModel.data().batches.begin(), gpuModel.data().batches.end(),
                 [&](const pipeline::M2Batch& b) { return inst.activeGeosets.count(b.submeshId) != 0; });
         }
-        for (const auto& batch : gpuModel.data.batches) {
+        for (const auto& batch : gpuModel.data().batches) {
             uint16_t blendMode = 0;
-            if (batch.materialIndex < gpuModel.data.materials.size()) {
-                blendMode = gpuModel.data.materials[batch.materialIndex].blendMode;
+            if (batch.materialIndex < gpuModel.data().materials.size()) {
+                blendMode = gpuModel.data().materials[batch.materialIndex].blendMode;
             }
             if (blendMode >= 2) continue; // skip transparent
             if (applyGeosetFilter &&
@@ -5556,20 +5635,20 @@ void CharacterRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& light
                 if (grp == 17 || grp == 18 || grp == 15) continue;
             }
             const float batchAlpha =
-                evalBatchColorAlpha(gpuModel.data, batch, inst.currentSequenceIndex,
-                                    sampledTime(gpuModel.data, inst.currentSequenceIndex, inst.animationTime,
+                evalBatchColorAlpha(gpuModel.data(), batch, inst.currentSequenceIndex,
+                                    sampledTime(gpuModel.data(), inst.currentSequenceIndex, inst.animationTime,
                                                 inst.playMode),
                                     inst.globalSequenceTime) *
-                evalBatchTextureWeight(gpuModel.data, batch, inst.currentSequenceIndex,
-                                       sampledTime(gpuModel.data, inst.currentSequenceIndex, inst.animationTime,
+                evalBatchTextureWeight(gpuModel.data(), batch, inst.currentSequenceIndex,
+                                       sampledTime(gpuModel.data(), inst.currentSequenceIndex, inst.animationTime,
                                                    inst.playMode),
                                        inst.globalSequenceTime);
             if (glm::clamp(batchAlpha, 0.0f, 1.0f) <= 0.01f) continue;
             if (inst.opacity <= 0.01f) continue;
 
-            const uint16_t shaderId = m2ShaderIdOf(gpuModel.data, batch);
-            const uint16_t firstCoord = batch.textureUnit < gpuModel.data.textureCoordCombos.size()
-                ? gpuModel.data.textureCoordCombos[batch.textureUnit] : 0;
+            const uint16_t shaderId = m2ShaderIdOf(gpuModel.data(), batch);
+            const uint16_t firstCoord = batch.textureUnit < gpuModel.data().textureCoordCombos.size()
+                ? gpuModel.data().textureCoordCombos[batch.textureUnit] : 0;
             const M2BatchCombiner combiner = m2ResolveCombiner(shaderId, batch.textureCount, firstCoord);
             if (!combiner.drawn) continue;
 
@@ -5577,7 +5656,7 @@ void CharacterRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& light
             // everything else keeps the white fallback and casts solid. Only
             // the set at binding 0 changes, so the bones stay bound from above.
             VkDescriptorSet texSet = shadowParams_.set;
-            if (blendMode == 1 || batchIsHairCard(gpuModel.data, batch, blendMode, inst.isSceneModel)) {
+            if (blendMode == 1 || batchIsHairCard(gpuModel.data(), batch, blendMode, inst.isSceneModel)) {
                 // The texture the main pass binds: the group's override, else
                 // the first stage's for a multi-stage batch, else the pick.
                 VkTexture* tex = nullptr;
@@ -5665,7 +5744,7 @@ VkTexture* CharacterRenderer::resolveBatchTexture(const CharacterInstance& inst,
             // A skin batch can reference multiple textures (b.textureCount) starting at b.textureIndex.
             // We currently bind only a single texture, so pick the most appropriate one.
             if (b.textureIndex == 0xFFFF) return whiteTexture_.get();
-            if (gm.data.textureLookup.empty() || gm.textureIds.empty()) return whiteTexture_.get();
+            if (gm.data().textureLookup.empty() || gm.textureIds.empty()) return whiteTexture_.get();
 
             uint32_t comboCount = b.textureCount ? static_cast<uint32_t>(b.textureCount) : 1u;
             comboCount = std::min<uint32_t>(comboCount, 8u);
@@ -5678,12 +5757,12 @@ VkTexture* CharacterRenderer::resolveBatchTexture(const CharacterInstance& inst,
 
             for (uint32_t i = 0; i < comboCount; i++) {
                 uint32_t lookupPos = static_cast<uint32_t>(b.textureIndex) + i;
-                if (lookupPos >= gm.data.textureLookup.size()) break;
-                uint16_t texSlot = gm.data.textureLookup[lookupPos];
+                if (lookupPos >= gm.data().textureLookup.size()) break;
+                uint16_t texSlot = gm.data().textureLookup[lookupPos];
                 if (texSlot >= gm.textureIds.size()) continue;
 
                 VkTexture* texPtr = gm.textureIds[texSlot];
-                uint32_t texType = (texSlot < gm.data.textures.size()) ? gm.data.textures[texSlot].type : 0;
+                uint32_t texType = (texSlot < gm.data().textures.size()) ? gm.data().textures[texSlot].type : 0;
                 // Apply texture slot overrides.
                 // For type-1 (skin) overrides, only apply to skin-group batches
                 // to prevent the skin composite from bleeding onto cloak/hair.
@@ -5733,8 +5812,8 @@ VkTexture* CharacterRenderer::resolveStageTexture(const CharacterInstance& inst,
     // with the instance's slot overrides.
     if (b.textureIndex == 0xFFFF) return whiteTexture_.get();
     const uint32_t lookupPos = static_cast<uint32_t>(b.textureIndex) + stage;
-    if (lookupPos >= gm.data.textureLookup.size()) return whiteTexture_.get();
-    const uint16_t texSlot = gm.data.textureLookup[lookupPos];
+    if (lookupPos >= gm.data().textureLookup.size()) return whiteTexture_.get();
+    const uint16_t texSlot = gm.data().textureLookup[lookupPos];
     if (texSlot >= gm.textureIds.size()) return whiteTexture_.get();
     VkTexture* tex = gm.textureIds[texSlot];
     auto itO = inst.textureSlotOverrides.find(texSlot);
@@ -5753,7 +5832,7 @@ bool CharacterRenderer::getInstancePose(uint32_t instanceId, glm::mat4& model,
     sequenceIndex = inst.currentSequenceIndex;
     // The time its tracks are read at: from the end for a sequence that
     // stands in reversed (0x00826350).
-    animationTimeMs = inst.cachedModel ? sampledTime(inst.cachedModel->data, inst.currentSequenceIndex,
+    animationTimeMs = inst.cachedModel ? sampledTime(inst.cachedModel->data(), inst.currentSequenceIndex,
                                                      inst.animationTime, inst.playMode)
                                        : inst.animationTime;
     globalTimeMs = inst.globalSequenceTime;
@@ -5917,7 +5996,7 @@ void CharacterRenderer::moveInstanceTo(uint32_t instanceId, const glm::vec3& des
 const pipeline::M2Model* CharacterRenderer::getModelData(uint32_t modelId) const {
     auto it = models.find(modelId);
     if (it == models.end()) return nullptr;
-    return &it->second.data;
+    return &it->second.data();
 }
 
 const pipeline::M2Model* CharacterRenderer::getInstanceModelData(uint32_t instanceId) const {
@@ -5960,9 +6039,9 @@ bool CharacterRenderer::setInstanceAnimationFrozen(uint32_t instanceId, bool fro
     const bool was = inst.animationFrozen;
     inst.animationFrozen = frozen;
     if (frozen && atMs && inst.cachedModel && inst.currentSequenceIndex >= 0 &&
-        static_cast<size_t>(inst.currentSequenceIndex) < inst.cachedModel->data.sequences.size()) {
+        static_cast<size_t>(inst.currentSequenceIndex) < inst.cachedModel->data().sequences.size()) {
         const auto duration =
-            static_cast<float>(inst.cachedModel->data.sequences[inst.currentSequenceIndex].duration);
+            static_cast<float>(inst.cachedModel->data().sequences[inst.currentSequenceIndex].duration);
         inst.animationTime = std::min(*atMs, duration);
         inst.eventsRestart = true;
         inst.eventsFrom = inst.animationTime;
@@ -6265,7 +6344,7 @@ bool CharacterRenderer::getAnimationState(uint32_t instanceId, uint32_t& animati
         return false;
     }
 
-    const auto& sequences = modelIt->second.data.sequences;
+    const auto& sequences = modelIt->second.data().sequences;
     if (instance.currentSequenceIndex < 0 || instance.currentSequenceIndex >= static_cast<int>(sequences.size())) {
         return false;
     }
@@ -6281,7 +6360,7 @@ std::optional<float> CharacterRenderer::currentSequenceBoundRadius(uint32_t inst
     if (it == instances.end()) return std::nullopt;
     const auto modelIt = models.find(it->second.modelId);
     if (modelIt == models.end()) return std::nullopt;
-    const auto& sequences = modelIt->second.data.sequences;
+    const auto& sequences = modelIt->second.data().sequences;
     const int index = it->second.currentSequenceIndex;
     if (index < 0 || index >= static_cast<int>(sequences.size())) return std::nullopt;
     return sequences[index].boundRadius;
@@ -6294,7 +6373,7 @@ std::optional<CharacterRenderer::AnimationSlot> CharacterRenderer::animationSlot
     const CharacterInstance& instance = it->second;
     auto modelIt = models.find(instance.modelId);
     if (modelIt == models.end()) return std::nullopt;
-    const auto& sequences = modelIt->second.data.sequences;
+    const auto& sequences = modelIt->second.data().sequences;
     int index = instance.currentSequenceIndex;
     if (arm >= 0) {
         if (arm > 1) return std::nullopt;
@@ -6311,7 +6390,7 @@ void CharacterRenderer::stepInstanceEvents(uint32_t instanceId, const CharacterI
                                            float from, float to, anim::PlayMode mode, int32_t keyBoneId) {
     // A unit's model: not a login scene's, nor an effect hung on a unit.
     if (!inst.cachedModel || inst.isSceneModel || inst.isEffectModel) return;
-    const auto& model = inst.cachedModel->data;
+    const auto& model = inst.cachedModel->data();
     if (model.events.empty() || sequence < 0 || static_cast<size_t>(sequence) >= model.sequences.size()) return;
     int sequenceBone = 0;
     if (keyBoneId >= 0) {
@@ -6365,7 +6444,7 @@ const std::vector<uint32_t>* CharacterRenderer::getFootstepEventTimes(uint32_t i
         return nullptr;
     }
 
-    const auto& eventTimes = modelIt->second.data.footstepEventTimes;
+    const auto& eventTimes = modelIt->second.data().footstepEventTimes;
     if (instance.currentSequenceIndex < 0 ||
         instance.currentSequenceIndex >= static_cast<int>(eventTimes.size()) ||
         eventTimes[instance.currentSequenceIndex].empty()) {
@@ -6385,7 +6464,7 @@ bool CharacterRenderer::hasAnimation(uint32_t instanceId, uint32_t animationId) 
         return false;
     }
 
-    const auto& sequences = modelIt->second.data.sequences;
+    const auto& sequences = modelIt->second.data().sequences;
     for (const auto& seq : sequences) {
         if (seq.id == animationId) {
             return true;
@@ -6406,7 +6485,7 @@ bool CharacterRenderer::getAnimationSequences(uint32_t instanceId, std::vector<p
         return false;
     }
 
-    out = modelIt->second.data.sequences;
+    out = modelIt->second.data().sequences;
     return !out.empty();
 }
 
@@ -6419,7 +6498,7 @@ bool CharacterRenderer::getInstanceModelName(uint32_t instanceId, std::string& m
     if (modelIt == models.end()) {
         return false;
     }
-    modelName = modelIt->second.data.name;
+    modelName = modelIt->second.data().name;
     return !modelName.empty();
 }
 
@@ -6427,7 +6506,7 @@ bool CharacterRenderer::findAttachmentBone(uint32_t modelId, uint32_t attachment
                                           uint16_t& outBoneIndex, glm::vec3& outOffset) const {
     auto modelIt = models.find(modelId);
     if (modelIt == models.end()) return false;
-    const auto& model = modelIt->second.data;
+    const auto& model = modelIt->second.data();
 
     outBoneIndex = 0;
     outOffset = glm::vec3(0.0f);
@@ -6526,7 +6605,7 @@ bool CharacterRenderer::attachWeapon(uint32_t charInstanceId, uint32_t attachmen
             bool appliedReplaceableSlot = false;
             auto modelIt = models.find(weaponModelId);
             if (modelIt != models.end()) {
-                const auto& textures = modelIt->second.data.textures;
+                const auto& textures = modelIt->second.data().textures;
                 for (uint32_t slot = 0; slot < textures.size(); ++slot) {
                     const uint32_t type = textures[slot].type;
                     if (type == 2 || type == 3 || type == 4) {
@@ -6558,7 +6637,7 @@ bool CharacterRenderer::attachWeapon(uint32_t charInstanceId, uint32_t attachmen
         // per-sequence track as zero and emitted nothing - Dasreh's flaming
         // dagger and the mist under his shoulders were never drawn.
         if (const auto mIt = models.find(weaponModelId); mIt != models.end()) {
-            const auto& data = mIt->second.data;
+            const auto& data = mIt->second.data();
             weapIt->second.animatesAttached = !data.particleEmitters.empty() || !data.ribbonEmitters.empty() ||
                                               mIt->second.hasBillboardBones;
         }
@@ -6587,7 +6666,7 @@ bool CharacterRenderer::getInstanceBounds(uint32_t instanceId, glm::vec3& outCen
     if (mIt == models.end()) return false;
 
     const auto& inst = it->second;
-    const auto& model = mIt->second.data;
+    const auto& model = mIt->second.data();
 
     glm::vec3 boundsMin = mIt->second.visualBoundMin;
     glm::vec3 boundsMax = mIt->second.visualBoundMax;
@@ -6619,7 +6698,7 @@ std::optional<float> CharacterRenderer::rayHitInstance(uint32_t instanceId, cons
     auto mIt = models.find(it->second.modelId);
     if (mIt == models.end()) return std::nullopt;
     const auto& inst = it->second;
-    const auto& data = mIt->second.data;
+    const auto& data = mIt->second.data();
     // The batches it draws: its active geosets, or all of them where the
     // filter would leave none (as the draw does).
     std::vector<std::pair<uint32_t, uint32_t>> ranges;
@@ -6643,7 +6722,7 @@ bool CharacterRenderer::getInstanceKeyBonePivotZ(uint32_t instanceId, int32_t ke
     auto mIt = models.find(it->second.modelId);
     if (mIt == models.end()) return false;
 
-    for (const auto& bone : mIt->second.data.bones) {
+    for (const auto& bone : mIt->second.data().bones) {
         if (bone.keyBoneId != keyBoneId) continue;
         outZ = bone.pivot.z * std::max(0.001f, it->second.scale);
         return true;
@@ -6656,7 +6735,7 @@ bool CharacterRenderer::getInstanceCameraPivotZ(uint32_t instanceId, float& outZ
     if (it == instances.end()) return false;
     auto mIt = models.find(it->second.modelId);
     if (mIt == models.end()) return false;
-    const auto& m = mIt->second.data;
+    const auto& m = mIt->second.data();
     std::optional<float> breathZ;
     constexpr uint32_t kBreath = 17;
     if (kBreath < m.attachmentLookup.size()) {
@@ -6676,7 +6755,7 @@ bool CharacterRenderer::getInstanceSequenceTopZ(uint32_t instanceId, uint32_t an
     if (it == instances.end()) return false;
     auto mIt = models.find(it->second.modelId);
     if (mIt == models.end()) return false;
-    for (const auto& seq : mIt->second.data.sequences) {
+    for (const auto& seq : mIt->second.data().sequences) {
         if (seq.id != animId) continue;
         outZ = seq.boundMax.z * std::max(0.001f, it->second.scale);
         return true;
@@ -6694,7 +6773,7 @@ bool CharacterRenderer::getInstanceHeight(uint32_t instanceId, float& outHeight)
     // M2 header's own box describes collision on a good many models and can
     // come out shorter than the thing it encloses, so it is the fallback.
     float top = mIt->second.visualBoundMax.z;
-    if (top <= 0.001f) top = mIt->second.data.boundMax.z;
+    if (top <= 0.001f) top = mIt->second.data().boundMax.z;
     if (top <= 0.001f) return false;
 
     outHeight = top * std::max(0.001f, it->second.scale);
@@ -6719,7 +6798,7 @@ std::optional<blob_shadow::Box> CharacterRenderer::instanceSequenceBounds(uint32
     if (it == instances.end()) return std::nullopt;
     auto m = models.find(it->second.modelId);
     if (m == models.end()) return std::nullopt;
-    const auto& seqs = m->second.data.sequences;
+    const auto& seqs = m->second.data().sequences;
     const int si = it->second.currentSequenceIndex;
     // No sequence: 0x0082ced0 gives an empty box.
     if (si < 0 || static_cast<size_t>(si) >= seqs.size()) return blob_shadow::Box{};
@@ -6754,7 +6833,7 @@ std::optional<uint32_t> CharacterRenderer::getAnimationEventTime(uint32_t instan
     if (it == instances.end()) return std::nullopt;
     auto modelIt = models.find(it->second.modelId);
     if (modelIt == models.end()) return std::nullopt;
-    const pipeline::M2Model& model = modelIt->second.data;
+    const pipeline::M2Model& model = modelIt->second.data();
     int sequence = -1;
     for (size_t i = 0; i < model.sequences.size(); ++i) {
         if (model.sequences[i].id != animationId) continue;
@@ -6798,7 +6877,7 @@ bool CharacterRenderer::getEventPosition(uint32_t instanceId, uint32_t eventId, 
     const auto& instance = it->second;
     auto modelIt = models.find(instance.modelId);
     if (modelIt == models.end()) return false;
-    const auto* event = modelIt->second.data.findEvent(eventId);
+    const auto* event = modelIt->second.data().findEvent(eventId);
     if (!event) return false;
     glm::vec4 p(event->position, 1.0f);
     if (event->bone < instance.boneMatrices.size()) p = instance.boneMatrices[event->bone] * p;
@@ -6972,7 +7051,7 @@ void CharacterRenderer::dumpAnimations(uint32_t instanceId) const {
         core::Logger::getInstance().info("dumpAnimations: model not found for instance ", instanceId);
         return;
     }
-    const auto& model = modelIt->second.data;
+    const auto& model = modelIt->second.data();
 
     core::Logger::getInstance().info("=== Animation dump for ", model.name, " ===");
     core::Logger::getInstance().info("Total animations: ", model.sequences.size());
@@ -7053,18 +7132,28 @@ void CharacterRenderer::memoryReport(std::vector<MemoryEntry>& out) const {
         (void)iid;
         used.insert(i.modelId);
     }
+    // A parsed model shared by several ids (shareModel) is counted once; one
+    // is idle only when no id with an instance holds it.
+    std::unordered_set<const pipeline::M2Model*> usedData, counted, idleCounted;
     for (const auto& [id, m] : models) {
+        if (used.count(id)) usedData.insert(m.dataPtr.get());
+    }
+    for (const auto& [id, m] : models) {
+        const pipeline::M2Model& data = m.data();
         if (!used.count(id)) {
             ++idleCount;
             if (evictableModelIds_.count(id)) ++idleEvictable;
-            idle += m2ModelBytes(m.data);
+            if (!usedData.count(m.dataPtr.get()) && idleCounted.insert(m.dataPtr.get()).second)
+                idle += m2ModelBytes(data);
         }
         gpu += allocationBytes(alloc, m.vertexAlloc) + allocationBytes(alloc, m.indexAlloc);
-        cpu += m2ModelBytes(m.data) + vectorBytes(m.bindPose) + vectorBytes(m.rtStandPose) +
-               vectorBytes(m.textureIds) + vectorBytes(m.sortedBatchIndices);
-        geom += vectorBytes(m.data.vertices) + vectorBytes(m.data.indices);
-        anim += bonesBytes(m.data.bones);
-        for (const auto& b : m.data.bones) {
+        cpu += vectorBytes(m.bindPose) + vectorBytes(m.rtStandPose) + vectorBytes(m.textureIds) +
+               vectorBytes(m.sortedBatchIndices);
+        if (!counted.insert(m.dataPtr.get()).second) continue;
+        cpu += m2ModelBytes(data);
+        geom += vectorBytes(data.vertices) + vectorBytes(data.indices);
+        anim += bonesBytes(data.bones);
+        for (const auto& b : data.bones) {
             empty += emptyKeysBytes(b.translation) + emptyKeysBytes(b.rotation) + emptyKeysBytes(b.scale);
         }
     }
@@ -7079,8 +7168,10 @@ void CharacterRenderer::memoryReport(std::vector<MemoryEntry>& out) const {
     std::snprintf(name, sizeof(name), "Character models (%zu): geometry", models.size());
     out.push_back({name, gpu, 0});
     std::snprintf(name, sizeof(name),
-                  "Character models: the whole M2 kept (vertices %.0f MB, bones %.0f MB of which empty keys %.0f MB)",
-                  double(geom) / 1048576.0, double(anim) / 1048576.0, double(empty) / 1048576.0);
+                  "Character models: the whole M2 kept, %zu distinct, %zu shared files (vertices %.0f MB, bones %.0f MB "
+                  "of which empty keys %.0f MB)",
+                  counted.size(), sharedModelCount(), double(geom) / 1048576.0, double(anim) / 1048576.0,
+                  double(empty) / 1048576.0);
     out.push_back({name, 0, cpu});
     std::snprintf(name, sizeof(name), "  (of those, %zu models with no instance: %.0f MB; %zu unloaded when idle)",
                   idleCount, double(idle) / 1048576.0, idleEvictable);
