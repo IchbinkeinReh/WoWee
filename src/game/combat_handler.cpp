@@ -1785,6 +1785,13 @@ void CombatHandler::setTarget(uint64_t guid) {
     if (guid == owner_.getTargetGuid()) return;
     // Looted-out, unskinnable corpses cannot be selected.
     if (!isSelectableUnit(guid)) return;
+    // 0x00524bf0 (00520000.c:3455): a unit not in view - a far party member
+    // taken through its frame - is taken with igCharacterSelect; the target
+    // frame's own sounds (TargetFrame.lua) only come for one that exists.
+    if (guid != 0 && !owner_.getEntityManager().getEntity(guid)) {
+        if (auto* ac = owner_.services().audioCoordinator)
+            if (auto* sfx = ac->getUiSoundManager()) sfx->playByName("igCharacterSelect");
+    }
 
     // 0x00524bf0: the last target, which TargetLastTarget flips back to, is
     // the one left - none included.
