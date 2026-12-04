@@ -15247,3 +15247,40 @@ TEST_CASE("a calendar row's unknown sender is asked for and said on arrival (0x0
     CHECK(ui.is("heard == 1"));
     CHECK(ui.is("select(10, CalendarGetDayEvent(0, 22, 1)) == 'Palala'"));
 }
+
+// Row 93: an item object of the player's made in the world (0x0070aa40) ends
+// with UNIT_INVENTORY_CHANGED for every token of its owner (0x0060bf10) - a
+// bag item too; not before the world is entered (DAT_00bd0792), and for an
+// unknown template only once it arrives (0x0070af00 -> 0x0070ae90).
+TEST_CASE("a new item object says UNIT_INVENTORY_CHANGED for its owner (row 93)", "[replay][inventory]") {
+    constexpr uint64_t kEarly = 0x40000000000000B0ull, kBagItem = 0x40000000000000B1ull,
+                       kLater = 0x40000000000000B2ull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 181}, {UF::UNIT_FIELD_MAXHEALTH, 181}});
+    s.setConnected(true);
+    std::vector<std::string> heard;
+    s.handler().setAddonEventCallback([&](const std::string& name, const std::vector<std::string>& args) {
+        if (name == "UNIT_INVENTORY_CHANGED") heard.push_back(args.empty() ? std::string() : args[0]);
+    });
+    s.handler().itemInfoCacheRef()[2589].entry = 2589;
+    const auto made = [&](uint64_t guid, uint32_t entry) {
+        s.receive(UpdateObject().create(guid, wowee::game::ObjectType::ITEM,
+                                        {{UF::OBJECT_FIELD_ENTRY, entry}, {UF::ITEM_FIELD_STACK_COUNT, 1},
+                                         {UF::UNIT_FIELD_CHARM, static_cast<uint32_t>(Session::kPlayerGuid)}}));
+    };
+    made(kEarly, 2589);
+    CHECK(heard.empty());   // the world not entered yet
+    s.handler().setInterfaceLoaded(true);
+    REQUIRE(s.handler().worldEntryListRun());
+    heard.clear();
+    made(kBagItem, 2589);
+    CHECK(heard == std::vector<std::string>{"player"});
+    // Every token of the owner, in 0x0060bb70's order.
+    s.handler().setTarget(Session::kPlayerGuid);
+    heard.clear();
+    made(kLater, 2592);
+    CHECK(heard.empty());   // its template is not known yet
+    s.handler().itemInfoCacheRef()[2592].entry = 2592;
+    s.handler().itemTemplateArrivedForRefund(2592);
+    CHECK(heard == std::vector<std::string>{"player", "target"});
+}

@@ -6010,6 +6010,13 @@ void GameHandler::noteItemObjectCreated(uint64_t itemGuid, uint32_t entry, uint6
     constexpr uint32_t kItemFlagRefundable = 0x1000u;
     if ((it->second.itemFlags & kItemFlagRefundable) != 0 && !itemRefundInfo_.count(itemGuid))
         requestItemRefundInfo(itemGuid);
+    // Row 93: 0x0070aa40 ends with UNIT_INVENTORY_CHANGED for every token of
+    // the item's owner (ITEM_FIELD_OWNER -> 0x0060bf10), wherever the item
+    // lies - a looted or bought item in a bag says it too, not only a worn
+    // one. 12340 raises it for any owner; the realm makes item objects only
+    // for the player's own items, the one owner this is reached for.
+    for (const auto& token : unitTokensForGuid(ownerGuid))
+        fireAddonEvent("UNIT_INVENTORY_CHANGED", {token});
 }
 
 namespace {
