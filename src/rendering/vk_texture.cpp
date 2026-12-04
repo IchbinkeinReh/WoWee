@@ -87,7 +87,7 @@ bool VkTexture::upload(VkContext& ctx, const uint8_t* pixels, uint32_t width, ui
     // Determine bytes per pixel from format
     uint32_t bpp = 4; // default RGBA8
     if (format == VK_FORMAT_R8_UNORM) bpp = 1;
-    else if (format == VK_FORMAT_R8G8_UNORM) bpp = 2;
+    else if (format == VK_FORMAT_R8G8_UNORM || format == VK_FORMAT_B4G4R4A4_UNORM_PACK16) bpp = 2;
     else if (format == VK_FORMAT_R8G8B8_UNORM) bpp = 3;
 
     VkDeviceSize imageSize = static_cast<VkDeviceSize>(width) * static_cast<VkDeviceSize>(height) * bpp;

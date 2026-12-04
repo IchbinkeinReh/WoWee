@@ -895,8 +895,29 @@ VkTexture* TerrainRenderer::createBlendTexture(const std::vector<uint8_t>* const
         for (size_t t = 0; t < n; ++t) packed[t * 4 + static_cast<size_t>(c)] = src[t];
     }
 
+    // Four bits a channel where that holds every value exactly (user memory
+    // item (7)): a map without big alpha is 4-bit, widened by 17
+    // (adt_alpha.cpp), the shadow is 0 or 255 and the padding 255 - all
+    // n x 17, which UNORM4 reads back as n / 15, the same number. A big-alpha
+    // map's eight bits keep RGBA8.
+    const bool fourBits = std::all_of(packed.begin(), packed.end(), [](uint8_t v) { return v % 17 == 0; });
+    std::vector<uint8_t> narrow;
+    if (fourBits) {
+        // B4G4R4A4_UNORM_PACK16: B in bits 12-15, G 8-11, R 4-7, A 0-3.
+        narrow.resize(kTexels * 2);
+        for (size_t t = 0; t < kTexels; ++t) {
+            const uint16_t r = packed[t * 4] / 17, g = packed[t * 4 + 1] / 17;
+            const uint16_t b = packed[t * 4 + 2] / 17, a = packed[t * 4 + 3] / 17;
+            const uint16_t texel = static_cast<uint16_t>((b << 12) | (g << 8) | (r << 4) | a);
+            narrow[t * 2] = static_cast<uint8_t>(texel & 0xFF);
+            narrow[t * 2 + 1] = static_cast<uint8_t>(texel >> 8);
+        }
+    }
+    const size_t bytes = fourBits ? kTexels * 2 : kTexels * 4;
+
     auto tex = std::make_unique<VkTexture>();
-    if (!tex->upload(*vkCtx, packed.data(), 64, 64, VK_FORMAT_R8G8B8A8_UNORM, false)) {
+    if (!tex->upload(*vkCtx, fourBits ? narrow.data() : packed.data(), 64, 64,
+                     fourBits ? VK_FORMAT_B4G4R4A4_UNORM_PACK16 : VK_FORMAT_R8G8B8A8_UNORM, false)) {
         return nullptr;
     }
     tex->createSampler(vkCtx->getDevice(), VK_FILTER_LINEAR, VK_FILTER_LINEAR,
@@ -912,13 +933,13 @@ VkTexture* TerrainRenderer::createBlendTexture(const std::vector<uint8_t>* const
     // Not refused when the cache is full, unlike a tileset texture: 4KB is
     // never what filled it, and a chunk without its alpha map draws its top
     // layer over everything below.
-    evictTexturesFor(kTexels * 4);
+    evictTexturesFor(bytes);
     static uint64_t alphaCounter = 0;
     std::string key = "__alpha_" + std::to_string(++alphaCounter);
     blendTextureKeys_[raw] = key;
     TextureCacheEntry e;
     e.texture = std::move(tex);
-    e.approxBytes = kTexels * 4;
+    e.approxBytes = bytes;
     e.lastUse = ++textureCacheCounter_;
     textureCacheBytes_ += e.approxBytes;
     textureCache[key] = std::move(e);
