@@ -211,9 +211,38 @@ TEST_CASE("Addon chat is identified before it reaches visible whisper history", 
     REQUIRE(prefix == "TRP3");
     REQUIRE(payload == "HI_NI\t1");
 
-    SECTION("legacy spoken-language addon envelopes remain hidden") {
+    // 0x00509dd0: only the addon language (-1) is addon traffic; a tab in a
+    // spoken language's line is chat.
+    SECTION("a spoken-language line with a tab is chat") {
         addon.language = ChatLanguage::COMMON;
+        REQUIRE_FALSE(decodeAddonChatPayload(addon, prefix, payload));
+    }
+
+    SECTION("no tab: the whole text is the prefix; a leading tab: an empty prefix") {
+        addon.message = "Prefix Only";
         REQUIRE(decodeAddonChatPayload(addon, prefix, payload));
+        CHECK(prefix == "Prefix Only");
+        CHECK(payload.empty());
+        addon.message = "\tdata";
+        REQUIRE(decodeAddonChatPayload(addon, prefix, payload));
+        CHECK(prefix.empty());
+        CHECK(payload == "data");
+        addon.message = "AVeryLongAddonPrefixName\tx";
+        REQUIRE(decodeAddonChatPayload(addon, prefix, payload));
+        CHECK(prefix == "AVeryLongAddonPrefixName");
+    }
+
+    SECTION("the distribution is 12340's") {
+        CHECK(std::string(addonChatDistribution(ChatType::PARTY)) == "PARTY");
+        CHECK(std::string(addonChatDistribution(ChatType::RAID)) == "RAID");
+        CHECK(std::string(addonChatDistribution(ChatType::GUILD)) == "GUILD");
+        CHECK(std::string(addonChatDistribution(ChatType::WHISPER)) == "WHISPER");
+        CHECK(std::string(addonChatDistribution(ChatType::WHISPER_FOREIGN)) == "WHISPER");
+        CHECK(std::string(addonChatDistribution(ChatType::BATTLENET)) == "WHISPER");
+        CHECK(std::string(addonChatDistribution(ChatType::BATTLEGROUND)) == "BATTLEGROUND");
+        CHECK(std::string(addonChatDistribution(ChatType::OFFICER)) == "UNKNOWN");
+        CHECK(std::string(addonChatDistribution(ChatType::PARTY_LEADER)) == "UNKNOWN");
+        CHECK(std::string(addonChatDistribution(ChatType::WHISPER_INFORM)) == "UNKNOWN");
     }
 
     SECTION("ordinary whispers remain player chat") {

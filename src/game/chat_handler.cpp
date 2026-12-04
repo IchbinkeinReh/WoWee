@@ -1193,10 +1193,11 @@ void ChatHandler::deliverChatMessage(MessageChatData data, bool alreadyWaited) {
     std::string addonPrefix;
     std::string addonPayload;
     if (decodeAddonChatPayload(data, addonPrefix, addonPayload)) {
-        if (owner_.addonEventCallbackRef() && !addonPrefix.empty()) {
+        // 0x00509dd0 raises it for every addon line, an empty prefix too.
+        if (owner_.addonEventCallbackRef()) {
             owner_.addonEventCallbackRef()(
                 "CHAT_MSG_ADDON",
-                {addonPrefix, addonPayload, getChatTypeString(data.type), data.senderName});
+                {addonPrefix, addonPayload, addonChatDistribution(data.type), data.senderName});
         }
         return;
     }

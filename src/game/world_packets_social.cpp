@@ -54,22 +54,33 @@ bool decodeAddonChatPayload(const MessageChatData& data,
     prefix.clear();
     payload.clear();
 
+    // 0x00509dd0: a line in the addon language (-1) and no other is addon
+    // traffic. Its text is split at the first tab - the prefix before it,
+    // the message after; with no tab the whole text is the prefix and the
+    // message is empty. A tab in a line of a spoken language is chat.
+    if (data.language != ChatLanguage::ADDON) return false;
     const size_t separator = data.message.find('\t');
-    const bool hasEnvelope = separator != std::string::npos &&
-                             separator > 0 && separator <= 16 &&
-                             data.message.substr(0, separator).find(' ') == std::string::npos;
-    const bool supportsLegacyEnvelope =
-        data.type != ChatType::SAY && data.type != ChatType::YELL &&
-        data.type != ChatType::EMOTE && data.type != ChatType::TEXT_EMOTE &&
-        data.type != ChatType::MONSTER_SAY && data.type != ChatType::MONSTER_YELL;
-    if (data.language != ChatLanguage::ADDON &&
-        (!supportsLegacyEnvelope || !hasEnvelope)) return false;
-
-    if (hasEnvelope) {
-        prefix = data.message.substr(0, separator);
-        payload = data.message.substr(separator + 1);
+    if (separator == std::string::npos) {
+        prefix = data.message;
+        return true;
     }
+    prefix = data.message.substr(0, separator);
+    payload = data.message.substr(separator + 1);
     return true;
+}
+
+const char* addonChatDistribution(ChatType type) {
+    // 0x00509dd0's switch on the chat type for CHAT_MSG_ADDON's third value.
+    switch (type) {
+        case ChatType::PARTY: return "PARTY";
+        case ChatType::RAID: return "RAID";
+        case ChatType::GUILD: return "GUILD";
+        case ChatType::WHISPER:
+        case ChatType::WHISPER_FOREIGN:
+        case ChatType::BATTLENET: return "WHISPER";
+        case ChatType::BATTLEGROUND: return "BATTLEGROUND";
+        default: return "UNKNOWN";
+    }
 }
 
 bool MessageChatParser::parse(network::Packet& packet, MessageChatData& data, bool tbcLayout) {

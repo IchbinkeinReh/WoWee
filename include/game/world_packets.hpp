@@ -872,13 +872,16 @@ public:
 /// or the achievements.
 bool gmChatCarriesSenderName(uint8_t type);
 
-// Returns true when a chat packet is addon traffic and extracts the standard
-// prefix<TAB>payload envelope when present. Some legacy clients send the
-// envelope with a spoken language instead of LANG_ADDON, so the envelope itself
-// is also authoritative.
+// Returns true when a chat packet is addon traffic - LANG_ADDON only, as
+// 0x00509dd0 - and splits it at its first tab into prefix and payload (no tab:
+// the whole text is the prefix, the payload empty).
 bool decodeAddonChatPayload(const MessageChatData& data,
                             std::string& prefix,
                             std::string& payload);
+// CHAT_MSG_ADDON's distribution for a chat type (0x00509dd0): PARTY, RAID,
+// GUILD, WHISPER (whisper, foreign whisper, Battle.net), BATTLEGROUND, else
+// UNKNOWN.
+const char* addonChatDistribution(ChatType type);
 
 /**
  * Get human-readable string for chat type
