@@ -1784,6 +1784,8 @@ private:
     [[nodiscard]] bool playsNothing(const game::Unit& unit) const;
     void meleeModelEvent(uint64_t unitGuid, uint32_t eventId, const glm::vec3& at);
     void landWithNothingKept(uint64_t guid, const glm::vec3& at);
+    /// 0x00763570: a player's shown cast's AnimEventSoundID, a yard over it.
+    void playCastAnimEventSound(uint64_t guid);
     /// FootstepTerrainLookup by creature footstep id and terrain type, built
     /// once its tables are read (0x004cf990).
     std::shared_ptr<const rendering::unit_event::FootstepTerrainSounds> footstepSounds_;

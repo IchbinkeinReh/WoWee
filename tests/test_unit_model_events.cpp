@@ -35,6 +35,11 @@ TEST_CASE("unit events by their ids", "[unit_model_events]") {
     CHECK(ue::classify(0x474d5324u).index == ue::kColumnSubmerge);  // $SMG
     CHECK(ue::classify(0x444d5324u).index == ue::kColumnSubmerged);  // $SMD
 
+    // A player's trade-skill sound (0x00732650: 0x44525424 -> 0x00763570).
+    CHECK(ue::classify(0x44525424u).kind == ue::Kind::CastAnimSound);
+    CHECK(ue::fourCC("$TRD") == 0x44525424u);
+    CHECK(ue::handedOn(0x44525424u));
+
     // A footfall (0x00732650: 0x44534624 -> 0x00747240); the sheath events
     // go elsewhere.
     CHECK(ue::classify(0x44534624u).kind == ue::Kind::Footstep);

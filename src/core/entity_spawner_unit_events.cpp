@@ -759,6 +759,11 @@ void EntitySpawner::playUnitModelEvents(uint32_t localPlayerInstance) {
             if (sound != 0) player.playOnce(sound, &unitPosition, 1.0f, assetManager_);
             break;
         }
+        case ue::Kind::CastAnimSound: {
+            // $TRD -> 0x00763570, for a player object only (type flag 0x10).
+            if (entity->getType() == game::ObjectType::PLAYER) playCastAnimEventSound(guid);
+            break;
+        }
         case ue::Kind::None:
             break;
         }

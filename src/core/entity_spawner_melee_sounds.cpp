@@ -491,8 +491,16 @@ void EntitySpawner::landWithNothingKept(uint64_t guid, const glm::vec3& at) {
         if (sound != 0) player.playOnce(sound, &at, 1.0f, assetManager_);
         return;
     }
-    // A player's (0x00763570): the AnimEventSoundID of the cast it shows
-    // (+0xa60), a yard over it.
+    // A player's (0x00763570).
+    playCastAnimEventSound(guid);
+}
+
+void EntitySpawner::playCastAnimEventSound(uint64_t guid) {
+    // 0x00763570: the AnimEventSoundID of the cast the player shows (+0xa60),
+    // a yard over it - from a landing with nothing kept (0x00756240) and from
+    // the model's $TRD (0x00732650).
+    if (!gameHandler_ || !renderer_ || !assetManager_) return;
+    rendering::M2EventSounds& player = renderer_->getM2EventSounds();
     const auto* shown = gameHandler_->castVisuals().state(guid);
     if (!shown || shown->spellId == 0) return;
     const uint32_t visualId = gameHandler_->getSpellVisualId(shown->spellId);

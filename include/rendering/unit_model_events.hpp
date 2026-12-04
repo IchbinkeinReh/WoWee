@@ -73,6 +73,10 @@ enum class Kind : uint8_t {
     /// $ESD: the sound of the Emotes row the unit's UNIT_NPC_EMOTESTATE
     /// names, once where the event is (0x00746ad0).
     EmoteStateSound,
+    /// $TRD: a player's trade-skill sound - the AnimEventSoundID of the
+    /// spell its cast shows, a yard over it (0x00732650 -> 0x00763570, only
+    /// for a player object). The anvil and pick of Blacksmithing and Mining.
+    CastAnimSound,
 };
 
 /// Emotes.dbc (3.3.5a): 4 EmoteSpecProc, 6 EventSoundID (0x00746ad0 reads
@@ -199,6 +203,7 @@ constexpr Action classify(uint32_t eventId) {
     if (eventId == fourCC("$BTH")) return {Kind::Breath, 0};
     if (eventId == fourCC("$CSD")) return {Kind::EmoteVoice, 0};
     if (eventId == fourCC("$ESD")) return {Kind::EmoteStateSound, 0};
+    if (eventId == fourCC("$TRD")) return {Kind::CastAnimSound, 0};
     return {};
 }
 
