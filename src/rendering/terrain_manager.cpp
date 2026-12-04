@@ -165,22 +165,27 @@ bool TerrainManager::initialize(pipeline::AssetManager* assets, TerrainRenderer*
     assetManager = assets;
     terrainRenderer = renderer;
     // A resident chunk's mesh, for the ray traced scene to register again:
-    // a committed tile's, or one still finalizing (uploaded, not yet moved
-    // into loadedTiles). On the main thread, as the tiles are changed.
+    // a committed tile's, made again from its kept ADT (the built mesh is
+    // not kept for this alone), or one still finalizing (uploaded, not yet
+    // moved into loadedTiles), whose mesh is still at hand. On the main
+    // thread, as the tiles are changed.
     if (terrainRenderer) {
-        terrainRenderer->setRtChunkSource([this](int tx, int ty, int cx, int cy) -> const pipeline::ChunkMesh* {
-            if (cx < 0 || cx >= 16 || cy < 0 || cy >= 16) return nullptr;
+        terrainRenderer->setRtChunkSource([this](int tx, int ty, int cx, int cy, pipeline::ChunkMesh& out) {
+            if (cx < 0 || cx >= 16 || cy < 0 || cy >= 16) return false;
             if (auto it = loadedTiles.find(TileCoord{tx, ty}); it != loadedTiles.end() && it->second) {
-                const auto& chunk = it->second->mesh.getChunk(cx, cy);
-                if (chunk.isValid()) return &chunk;
+                out = pipeline::TerrainMeshGenerator::generateChunk(it->second->terrain, cx, cy);
+                if (out.isValid()) return true;
             }
             for (const auto& ft : finalizingTiles_) {
                 if (ft.pending && ft.pending->coord.x == tx && ft.pending->coord.y == ty) {
                     const auto& chunk = ft.pending->mesh.getChunk(cx, cy);
-                    if (chunk.isValid()) return &chunk;
+                    if (chunk.isValid()) {
+                        out = chunk;
+                        return true;
+                    }
                 }
             }
-            return nullptr;
+            return false;
         });
     }
 
@@ -1506,7 +1511,8 @@ bool TerrainManager::advanceFinalization(FinalizingTile& ft) {
         auto tile = std::make_unique<TerrainTile>();
         tile->coord = coord;
         tile->terrain = std::move(pending->terrain);
-        tile->mesh = std::move(pending->mesh);
+        // The built mesh is uploaded and goes with `pending`: the ray traced
+        // scene makes a chunk's again from the ADT kept above when it asks.
         tile->loaded = true;
         tile->m2InstanceIds = std::move(ft.m2InstanceIds);
         tile->wmoInstanceIds = std::move(ft.wmoInstanceIds);
@@ -2938,12 +2944,11 @@ namespace wowee {
 namespace rendering {
 
 void TerrainManager::memoryReport(std::vector<MemoryEntry>& out) const {
-    uint64_t adt = 0, mesh = 0, rest = 0;
+    uint64_t adt = 0, rest = 0;
     for (const auto& [coord, tile] : loadedTiles) {
         (void)coord;
         if (!tile) continue;
         adt += adtBytes(tile->terrain);
-        mesh += terrainMeshBytes(tile->mesh);
         rest += vectorBytes(tile->wmoInstanceIds) + vectorBytes(tile->wmoUniqueIds) +
                 vectorBytes(tile->m2InstanceIds) + vectorBytes(tile->doodadUniqueIds) +
                 vectorBytes(tile->detailChunks);
@@ -2955,7 +2960,6 @@ void TerrainManager::memoryReport(std::vector<MemoryEntry>& out) const {
     char name[192];
     std::snprintf(name, sizeof(name), "Terrain tiles (%zu): parsed ADT kept", loadedTiles.size());
     out.push_back({name, 0, adt});
-    out.push_back({"Terrain tiles: built mesh kept", 0, mesh});
     out.push_back({"Terrain tiles: the rest", 0, rest});
 }
 

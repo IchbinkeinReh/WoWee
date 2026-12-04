@@ -1434,9 +1434,10 @@ void TerrainRenderer::onRtActive(bool on) {
             continue;
         }
         if (c.rtMesh != RtScene::kInvalid || c.chunkX < 0 || !rtChunkSource_) continue;
-        if (const pipeline::ChunkMesh* mesh = rtChunkSource_(c.tileX, c.tileY, c.chunkX, c.chunkY)) {
-            registerRtChunk(c, *mesh);
-        }
+        // Made again for each chunk and let go of once registered: the
+        // scene keeps its own copy.
+        pipeline::ChunkMesh mesh;
+        if (rtChunkSource_(c.tileX, c.tileY, c.chunkX, c.chunkY, mesh)) registerRtChunk(c, mesh);
     }
 }
 

@@ -106,15 +106,4 @@ inline uint64_t adtBytes(const pipeline::ADTTerrain& t) {
     return b;
 }
 
-/// A tile's built mesh: vertices, indices and the per-layer alpha copies.
-inline uint64_t terrainMeshBytes(const pipeline::TerrainMesh& m) {
-    uint64_t b = sizeof(m) + vectorBytes(m.textures);
-    for (const auto& c : m.chunks) {
-        b += vectorBytes(c.vertices) + vectorBytes(c.indices) + vectorBytes(c.layers) +
-             vectorBytes(c.shadowMap);
-        for (const auto& l : c.layers) b += vectorBytes(l.alphaData);
-    }
-    return b;
-}
-
 }  // namespace wowee::rendering

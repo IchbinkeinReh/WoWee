@@ -79,8 +79,7 @@ struct DetailChunk {
 
 struct TerrainTile {
     TileCoord coord;
-    pipeline::ADTTerrain terrain;
-    pipeline::TerrainMesh mesh;
+    pipeline::ADTTerrain terrain;  // the chunks' meshes are made again from it when asked (generateChunk)
     bool loaded = false;
 
     // Tile bounds in world coordinates

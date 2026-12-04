@@ -47,6 +47,13 @@ TerrainMesh TerrainMeshGenerator::generate(const ADTTerrain& terrain) {
     return mesh;
 }
 
+ChunkMesh TerrainMeshGenerator::generateChunk(const ADTTerrain& terrain, int chunkX, int chunkY) {
+    if (!terrain.isLoaded() || chunkX < 0 || chunkX >= 16 || chunkY < 0 || chunkY >= 16) return {};
+    const MapChunk& chunk = terrain.getChunk(chunkX, chunkY);
+    if (!chunk.hasHeightMap()) return {};
+    return generateChunkMesh(chunk, chunkX, chunkY, terrain.coord.x, terrain.coord.y);
+}
+
 ChunkMesh TerrainMeshGenerator::generateChunkMesh(const MapChunk& chunk, int chunkX, int chunkY, int tileX, int tileY) {
     ChunkMesh mesh;
 

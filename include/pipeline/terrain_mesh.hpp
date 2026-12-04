@@ -136,6 +136,12 @@ public:
      */
     static TerrainMesh generate(const ADTTerrain& terrain);
 
+    /// One chunk's mesh, the same generate() makes for it; empty (not
+    /// isValid) for a chunk without heights or out of range. For the ray
+    /// traced scene, which builds it again from the kept ADT rather than
+    /// keeping every tile's mesh.
+    static ChunkMesh generateChunk(const ADTTerrain& terrain, int chunkX, int chunkY);
+
     /**
      * Where a point inside a chunk sits in the world.
      *

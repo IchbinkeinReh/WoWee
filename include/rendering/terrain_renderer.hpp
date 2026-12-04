@@ -206,9 +206,11 @@ public:
 
     /// Where chunks register their geometry for the ray traced lighting.
     void setRtScene(RtScene* scene) { rtScene_ = scene; }
-    /// Where a resident chunk's mesh is (TerrainManager's tiles), for
-    /// registering it with the ray traced scene again; null where it is not.
-    using RtChunkSource = std::function<const pipeline::ChunkMesh*(int tileX, int tileY, int chunkX, int chunkY)>;
+    /// A resident chunk's mesh (TerrainManager's tiles, made again from the
+    /// kept ADT), for registering it with the ray traced scene again: into
+    /// `out`, false where there is none.
+    using RtChunkSource =
+        std::function<bool(int tileX, int tileY, int chunkX, int chunkY, pipeline::ChunkMesh& out)>;
     void setRtChunkSource(RtChunkSource source) { rtChunkSource_ = std::move(source); }
     /// The ray tracing switched on: every resident chunk registered again,
     /// from the tiles' meshes; off: every one let go of (RtScene keeps none).
