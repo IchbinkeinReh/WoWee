@@ -6103,6 +6103,78 @@ TEST_CASE("a trainer service named by the unlearn list is used (0x0053be30)", "[
     CHECK(ui.is("typeOf() == 'used'"));
 }
 
+// 0x00596b00 raises TRAINER_UPDATE (0x127) only while a trainer is open, from
+// the spell learned (0x006e7b00), removed (0x006e71d0), superceded once
+// (0x006e7e00), the money ahead of PLAYER_MONEY (0x006da070), a skill's value
+// (0x006da4a0) and its most (0x006cddb0) - and not from
+// SMSG_TRAINER_BUY_SUCCEEDED, which 12340 does not handle.
+TEST_CASE("TRAINER_UPDATE comes from what changes a trainer's services (0x00596b00)", "[replay][interface]") {
+    constexpr uint64_t kTrainer = 0xF130001FC0003EEDull;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::UNIT_FIELD_LEVEL, 10},
+                   {UF::PLAYER_FIELD_COINAGE, 5000}});
+    Interface ui(s);
+    s.setConnected(true);
+    const auto skill = static_cast<uint16_t>(wowee::game::fieldIndex(UF::PLAYER_SKILL_INFO_START));
+    const auto skills = [&](uint32_t value, uint32_t max) {
+        s.receive(UpdateObject().valuesAt(Session::kPlayerGuid,
+                                          {{skill, 393u}, {static_cast<uint16_t>(skill + 1), value | (max << 16)}}));
+    };
+    skills(1, 75);
+    const auto money = [&](uint32_t copper) {
+        s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_FIELD_COINAGE, copper}}));
+    };
+    const auto spells = [&](Opcode op, std::initializer_list<uint32_t> ids) {
+        wowee::network::Packet p(wowee::game::wireOpcode(op));
+        for (uint32_t id : ids) p.writeUInt32(id);
+        s.receive(p);
+    };
+    ui.run("seen = {} local f = CreateFrame('Frame') f:RegisterEvent('TRAINER_UPDATE') "
+           "f:RegisterEvent('PLAYER_MONEY') f:SetScript('OnEvent', function(self, event) seen[#seen + 1] = event end) "
+           "function updates() local n = 0 for _, e in ipairs(seen) do if e == 'TRAINER_UPDATE' then n = n + 1 end end "
+           "return n end");
+    const auto updates = [&](int n) { return ui.is("updates() == " + std::to_string(n)); };
+    // No trainer: none.
+    money(4500);
+    spells(Opcode::SMSG_LEARNED_SPELL, {990010});
+    CHECK(updates(0));
+    s.handler().getInventoryHandler()->askTrainer(kTrainer);
+    wowee::network::Packet list(wowee::game::wireOpcode(Opcode::SMSG_TRAINER_LIST));
+    list.writeUInt64(kTrainer);
+    list.writeUInt32(0);
+    list.writeUInt32(1);
+    list.writeUInt32(2580u);
+    list.writeUInt8(0);
+    for (uint32_t v : {10u, 0u, 0u}) list.writeUInt32(v);
+    list.writeUInt8(1);
+    for (uint32_t v : {0u, 0u, 0u, 0u, 0u}) list.writeUInt32(v);
+    list.writeString("Hallo");
+    s.receive(list);
+    REQUIRE(s.handler().isTrainerWindowOpen());
+    ui.run("seen = {}");
+    money(4000);
+    CHECK(ui.is("#seen == 2 and seen[1] == 'TRAINER_UPDATE' and seen[2] == 'PLAYER_MONEY'"));
+    spells(Opcode::SMSG_LEARNED_SPELL, {990011});
+    CHECK(updates(2));
+    spells(Opcode::SMSG_REMOVED_SPELL, {990010});
+    CHECK(updates(3));
+    spells(Opcode::SMSG_SUPERCEDED_SPELL, {990011, 990012});
+    CHECK(updates(4));
+    skills(2, 75);  // the value
+    CHECK(updates(5));
+    skills(2, 150);  // the most
+    CHECK(updates(6));
+    wowee::network::Packet bought(wowee::game::wireOpcode(Opcode::SMSG_TRAINER_BUY_SUCCEEDED));
+    bought.writeUInt64(kTrainer);
+    bought.writeUInt32(990013);
+    s.receive(bought);
+    CHECK(updates(6));
+    CHECK_FALSE(s.handler().getSpellHandler()->hasKnownSpell(990013));
+    ui.run("CloseTrainer()");
+    money(3500);
+    CHECK(updates(6));
+}
+
 // T472: CanSendAuctionQuery (0x0059c740) asks the throttle alone - no open
 // auction house (0xc0f3e8) - so it answers 1 before any house was opened.
 TEST_CASE("CanSendAuctionQuery asks only the throttle (0x0059c740)", "[replay][interface]") {

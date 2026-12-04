@@ -6941,6 +6941,9 @@ void SpellHandler::handleLearnedSpell(network::Packet& packet) {
     (void)isTalentSpell;
     const std::string learned = learnedSpellText(owner_, spellId);
     if (!learned.empty()) owner_.addSystemChatMessage(learned);
+    // 0x006e7b00 with param_4 1 (0x006e7d60 passes it): the trainer's
+    // services worked out again (0x00596b00).
+    owner_.trainerServicesChanged();
 }
 
 void SpellHandler::handleRemovedSpell(network::Packet& packet) {
@@ -7007,6 +7010,9 @@ void SpellHandler::handleRemovedSpell(network::Packet& packet) {
     // emptied quietly, so the bar kept drawing the spell and the server kept
     // the button.
     clearActionButtonsOf(spellId);
+    // Then, as 0x006e7840 calls it (param_3 0), the trainer's services
+    // (0x00596b00).
+    owner_.trainerServicesChanged();
 }
 
 void SpellHandler::handleSupercededSpell(network::Packet& packet) {
@@ -7049,6 +7055,9 @@ void SpellHandler::handleSupercededSpell(network::Packet& packet) {
     (void)newSpellAlreadyAnnounced;
     if (stanceBarChanged && owner_.addonEventCallbackRef())
         owner_.addonEventCallbackRef()("UPDATE_SHAPESHIFT_FORMS", {});
+    // Once, at the end (0x006e7e00; its 0x006e71d0(old, 1) and
+    // 0x006e7b00(new, 0, 0, 0) raise none).
+    owner_.trainerServicesChanged();
 }
 
 void SpellHandler::handleUnlearnSpells(network::Packet& packet) {
@@ -7229,10 +7238,12 @@ void SpellHandler::handlePetSpells(network::Packet& packet) {
     const uint64_t petBefore = owner_.petGuidRef();
     // Every way out of 0x005d6b90 - no pet, a pet of guid 0, a pet's list -
     // ends in 0x005d6900 (petChangedWhileDead its tail) and then 0x0053ca70,
-    // which rebuilds the spell book and always says SPELLS_CHANGED (0xf2).
+    // which rebuilds the spell book and always says SPELLS_CHANGED (0xf2),
+    // then the trainer's services (0x00596b00).
     const auto finish = [this, petBefore]() {
         petChangedWhileDead(petBefore);
         owner_.fireAddonEvent("SPELLS_CHANGED", {});
+        owner_.trainerServicesChanged();
     };
     // 0x005d6b90 begins by emptying the pet's spell history (0x00804420).
     petHistory_.clear();
@@ -9233,11 +9244,11 @@ void SpellHandler::extractSkillFields(const FlatFieldMap& fields) {
     //    UNIT_RANGED_ATTACK_POWER for the player (0x006cef40) - a weapon skill
     //    or Defense rising redraws the character sheet's numbers - the skill
     //    list made again (0x005cd9b0: SKILL_LINES_CHANGED), the line in chat,
-    //    then the trade skill rows (0x005dd5a0(0): TRADE_SKILL_UPDATE with a
+    //    the trainer's services (0x00596b00), then the trade skill rows (0x005dd5a0(0): TRADE_SKILL_UPDATE with a
     //    crafting window open, T446) and MERCHANT_UPDATE while a merchant is
     //    open (0x005840c0), whose red rows hang on the skills;
-    //  - the most and the permanent bonus, 0x006cddb0: the trade skill rows,
-    //    then the list;
+    //  - the most and the permanent bonus, 0x006cddb0: the trainer's services
+    //    (0x00596b00), the trade skill rows, then the list;
     //  - the temporary bonus (what gear and buffs add to a weapon skill or
     //    Defense), 0x006d1bc0: the same three unit events, then the list.
     // They run once the new values are stored (V876 (b)): GetSkillLineInfo
@@ -9279,13 +9290,20 @@ void SpellHandler::extractSkillFields(const FlatFieldMap& fields) {
                     unitEvents();
                     list();
                     announce(skillId, from, to);
+                    owner_.trainerServicesChanged();  // 0x00596b00
                     tradeSkillsChanged();
                     if (owner_.isVendorWindowOpen()) owner_.fireAddonEvent("MERCHANT_UPDATE", {});
                 });
             }
-            if (now.maxValue != was.maxValue) watched.push_back([this, list]() { tradeSkillsChanged(); list(); });
+            // 0x006cddb0: 0x00596b00, 0x005dd5a0(0), 0x005cd9b0.
+            const auto most = [this, list]() {
+                owner_.trainerServicesChanged();
+                tradeSkillsChanged();
+                list();
+            };
+            if (now.maxValue != was.maxValue) watched.push_back(most);
             if (now.bonusTemp != was.bonusTemp) watched.push_back([unitEvents, list]() { unitEvents(); list(); });
-            if (now.bonusPerm != was.bonusPerm) watched.push_back([this, list]() { tradeSkillsChanged(); list(); });
+            if (now.bonusPerm != was.bonusPerm) watched.push_back(most);
         };
         for (const uint32_t skillId : slotOrder) {
             const auto oldIt = owner_.playerSkillsRef().find(skillId);

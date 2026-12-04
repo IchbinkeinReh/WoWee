@@ -5694,6 +5694,9 @@ public:
 
     // Trainer
     bool isTrainerWindowOpen() const;
+    /// 0x00596b00: with a trainer open, its services worked out again and
+    /// TRAINER_UPDATE raised (the list restates itself when next read).
+    void trainerServicesChanged();
     const TrainerListData& getTrainerSpells() const;
     void trainSpell(uint32_t spellId);
     void closeTrainer();

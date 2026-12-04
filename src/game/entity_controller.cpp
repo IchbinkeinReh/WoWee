@@ -1695,6 +1695,8 @@ bool EntityController::applyPlayerStatFields(const FlatFieldMap& fields,
                         if (auto* sfx = ac->getUiSoundManager()) sfx->playLootCoinSmall();
                     }
                 }
+                // The trainer's services first (0x00596b00), then event 0xa3.
+                if (owner_.isTrainerWindowOpen()) pendingEvents_.emit("TRAINER_UPDATE", {});
                 pendingEvents_.emit("PLAYER_MONEY", {});
             }
         }

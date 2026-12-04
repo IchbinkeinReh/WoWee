@@ -9623,16 +9623,14 @@ void InventoryHandler::emitAllOtherPlayerEquipment() {
 // ============================================================
 
 void InventoryHandler::handleTrainerBuySucceeded(network::Packet& packet) {
+    // Read and dropped: 12340 has no handler for this opcode at all. The
+    // spell's own SMSG_LEARNED_SPELL puts it in the book, says SPELLS_CHANGED
+    // and the line, and works the trainer's services out again with
+    // TRAINER_UPDATE (0x006e7b00 -> 0x00596b00); the coins' field says it for
+    // the price (0x006da070). This added the spell and raised both events a
+    // second time.
     /*uint64_t guid =*/ packet.readUInt64();
-    uint32_t spellId = packet.readUInt32();
-    if (owner_.getSpellHandler() && !owner_.getSpellHandler()->hasKnownSpell(spellId)) {
-        owner_.getSpellHandler()->addKnownSpell(spellId);
-    }
-    // No line: the real client has no handler for this opcode at all - the
-    // spell's own SMSG_LEARNED_SPELL is what says it was learned. This
-    // printed "You have learned X." in English beside it.
-    owner_.fireAddonEvent("TRAINER_UPDATE", {});
-    owner_.fireAddonEvent("SPELLS_CHANGED", {});
+    /*uint32_t spellId =*/ packet.readUInt32();
 }
 
 void InventoryHandler::handleTrainerBuyFailed(network::Packet& packet) {

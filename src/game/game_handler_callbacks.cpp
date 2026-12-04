@@ -2062,6 +2062,15 @@ float GameHandler::getAuctionSearchDelay() const {
 bool GameHandler::isTrainerWindowOpen() const {
     return inventoryHandler_ ? inventoryHandler_->isTrainerWindowOpen() : trainerWindowOpen_;
 }
+void GameHandler::trainerServicesChanged() {
+    // 0x00596b00 does nothing without a trainer (0x00c0e490 / 0x00c0e494);
+    // else each service's state again, the list filtered again (0x00594ba0)
+    // and event 0x127. Raised by a spell learned (0x006e7b00, param_4) or
+    // removed (0x006e71d0, param_3 0), a rank superceded (0x006e7e00), the
+    // money (0x006da070), a skill's value (0x006da4a0) or most / permanent
+    // bonus (0x006cddb0) and the pet's spells (0x005d6b90).
+    if (isTrainerWindowOpen()) fireAddonEvent("TRAINER_UPDATE", {});
+}
 const TrainerListData& GameHandler::getTrainerSpells() const {
     if (inventoryHandler_) return inventoryHandler_->getTrainerSpells();
     // inventoryHandler_ is always constructed; this is the empty answer for the
