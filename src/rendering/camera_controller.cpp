@@ -203,8 +203,26 @@ glm::vec3 CameraController::portMove(const glm::vec3& from, const glm::vec3& wan
             collision::startSwimJump(m);
             jumped = true;
         } else if (len > 1e-6f) {
+            const collision::Mover before = m;
             jumped = collision::swimFlyStep(m, ms, len, disp / len, sweeper, m.swimming ? &liquid : nullptr,
                                             gravityDisabled_, portAscending_);
+            // WOWEE_FLOOR_DEBUG: the step as it went, written out with the
+            // faces round it if the swim stops after it (T634).
+            static const bool kSwimStepDebug = [] {
+                const char* v = std::getenv("WOWEE_FLOOR_DEBUG");
+                return v && v[0] && v[0] != '0';
+            }();
+            if (kSwimStepDebug && before.swimming) {
+                const glm::vec3 d = disp / len;
+                std::ostringstream s;
+                s.precision(9);
+                s << "from (" << before.pos.x << ", " << before.pos.y << ", " << before.pos.z << ") dir (" << d.x
+                  << ", " << d.y << ", " << d.z << ") dist " << len << " ms " << ms << " ascending "
+                  << portAscending_ << " gravityOff " << gravityDisabled_ << " r " << before.halfWidth << " h "
+                  << before.height << " stepH " << before.stepHeight << " -> (" << m.pos.x << ", " << m.pos.y
+                  << ", " << m.pos.z << ") jumped " << jumped << " falling " << m.falling;
+                portSwimStepDebug_ = s.str();
+            }
         }
         if (jumped) {
             how = "swimjump";
@@ -760,6 +778,32 @@ glm::vec3 CameraController::moveFollowedCharacter(float /*deltaTime*/, FrameInpu
                      << " keys " << f.nowForward << f.nowBackward << f.nowStrafeLeft << f.nowStrafeRight
                      << " up " << wasAscending_;
                 LOG_WARNING(line.str());
+                // A swim that stopped: the swim step before it and every
+                // solid and liquid face round it, to run both again offline.
+                // A few a session.
+                static int swimDumps = 0;
+                if (!portMover_.swimming && swimDumps < 4 && !portSwimStepDebug_.empty()) {
+                    ++swimDumps;
+                    LOG_WARNING("SWIM DUMP ", swimDumps, ": last step ", portSwimStepDebug_, " pitch ", swimPitchDeg_);
+                    const glm::vec3 c = portMover_.pos;
+                    const glm::vec3 lo = c - glm::vec3(2.0f, 2.0f, 2.0f);
+                    const glm::vec3 hi = c + glm::vec3(2.0f, 2.0f, portMover_.height + 2.0f);
+                    std::vector<collision::Facet> faces;
+                    gatherPortFacets(lo, hi, faces);
+                    const size_t solidCount = faces.size();
+                    if (waterRenderer) waterRenderer->gatherLiquidFacets(lo, hi, faces);
+                    for (size_t i = 0; i < faces.size(); ++i) {
+                        const auto& fc = faces[i];
+                        std::ostringstream fl;
+                        fl.precision(9);
+                        fl << "SWIM DUMP " << swimDumps << (i < solidCount ? " face " : " liquid ") << i << " kind "
+                           << static_cast<int>(fc.kind) << " owner " << fc.owner << " mopy "
+                           << static_cast<int>(fc.mopy) << " n (" << fc.n.x << ", " << fc.n.y << ", " << fc.n.z
+                           << ")";
+                        for (const auto& v : fc.v) fl << " (" << v.x << ", " << v.y << ", " << v.z << ")";
+                        LOG_WARNING(fl.str());
+                    }
+                }
             }
         }
         const bool inWater = portMover_.swimming;

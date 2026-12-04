@@ -19,6 +19,7 @@
 #include <functional>
 #include <cmath>
 #include <optional>
+#include <string>
 
 namespace wowee {
 namespace rendering {
@@ -774,6 +775,9 @@ private:
     bool portLastOutValid_ = false;
     bool portBlocked_ = false;
     collision::StepUpTrace portStepTrace_;
+    /// WOWEE_FLOOR_DEBUG only: the last swim step's mover, move and outcome,
+    /// written out with the faces round it when the swim stops (T634).
+    std::string portSwimStepDebug_;
     /// The unit rising (+0x44 0x400000) while it swims or flies: jump held.
     bool portAscending_ = false;
     /// The unit moving along (+0x44 & 0xf: forward, back or sideways) this
