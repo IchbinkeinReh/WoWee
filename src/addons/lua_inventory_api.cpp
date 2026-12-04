@@ -3540,8 +3540,10 @@ static int lua_UseContainerItem(lua_State* L) {
     const uint8_t wireBag = containerWireBag(bag);
 
     if (gh->isMailComposeOpen()) {
-        if (bag == 0) gh->attachItemFromBackpack(slot - 1);
-        else          gh->attachItemFromBag(bag - 1, slot - 1);
+        const bool attached = (bag == 0) ? gh->attachItemFromBackpack(slot - 1)
+                                         : gh->attachItemFromBag(bag - 1, slot - 1);
+        // Into the letter, the item's put-down (0x0056fff0 :13754).
+        if (attached) playItemPutDownSound(L, itemSlot->item.itemId, itemSlot->item.wrapped);
         return 0;
     }
 
@@ -3619,8 +3621,13 @@ static int lua_UseContainerItem(lua_State* L) {
         } else if (!mine[6].occupied) {
             tradeSlot = 6;
         }
-        if (tradeSlot >= 0)
+        if (tradeSlot >= 0) {
+            // Offered, the item's put-down (0x005877b0 :5297) - not for a bag
+            // the offer refuses.
+            const bool refused = inv && inv->tradeBagRefusal(wireBag, static_cast<uint8_t>(wireSlot)) != nullptr;
             gh->setTradeItem(static_cast<uint8_t>(tradeSlot), wireBag, static_cast<uint8_t>(wireSlot));
+            if (!refused) playItemPutDownSound(L, itemSlot->item.itemId, itemSlot->item.wrapped);
+        }
         return 0;
     }
 

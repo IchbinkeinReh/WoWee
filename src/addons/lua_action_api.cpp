@@ -354,11 +354,12 @@ static std::string equipmentSetIcon(const game::EquipmentSetInfo* set);
 /// plays INTERFACESOUND_CURSORGRABOBJECT just after it sets the cursor kind
 /// (0x00520960:426, 0x00520a80:505, 0x00520be0:527, 0x00520c60:566,
 /// 0x00520dc0:614), and ClearCursor plays the sound of the kind it is putting
-/// down in its switch over that kind (0x00519280: the item kinds at :7790 and
-/// the shared tail at :7818 ask INTERFACESOUND_CURSORDROPOBJECT, while the
-/// money cursor asks LOOTWINDOWCOINSOUND at :7771 instead - the same row its
-/// pickup asks at 00520000.c:360, the coin being a different sound on both
-/// sides; the kind that hands an item back to the world, 1, plays nothing).
+/// down in its switch over that kind (0x00519280: the item kinds 5, 6, 7 and 9
+/// at :7790 and the shared tail at :7818 ask INTERFACESOUND_CURSORDROPOBJECT,
+/// while the money cursor asks LOOTWINDOWCOINSOUND at :7771 instead - the same
+/// row its pickup asks at 00520000.c:360, the coin being a different sound on
+/// both sides; a bag or paperdoll item, kind 1, and a guild bank item, kind
+/// 0xb, play only the item's own put-down, :7761 and :7810).
 /// All three names are rows of SoundEntries.dbc, which is how they are asked
 /// here too.
 /// The display of the item on the cursor, for its sound as it is put down.
@@ -388,14 +389,17 @@ static void askCursorSound(lua_State* L, CursorType type, bool pickedUp) {
     if (cursorHoldsItem(type)) {
         // An item makes its own sound (0x004d0090): picked up, its
         // ItemGroupSounds' first - played where the item is known
-        // (cursorItemPickedUp) - and nothing more; put down, its second and
-        // then the drop (0x00519280 cases 5, 6, 7, 9 and 0xb).
+        // (cursorItemPickedUp) - and nothing more; put down, its second, then
+        // the drop for a merchant's item and the ammunition (0x00519280 cases
+        // 5, 6, 7 and 9) but not for a bag item (case 1, 0x004d0020(1) alone)
+        // or a guild bank item (case 0xb, 0x004d0090(1) alone).
         if (pickedUp) return;
         if (s_cursorItemWrapped) sfx->playByName("(DONOTRENAME)WrappedItemDrop");
         else if (s_cursorItemDisplay != 0) sfx->playItemSound(s_cursorItemDisplay, 1);
         s_cursorItemDisplay = 0;
         s_cursorItemWrapped = false;
-        sfx->playByName("INTERFACESOUND_CURSORDROPOBJECT");
+        if (type != CursorType::ITEM && type != CursorType::GUILDBANK)
+            sfx->playByName("INTERFACESOUND_CURSORDROPOBJECT");
         return;
     }
     sfx->playByName(pickedUp ? "INTERFACESOUND_CURSORGRABOBJECT"
@@ -422,6 +426,18 @@ static void cursorItemPickedUp(lua_State* L, uint32_t itemId, bool wrapped = fal
     if (!sfx) return;
     if (wrapped) sfx->playByName("(DONOTRENAME)WrappedItemPickup");
     else if (s_cursorItemDisplay != 0) sfx->playItemSound(s_cursorItemDisplay, 0);
+}
+
+void playItemPutDownSound(lua_State* L, uint32_t itemId, bool wrapped) {
+    auto* sfx = cursorSounds(L);
+    if (!sfx) return;
+    if (wrapped) {
+        sfx->playByName("(DONOTRENAME)WrappedItemDrop");
+        return;
+    }
+    auto* gh = getGameHandler(L);
+    const auto* info = gh && itemId != 0 ? gh->getItemInfo(itemId) : nullptr;
+    if (info && info->displayInfoId != 0) sfx->playItemSound(info->displayInfoId, 1);
 }
 
 static void setCursorType(lua_State* L, CursorType type) {
@@ -3941,6 +3957,7 @@ static int lua_ClickTradeButton(lua_State* L) {
     // 255 with an absolute slot, or a worn bag's equipment slot with a 0-based
     // index inside it. The server finds no item at the slot it was given and
     // answers TRADE_STATUS_TRADE_CANCELED, so offering an item ended the trade.
+    const auto& myTradeRows = gh->getMyTradeSlots();
     if (rightButton) {
         // A right click takes the offered item back and asks nothing of what the
         // cursor holds: the second leg reads the slot, clears it (0x007041a0,
@@ -3959,7 +3976,15 @@ static int lua_ClickTradeButton(lua_State* L) {
         // server's move to make here, and there is no core to compare against:
         // WOWEE_SERVER_SRC is unset, so which core answers which verb stays
         // unobserved either way.
+        //
+        // The item back in its bag sounds as one put down (0x005879d0 :5438,
+        // 0x004d0020(1)) - for a row this client knows to hold one.
+        // (Read before the clear empties the row.)
+        const uint32_t heldEntry = myTradeRows[static_cast<size_t>(i - 1)].occupied
+                                       ? myTradeRows[static_cast<size_t>(i - 1)].itemId : 0u;
+        const bool heldWrapped = myTradeRows[static_cast<size_t>(i - 1)].wrapped != 0;
         gh->clearTradeItem(static_cast<uint8_t>(i - 1));
+        if (heldEntry != 0) playItemPutDownSound(L, heldEntry, heldWrapped);
         return 0;
     }
     if (s_cursorType == CursorType::ITEM && s_cursorBag >= 0 &&

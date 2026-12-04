@@ -1777,6 +1777,9 @@ void pickupSplitFromContainer(lua_State* L, game::GameHandler* gh,
 uint32_t cursorSplitCount();
 /// The merchant row the cursor holds (cursor type 5, from one), 0 for none.
 int cursorMerchantIndex();
+/// An item's put-down sound where the client plays it without the cursor
+/// (0x004d0020(1)): its ItemGroupSounds' second, or the wrapped gift's drop.
+void playItemPutDownSound(lua_State* L, uint32_t itemId, bool wrapped);
 
 
 /// The quest at a quest log index, or null when that row is a zone header or
