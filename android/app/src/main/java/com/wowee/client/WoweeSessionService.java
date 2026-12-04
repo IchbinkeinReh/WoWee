@@ -24,8 +24,7 @@ import android.os.IBinder;
  * for that.
  *
  * WoweeActivity starts it while it is in the foreground, which is the only time
- * Android allows, and stops it when the activity goes away. DataFolderActivity
- * never starts it: there is no session before the client runs.
+ * Android allows, and stops it when the activity goes away.
  */
 public class WoweeSessionService extends Service {
 

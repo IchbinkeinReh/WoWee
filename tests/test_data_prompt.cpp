@@ -1,9 +1,9 @@
 // When the client asks where the game data is (core/data_prompt.hpp).
 //
-// iOS showed no data-folder prompt at all: Android asks in DataFolderActivity
-// before the native client starts, iOS has no screen in front of the client,
-// and the client's own chooser was compiled out on every phone. These pin the
-// decisions the iOS screen is driven by, on a machine that cannot build iOS.
+// The phones (iOS, and Android since its pre-launch Java screen was removed on
+// 2026-12-04) have no screen in front of the client: the client's own "Game
+// data" screen asks. These pin the decisions it is driven by, on a machine
+// that cannot build for either phone.
 
 #include <catch2/catch_amalgamated.hpp>
 
@@ -37,41 +37,33 @@ struct Sandbox {
 
 }  // namespace
 
-TEST_CASE("iOS without data asks; with data it does not", "[data_prompt]") {
-    // iOS: no pre-launch mask, no asset builder.
-    CHECK(dataPromptAtStartup(false, false, false, "", false, false) == DataPrompt::NoData);
-    CHECK(dataPromptAtStartup(false, false, true, "", false, false) == DataPrompt::None);
-}
-
-TEST_CASE("Android never asks in the client: its activity did", "[data_prompt]") {
-    CHECK(dataPromptAtStartup(true, false, false, "", false, false) == DataPrompt::None);
-    CHECK(dataPromptAtStartup(true, false, false, "/sdcard/gone", false, false) == DataPrompt::None);
+TEST_CASE("A phone without data asks; with data it does not", "[data_prompt]") {
+    // iOS and Android: no asset builder.
+    CHECK(dataPromptAtStartup(false, false, "", false, false) == DataPrompt::NoData);
+    CHECK(dataPromptAtStartup(false, true, "", false, false) == DataPrompt::None);
 }
 
 TEST_CASE("A build with the asset builder shows that instead", "[data_prompt]") {
-    CHECK(dataPromptAtStartup(false, true, false, "", false, false) == DataPrompt::None);
+    CHECK(dataPromptAtStartup(true, false, "", false, false) == DataPrompt::None);
 }
 
 TEST_CASE("A chosen folder that has gone is said so", "[data_prompt]") {
-    CHECK(dataPromptAtStartup(false, false, false, "/x/gone", false, false) ==
-          DataPrompt::ChosenFolderGone);
+    CHECK(dataPromptAtStartup(false, false, "/x/gone", false, false) == DataPrompt::ChosenFolderGone);
     // Gone, but the default search found data anyway: no prompt.
-    CHECK(dataPromptAtStartup(false, false, true, "/x/here", true, false) == DataPrompt::None);
-    CHECK(dataPromptAtStartup(false, false, false, "/x/here", true, false) == DataPrompt::NoData);
+    CHECK(dataPromptAtStartup(false, true, "/x/here", true, false) == DataPrompt::None);
+    CHECK(dataPromptAtStartup(false, false, "/x/here", true, false) == DataPrompt::NoData);
 }
 
 TEST_CASE("A streaming server that did not start is said, on every platform", "[data_prompt]") {
-    // iOS: the screen came back after every restart with the server's fields
-    // filled in and nothing said. Android's activity let the server through,
-    // so the client opened a login with no data. A desktop's asset builder
-    // has no fields for a server. All three show the data screen and why.
-    CHECK(dataPromptAtStartup(false, false, false, "", false, true) == DataPrompt::StreamFailed);
-    CHECK(dataPromptAtStartup(true, false, false, "", false, true) == DataPrompt::StreamFailed);
-    CHECK(dataPromptAtStartup(false, true, false, "", false, true) == DataPrompt::StreamFailed);
+    // The phones: the screen came back after every restart with the server's
+    // fields filled in and nothing said. A desktop's asset builder has no
+    // fields for a server. Both show the data screen and why.
+    CHECK(dataPromptAtStartup(false, false, "", false, true) == DataPrompt::StreamFailed);
+    CHECK(dataPromptAtStartup(true, false, "", false, true) == DataPrompt::StreamFailed);
     // Even with a folder that holds data: the player chose the server.
-    CHECK(dataPromptAtStartup(false, false, true, "/x/here", true, true) == DataPrompt::StreamFailed);
+    CHECK(dataPromptAtStartup(false, true, "/x/here", true, true) == DataPrompt::StreamFailed);
     // Started: the streamed archives are the data, as any other.
-    CHECK(dataPromptAtStartup(false, false, true, "", false, false) == DataPrompt::None);
+    CHECK(dataPromptAtStartup(false, true, "", false, false) == DataPrompt::None);
 }
 
 TEST_CASE("Which starts stream", "[data_prompt]") {
@@ -113,14 +105,6 @@ TEST_CASE("What the screen says when streaming failed", "[data_prompt]") {
     const StreamFailureView bare = describeStreamFailure("", "");
     CHECK(bare.body.find("the server") != std::string::npos);
     CHECK(bare.body.find("no reason was given") != std::string::npos);
-}
-
-TEST_CASE("The platform's own pre-launch flag", "[data_prompt]") {
-#if defined(__ANDROID__)
-    CHECK(kPreLaunchDataMask);
-#else
-    CHECK_FALSE(kPreLaunchDataMask);
-#endif
 }
 
 TEST_CASE("A picked folder stands for itself or its Data folder", "[data_prompt]") {

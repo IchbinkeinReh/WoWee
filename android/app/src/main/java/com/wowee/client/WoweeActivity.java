@@ -1,8 +1,10 @@
 package com.wowee.client;
 
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
+import android.os.Environment;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
@@ -29,13 +31,25 @@ import org.libsdl.app.SDLActivity;
  * runs. The layout under it is the layout of a desktop install: assets/ beside
  * Data/.
  *
- * The game data is not under this root: it is extracted from the player's own
- * WoW install on a PC and copied to a folder they choose, /sdcard/wowee by
- * default (see DataFolderActivity). Nothing here downloads or ships game data.
+ * The game data is extracted from the player's own WoW install on a PC and
+ * copied into the app's own folder on the shared storage (root/Data, which a
+ * PC reaches over USB as Android/data/com.wowee.client/files/Data), or
+ * streamed from a server. Nothing here downloads or ships game data. Where
+ * there is none, the client's own "Game data" screen says where it goes and
+ * takes a streaming server (src/ui/data_folder_screen.cpp) - the app is the
+ * native client from its first frame, as on iOS.
  */
 public class WoweeActivity extends SDLActivity {
 
     private static final String TAG = "Wowee";
+
+    // Kept in the app's preferences: the streaming server (written into the
+    // client's config before every start), and a folder chosen with the
+    // pre-launch screen older builds had.
+    private static final String PREFS = "wowee";
+    private static final String KEY_DATA_PATH = "dataPath";
+    private static final String KEY_STREAM_URL = "streamUrl";
+    private static final String KEY_STREAM_KEY = "streamKey";
 
     /** SDLActivity loads these in order; libwowee.so provides SDL_main. */
     @Override
@@ -65,14 +79,14 @@ public class WoweeActivity extends SDLActivity {
             Log.e(TAG, "could not unpack packaged assets", e);
         }
 
-        // The game data is in the folder DataFolderActivity settled on, not
-        // under root: root goes with the app on uninstall, and the data is
-        // gigabytes the player copied in. The packaged Data/ above stays here;
-        // the client copies its expansion tables across into this one itself.
-        File data = DataFolderActivity.dataDir(this);
-        if (!DataFolderActivity.hasGameData(data)) {
+        // The game data: root/Data beside the packaged files, as a desktop
+        // install has it - or a folder an older build's pre-launch screen
+        // chose, while it still holds data that can be read. With none the
+        // client shows its "Game data" screen.
+        File data = dataDir(root);
+        if (!hasGameData(data)) {
             Log.w(TAG, "no game data in " + data.getAbsolutePath()
-                    + " - extract it from a WoW install and copy it here.");
+                    + " - copy an extraction here, or choose a streaming server in the client.");
         }
 
         // Warnings only by default, as on desktop. `adb shell setprop
@@ -189,20 +203,56 @@ public class WoweeActivity extends SDLActivity {
     }
 
     /**
-     * The streaming server chosen in DataFolderActivity, where the client
-     * reads it (core::getDataStream): config/data_stream.txt, the address on
-     * the first line and the key on the second, in the app's own storage.
-     * Removed when no server is chosen, so the folder is read again.
+     * The directory the client reads as its Data. A folder chosen with an
+     * older build's pre-launch screen (or its default, /sdcard/wowee), or the
+     * Data folder inside it, while it holds game data the app can still read
+     * - all-files access granted then is kept. Else root/Data, the app's own,
+     * which needs no permission.
+     */
+    private File dataDir(File root) {
+        String chosen = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_DATA_PATH, null);
+        File earlier = (chosen == null || chosen.isEmpty())
+                ? new File(Environment.getExternalStorageDirectory(), "wowee")
+                : new File(chosen);
+        if (hasGameData(earlier)) return earlier;
+        File inner = new File(earlier, "Data");
+        if (hasGameData(inner)) return inner;
+        File own = new File(root, "Data");
+        own.mkdirs();
+        return own;
+    }
+
+    /**
+     * A manifest at the top, or under expansions/<id>/ - which is where
+     * extract_assets.sh and the asset builder put one.
+     */
+    private static boolean hasGameData(File dir) {
+        if (new File(dir, "manifest.json").isFile()) return true;
+        File[] expansions = new File(dir, "expansions").listFiles();
+        if (expansions == null) return false;
+        for (File e : expansions) {
+            if (new File(e, "manifest.json").isFile()) return true;
+        }
+        return false;
+    }
+
+    /**
+     * The streaming server, where the client reads it (core::getDataStream):
+     * config/data_stream.txt, the address on the first line and the key on
+     * the second, in the app's own storage. Removed when no server is kept,
+     * so the folder is read again. The key is never logged.
      */
     private void writeStreamChoice(File config) {
         File file = new File(config, "data_stream.txt");
-        String url = DataFolderActivity.streamUrl(this);
-        if (url == null) {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String url = prefs.getString(KEY_STREAM_URL, null);
+        if (url == null || url.isEmpty()) {
             if (file.exists() && !file.delete()) Log.w(TAG, "could not remove " + file);
             return;
         }
-        try (java.io.FileOutputStream out = new java.io.FileOutputStream(file)) {
-            out.write((url + "\n" + DataFolderActivity.streamKey(this) + "\n")
+        String key = prefs.getString(KEY_STREAM_KEY, null);
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write((url + "\n" + (key == null ? "" : key) + "\n")
                     .getBytes(java.nio.charset.StandardCharsets.UTF_8));
         } catch (IOException e) {
             Log.e(TAG, "could not write " + file, e);
@@ -212,16 +262,22 @@ public class WoweeActivity extends SDLActivity {
     }
 
     /**
-     * A streaming server chosen on the client's own data screen, which the
-     * client shows when the server it was started with could not be reached
-     * (src/ui/data_folder_screen.cpp, through JNI). The client writes its own
-     * config file; this keeps the same server where DataFolderActivity keeps
-     * it, or the next start's writeStreamChoice would put the old one back.
-     * An empty address forgets the server.
+     * A streaming server chosen on the client's own "Game data" screen
+     * (src/ui/data_folder_screen.cpp keepStream, through JNI). The client
+     * writes its own config file; this keeps the same server in the
+     * preferences, or the next start's writeStreamChoice would put an older
+     * one back. An empty address forgets the server. Committed rather than
+     * applied: the process may be closed right after.
      */
     @SuppressWarnings("unused")
     public void keepStreamChoice(String url, String key) {
-        DataFolderActivity.keepStream(this, url, key);
+        SharedPreferences.Editor e = getSharedPreferences(PREFS, MODE_PRIVATE).edit();
+        if (url == null || url.isEmpty()) {
+            e.remove(KEY_STREAM_URL).remove(KEY_STREAM_KEY);
+        } else {
+            e.putString(KEY_STREAM_URL, url).putString(KEY_STREAM_KEY, key == null ? "" : key);
+        }
+        e.commit();
     }
 
     private void setEnv(String name, String value) {

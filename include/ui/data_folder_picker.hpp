@@ -21,8 +21,9 @@ namespace wowee::ui {
 ///
 /// The dialog answers on whatever thread the platform likes, so the answer is
 /// handed over under a lock and acted on in poll(), on the main thread.
-/// Android chooses its folder before the client starts (DataFolderActivity),
-/// so there this does nothing. iOS has no folder dialog in SDL: the system's
+/// Android has no picker here (canChoose() is false): the client opens its
+/// files by path, which a picked document tree does not give it, so the data
+/// goes into the app's own folder instead. iOS has no folder dialog in SDL: the system's
 /// document picker is shown instead (data_folder_picker_ios.mm), and since an
 /// iOS app may open a folder outside its own only through the bookmark the
 /// picker grants, that bookmark is kept beside the path
@@ -48,6 +49,14 @@ public:
     [[nodiscard]] static std::string currentFolder();
     /// Whether a folder has been chosen, rather than the default search.
     [[nodiscard]] static bool hasCustomFolder();
+    /// Whether this platform has a folder picker to open at all (not Android).
+    [[nodiscard]] static constexpr bool canChoose() {
+#if defined(__ANDROID__)
+        return false;
+#else
+        return true;
+#endif
+    }
 
 private:
     static void SDLCALL onChosen(void* userdata, const char* const* files, int filter);

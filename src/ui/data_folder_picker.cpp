@@ -45,7 +45,8 @@ bool iosPresentFolderPicker(SDL_Window* window);
 
 void DataFolderPicker::open([[maybe_unused]] SDL_Window* window) {
 #if defined(__ANDROID__)
-    // Chosen before the client starts; see DataFolderActivity.
+    // No picker on Android (canChoose()): the data goes into the app's own
+    // folder, which WoweeActivity names in WOW_DATA_PATH.
     return;
 #elif defined(WOWEE_IOS)
     {

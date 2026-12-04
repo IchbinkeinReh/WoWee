@@ -323,3 +323,12 @@ against `..` and absolute names, and are only moved into place once the whole zi
 wrapper folder in the zip. Cancel, failure, or a process killed mid-unpack (cleaned up on the next
 start) leave nothing behind. A `.wowee-zip-imported` marker records where the data came from.
 It is not a foreground service, so the screen is kept on and the player is told to stay in the app.
+
+**Removed 2026-12-04 (user decision):** that pre-launch screen (`DataFolderActivity`, `ZipImport`)
+would not take a streaming server, and is gone. Android now works as iOS does: the launcher entry
+is `WoweeActivity`, the native client, and with no game data it shows its own "Game data" screen
+(`src/ui/data_folder_screen.cpp`): where the data goes - `Android/data/com.wowee.client/files/Data`,
+reached from a PC over USB, which the app reads without any permission - and a streaming server's
+address and access key, typed with the on-screen keyboard. A folder an older build chose (or
+`/sdcard/wowee`) is still read while it holds data and the all-files access granted then remains.
+There is no folder picker on Android and no zip import any more.

@@ -81,9 +81,9 @@ enum class AppState {
     /// login nobody can get through. Last rather than first because the log
     /// prints these by number, and inserting one renumbers every old line.
     FIRST_RUN,
-    /// No game data and no asset builder in this build (iOS): where the data
-    /// has to go, and a way to choose another folder (ui/data_folder_screen).
-    /// Android asks in DataFolderActivity before the client starts.
+    /// No game data and no asset builder in this build (iOS, Android): where
+    /// the data has to go, a way to choose another folder where there is a
+    /// picker, or a streaming server (ui/data_folder_screen).
     DATA_FOLDER
 };
 

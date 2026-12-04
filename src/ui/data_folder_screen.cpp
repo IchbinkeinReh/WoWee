@@ -35,6 +35,16 @@ const char* platformFolderHelp() {
     return "Copy your extraction into the Wowee folder: in the Files app under On My iPhone "
            "(or iPad) > Wowee, or from a Mac in Finder's device view under Files > Wowee. "
            "Or choose a folder that already holds one.";
+#elif defined(__ANDROID__)
+    // WoweeActivity points WOW_DATA_PATH at the app's own folder on the
+    // shared storage (Android/data/com.wowee.client/files/Data), which a PC
+    // reaches over USB and the app reads without any storage permission.
+    // There is no folder picker on Android: the client opens its files by
+    // path, which a picked document tree cannot give it.
+    return "Copy your extraction (the contents of its Data folder) into that folder: connect "
+           "the phone to a PC by USB, choose file transfer, and open Android > data > "
+           "com.wowee.client > files > Data. Then choose \"Check again\". "
+           "Or stream the game data from a server below.";
 #else
     return "";
 #endif
@@ -52,9 +62,9 @@ std::string trimmed(const char* text) {
 bool keepStream(const core::DataStreamChoice& choice) {
     if (!core::setDataStream(choice)) return false;
 #if defined(__ANDROID__)
-    // Where DataFolderActivity keeps it as well: WoweeActivity writes the
-    // client's file from there before every start, and would put the server
-    // that failed back over this one.
+    // Where WoweeActivity keeps it as well (its preferences): it writes the
+    // client's file from there before every start, and would put an older
+    // server back over this one.
     auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
     auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
     if (env != nullptr && activity != nullptr) {
@@ -162,10 +172,8 @@ void DataFolderScreen::render() {
     ImGui::SetWindowFontScale(scale);
 
     auto& app = core::Application::getInstance();
-    // Android chooses the folder before the client starts (DataFolderActivity),
-    // and shows this screen only when the server it was given did not answer:
-    // the server's part alone, then.
-    if (!core::kPreLaunchDataMask) {
+    // The folder: where it is, whether it holds data, what to do about it.
+    {
         const core::DataFolderView view = core::describeDataFolder(
             folder_, DataFolderPicker::hasCustomFolder(), found_, app.getDataPrompt(),
             platformFolderHelp());
@@ -175,13 +183,15 @@ void DataFolderScreen::render() {
         ImGui::Spacing();
 
         if (ImGui::Button("Check again")) recheck();
-        ImGui::SameLine();
-        ImGui::BeginDisabled(picker.isOpen());
-        if (ImGui::Button(picker.isOpen() ? "Choosing..." : "Choose folder...")) {
-            auto* window = app.getWindow();
-            picker.open(window ? window->getSDLWindow() : nullptr);
+        if (DataFolderPicker::canChoose()) {
+            ImGui::SameLine();
+            ImGui::BeginDisabled(picker.isOpen());
+            if (ImGui::Button(picker.isOpen() ? "Choosing..." : "Choose folder...")) {
+                auto* window = app.getWindow();
+                picker.open(window ? window->getSDLWindow() : nullptr);
+            }
+            ImGui::EndDisabled();
         }
-        ImGui::EndDisabled();
         if (view.offerDefault) {
             ImGui::SameLine();
             if (ImGui::Button("Use the default folder")) {
@@ -202,14 +212,10 @@ void DataFolderScreen::render() {
         std::snprintf(streamKey_, sizeof(streamKey_), "%s", kept.key.c_str());
         streamLoaded_ = true;
     }
-    if (core::kPreLaunchDataMask) {
-        ImGui::TextWrapped("The game data is streamed from a server:");
-    } else {
-        ImGui::Spacing();
-        ImGui::Separator();
-        ImGui::Spacing();
-        ImGui::TextWrapped("Or stream the game data from a server:");
-    }
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+    ImGui::TextWrapped("Or stream the game data from a server:");
     const core::Application::StreamStart starting = app.getStreamStart();
     const bool busy = starting != core::Application::StreamStart::Idle;
     ImGui::BeginDisabled(busy);
@@ -246,9 +252,7 @@ void DataFolderScreen::render() {
             keepStream({});
             streamUrl_[0] = '\0';
             streamKey_[0] = '\0';
-            streamMessage_ = core::kPreLaunchDataMask
-                                 ? "Close WoWee and open it again to choose a folder."
-                                 : "The game data will be read from the folder again when WoWee next starts.";
+            streamMessage_ = "The game data will be read from the folder again when WoWee next starts.";
         }
     }
     ImGui::EndDisabled();

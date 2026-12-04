@@ -1245,9 +1245,9 @@ void Application::openGameData(const std::string& dataPath, bool atStartup) {
         }
 #endif
     }
-    // Without the asset builder (iOS, which has no screen of its own in front
-    // of the client the way Android has DataFolderActivity) the client asks
-    // where the data is instead of opening a login nobody can get through.
+    // Without the asset builder (the phones, which have no screen of their own
+    // in front of the client) the client asks where the data is instead of
+    // opening a login nobody can get through.
     {
 #ifdef WOWEE_HAVE_ASSET_PANEL
         // WOWEE_DIAG_NO_BUILDER=1: act as a build without the asset builder,
@@ -1260,8 +1260,7 @@ void Application::openGameData(const std::string& dataPath, bool atStartup) {
         const std::string chosen = core::getCustomDataRoot();
         std::error_code chosenEc;
         const bool chosenPresent = !chosen.empty() && std::filesystem::is_directory(chosen, chosenEc);
-        dataPrompt_ = core::dataPromptAtStartup(core::kPreLaunchDataMask, builder,
-                                                mpqData || assetInventory_.anyUsable(), chosen,
+        dataPrompt_ = core::dataPromptAtStartup(builder, mpqData || assetInventory_.anyUsable(), chosen,
                                                 chosenPresent, streamChosen_ && !streamError_.empty());
         if (dataPrompt_ != core::DataPrompt::None && atStartup) {
             state = AppState::DATA_FOLDER;

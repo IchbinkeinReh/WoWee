@@ -4,13 +4,12 @@
  * data_prompt.hpp - when the client has to ask where the game data is, and
  * what it says while it asks.
  *
- * Android asks before the client starts: DataFolderActivity is a Java screen
- * in front of the native code, shown while the chosen folder holds no data.
- * iOS has no such screen - the app is the native client from its first frame -
- * and the client's own way to choose a folder was compiled out on every
- * phone (WOWEE_MOBILE), on the assumption that the phone had already asked.
- * So an iPhone with nothing in its Documents folder went straight to a login
- * screen that could not work, and never said where the data had to go.
+ * The phones have no screen in front of the client: the app is the native
+ * client from its first frame, on iOS and (since 2026-12-04, when Android's
+ * own Java pre-launch screen was removed - it would not take a streaming
+ * server) on Android too. So the client asks itself, on its "Game data"
+ * screen: where the folder is and what to do about it, or which streaming
+ * server to read.
  *
  * These are the decisions, free of any window or platform call, so they can be
  * tested on any machine; the screen (ui/data_folder_screen) and startup act on
@@ -24,15 +23,6 @@
 
 namespace wowee {
 namespace core {
-
-/// Whether this build has a screen in front of the client that chooses the
-/// data folder (Android's DataFolderActivity). Where it does, the client never
-/// asks itself.
-#if defined(__ANDROID__)
-inline constexpr bool kPreLaunchDataMask = true;
-#else
-inline constexpr bool kPreLaunchDataMask = false;
-#endif
 
 /// Why the data folder screen is shown at startup, if it is.
 enum class DataPrompt {
@@ -51,8 +41,8 @@ inline bool streamingChosen(const std::string& modeEnv, const std::string& strea
 
 /// What startup does about the data folder.
 ///
-/// `preLaunchMask`: the platform asked already (Android). `dataUsable`: the
-/// client found game data - an extraction or the original archives.
+/// `dataUsable`: the client found game data - an extraction or the original
+/// archives.
 /// `chosenFolder`: the folder the player chose, empty for the default search;
 /// `chosenFolderPresent`: whether that folder exists now.
 ///
@@ -60,16 +50,14 @@ inline bool streamingChosen(const std::string& modeEnv, const std::string& strea
 /// asks the same question with more to offer; it wins over this screen.
 ///
 /// `streamFailed`: a streaming server was chosen and did not start. That wins
-/// over everything: this screen holds the server's fields, Android's activity
-/// let the server through without being able to try it, and the asset
+/// over everything: this screen holds the server's fields, and the asset
 /// builder has nothing to say about a server. Without it the phones came
-/// back to the screen (or, on Android, to a login with no data) with no word
-/// of what had gone wrong.
-inline DataPrompt dataPromptAtStartup(bool preLaunchMask, bool builderAvailable, bool dataUsable,
+/// back to the screen with no word of what had gone wrong.
+inline DataPrompt dataPromptAtStartup(bool builderAvailable, bool dataUsable,
                                       const std::string& chosenFolder,
                                       bool chosenFolderPresent, bool streamFailed) {
     if (streamFailed) return DataPrompt::StreamFailed;
-    if (preLaunchMask || builderAvailable) return DataPrompt::None;
+    if (builderAvailable) return DataPrompt::None;
     if (!chosenFolder.empty() && !chosenFolderPresent) return DataPrompt::ChosenFolderGone;
     if (!dataUsable) return DataPrompt::NoData;
     return DataPrompt::None;

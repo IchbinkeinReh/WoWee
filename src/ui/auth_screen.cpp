@@ -1091,9 +1091,9 @@ void AuthScreen::renderCard(auth::AuthHandler& authHandler, float screenW, float
         // Where the game data is read from, and a way to choose. The heading
         // and the link share a row, and the path wraps under them: the card is
         // already the tallest thing on the screen with this section open.
-        // Android chooses its folder before the client starts; iOS has no
-        // screen before the client, so it chooses here (the system's document
-        // picker, data_folder_picker_ios.mm).
+        // Not on Android, which has no folder picker (its data goes into the
+        // app's own folder; the "Game data" screen says so). iOS chooses here
+        // (the system's document picker, data_folder_picker_ios.mm).
         {
             auto& picker = dataFolderPicker();
             ui_.text(col.at(), "Game data", labelSize, theme.inkSoft);

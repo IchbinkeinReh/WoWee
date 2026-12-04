@@ -2,13 +2,13 @@
 
 /// Where the game data is, asked by the client itself.
 ///
-/// Android asks before the client starts (DataFolderActivity). iOS has nothing
-/// in front of the client, and builds without the asset builder (iOS among
-/// them) had no FIRST_RUN screen either - so with no data the client opened a
-/// login that could not work and never said where the data had to go. This is
-/// the same screen as Android's, drawn by the client: the folder it reads, what
-/// to do to fill it, a way to choose another folder, and a way back to the
-/// default. The decisions are core/data_prompt.hpp's.
+/// The phones (iOS, and Android since its own Java pre-launch screen was
+/// removed on 2026-12-04) have nothing in front of the client, and builds
+/// without the asset builder had no FIRST_RUN screen either - so with no data
+/// the client opened a login that could not work and never said where the data
+/// had to go. This screen says it: the folder it reads, what to do to fill it,
+/// a way to choose another folder where the platform has a picker, and a way
+/// back to the default. The decisions are core/data_prompt.hpp's.
 ///
 /// Or no folder at all: a streaming server's address and access key (the
 /// "streaming" data mode, pipeline/data_stream), kept like the folder choice
