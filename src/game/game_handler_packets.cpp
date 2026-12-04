@@ -192,7 +192,7 @@ std::string GameHandler::mirrorTimerLabel(uint32_t type, uint32_t spellId) {
         if (!spell.empty()) return spell;
     }
     const uint32_t k = type < 3 ? type : 3;
-    return interfaceString(kMirrorTimerLabelKeys[k], k < 3 ? kMirrorTimerLabels[k] : "");
+    return interfaceString(kMirrorTimerLabelKeys[k], nullptr);  // "" where the interface lacks it
 }
 
 // ERR_DIFFICULTY_CHANGE_COOLDOWN_S (0x2ca) with the time left worded by

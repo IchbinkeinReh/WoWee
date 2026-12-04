@@ -3983,12 +3983,12 @@ public:
     // "FATIGUE", which is not one of the four keys mirrortimer.lua defines.
     static constexpr const char* kMirrorTimerNames[3] =
         {"EXHAUSTION", "BREATH", "FEIGNDEATH"};
-    static constexpr const char* kMirrorTimerLabels[3] =
-        {"Exhaustion", "Breath", "Feign Death"};
     /// The interface's own wording of those labels, "<NAME>_LABEL" as
     /// 0x005199a0 builds the key (EXHAUSTION_LABEL, BREATH_LABEL - "Erschöpfung",
-    /// "Atem" on a German client); the English above is only what is left
-    /// without one. Used only when the timer's spell has no name.
+    /// "Atem" on a German client). A key the interface lacks (FEIGNDEATH_LABEL
+    /// and UNKNOWN_LABEL are in 12340's GlobalStrings.lua nowhere - the lava
+    /// timer) leaves the label empty, as FrameScript_GetText (0x00819d40)
+    /// answers "" for it. Used only when the timer's spell has no name.
     static constexpr const char* kMirrorTimerLabelKeys[4] =
         {"EXHAUSTION_LABEL", "BREATH_LABEL", "FEIGNDEATH_LABEL", "UNKNOWN_LABEL"};
 
@@ -5003,7 +5003,11 @@ public:
     }
 
     // UI error frame: prominent on-screen error messages (spell can't be cast, etc.)
+    // Nothing for an empty text: 0x005216f0 raises UI_ERROR_MESSAGE /
+    // UI_INFO_MESSAGE only when the worded line has a first character, so a
+    // game error whose string the interface lacks says nothing at all.
     void addUIError(const std::string& msg) {
+        if (msg.empty()) return;
         fireAddonEvent("UI_ERROR_MESSAGE", {msg});
     }
     /// A script that failed, shown on screen without telling any script about it.
@@ -5025,6 +5029,7 @@ public:
     /// them, and a chat line that raised one beeped on every emote.
     void addScriptError([[maybe_unused]] const std::string& msg) {}
     void addUIInfoMessage(const std::string& msg) {
+        if (msg.empty()) return;
         fireAddonEvent("UI_INFO_MESSAGE", {msg});
     }
     /// SMSG_TRIGGER_MOVIE (0x005235b0): PLAY_MOVIE with the file for this

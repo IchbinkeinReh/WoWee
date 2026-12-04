@@ -5359,8 +5359,8 @@ void registerActionLuaAPI(lua_State* L) {
             if (t.spellId != 0 && gh) label = gh->getSpellName(t.spellId);
             if (label.empty()) {
                 lua_getglobal(L, game::GameHandler::kMirrorTimerLabelKeys[k]);
-                label = lua_isstring(L, -1) ? lua_tostring(L, -1)
-                                            : (k < 3 ? game::GameHandler::kMirrorTimerLabels[k] : "");
+                // "" where the interface has no such string (0x00819d40).
+                label = lua_isstring(L, -1) ? lua_tostring(L, -1) : "";
                 lua_pop(L, 1);
             }
             lua_pushstring(L, k < 3 ? game::GameHandler::kMirrorTimerNames[k] : "UNKNOWN");

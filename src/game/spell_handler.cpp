@@ -284,7 +284,7 @@ std::string castFailureMessage(const GameHandler& owner, uint32_t spellId,
             static constexpr const char* kOutOf[][2] = {
                 {"ERR_OUT_OF_MANA", "Not enough mana"},   {"ERR_OUT_OF_RAGE", "Not enough rage"},
                 {"ERR_OUT_OF_FOCUS", "Not enough focus"}, {"ERR_OUT_OF_ENERGY", "Not enough energy"},
-                {"ERR_NOT_HAPPY_ENOUGH", "Your pet is not happy enough"},
+                {"ERR_NOT_HAPPY_ENOUGH", nullptr},  // row 0x180, not in 12340's GlobalStrings: silent
                 {"ERR_OUT_OF_RUNES", "Not enough runes"}, {"ERR_OUT_OF_RUNIC_POWER", "Not enough runic power"},
             };
             if (powerType == -2) return interfaceString("ERR_OUT_OF_HEALTH", "Not enough health");

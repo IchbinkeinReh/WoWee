@@ -77,18 +77,6 @@ void gameError(GameHandler& gh, ErrTo to, const char* key, const char* enUS,
     showGameError(gh, to, interfaceFormat(key, enUS, args));
 }
 
-/// The same, for a line the interface re-spelled between builds.  The first
-/// name is build 12340's, which is also the row WowError_Strings keys its sound
-/// by, and the ones after it are tried for the words alone: the newer interface
-/// this client installs has some of those lines under another name, and asking
-/// only by the old one prints English where the interface says German.
-void gameError(GameHandler& gh, ErrTo to, std::initializer_list<const char*> keys,
-               const char* enUS) {
-    if (keys.size() == 0) return;
-    gh.playGameErrorSound(*keys.begin());
-    showGameError(gh, to, interfaceStringAny(keys, enUS));
-}
-
 /// A duration in milliseconds as 0x0061a9e0 words it with the
 /// INT_SPELL_DURATION prefix and rounding up: seconds under a minute, then
 /// minutes, hours and days, sixty minutes reading as one hour and twenty-four
@@ -908,9 +896,9 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
                               "You have been removed from a PvP queue because you have been granted a level."); break;
             case 1: gameError(owner_, ErrTo::Error, "ERR_REMOVE_FROM_PVP_QUEUE_XP_GAIN",
                               "You have been removed from a PvP queue because you changed your experience gain settings."); break;
-            case 2: gameError(owner_, ErrTo::Error, {"ERR_REMOVE_FROM_PVP_QUEUE_FACTION_CHANGE",
-                              "ERR_REMOVE_FROM_PVP_QUEUE_FACTION_CHANGE_NONE"},
-                              "You have been removed from a PvP queue because you changed your faction."); break;
+            // Row 0x2a3: 12340's GlobalStrings.lua carries only the _NONE
+            // line, so FrameScript_GetText words this "" and nothing shows.
+            case 2: gameError(owner_, ErrTo::Error, "ERR_REMOVE_FROM_PVP_QUEUE_FACTION_CHANGE", nullptr); break;
             default: break;
         }
     };
@@ -939,15 +927,11 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
                                 "You cannot queue for another battle while queued for a rated arena match"); break;
             case -7:  gameError(owner_, ErrTo::Error, "ERR_BATTLEGROUND_TEAM_LEFT_QUEUE", "Your team has left the arena queue"); break;
             case -8:  gameError(owner_, ErrTo::Error, "ERR_BATTLEGROUND_NOT_IN_BATTLEGROUND", "You can't do that in a battleground."); break;
-            // The one refusal in this family the installed interface has no
-            // line for.  It kept JOIN_FAILED, JOIN_RANGE_INDEX and
-            // JOIN_TIMED_OUT and dropped JOIN_XP_GAIN with the XP gain setting
-            // itself, and 3.3.5's wording for it is GlobalStrings.dbc's, which
-            // is not in the extracted data set - so this literal is what even a
-            // German client reads here, where the other rows in this switch ask
-            // for a global the interface does carry and answer in its language.
-            case -9:  gameError(owner_, ErrTo::Error, "ERR_BATTLEGROUND_JOIN_XP_GAIN",
-                                "Cannot join as a group unless all the members of your party have the same XP gain setting."); break;
+            // Row 0x29c (raised at 0x0054b1c0): the one refusal in this
+            // family 12340's own GlobalStrings.lua has no line for, and
+            // FrameScript_GetText (0x00819d40) is a rawget on _G - so 12340
+            // shows nothing here.
+            case -9:  gameError(owner_, ErrTo::Error, "ERR_BATTLEGROUND_JOIN_XP_GAIN", nullptr); break;
             case -10: gameError(owner_, ErrTo::Error, "ERR_BATTLEGROUND_JOIN_RANGE_INDEX",
                                 "Cannot join the queue unless all members of your party are in the same battleground level range."); break;
             case -11:
