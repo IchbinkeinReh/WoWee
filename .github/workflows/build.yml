@@ -887,6 +887,19 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CMAKE_C_COMPILER_LAUNCHER: ccache
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      # wowee and wowee_vr compile most sources twice, and the global 1500M
+      # evicted this job's cache (8.8 % hits, "1.5 / 1.5 GB" full).
+      CCACHE_MAXSIZE: 3G
+      # Clang and LLD, as build-windows: the two Release links (wowee.exe,
+      # wowee_vr.exe) are ThinLTO on every core rather than GCC's full LTO
+      # through GNU ld on mostly one - each took 7.5 min of this job. The
+      # script passes -fuse-ld from WOWEE_DROPIN_LINKER and checks the
+      # configure came out Clang with ThinLTO. StormLib builds with Clang too;
+      # FFmpeg's configure takes no CC and stays on gcc (its static archives
+      # link fine with LLD).
+      CC: clang
+      CXX: clang++
+      WOWEE_DROPIN_LINKER: lld
     steps:
     - name: Checkout
       uses: actions/checkout@v7
@@ -908,7 +921,11 @@ jobs:
       run: |
         packages=(
           mingw-w64-ucrt-x86_64-cmake
+          # gcc for FFmpeg's configure (and the libstdc++ / winpthread the
+          # static link takes); clang and lld for the client.
           mingw-w64-ucrt-x86_64-gcc
+          mingw-w64-ucrt-x86_64-clang
+          mingw-w64-ucrt-x86_64-lld
           mingw-w64-ucrt-x86_64-ninja
           mingw-w64-ucrt-x86_64-pkgconf
           mingw-w64-ucrt-x86_64-sdl3
@@ -944,8 +961,8 @@ jobs:
       uses: actions/cache/restore@v6
       with:
         path: ${{ github.workspace }}/.ccache
-        key: ccache-windows-dropin-${{ github.sha }}
-        restore-keys: ccache-windows-dropin-
+        key: ccache-windows-dropin-clang-${{ github.sha }}
+        restore-keys: ccache-windows-dropin-clang-
 
     - name: Reset compiler cache statistics
       shell: msys2 {0}
@@ -973,7 +990,7 @@ jobs:
       uses: actions/cache/save@v6
       with:
         path: ${{ github.workspace }}/.ccache
-        key: ccache-windows-dropin-${{ github.sha }}
+        key: ccache-windows-dropin-clang-${{ github.sha }}
 
     - name: Upload drop-in executables
       uses: actions/upload-artifact@v7

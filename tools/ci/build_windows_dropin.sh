@@ -12,6 +12,15 @@
 # Usage (MSYS2 UCRT64 or MINGW64 shell, x86-64, the client's build
 # dependencies, StormLib and GNU make installed):
 #   tools/ci/build_windows_dropin.sh <output dir>
+#
+# The compiler is CMake's choice from CC / CXX. WOWEE_DROPIN_LINKER, when set
+# (CI sets lld with CC=clang, CXX=clang++), is passed as -fuse-ld=<it> for
+# every link; with Clang and LLD the two Release links are ThinLTO, which runs
+# on every core, where GCC's full LTO through GNU ld ran mostly on one. With
+# it set to lld the script also insists the configure came out Clang with
+# ThinLTO, so a build that lost either fails rather than linking slowly.
+# FFmpeg is not affected: its configure takes no compiler from CC and builds
+# with its own default (gcc).
 set -euo pipefail
 
 out=$1
@@ -40,12 +49,26 @@ else
     echo "$ffmpeg_stamp" > "$work/ffmpeg/.wowee-stamp"
 fi
 
+linker=${WOWEE_DROPIN_LINKER:-}
+link_args=()
+if [ -n "$linker" ]; then
+    link_args=(-DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=$linker"
+               -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=$linker"
+               -DCMAKE_MODULE_LINKER_FLAGS="-fuse-ld=$linker")
+fi
 cmake -S "$src" -B "$work/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DWOWEE_STATIC_RUNTIME=ON \
     -DWOWEE_BUILD_TESTS=OFF \
     -DWOWEE_BUILD_VR=ON \
-    -DWOWEE_FFMPEG_ROOT="$work/ffmpeg"
+    -DWOWEE_FFMPEG_ROOT="$work/ffmpeg" \
+    ${link_args[@]+"${link_args[@]}"}
+if [ "$linker" = lld ]; then
+    # The compiler from CC / CXX, the LTO from the LLD flag (CMakeLists.txt,
+    # "LTO: on"): a build that lost either would still pass, only slower.
+    grep -q 'set(CMAKE_CXX_COMPILER_ID "Clang")' "$work"/build/CMakeFiles/*/CMakeCXXCompiler.cmake
+    grep -q -- '-flto=thin' "$work/build/build.ninja"
+fi
 cmake --build "$work/build" --parallel "$(nproc)" --target wowee_dropin wowee_vr_dropin
 
 # Only Windows' own DLLs and the Vulkan loader. Anything else would have to
