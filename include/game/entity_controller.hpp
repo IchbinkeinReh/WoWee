@@ -257,7 +257,10 @@ private:
     /// The player's values block moved a bit whose watcher runs the whole
     /// cast check 0x0053cf10 (taken before the fields are written).
     bool playerCastCheckOwed_ = false;
-    int lastRestState_ = -1;      ///< PLAYER_BYTES_2 byte 3, -1 until seen
+    /// Known items a create block re-sent with their stack, entry or
+    /// enchantments moved: told after the batch's rebuild.
+    std::vector<uint64_t> itemsRemadeChanged_;
+    int lastRestState_ = -1;     ///< PLAYER_BYTES_2 byte 3, -1 until seen
 public:
     [[nodiscard]] int lastRestState() const { return lastRestState_; }
 private:

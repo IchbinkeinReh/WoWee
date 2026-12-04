@@ -2276,6 +2276,16 @@ void EntityController::trackItemOnCreate(const UpdateBlock& block, bool& newItem
             info.temporaryEnchantId != prev.temporaryEnchantId ||
             info.socketEnchantIds  != prev.socketEnchantIds;
         if (itemChanged) newItemCreated = true;
+        // The item's own handlers run for that create as for a values update
+        // (0x00707720 stack, 0x00707f50 enchantments, 0x007078e0 entry): its
+        // bag and UNIT_INVENTORY_CHANGED where 0x005e84c0 finds it, once the
+        // batch has rebuilt the bags (finalizeUpdateObjectBatch) - a drink
+        // from a worn bag is re-sent this way (V891 (b)).
+        if (!isNew && (info.stackCount != prev.stackCount || info.entry != prev.entry ||
+                       info.permanentEnchantId != prev.permanentEnchantId ||
+                       info.temporaryEnchantId != prev.temporaryEnchantId ||
+                       info.socketEnchantIds != prev.socketEnchantIds))
+            itemsRemadeChanged_.push_back(block.guid);
         // The stack count's callback (0x00707720) runs for that create as for
         // a values update: AzerothCore sends a split's or a merge's source
         // with its new count this way, and its move's lock went only with a
@@ -4820,6 +4830,14 @@ void EntityController::finalizeUpdateObjectBatch(bool newItemCreated) {
     // owner_.inventoryRef() so that slot GUIDs updated earlier in the same packet can resolve.
     if (newItemCreated) {
         owner_.rebuildOnlineInventory();
+    }
+    // Known items the batch re-sent with their own fields moved (trackItemOnCreate).
+    if (!itemsRemadeChanged_.empty()) {
+        const auto remade = std::move(itemsRemadeChanged_);
+        itemsRemadeChanged_.clear();
+        if (auto* inventory = owner_.getInventoryHandler())
+            for (const uint64_t guid : remade)
+                if (owner_.onlineItemsRef().count(guid)) inventory->announceItemChanged(guid);
     }
 
     // Late owner_.inventoryRef() base detection once items are known

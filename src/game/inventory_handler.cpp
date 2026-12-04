@@ -3975,7 +3975,9 @@ void InventoryHandler::announceItemChanged(uint64_t itemGuid) {
     // slots show something else (a stack count among them), and 12340's
     // handler says the item's bag once (0x00707720 -> 0x005d7320).
     InventoryChange change = placeOfItem(owner_.inventoryRef(), itemGuid, owner_.getAmmoId());
-    change.dropBagsTold(std::exchange(diffTold_, InventoryChange{}));
+    // Not consumed: several items of one batch follow the same rebuild, which
+    // starts it afresh (rebuildOnlineInventory).
+    change.dropBagsTold(diffTold_);
     if (change.any()) announceInventoryChange(change);
 }
 
