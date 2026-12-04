@@ -13122,6 +13122,55 @@ TEST_CASE("a skill's value moving redraws the player's combat numbers (0x006da4a
     CHECK(ui.is("#seen == 3"));
 }
 
+// Event review f7 (redone after V876 (b)): each of a skill's watched halves
+// that moves makes the skill list again (0x005cd9b0: SKILL_LINES_CHANGED) -
+// the value (0x006da4a0), the most and the permanent bonus (0x006cddb0), the
+// temporary bonus (0x006d1bc0, after UNIT_ATTACK / UNIT_DEFENSE /
+// UNIT_RANGED_ATTACK_POWER) - and only once the new values are stored, so a
+// handler reading the skills inside the event sees the new rank.
+TEST_CASE("each moved half of a skill makes the skill list again, after it is stored (0x005cd9b0)",
+          "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    const auto skill = static_cast<uint16_t>(wowee::game::fieldIndex(UF::PLAYER_SKILL_INFO_START));
+    constexpr uint32_t kDefense = 95;
+    const auto send = [&](uint32_t value, uint32_t max, uint32_t temp, uint32_t perm) {
+        s.receive(UpdateObject().valuesAt(Session::kPlayerGuid,
+                                          {{skill, kDefense},
+                                           {static_cast<uint16_t>(skill + 1), value | (max << 16)},
+                                           {static_cast<uint16_t>(skill + 2), temp | (perm << 16)}}));
+    };
+    send(5, 75, 0, 0);
+    // What the handler holds at the moment the list is said.
+    uint32_t heldAtList = 0;
+    auto& callback = s.handler().addonEventCallbackRef();
+    const auto inner = callback;
+    callback = [&s, &heldAtList, inner](const std::string& event, const std::vector<std::string>& args) {
+        if (event == "SKILL_LINES_CHANGED") {
+            const auto& skills = s.handler().getPlayerSkills();
+            const auto it = skills.find(95u);  // Defense
+            heldAtList = it != skills.end() ? it->second.value : 0;
+        }
+        if (inner) inner(event, args);
+    };
+    ui.run("lines = 0 ranged = 0 local f = CreateFrame('Frame') "
+           "f:RegisterEvent('SKILL_LINES_CHANGED') f:RegisterEvent('UNIT_RANGED_ATTACK_POWER') "
+           "f:SetScript('OnEvent', function(self, event) "
+           "if event == 'SKILL_LINES_CHANGED' then lines = lines + 1 else ranged = ranged + 1 end end)");
+    send(5, 150, 0, 0);  // the most
+    CHECK(ui.is("lines == 1 and ranged == 0"));
+    send(5, 150, 3, 0);  // the temporary bonus
+    CHECK(ui.is("lines == 2 and ranged == 1"));
+    send(5, 150, 3, 2);  // the permanent bonus
+    CHECK(ui.is("lines == 3 and ranged == 1"));
+    send(6, 150, 3, 2);  // the value
+    CHECK(ui.is("lines == 4 and ranged == 2"));
+    CHECK(heldAtList == 6);
+    send(6, 150, 3, 2);  // nothing moved
+    CHECK(ui.is("lines == 4 and ranged == 2"));
+}
+
 // Event review 208: the combat ratings, PLAYER_SHIELD_BLOCK and
 // PLAYER_FIELD_MOD_TARGET_RESISTANCE are each one range for 0x006cddf0:
 // COMBAT_RATING_UPDATE, then the skill list made again (SKILL_LINES_CHANGED),

@@ -9181,6 +9181,7 @@ void SpellHandler::extractSkillFields(const FlatFieldMap& fields) {
     static constexpr int MAX_SKILL_SLOTS = 128;
 
     std::unordered_map<uint32_t, PlayerSkill> newSkills;
+    std::vector<uint32_t> slotOrder;  // the skills as their slots hold them
 
     for (int slot = 0; slot < MAX_SKILL_SLOTS; slot++) {
         uint16_t baseField = PLAYER_SKILL_INFO_START + slot * 3;
@@ -9214,99 +9215,82 @@ void SpellHandler::extractSkillFields(const FlatFieldMap& fields) {
         skill.bonusTemp = bonusTemp;
         skill.bonusPerm = bonusPerm;
         skill.step = static_cast<uint16_t>(raw0 >> 16);
+        if (newSkills.find(skillId) == newSkills.end()) slotOrder.push_back(skillId);
         newSkills[skillId] = skill;
     }
 
-    // 0x006da4a0, each skill's value field moving: a skill newly held (from
-    // nothing) is ERR_SKILL_GAINED_S with its name, one raised is
-    // ERR_SKILL_UP_SI with its name and new value - both CHAT_MSG_SKILL lines
-    // (the table's chat type 26). Only for a skill the race and class have a
-    // SkillRaceClassInfo row for whose flags lack 0x402 (the hidden ones).
-    // Not on the first read, which is the player arriving, not learning.
+    // Each skill's four halves after its id are watched one by one
+    // (0x006e5180, two bytes each from +0x7a4 + 12 * slot), in slot order,
+    // each running when its half moved, a skill gained or lost included:
+    //  - the value, 0x006da4a0: UNIT_ATTACK, UNIT_DEFENSE and
+    //    UNIT_RANGED_ATTACK_POWER for the player (0x006cef40) - a weapon skill
+    //    or Defense rising redraws the character sheet's numbers - the skill
+    //    list made again (0x005cd9b0: SKILL_LINES_CHANGED), the line in chat,
+    //    then the trade skill rows (0x005dd5a0(0): TRADE_SKILL_UPDATE with a
+    //    crafting window open, T446) and MERCHANT_UPDATE while a merchant is
+    //    open (0x005840c0), whose red rows hang on the skills;
+    //  - the most and the permanent bonus, 0x006cddb0: the trade skill rows,
+    //    then the list;
+    //  - the temporary bonus (what gear and buffs add to a weapon skill or
+    //    Defense), 0x006d1bc0: the same three unit events, then the list.
+    // They run once the new values are stored (V876 (b)): GetSkillLineInfo
+    // inside SKILL_LINES_CHANGED answers the new rank. The first read is the
+    // player arriving, not learning: the list is made once and nothing else.
     const bool firstRead = owner_.playerSkillsRef().empty();
-    for (const auto& [skillId, skill] : newSkills) {
-        if (skill.value == 0 || firstRead) continue;
-        auto oldIt = owner_.playerSkillsRef().find(skillId);
-        const uint32_t was = oldIt != owner_.playerSkillsRef().end() ? oldIt->second.value : 0;
-        if (skill.value == was) continue;
-        if (!owner_.skillChangeAnnounced(skillId)) continue;
-        if (was != 0 && skill.value < was) continue;
-
-        const std::string& name = owner_.getSkillName(skillId);
-        const std::string skillName = name.empty() ? ("Skill #" + std::to_string(skillId)) : name;
-        if (was == 0) {
-            owner_.addLocalChatLine(ChatType::SKILL,
-                interfaceFormat("ERR_SKILL_GAINED_S", "You have gained the %s skill.", {skillName}));
-        } else {
-            const std::string format = interfaceString("ERR_SKILL_UP_SI", "Your skill in %s has increased to %d.");
-            owner_.addLocalChatLine(ChatType::SKILL, formatSkillRankUp(format, skillName, skill.value));
-        }
-    }
-
-    // 0x006d1bc0, each skill's temporary bonus moving (what gear and buffs
-    // add to a weapon skill or Defense): UNIT_ATTACK and UNIT_DEFENSE for the
-    // player, whose sheet reads its hit and defense numbers off them.
+    std::vector<std::function<void()>> watched;
     if (!firstRead) {
-        bool bonusMoved = false;
-        for (const auto& [skillId, skill] : newSkills) {
-            auto oldIt = owner_.playerSkillsRef().find(skillId);
-            const uint16_t was = oldIt != owner_.playerSkillsRef().end() ? oldIt->second.bonusTemp : 0;
-            if (skill.bonusTemp != was) { bonusMoved = true; break; }
-        }
-        if (bonusMoved) {
-            owner_.fireAddonEvent("UNIT_ATTACK", {"player"});
-            owner_.fireAddonEvent("UNIT_DEFENSE", {"player"});
-        }
-    }
-    // 0x006da4a0 is the watcher of each skill's value (two bytes at
-    // 0x7a4 + 12 * slot): for a value that moved it first raises UNIT_ATTACK,
-    // UNIT_DEFENSE and UNIT_RANGED_ATTACK_POWER for the player (0x006cef40) -
-    // a weapon skill or Defense rising redraws the character sheet's numbers -
-    // and it ends in MERCHANT_UPDATE while a merchant is open (0x005840c0),
-    // whose red rows hang on the skills. Once for each skill whose value moved,
-    // one gained or lost included.
-    int valuesMoved = 0;
-    if (!firstRead) {
-        for (const auto& [skillId, skill] : newSkills) {
-            const auto oldIt = owner_.playerSkillsRef().find(skillId);
-            if (skill.value != (oldIt != owner_.playerSkillsRef().end() ? oldIt->second.value : 0)) ++valuesMoved;
-        }
-        for (const auto& [skillId, skill] : owner_.playerSkillsRef())
-            if (skill.value != 0 && newSkills.find(skillId) == newSkills.end()) ++valuesMoved;
-        for (int i = 0; i < valuesMoved; ++i) {
+        const PlayerSkill none{};
+        const auto unitEvents = [this]() {
             owner_.fireAddonEvent("UNIT_ATTACK", {"player"});
             owner_.fireAddonEvent("UNIT_DEFENSE", {"player"});
             owner_.fireAddonEvent("UNIT_RANGED_ATTACK_POWER", {"player"});
-        }
-    }
-
-    bool skillsChanged = (newSkills.size() != owner_.playerSkillsRef().size());
-    if (!skillsChanged) {
-        for (const auto& [id, sk] : newSkills) {
-            auto it = owner_.playerSkillsRef().find(id);
-            if (it == owner_.playerSkillsRef().end() || it->second.value != sk.value) {
-                skillsChanged = true;
-                break;
+        };
+        const auto list = [this]() { owner_.fireAddonEvent("SKILL_LINES_CHANGED", {}); };
+        // 0x006da4a0's line: a skill newly held (from nothing) is
+        // ERR_SKILL_GAINED_S with its name, one raised ERR_SKILL_UP_SI with
+        // its name and new value - CHAT_MSG_SKILL lines (chat type 26). Only
+        // for a skill the race and class have a SkillRaceClassInfo row for
+        // whose flags lack 0x402 (the hidden ones); none for one going down.
+        const auto announce = [this](uint32_t skillId, uint32_t was, uint32_t now) {
+            if (now == 0 || now == was || !owner_.skillChangeAnnounced(skillId)) return;
+            if (was != 0 && now < was) return;
+            const std::string& name = owner_.getSkillName(skillId);
+            const std::string skillName = name.empty() ? ("Skill #" + std::to_string(skillId)) : name;
+            if (was == 0) {
+                owner_.addLocalChatLine(ChatType::SKILL,
+                    interfaceFormat("ERR_SKILL_GAINED_S", "You have gained the %s skill.", {skillName}));
+            } else {
+                const std::string format =
+                    interfaceString("ERR_SKILL_UP_SI", "Your skill in %s has increased to %d.");
+                owner_.addLocalChatLine(ChatType::SKILL, formatSkillRankUp(format, skillName, now));
             }
+        };
+        const auto watch = [&](uint32_t skillId, const PlayerSkill& was, const PlayerSkill& now) {
+            if (now.value != was.value) {
+                const uint32_t from = was.value, to = now.value;
+                watched.push_back([this, unitEvents, list, announce, skillId, from, to]() {
+                    unitEvents();
+                    list();
+                    announce(skillId, from, to);
+                    tradeSkillsChanged();
+                    if (owner_.isVendorWindowOpen()) owner_.fireAddonEvent("MERCHANT_UPDATE", {});
+                });
+            }
+            if (now.maxValue != was.maxValue) watched.push_back([this, list]() { tradeSkillsChanged(); list(); });
+            if (now.bonusTemp != was.bonusTemp) watched.push_back([unitEvents, list]() { unitEvents(); list(); });
+            if (now.bonusPerm != was.bonusPerm) watched.push_back([this, list]() { tradeSkillsChanged(); list(); });
+        };
+        for (const uint32_t skillId : slotOrder) {
+            const auto oldIt = owner_.playerSkillsRef().find(skillId);
+            watch(skillId, oldIt != owner_.playerSkillsRef().end() ? oldIt->second : none, newSkills.at(skillId));
         }
+        for (const auto& [skillId, skill] : owner_.playerSkillsRef())
+            if (newSkills.find(skillId) == newSkills.end()) watch(skillId, skill, none);
     }
-    // Any of a skill's three fields moving runs 0x006da4a0, which ends in
-    // 0x005dd5a0(0): with a trade skill window open its list is made again
-    // and TRADE_SKILL_UPDATE raised (event 300 at 0x005de0da), so the rank
-    // bar shows a skill-up at once (T446) - not only at the next bag change.
-    bool fieldsMoved = skillsChanged;
-    for (const auto& [id, sk] : newSkills) {
-        if (fieldsMoved) break;
-        const auto it = owner_.playerSkillsRef().find(id);
-        fieldsMoved = it->second.maxValue != sk.maxValue || it->second.step != sk.step ||
-                      it->second.bonusTemp != sk.bonusTemp || it->second.bonusPerm != sk.bonusPerm;
-    }
+    const bool arrived = firstRead && !newSkills.empty();
     owner_.playerSkillsRef() = std::move(newSkills);
-    if (skillsChanged)
-        owner_.fireAddonEvent("SKILL_LINES_CHANGED", {});
-    if (fieldsMoved && !firstRead) tradeSkillsChanged();
-    if (valuesMoved > 0 && owner_.isVendorWindowOpen())
-        for (int i = 0; i < valuesMoved; ++i) owner_.fireAddonEvent("MERCHANT_UPDATE", {});
+    if (arrived) owner_.fireAddonEvent("SKILL_LINES_CHANGED", {});
+    for (const auto& run : watched) run();
 }
 
 void SpellHandler::extractExploredZoneFields(const FlatFieldMap& fields) {
