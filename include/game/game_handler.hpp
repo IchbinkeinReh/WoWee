@@ -1279,6 +1279,9 @@ public:
     /// A player's name has arrived: an open event may have been waiting on
     /// it (0x005f1b10).
     void onCalendarNameKnown(uint64_t guid);
+    /// A name query answered, found or not: the contact lists' waits
+    /// (SocialHandler::contactNameAnswered).
+    void onContactNameAnswered(uint64_t guid);
     /// A name the calendar's lists show (CalendarGetDayEvent's invitedBy,
     /// CalendarGetEventInfo's creator): known, or "" and asked for, its
     /// arrival then queueing CALENDAR_UPDATE_EVENT_LIST (0x0067d770 with the
@@ -1617,6 +1620,8 @@ public:
     void clearUnitCaches();      // clear per-unit cast states and aura caches
 
     void queryPlayerName(uint64_t guid) override;
+    /// A name query for this guid is out without its answer yet.
+    [[nodiscard]] bool playerNameQueryPending(uint64_t guid) const;
 
     /// Who a piece of mail is from, resolved from its GUID or entry depending on
     /// the mail type. Resolved on demand so a late name query still shows.

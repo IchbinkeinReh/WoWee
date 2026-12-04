@@ -5035,6 +5035,14 @@ void SocialHandler::handleContactList(network::Packet& packet) {
         std::string name;
         auto nit = owner_.getPlayerNameCache().find(guid);
         if (nit != owner_.getPlayerNameCache().end()) name = nit->second;
+        // A row whose name is not cached counts for each list it joins: that
+        // list's event waits for the answer (0x006b7dd0: +0xd480 / +0xd7b0 /
+        // +0xdae0 when 0x0067d770 had no record). Only while a query is out:
+        // one that could not be sent (outside the world) would hold the list
+        // for good.
+        const bool waits = name.empty() && owner_.playerNameQueryPending(guid);
+        for (int list = 0; list < 3 && waits; ++list)
+            if ((flags & (1u << list)) != 0) contactNameWaits_[static_cast<size_t>(list)].push_back(guid);
         if (flags & 0x2) {
             // Each row that takes one of the ignore array's 50 slots builds the
             // calendar again without the ignored players' invites
@@ -5077,15 +5085,30 @@ void SocialHandler::handleContactList(network::Packet& packet) {
     // qsorts each list the mask named and raises that list's event behind it
     // (0x156, 0x157, 0x158 at 0x006b7dd0's end), and skips the raise for a list
     // whose rows still had a name query outstanding - the row's own query
-    // callback raises it once the word arrives instead.
-    // Owed as the pair above when no interface hears them.
-    const auto sayList = [this](const char* event) {
-        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()(event, {});
-        owner_.oweToInterface(event);
-    };
-    if (mask & 0x1) sayList("FRIENDLIST_UPDATE");
-    if (mask & 0x2) sayList("IGNORELIST_UPDATE");
-    if (mask & 0x4) sayList("MUTELIST_UPDATE");
+    // callback raises it once the word arrives instead (contactNameAnswered).
+    for (int list = 0; list < 3; ++list)
+        if ((mask & (1u << list)) != 0 && contactNameWaits_[static_cast<size_t>(list)].empty()) sayContactList(list);
+}
+
+void SocialHandler::sayContactList(int list) {
+    static constexpr const char* kEvents[3] = {"FRIENDLIST_UPDATE", "IGNORELIST_UPDATE", "MUTELIST_UPDATE"};
+    if (list < 0 || list > 2) return;
+    const char* event = kEvents[list];
+    // Owed as the calendar pair above when no interface hears them.
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()(event, {});
+    owner_.oweToInterface(event);
+}
+
+void SocialHandler::contactNameAnswered(uint64_t guid) {
+    // Each row's callback counts one off, found or not (0x006b6760 /
+    // 0x006b68b0 / 0x006b69d0), and the one that reaches zero sorts the list
+    // and raises its event.
+    for (int list = 0; list < 3; ++list) {
+        auto& waits = contactNameWaits_[static_cast<size_t>(list)];
+        const auto before = waits.size();
+        waits.erase(std::remove(waits.begin(), waits.end(), guid), waits.end());
+        if (waits.size() != before && waits.empty()) sayContactList(list);
+    }
 }
 
 void SocialHandler::handleFriendStatus(network::Packet& packet) {

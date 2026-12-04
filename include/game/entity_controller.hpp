@@ -36,6 +36,8 @@ public:
 
     // --- Name / info cache queries ---
     void queryPlayerName(uint64_t guid);
+    /// A CMSG_NAME_QUERY for this guid is out without its answer yet.
+    [[nodiscard]] bool playerNameQueryPending(uint64_t guid) const { return pendingNameQueries.count(guid) != 0; }
     void queryCreatureInfo(uint32_t entry, uint64_t guid);
     /// A unit's creature record taken (0x0072cde0 / 0x0072ceb0): its name,
     /// classification and totem slot told.

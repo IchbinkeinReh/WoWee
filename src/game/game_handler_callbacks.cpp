@@ -7636,6 +7636,14 @@ void GameHandler::sayCalendarAlarms(const WowDate& now) {
     }
 }
 
+bool GameHandler::playerNameQueryPending(uint64_t guid) const {
+    return entityController_ && entityController_->playerNameQueryPending(guid);
+}
+
+void GameHandler::onContactNameAnswered(uint64_t guid) {
+    if (socialHandler_) socialHandler_->contactNameAnswered(guid);
+}
+
 void GameHandler::onCalendarNameKnown(uint64_t guid) {
     std::vector<CalendarSignal> said;
     calendarNameArrived(calendarEventDetail_, guid, said);

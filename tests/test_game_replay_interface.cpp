@@ -3628,6 +3628,17 @@ TEST_CASE("A contact list's ignore rows rebuild the calendar (0x006b7dd0)", "[re
         }
         s.receive(p);
     };
+    // The names known beforehand: no list event waits for one (row 158).
+    for (const auto& [guid, text] : {std::pair<uint64_t, const char*>{0xA, "Aa"}, {0xB, "Bb"}, {0xC, "Cc"},
+                                     {0xD, "Dd"}}) {
+        wowee::network::Packet answer(wowee::game::wireOpcode(Opcode::SMSG_NAME_QUERY_RESPONSE));
+        answer.writePackedGuid(guid);
+        answer.writeUInt8(0);
+        answer.writeString(text);
+        answer.writeString("");
+        for (int i = 0; i < 4; ++i) answer.writeUInt8(i == 0 ? 2 : 0);
+        s.receive(answer);
+    }
     list(7, {{0xA, 0x1}, {0xB, 0x2}, {0xC, 0x2}});
     CHECK(ui.is("#cal == 4 and cal[1] == 'CALENDAR_UPDATE_EVENT_LIST' and "
                 "cal[2] == 'CALENDAR_UPDATE_PENDING_INVITES' and cal[3] == 'CALENDAR_UPDATE_EVENT_LIST' and "
@@ -3653,6 +3664,60 @@ TEST_CASE("A contact list's ignore rows rebuild the calendar (0x006b7dd0)", "[re
     CHECK(ui.is("#cal == 3 and cal[3] == 'IGNORELIST_UPDATE'"));
     s.handler().sayWorldStatesUnheard();
     CHECK(ui.is("#cal == 3"));
+}
+
+// 0x006b7dd0 counts each row whose name is not cached (0x0067d770 asks for it)
+// and raises a list's event at its end only when none waits; the row's name
+// callback (0x006b6760 / 0x006b68b0 / 0x006b69d0) counts it off, found or
+// not, and the last one raises it (0x006b3d90 / 0x006b3dd0 / 0x006b3e10).
+TEST_CASE("A contact list's event waits for the names it asked for (row 158)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    s.setConnected(true);
+    s.handler().setInterfaceLoaded(true);
+    Interface ui(s);
+    ui.run("ev = {} local l = CreateFrame('Frame') l:RegisterEvent('FRIENDLIST_UPDATE') "
+           "l:RegisterEvent('IGNORELIST_UPDATE') l:RegisterEvent('MUTELIST_UPDATE') "
+           "l:SetScript('OnEvent', function(_, e) ev[#ev + 1] = e end)");
+    const auto name = [&](uint64_t guid, const char* text, bool found = true) {
+        wowee::network::Packet answer(wowee::game::wireOpcode(Opcode::SMSG_NAME_QUERY_RESPONSE));
+        answer.writePackedGuid(guid);
+        answer.writeUInt8(found ? 0 : 1);
+        if (found) {
+            answer.writeString(text);
+            answer.writeString("");
+            for (int i = 0; i < 4; ++i) answer.writeUInt8(i == 0 ? 2 : 0);
+        }
+        s.receive(answer);
+    };
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_CONTACT_LIST));
+    p.writeUInt32(7);
+    p.writeUInt32(3);
+    for (const auto& [guid, flags] : {std::pair<uint64_t, uint32_t>{0x21, 0x2}, {0x22, 0x6}, {0x23, 0x4}}) {
+        p.writeUInt64(guid);
+        p.writeUInt32(flags);
+        p.writeString("");
+    }
+    s.receive(p);
+    // No friend row: said at once. Ignore and mute wait for their names.
+    CHECK(ui.is("#ev == 1 and ev[1] == 'FRIENDLIST_UPDATE'"));
+    name(0x22, "Zwei");
+    CHECK(ui.is("#ev == 1"));
+    name(0x21, "Eins");
+    CHECK(ui.is("#ev == 2 and ev[2] == 'IGNORELIST_UPDATE'"));
+    // Not found counts off too.
+    name(0x23, "", false);
+    CHECK(ui.is("#ev == 3 and ev[3] == 'MUTELIST_UPDATE'"));
+    // Names known: at the list's end.
+    ui.run("ev = {}");
+    wowee::network::Packet again(wowee::game::wireOpcode(Opcode::SMSG_CONTACT_LIST));
+    again.writeUInt32(4);
+    again.writeUInt32(1);
+    again.writeUInt64(0x22);
+    again.writeUInt32(0x4);
+    again.writeString("");
+    s.receive(again);
+    CHECK(ui.is("#ev == 1 and ev[1] == 'MUTELIST_UPDATE'"));
 }
 
 // AddChatWindowChannel (0x00501db0) reads two arguments; a name with no

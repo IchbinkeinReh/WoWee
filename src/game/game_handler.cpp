@@ -274,6 +274,7 @@ void GameHandler::leaveWorldState(bool wasInWorld, const char* why) {
     if (socialHandler_) socialHandler_->forgetCalendarAsked();
     friendGuids_.clear();
     contacts_.clear();
+    if (socialHandler_) socialHandler_->forgetContactNameWaits();
     transportAttachments_.clear();
     // The session's transports go with it.
     if (transportManager_) transportManager_->clearTransports(why);

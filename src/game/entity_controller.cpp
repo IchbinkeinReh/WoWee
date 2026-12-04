@@ -5180,6 +5180,10 @@ void EntityController::handleNameQueryResponse(network::Packet& packet) {
     // GetMasterLootCandidate's and GetBattlefieldPosition's waits
     // (0x00588150 raises only for a found name, 0x005496c0 for any answer).
     owner_.onNameAnsweredForWaits(data.guid, data.isValid());
+    // A contact list holding FRIENDLIST_UPDATE / IGNORELIST_UPDATE /
+    // MUTELIST_UPDATE for this row: any answer counts it off (0x006b6760 /
+    // 0x006b68b0 / 0x006b69d0), after the rows were named above.
+    owner_.onContactNameAnswered(data.guid);
     // A channel invite whose inviter is a stranger. 0x0050e120 case 0x18 asks for
     // the name and lets 0x004fb5c0 raise the popup with it. As there, only an
     // answer that found the name ends the wait (0x004fb5c0 clears it on success).

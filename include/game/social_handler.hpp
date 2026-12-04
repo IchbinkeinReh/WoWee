@@ -602,6 +602,12 @@ public:
     /// The session's calendar state starts again (0x005c4240): the next
     /// OpenCalendar asks for the calendar once more.
     void forgetCalendarAsked() { calendarAsked_ = false; }
+    /// A name query answered, found or not: a contact list holding its event
+    /// back for that row counts it off and says the list when none is left
+    /// (0x006b3d90 friends, 0x006b3dd0 ignore, 0x006b3e10 mute).
+    void contactNameAnswered(uint64_t guid);
+    /// The session's contact lists go; their waits with them.
+    void forgetContactNameWaits() { for (auto& w : contactNameWaits_) w.clear(); }
     /// Invite someone: CMSG_CALENDAR_EVENT_INVITE. A pre-invite belongs to an
     /// event that has not been created yet, and carries no event id.
     void inviteToCalendarEvent(uint64_t eventId, uint64_t inviteId,
@@ -947,6 +953,13 @@ public:
     void setArenaRosterShowOffline(bool show);
 
 private:
+    /// Per list (friends, ignore, mute) the rows of SMSG_CONTACT_LIST whose
+    /// name was not cached (0x006b7dd0's counters +0xd480 / +0xd7b0 / +0xdae0,
+    /// one per row asked through 0x0067d770).
+    std::array<std::vector<uint64_t>, 3> contactNameWaits_;
+    /// FRIENDLIST_UPDATE / IGNORELIST_UPDATE / MUTELIST_UPDATE for list 0..2.
+    void sayContactList(int list);
+
     // ---- Packet handlers ----
     void handleInspectResults(network::Packet& packet);
     void handleGuildBankLog(network::Packet& packet);
