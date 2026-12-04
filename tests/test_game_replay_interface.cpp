@@ -130,6 +130,16 @@ TEST_CASE("there is no C_Timer, as in 12340 (T639)", "[replay][interface]") {
     CHECK(ui.is("_G['__WoweeTimerFrame'] == nil"));
 }
 
+// Nor a Minimap_Ping or a SLASH_RELOADUI1: 12340 has neither (it pings
+// through Minimap:PingLocation, 0x0057ed70).
+TEST_CASE("no Minimap_Ping and no SLASH_RELOADUI1, as in 12340", "[replay][interface]") {
+    Session s;
+    Interface ui(s);
+    CHECK(ui.is("rawget(_G, 'Minimap_Ping') == nil"));
+    CHECK(ui.is("rawget(_G, 'SLASH_RELOADUI1') == nil"));
+    CHECK(ui.is("SLASH_RELOAD1 == '/reload'"));
+}
+
 // P51: the wheel goes down the frames that take the wheel (0x00494890), to
 // one with the script (0x0048fdb0): a button over the list covers nothing.
 // P52: and a scroll bar that is not shown is the handler's to leave alone.

@@ -469,6 +469,10 @@ void dropForeignGlobals(lua_State* L) {
         // Fonts neither the exe nor 12340's Fonts.xml makes (its are
         // SystemFont_Small, SystemFont_Med1, ...).
         "SystemFont", "SystemFontSmall",
+        // Neither the exe nor its interface has these: the minimap pings
+        // through Minimap:PingLocation (0x0057ed70), and /reload is
+        // SLASH_RELOAD1 alone.
+        "Minimap_Ping", "SLASH_RELOADUI1",
     };
     for (const char* name : kForeign) {
         lua_pushnil(L);

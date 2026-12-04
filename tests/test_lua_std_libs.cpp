@@ -172,16 +172,17 @@ TEST_CASE("values 12340 has nowhere are taken out, its own stay", "[lua]") {
     State s;
     s.run("ACTION_BUTTON_SHOW_GRID_REASON_CVAR = 1 ACTION_BUTTON_SHOW_GRID_REASON_EVENT = 2 "
           "INVSLOT_FIRST_EQUIPPED = 1 INVSLOT_LAST_EQUIPPED = 19 SystemFont = {} SystemFontSmall = {} "
-          "SystemFont_Small = {}");
+          "SystemFont_Small = {} Minimap_Ping = print SLASH_RELOADUI1 = '/reloadui' SLASH_RELOAD1 = '/reload'");
     wowee::addons::dropForeignGlobals(s.L);
     for (const char* gone : {"ACTION_BUTTON_SHOW_GRID_REASON_CVAR", "ACTION_BUTTON_SHOW_GRID_REASON_EVENT",
-                             "SystemFont", "SystemFontSmall"})
+                             "SystemFont", "SystemFontSmall", "Minimap_Ping", "SLASH_RELOADUI1"})
         CHECK(s.run(std::string("return type(") + gone + ")") == "nil");
     // Constants.lua's and Fonts.xml's. 12340's Constants.lua sets
     // INVSLOT_FIRST_EQUIPPED on INVSLOT_HEAD's line.
     CHECK(s.run("return INVSLOT_FIRST_EQUIPPED") == "1");
     CHECK(s.run("return type(INVSLOT_LAST_EQUIPPED)") == "number");
     CHECK(s.run("return type(SystemFont_Small)") == "table");
+    CHECK(s.run("return SLASH_RELOAD1") == "/reload");
 }
 
 TEST_CASE("3.3.5's string.gfind only says it was renamed, and there is no global gfind", "[lua]") {
