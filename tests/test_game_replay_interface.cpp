@@ -6825,6 +6825,54 @@ TEST_CASE("a battlefield list without a battlemaster lets the last one go (0x005
     CHECK(gh.getInteractionObject() == 0);
 }
 
+// T644: the realm's GOSSIP_COMPLETE lets the battlemaster go before its
+// SMSG_BATTLEFIELD_LIST, whose handler 0x005496d0 makes it the interaction
+// object again (0x0051fce0); it stays that while the list shows, and the
+// every-frame reach check 0x0051fde0 closes the list once it is left.
+TEST_CASE("a battlemaster's list holds its battlemaster until it is left (T644)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100},
+                   {UF::UNIT_FIELD_MAXHEALTH, 100},
+                   {UF::UNIT_FIELD_LEVEL, 80},
+                   {UF::UNIT_FIELD_FACTIONTEMPLATE, 35}});
+    Interface ui(s);
+    s.setConnected(true);
+    auto& gh = s.handler();
+    constexpr uint64_t kMaster = 0xF130004DC8001132ull;
+    s.receive(UpdateObject().create(kMaster, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 100},
+                                     {UF::UNIT_NPC_FLAGS, 0x100001u},
+                                     {UF::UNIT_FIELD_FACTIONTEMPLATE, 35}}));
+    const auto master = gh.getEntityManager().getEntity(kMaster);
+    REQUIRE(master);
+    const auto& me = gh.playerMovementInfo();
+    master->setPosition(me.x + 3.0f, me.y, me.z, 0.0f);
+    ui.run("closed = 0 local f = CreateFrame('Frame') f:RegisterEvent('BATTLEFIELDS_CLOSED') "
+           "f:SetScript('OnEvent', function() closed = closed + 1 end)");
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_BATTLEFIELD_LIST));
+    p.writeUInt64(kMaster);
+    p.writeUInt8(0);
+    p.writeUInt32(2);
+    p.writeUInt8(0); p.writeUInt8(0);
+    p.writeUInt8(0);
+    p.writeUInt32(0); p.writeUInt32(0); p.writeUInt32(0);
+    p.writeUInt8(0);
+    p.writeUInt32(0);
+    s.receive(p);
+    REQUIRE(gh.getInteractionObject() == kMaster);
+    gh.update(0.016f);
+    gh.update(0.016f);
+    CHECK(gh.getInteractionObject() == kMaster);
+    CHECK(gh.battlemasterGuid() == kMaster);
+    CHECK(ui.is("closed == 0"));
+    // Walked away: past its combat reach and four yards.
+    master->setPosition(me.x + 9.0f, me.y, me.z, 0.0f);
+    gh.update(0.016f);
+    CHECK(gh.getInteractionObject() == 0);
+    CHECK(gh.battlemasterGuid() == 0);
+    CHECK(ui.is("closed == 1"));
+}
+
 // SetSelectedBattlefield keeps the instance's number (0x0054bb40 ->
 // 0x00bea538), GetSelectedBattlefield where it stands in the list now
 // (0x0054bbd0): a new list moves it, one without it answers 0.
