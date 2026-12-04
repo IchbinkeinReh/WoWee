@@ -4816,7 +4816,7 @@ bool SpellHandler::playerHasActiveAuraType(uint32_t auraType) {
     return false;
 }
 
-std::string SpellHandler::resurrectionRefusal(uint32_t selfResSpellId) {
+std::optional<std::string> SpellHandler::resurrectionRefusal(uint32_t selfResSpellId) {
     constexpr uint32_t kAuraPreventResurrection = 314;            // 0x13a
     constexpr uint32_t kAttrEx7BypassNoResurrectAura = 0x08000000; // the self-res spell's +0x2c
     if (!playerHasActiveAuraType(kAuraPreventResurrection)) return {};
@@ -4832,9 +4832,10 @@ std::string SpellHandler::resurrectionRefusal(uint32_t selfResSpellId) {
         if (it == cache.end()) continue;
         for (int i = 0; i < 3; ++i) {
             if (it->second.effectAuraIds[i] != kAuraPreventResurrection) continue;
+            // Refused whatever the text; "" for an id deDE has no row for (0x00819d40).
             const std::string key = "SPELL_FAILED_CUSTOM_ERROR_" + std::to_string(it->second.effectMiscValues[i]);
             return chat_channels::luaFormat(interfaceString("ERR_SPELL_FAILED_S", "%s"),
-                                            {interfaceString(key.c_str(), key.c_str())});
+                                            {interfaceGetText(key.c_str(), key.c_str())});
         }
     }
     return {};

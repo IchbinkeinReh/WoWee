@@ -1726,7 +1726,9 @@ void GameHandler::registerCoreOpcodes() {
         }
         packet.skipAll();
         const std::string mapName = getMapName(mapId);
-        if (key) text = interfaceString(key, enUS);
+        // FrameScript_GetText: a built key deDE lacks (LVL0, DIFFICULTY4,
+        // UNIQUE_MESSAGE2 ...) is "", and then no line.
+        if (key) text = interfaceGetText(key, enUS);
         if (!mapName.empty() && !text.empty())
             addSystemChatMessage(chat_channels::luaFormat(text, {mapName}));
         LOG_WARNING("SMSG_TRANSFER_ABORTED: reason 0x", std::hex,

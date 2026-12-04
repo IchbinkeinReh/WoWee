@@ -2369,9 +2369,9 @@ void CombatHandler::setPvpState(uint8_t state) {
 bool CombatHandler::resurrectionRefused() {
     auto* spells = owner_.getSpellHandler();
     if (!spells) return false;
-    const std::string refusal = spells->resurrectionRefusal(owner_.getSelfResSpellId());
-    if (refusal.empty()) return false;
-    owner_.raiseUiError(refusal);
+    const auto refusal = spells->resurrectionRefusal(owner_.getSelfResSpellId());
+    if (!refusal) return false;
+    if (!refusal->empty()) owner_.raiseUiError(*refusal);
     return true;
 }
 

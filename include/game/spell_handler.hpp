@@ -314,8 +314,10 @@ public:
     /// AttributesEx7 0x08000000, the first aura slot whose spell has an effect
     /// of type 314 refuses: SPELL_FAILED_CUSTOM_ERROR_<its EffectMiscValue>
     /// through ERR_SPELL_FAILED_S (0x007fef10, game error 0x30). The text of
-    /// that refusal, empty when nothing refuses.
-    [[nodiscard]] std::string resurrectionRefusal(uint32_t selfResSpellId);
+    /// that refusal - "" for an id the interface has no row for, which still
+    /// refuses (0x00727860 returns 0 whatever the text) -, nothing when
+    /// nothing refuses.
+    [[nodiscard]] std::optional<std::string> resurrectionRefusal(uint32_t selfResSpellId);
 
     // Known spells
     [[nodiscard]] const std::unordered_set<uint32_t>& getKnownSpells() const { return knownSpells_; }
