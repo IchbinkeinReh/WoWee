@@ -1027,6 +1027,24 @@ glm::vec3 CameraController::moveFollowedCharacter(float /*deltaTime*/, FrameInpu
     targetPos = portMove(*followTarget, targetPos, f.physicsDeltaTime);
     portLastOut_ = targetPos;
     portLastOutValid_ = true;
+    // 12340 asks whether the unit swims after its move (0x0073ab20: the
+    // move, 0x0073a890, then 0x00730d10), so a fall that took it deep enough
+    // into liquid swims from this step: FALLING and FALLING_FAR end
+    // (0x00721210 -> 0x00989660 -> 0x00988490) and START_SWIM goes out in
+    // this frame, not the next. Only the start from a fall is asked here; a
+    // swim that stops is still asked at the next frame's start.
+    if (portMover_.falling && !portMover_.swimming && !swimJumpPending_ && !gravityDisabled_ &&
+        !isFlightAirborne()) {
+        portMover_.pos = targetPos;
+        if (collision::updateSwimming(portMover_, portLiquidLevelAt(targetPos), true, gravityDisabled_)) {
+            // As the frame-start branch begins a swim: no fall speed or
+            // flight left, not on the ground.
+            swimming = true;
+            grounded = false;
+            verticalVelocity = 0.0f;
+            flightAirborne_ = false;
+        }
+    }
     return targetPos;
 }
 
