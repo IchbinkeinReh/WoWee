@@ -253,10 +253,11 @@ void RtScene::shutdown() {
         destroyBuffer(alloc, fr.instances);
         destroyBuffer(alloc, fr.tlasNodes);
         destroyBuffer(alloc, fr.groups);
-        destroyTlas(fr.staticAs);
-        destroyTlas(fr.dynamicAs);
+        destroyBuffer(alloc, fr.staticAsInstances.asInstances);
+        destroyBuffer(alloc, fr.dynamicAsInstances.asInstances);
         fr = FrameResources{};
     }
+    destroyTlasShared();
     destroyBuffer(alloc, triPool_.buffer);
     destroyBuffer(alloc, nodePool_.buffer);
     destroyBuffer(alloc, extraPool_.buffer);
@@ -284,11 +285,17 @@ void RtScene::shutdown() {
 
 void RtScene::destroyTlas(TlasResources& as) {
     VmaAllocator alloc = ctx_->getAllocator();
-    destroyBuffer(alloc, as.asInstances);
     if (as.tlas && pfnDestroyAs_) pfnDestroyAs_(ctx_->getDevice(), as.tlas, nullptr);
     destroyBuffer(alloc, as.tlasBuffer);
-    destroyBuffer(alloc, as.scratch);
     as = TlasResources{};
+}
+
+void RtScene::destroyTlasShared() {
+    destroyTlas(staticAs_);
+    destroyTlas(dynamicAs_);
+    destroyBuffer(ctx_->getAllocator(), tlasScratch_);
+    tlasScratchSize_ = 0;
+    staticAsVersion_ = ~0ull;
 }
 
 void RtScene::destroyMeshGpu(Mesh& m) {
@@ -583,12 +590,13 @@ void RtScene::releaseGpu() {
         destroyBuffer(alloc, fr.instances);
         destroyBuffer(alloc, fr.tlasNodes);
         destroyBuffer(alloc, fr.groups);
-        destroyTlas(fr.staticAs);
-        destroyTlas(fr.dynamicAs);
+        destroyBuffer(alloc, fr.staticAsInstances.asInstances);
+        destroyBuffer(alloc, fr.dynamicAsInstances.asInstances);
         const VkDescriptorSet set = fr.set;
         fr = FrameResources{};
         fr.set = set;
     }
+    destroyTlasShared();
     for (GpuPool* p : {&triPool_, &nodePool_, &extraPool_}) {
         destroyBuffer(alloc, p->buffer);
         p->alloc = RtRangeAllocator{};
@@ -1302,24 +1310,28 @@ void RtScene::uploadFrame(VkCommandBuffer cmd, FrameResources& fr) {
                         dynTlasNodes_.size() * sizeof(RtBvhNode));
         }
     } else {
-        if (staticChanged || !fr.staticAs.tlas) buildTlas(cmd, fr.staticAs, asInstanceData_, false);
-        buildTlas(cmd, fr.dynamicAs, dynAsInstanceData_, true);
+        // One static level for all slots: built once per version of the set.
+        if (staticAsVersion_ != sceneVersion_ || !staticAs_.tlas) {
+            buildTlas(cmd, staticAs_, fr.staticAsInstances, asInstanceData_, false);
+            if (staticAs_.tlas) staticAsVersion_ = sceneVersion_;
+        }
+        buildTlas(cmd, dynamicAs_, fr.dynamicAsInstances, dynAsInstanceData_, true);
     }
     fr.uploadedVersion = sceneVersion_;
 }
 
-void RtScene::buildTlas(VkCommandBuffer cmd, TlasResources& as,
+void RtScene::buildTlas(VkCommandBuffer cmd, TlasResources& as, TlasInstances& in,
                         const std::vector<VkAccelerationStructureInstanceKHR>& data, bool fastBuild) {
     VkDevice dev = ctx_->getDevice();
     VmaAllocator alloc = ctx_->getAllocator();
     const uint32_t count = static_cast<uint32_t>(data.size());
 
-    ensureMapped(as.asInstances, as.asInstanceCapacity, count,
+    ensureMapped(in.asInstances, in.asInstanceCapacity, count,
                  sizeof(VkAccelerationStructureInstanceKHR),
                  VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
                      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
     if (count > 0) {
-        std::memcpy(as.asInstances.info.pMappedData, data.data(),
+        std::memcpy(in.asInstances.info.pMappedData, data.data(),
                     count * sizeof(VkAccelerationStructureInstanceKHR));
     }
 
@@ -1327,7 +1339,7 @@ void RtScene::buildTlas(VkCommandBuffer cmd, TlasResources& as,
     geom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
     geom.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
     geom.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
-    geom.geometry.instances.data.deviceAddress = bufferAddress(as.asInstances.buffer);
+    geom.geometry.instances.data.deviceAddress = bufferAddress(in.asInstances.buffer);
 
     VkAccelerationStructureBuildGeometryInfoKHR build{};
     build.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
@@ -1349,7 +1361,8 @@ void RtScene::buildTlas(VkCommandBuffer cmd, TlasResources& as,
             VkAccelerationStructureKHR oldAs = as.tlas;
             AllocatedBuffer oldBuf = as.tlasBuffer;
             auto destroyAs = pfnDestroyAs_;
-            ctx_->deferAfterFrameFence([dev, alloc, oldAs, oldBuf, destroyAs]() mutable {
+            // Every slot's set has named it: the other slot's frame may still trace it.
+            ctx_->deferAfterAllFrameFences([dev, alloc, oldAs, oldBuf, destroyAs]() mutable {
                 destroyAs(dev, oldAs, nullptr);
                 destroyBuffer(alloc, oldBuf);
             });
@@ -1374,19 +1387,39 @@ void RtScene::buildTlas(VkCommandBuffer cmd, TlasResources& as,
         }
         ++descriptorGeneration_;
     }
-    if (!as.scratch.buffer || as.scratchSize < sizes.buildScratchSize) {
-        if (as.scratch.buffer) {
-            AllocatedBuffer old = as.scratch;
-            ctx_->deferAfterFrameFence([alloc, old]() mutable { destroyBuffer(alloc, old); });
+    // One scratch for both levels and all slots.
+    if (!tlasScratch_.buffer || tlasScratchSize_ < sizes.buildScratchSize) {
+        if (tlasScratch_.buffer) {
+            AllocatedBuffer old = tlasScratch_;
+            ctx_->deferAfterAllFrameFences([alloc, old]() mutable { destroyBuffer(alloc, old); });
         }
-        as.scratchSize = std::max<VkDeviceSize>(sizes.buildScratchSize + sizes.buildScratchSize / 2, 256);
-        as.scratch = createBuffer(alloc, as.scratchSize + scratchAlignment_,
-                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                                  VMA_MEMORY_USAGE_GPU_ONLY);
+        tlasScratchSize_ = std::max<VkDeviceSize>(sizes.buildScratchSize + sizes.buildScratchSize / 2, 256);
+        tlasScratch_ = createBuffer(alloc, tlasScratchSize_ + scratchAlignment_,
+                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                                    VMA_MEMORY_USAGE_GPU_ONLY);
     }
 
-    const VkDeviceAddress scratchAddr = bufferAddress(as.scratch.buffer);
+    // The level and the scratch are shared: the build waits for the ray
+    // queries of the frame before (compute traces, the water's fragment
+    // shader) and for the last build's use of the scratch, on this queue.
+    {
+        VkMemoryBarrier2 war{};
+        war.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        war.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                           VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+        war.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        war.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+        war.dstAccessMask =
+            VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        VkDependencyInfo dep{};
+        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &war;
+        cmdPipelineBarrier2(cmd, dep);
+    }
+
+    const VkDeviceAddress scratchAddr = bufferAddress(tlasScratch_.buffer);
     build.dstAccelerationStructure = as.tlas;
     build.scratchData.deviceAddress = (scratchAddr + scratchAlignment_ - 1) & ~(scratchAlignment_ - 1);
     VkAccelerationStructureBuildRangeInfoKHR range{};
@@ -1398,7 +1431,7 @@ void RtScene::buildTlas(VkCommandBuffer cmd, TlasResources& as,
     mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
     mb.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
     mb.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-    mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
     mb.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
     VkDependencyInfo dep{};
     dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
@@ -1451,7 +1484,7 @@ void RtScene::writeDescriptors(FrameResources& fr) {
         add(kBindingTlasNodes, &tlasNodes);
     } else {
         const std::pair<uint32_t, VkAccelerationStructureKHR*> levels[2] = {
-            {kBindingTlas, &fr.staticAs.tlas}, {kBindingDynamicTlas, &fr.dynamicAs.tlas}};
+            {kBindingTlas, &staticAs_.tlas}, {kBindingDynamicTlas, &dynamicAs_.tlas}};
         for (int i = 0; i < 2; ++i) {
             if (!*levels[i].second) continue;
             asWrite[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
@@ -1789,11 +1822,9 @@ void RtScene::memoryReport(std::vector<MemoryEntry>& out) const {
         else if (s.flags & kMeshBuilding) srcBuildings += bytes;
         building += vectorBytes(m.tris) + vectorBytes(m.nodes) + vectorBytes(m.extras);
     }
-    uint64_t tlas = 0, frame = 0;
+    uint64_t tlas = gpu(staticAs_.tlasBuffer) + gpu(dynamicAs_.tlasBuffer) + gpu(tlasScratch_), frame = 0;
     for (const auto& fr : frames_) {
-        for (const TlasResources* t : {&fr.staticAs, &fr.dynamicAs}) {
-            tlas += gpu(t->tlasBuffer) + gpu(t->scratch) + gpu(t->asInstances);
-        }
+        tlas += gpu(fr.staticAsInstances.asInstances) + gpu(fr.dynamicAsInstances.asInstances);
         frame += gpu(fr.instances) + gpu(fr.tlasNodes) + gpu(fr.groups);
     }
     out.push_back({"RT scene triangles", gpu(triPool_.buffer), 0});

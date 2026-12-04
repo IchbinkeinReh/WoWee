@@ -322,16 +322,18 @@ private:
         uint32_t group;
         uint32_t pad;
     };
-    /// A hardware top level and what building it takes; one of each kind per
-    /// frame slot.
+    /// A hardware top level: one of each kind for all frame slots. Its build
+    /// waits on the last frame's ray queries (buildTlas's first barrier).
     struct TlasResources {
-        AllocatedBuffer asInstances{}; // VkAccelerationStructureInstanceKHR[], mapped
-        uint32_t asInstanceCapacity = 0;
         AllocatedBuffer tlasBuffer{};
         VkAccelerationStructureKHR tlas = VK_NULL_HANDLE;
         VkDeviceSize tlasSize = 0;
-        AllocatedBuffer scratch{};
-        VkDeviceSize scratchSize = 0;
+    };
+    /// The instances a top level is built from: written by the CPU, so one
+    /// of each kind per frame slot.
+    struct TlasInstances {
+        AllocatedBuffer asInstances{}; // VkAccelerationStructureInstanceKHR[], mapped
+        uint32_t asInstanceCapacity = 0;
     };
 
     struct GpuPool {
@@ -347,8 +349,8 @@ private:
         uint32_t tlasNodeCapacity = 0;
         AllocatedBuffer groups{};      // two vec4 per group id, mapped
         uint32_t groupCapacity = 0;
-        // Hardware top levels.
-        TlasResources staticAs, dynamicAs;
+        // What this slot builds the hardware top levels from.
+        TlasInstances staticAsInstances, dynamicAsInstances;
         uint64_t uploadedVersion = ~0ull;
         uint64_t descriptorGeneration = ~0ull;
         uint64_t writtenEpoch = ~0ull;  // gpuEpoch_ when the set was last written
@@ -381,9 +383,15 @@ private:
     void uploadFrame(VkCommandBuffer cmd, FrameResources& fr);
     void buildStatic();
     void buildDynamic();
-    void buildTlas(VkCommandBuffer cmd, TlasResources& as,
+    void buildTlas(VkCommandBuffer cmd, TlasResources& as, TlasInstances& in,
                    const std::vector<VkAccelerationStructureInstanceKHR>& data, bool fastBuild);
     void destroyTlas(TlasResources& as);
+    void destroyTlasShared();
+    // The hardware top levels and the scratch both builds share.
+    TlasResources staticAs_, dynamicAs_;
+    AllocatedBuffer tlasScratch_{};
+    VkDeviceSize tlasScratchSize_ = 0;
+    uint64_t staticAsVersion_ = ~0ull;  ///< sceneVersion_ staticAs_ was built from
     void writeDescriptors(FrameResources& fr);
     void destroyMeshGpu(Mesh& m);
     void releaseGpu();
