@@ -4488,6 +4488,12 @@ bool GameHandler::interactionWindowOpen(uint64_t guid) {
     for (uint64_t with : interactionWindowObjects()) {
         if (with == guid) return true;
     }
+    // The battlemaster's list (T644): SMSG_BATTLEFIELD_LIST makes the
+    // battlemaster the interaction object (0x005496d0 -> 0x0051fce0) after
+    // the realm's GOSSIP_COMPLETE let it go, and it stays that until the
+    // list closes (CloseBattlefield 0x00549b40) or the reach check
+    // (0x0051fde0) closes it - it has no window of the ones above.
+    if (guid == battlemasterGuid()) return true;
     return false;
 }
 
