@@ -5979,13 +5979,42 @@ bool Renderer::initializeRenderers(pipeline::AssetManager* assetManager, const s
         }
     }
 
-    // Create terrain renderer if not already created
-    core::setLoadStage("renderers: terrain renderer");
+    // The terrain and water renderers are made beside too (as the M2, WMO and
+    // character renderers below), their pipelines - the terrain's shadow
+    // pipeline and the water's client-liquid ones included - compiled on a
+    // helper thread while this one draws the loading screen between waits
+    // (pulsePipelineBuiltHook). Made here, one pipeline that a cold mobile
+    // driver took 1.5-3.5 s over was as long with no frame and no input
+    // answered (the Android logs of build-760 / 761). What touches this
+    // renderer's own state stays on this thread, after the take.
+    const auto pump = [] { pulsePipelineBuiltHook(); };
+    BuiltBeside<TerrainRenderer> terrainBuilding;
+    BuiltBeside<WaterRenderer> waterBuilding;
     if (!terrainRenderer) {
-        terrainRenderer = std::make_unique<TerrainRenderer>();
-        if (!terrainRenderer->initialize(vkCtx, perFrameSetLayout, assetManager)) {
+        terrainBuilding.begin([ctx = vkCtx, layout = perFrameSetLayout, assetManager,
+                               shadowPass = shadowRenderPass]() -> std::unique_ptr<TerrainRenderer> {
+            auto made = std::make_unique<TerrainRenderer>();
+            if (!made->initialize(ctx, layout, assetManager)) return nullptr;
+            if (shadowPass != VK_NULL_HANDLE) made->initializeShadow(shadowPass);
+            return made;
+        });
+    }
+    if (!waterRenderer) {
+        waterBuilding.begin([ctx = vkCtx, layout = perFrameSetLayout,
+                             assetManager]() -> std::unique_ptr<WaterRenderer> {
+            auto made = std::make_unique<WaterRenderer>();
+            if (!made->initialize(ctx, layout)) return nullptr;
+            made->loadClientLiquids(assetManager);
+            return made;
+        });
+    }
+
+    // Create terrain renderer if not already created
+    core::setLoadStage("renderers: waiting for the terrain renderer");
+    if (terrainBuilding.started()) {
+        terrainRenderer = terrainBuilding.takeWaiting(pump);
+        if (!terrainRenderer) {
             LOG_ERROR("Failed to initialize terrain renderer");
-            terrainRenderer.reset();
             return false;
         }
         terrainRenderer->setRtScene(rtScene_.get());
@@ -6005,6 +6034,7 @@ bool Renderer::initializeRenderers(pipeline::AssetManager* assetManager, const s
         // 0x0078de60: "Specular enabled on restart." - latched here, once.
         clientSpecular_ = pendingClientSpecular_;
         terrainRenderer->setSpecular(clientSpecular_);
+        // Its shadow pipeline was made beside with it (a no-op when made).
         if (shadowRenderPass != VK_NULL_HANDLE) {
             terrainRenderer->initializeShadow(shadowRenderPass);
         }
@@ -6013,14 +6043,12 @@ bool Renderer::initializeRenderers(pipeline::AssetManager* assetManager, const s
     }
 
     // Create water renderer if not already created
-    core::setLoadStage("renderers: water renderer");
-    if (!waterRenderer) {
-        waterRenderer = std::make_unique<WaterRenderer>();
-        if (!waterRenderer->initialize(vkCtx, perFrameSetLayout)) {
+    core::setLoadStage("renderers: waiting for the water renderer");
+    if (waterBuilding.started()) {
+        waterRenderer = waterBuilding.takeWaiting(pump);
+        if (!waterRenderer) {
             LOG_ERROR("Failed to initialize water renderer");
-            waterRenderer.reset();
         } else {
-            waterRenderer->loadClientLiquids(assetManager);
             waterRenderer->setClientSpecular(clientSpecular_);
             // A building's liquid takes the fog its group is drawn in (T375).
             waterRenderer->setInteriorPassQuery([this](uint32_t instanceId, uint32_t group) {
@@ -6065,8 +6093,11 @@ bool Renderer::initializeRenderers(pipeline::AssetManager* assetManager, const s
     // going (pulsePipelineBuiltHook).
     BuiltBeside<M2Renderer> m2Building, skyBuilding, starsBuilding;
     BuiltBeside<CharacterRenderer> characterBuilding;
-    const auto makeM2 = [ctx = vkCtx, layout = perFrameSetLayout, assetManager](bool sky) {
-        return [ctx, layout, assetManager, sky]() -> std::unique_ptr<M2Renderer> {
+    // Their shadow pipelines are made beside with them, after initialize, as
+    // this thread made them after the take before.
+    const auto makeM2 = [ctx = vkCtx, layout = perFrameSetLayout, assetManager,
+                         shadowPass = shadowRenderPass](bool sky) {
+        return [ctx, layout, assetManager, sky, shadowPass]() -> std::unique_ptr<M2Renderer> {
             auto made = std::make_unique<M2Renderer>();
             if (sky) made->setSkyMode(true);
             if (!made->initialize(ctx, layout, assetManager)) {
@@ -6076,17 +6107,24 @@ bool Renderer::initializeRenderers(pipeline::AssetManager* assetManager, const s
                 }
                 // Kept, as it always was: the rest asks it and finds nothing.
                 LOG_ERROR("M2Renderer initialization failed");
+                return made;
             }
+            if (!sky && shadowPass != VK_NULL_HANDLE && !made->initializeShadow(shadowPass))
+                LOG_WARNING("M2 shadow pipeline initialization failed");
             return made;
         };
     };
     if (!m2Renderer) m2Building.begin(makeM2(false));
     if (!characterRenderer) {
-        characterBuilding.begin([ctx = vkCtx, layout = perFrameSetLayout,
-                                 assetManager]() -> std::unique_ptr<CharacterRenderer> {
+        characterBuilding.begin([ctx = vkCtx, layout = perFrameSetLayout, assetManager,
+                                 shadowPass = shadowRenderPass]() -> std::unique_ptr<CharacterRenderer> {
             auto made = std::make_unique<CharacterRenderer>();
-            if (!made->initialize(ctx, layout, assetManager))
+            if (!made->initialize(ctx, layout, assetManager)) {
                 LOG_ERROR("CharacterRenderer initialization failed");
+                return made;
+            }
+            if (shadowPass != VK_NULL_HANDLE && !made->initializeShadow(shadowPass))
+                LOG_WARNING("Character shadow pipeline initialization failed");
             return made;
         });
     }
@@ -6100,25 +6138,23 @@ bool Renderer::initializeRenderers(pipeline::AssetManager* assetManager, const s
     // pipelines held the loading screen for as long as the driver took over
     // it (1.3-1.5 s each beside the other two, V650's addendum), the frame
     // only drawn between pipelines. Taken at once, the screen going meanwhile.
-    const auto pump = [] { pulsePipelineBuiltHook(); };
     if (!wmoRenderer) {
         BuiltBeside<WMORenderer> wmoBuilding;
-        wmoBuilding.begin([ctx = vkCtx, layout = perFrameSetLayout,
-                           assetManager]() -> std::unique_ptr<WMORenderer> {
+        wmoBuilding.begin([ctx = vkCtx, layout = perFrameSetLayout, assetManager,
+                           shadowPass = shadowRenderPass]() -> std::unique_ptr<WMORenderer> {
             auto made = std::make_unique<WMORenderer>();
             if (!made->initialize(ctx, layout, assetManager))
                 LOG_ERROR("WMORenderer initialization failed");
+            // Its shadow pipeline beside as well (made on this thread after
+            // the take before).
+            if (shadowPass != VK_NULL_HANDLE && !made->initializeShadow(shadowPass))
+                LOG_WARNING("WMO shadow pipeline initialization failed");
             return made;
         });
         core::setLoadStage("renderers: waiting for the WMO renderer");
         wmoRenderer = wmoBuilding.takeWaiting(pump);
         wmoRenderer->setRtScene(rtScene_.get());
         setWmoSurfaceDetail(wmoSurfaceDetail_.normalMaps, wmoSurfaceDetail_.strength);
-        core::setLoadStage("renderers: WMO shadow pipeline");
-        if (shadowRenderPass != VK_NULL_HANDLE) {
-            if (!wmoRenderer->initializeShadow(shadowRenderPass))
-                LOG_WARNING("WMO shadow pipeline initialization failed");
-        }
     }
 
     if (m2Building.started()) {
@@ -6156,7 +6192,8 @@ bool Renderer::initializeRenderers(pipeline::AssetManager* assetManager, const s
     setViewDistance(viewDistance_);
     setSharpStars(sharpStars_);
 
-    // Initialize shadow pipelines for M2 if not yet done
+    // Initialize shadow pipelines for M2 if not yet done (made beside with a
+    // new one; this is for one that was there already without).
     core::setLoadStage("renderers: M2 shadow pipeline");
     if (m2Renderer && shadowRenderPass != VK_NULL_HANDLE && !m2Renderer->hasShadowPipeline()) {
         if (!m2Renderer->initializeShadow(shadowRenderPass))
@@ -6167,11 +6204,7 @@ bool Renderer::initializeRenderers(pipeline::AssetManager* assetManager, const s
         characterRenderer = characterBuilding.takeWaiting(pump);
         characterRenderer->setRtScene(rtScene_.get());
         characterRenderer->setTextureCompression(textureCompression_);
-        core::setLoadStage("renderers: character shadow pipeline");
-        if (shadowRenderPass != VK_NULL_HANDLE) {
-            if (!characterRenderer->initializeShadow(shadowRenderPass))
-                LOG_WARNING("Character shadow pipeline initialization failed");
-        }
+        // Its shadow pipeline was made beside with it.
     }
 
     // Initialize AnimationController (§4.2)
