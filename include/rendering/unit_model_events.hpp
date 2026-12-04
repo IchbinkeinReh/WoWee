@@ -70,7 +70,20 @@ enum class Kind : uint8_t {
     /// own voice under the emote gates (0x00746d60 with its emote flag) -
     /// the laugh, roar and cry of a player's emote animation.
     EmoteVoice,
+    /// $ESD: the sound of the Emotes row the unit's UNIT_NPC_EMOTESTATE
+    /// names, once where the event is (0x00746ad0).
+    EmoteStateSound,
 };
+
+/// Emotes.dbc (3.3.5a): 4 EmoteSpecProc, 6 EventSoundID (0x00746ad0 reads
+/// +0x10 and +0x18).
+constexpr uint32_t kEmoteSpecProcColumn = 4;
+constexpr uint32_t kEmoteSoundColumn = 6;
+/// The sound an emote state's $ESD plays: its row's, only for a row whose
+/// EmoteSpecProc is 2 (0x00746ad0); 0 for none.
+constexpr uint32_t emoteStateSound(uint32_t specProc, uint32_t soundId) {
+    return specProc == 2 ? soundId : 0u;
+}
 
 struct Action {
     Kind kind = Kind::None;
@@ -185,6 +198,7 @@ constexpr Action classify(uint32_t eventId) {
     if (eventId == fourCC("$DTH")) return {Kind::DeathThud, 0};
     if (eventId == fourCC("$BTH")) return {Kind::Breath, 0};
     if (eventId == fourCC("$CSD")) return {Kind::EmoteVoice, 0};
+    if (eventId == fourCC("$ESD")) return {Kind::EmoteStateSound, 0};
     return {};
 }
 

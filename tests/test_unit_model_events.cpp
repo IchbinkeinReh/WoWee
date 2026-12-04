@@ -46,6 +46,15 @@ TEST_CASE("unit events by their ids", "[unit_model_events]") {
     CHECK(ue::fourCC("$CSD") == 0x44534324u);
     CHECK(ue::classify(0x44534324u).kind == ue::Kind::EmoteVoice);
     CHECK(ue::handedOn(0x44534324u));
+
+    // An emote state's sound (0x00732650: 0x44534524 -> 0x00746ad0): the
+    // Emotes row's EventSoundID, only for EmoteSpecProc 2.
+    CHECK(ue::fourCC("$ESD") == 0x44534524u);
+    CHECK(ue::classify(0x44534524u).kind == ue::Kind::EmoteStateSound);
+    CHECK(ue::handedOn(0x44534524u));
+    CHECK(ue::emoteStateSound(2, 1234) == 1234u);
+    CHECK(ue::emoteStateSound(0, 1234) == 0u);
+    CHECK(ue::emoteStateSound(1, 1234) == 0u);
 }
 
 TEST_CASE("a slot's CreatureSoundData column", "[unit_model_events]") {

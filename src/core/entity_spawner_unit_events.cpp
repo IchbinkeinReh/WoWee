@@ -698,6 +698,23 @@ void EntitySpawner::playUnitModelEvents(uint32_t localPlayerInstance) {
             if (handle != 0) unitVoiceLines_[guid] = {handle, kEmoteLineKind};
             break;
         }
+        case ue::Kind::EmoteStateSound: {
+            // $ESD -> 0x00746ad0: the Emotes row of the unit's emote state
+            // (UNIT_NPC_EMOTESTATE), with EmoteSpecProc 2, plays its
+            // EventSoundID once where the event is - no other gate.
+            const uint16_t stateField = game::fieldIndex(game::UF::UNIT_NPC_EMOTESTATE);
+            const uint32_t state = stateField != 0xFFFF ? unit.getField(stateField) : 0u;
+            if (state == 0) break;
+            auto emotes = assetManager_->loadDBCOptional("Emotes.dbc");
+            if (!emotes || emotes->getFieldCount() <= ue::kEmoteSoundColumn) break;
+            const int32_t erow = emotes->findRecordById(state);
+            if (erow < 0) break;
+            const uint32_t sound = ue::emoteStateSound(
+                emotes->getUInt32(static_cast<uint32_t>(erow), ue::kEmoteSpecProcColumn),
+                emotes->getUInt32(static_cast<uint32_t>(erow), ue::kEmoteSoundColumn));
+            if (sound != 0) player.playOnce(sound, &event.position, 1.0f, assetManager_);
+            break;
+        }
         case ue::Kind::DeathThud: {
             // The unit's size class: its display's, else its model's.
             const int32_t drow = displays->findRecordById(unit.getDisplayId());
