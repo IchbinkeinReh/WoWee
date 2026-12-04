@@ -251,13 +251,49 @@ glm::vec3 CameraController::portMove(const glm::vec3& from, const glm::vec3& wan
             // Kept to the ground by the frame's whole move, as the client
             // moves by a frame at once (0x00762e00 -> 0x007620f0); the frame
             // is split into equal steps here.
-            const auto r = collision::walk(m, horiz / dist, dist, ms, sweeper,
-                                           dist * static_cast<float>(physicsStepsThisFrame_));
+            const collision::Mover before = m;
+            const float downMove = dist * static_cast<float>(physicsStepsThisFrame_);
+            const auto r = collision::walk(m, horiz / dist, dist, ms, sweeper, downMove);
             fell = r.fell;
             how = "walk";
             if (r.blocked) portBlocking_ = r.blocking;
             portBlocked_ = r.blocked;
             portStepTrace_ = collision::lastStepUpTrace();
+            // WOWEE_FLOOR_DEBUG: a walk that barely moved - the mover as it
+            // went in and every face round it, enough to run the same walk
+            // again offline (T634). A few a session.
+            static const bool kStuckDebug = [] {
+                const char* v = std::getenv("WOWEE_FLOOR_DEBUG");
+                return v && v[0] && v[0] != '0';
+            }();
+            static int stuckDumps = 0;
+            if (kStuckDebug && stuckDumps < 6 && dist > 0.05f && !fell &&
+                glm::length(glm::vec2(m.pos - before.pos)) < 0.1f * dist) {
+                ++stuckDumps;
+                std::ostringstream head;
+                head.precision(9);
+                head << "WALK STUCK " << stuckDumps << ": from (" << before.pos.x << ", " << before.pos.y << ", "
+                     << before.pos.z << ") dir (" << horiz.x / dist << ", " << horiz.y / dist << ") dist " << dist
+                     << " ms " << ms << " downMove " << downMove << " r " << before.halfWidth << " h "
+                     << before.height << " stepH " << before.stepHeight << " stepping " << before.stepping
+                     << " stepBaseZ " << before.stepBaseZ << " -> (" << m.pos.x << ", " << m.pos.y << ", "
+                     << m.pos.z << ") stepping " << m.stepping << " stopped " << r.stopped;
+                LOG_WARNING(head.str());
+                std::vector<collision::Facet> faces;
+                const glm::vec3 reach(1.5f, 1.5f, 0.0f);
+                gatherPortFacets(before.pos - reach - glm::vec3(0.0f, 0.0f, 1.5f),
+                                 before.pos + reach + glm::vec3(0.0f, 0.0f, before.height + 2.0f), faces);
+                for (size_t i = 0; i < faces.size(); ++i) {
+                    const auto& f = faces[i];
+                    std::ostringstream line;
+                    line.precision(9);
+                    line << "WALK STUCK " << stuckDumps << " face " << i << " kind " << static_cast<int>(f.kind)
+                         << " owner " << f.owner << " mopy " << static_cast<int>(f.mopy) << " n (" << f.n.x << ", "
+                         << f.n.y << ", " << f.n.z << ")";
+                    for (const auto& v : f.v) line << " (" << v.x << ", " << v.y << ", " << v.z << ")";
+                    LOG_WARNING(line.str());
+                }
+            }
         } else if (m.stepping) {
             // Stopping while stepping up something: 0x0098c8d0 (and its
             // strafing twin 0x0098bf80) clears the stepping and, unless the
@@ -705,7 +741,27 @@ glm::vec3 CameraController::moveFollowedCharacter(float /*deltaTime*/, FrameInpu
         portMovingAlong_ = f.nowForward || f.nowBackward || f.nowStrafeLeft || f.nowStrafeRight;
         portSurfaceJump_ = collision::surfaceJumpDue(portMover_, liquidLevel, wasAscending_, portMovingAlong_,
                                                      gravityDisabled_);
-        if (!portSurfaceJump_) collision::updateSwimming(portMover_, liquidLevel, true, gravityDisabled_);
+        if (!portSurfaceJump_) {
+            const bool swamBefore = portMover_.swimming;
+            collision::updateSwimming(portMover_, liquidLevel, true, gravityDisabled_);
+            // WOWEE_FLOOR_DEBUG: each change of swimming, where and how deep (T634).
+            static const bool kSwimDebug = [] {
+                const char* v = std::getenv("WOWEE_FLOOR_DEBUG");
+                return v && v[0] && v[0] != '0';
+            }();
+            if (kSwimDebug && swamBefore != portMover_.swimming) {
+                std::ostringstream line;
+                line.precision(7);
+                line << "SWIM " << (portMover_.swimming ? "start" : "stop") << " at (" << portMover_.pos.x << ", "
+                     << portMover_.pos.y << ", " << portMover_.pos.z << ") level ";
+                if (liquidLevel) line << *liquidLevel << " depth " << (*liquidLevel - portMover_.pos.z);
+                else line << "none";
+                line << " h " << portMover_.height << " falling " << portMover_.falling << " grounded " << grounded
+                     << " keys " << f.nowForward << f.nowBackward << f.nowStrafeLeft << f.nowStrafeRight
+                     << " up " << wasAscending_;
+                LOG_WARNING(line.str());
+            }
+        }
         const bool inWater = portMover_.swimming;
         portAscending_ = f.spaceHeld && !f.noAscendDescend;
 
