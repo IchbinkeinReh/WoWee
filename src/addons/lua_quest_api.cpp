@@ -5262,17 +5262,17 @@ void registerQuestLuaAPI(lua_State* L) {
             return 0;
         }},
                 {"GetAbandonQuestName", [](lua_State* L) -> int {
+            // 0x005df0e0: the quest cache's record of the quest set to
+            // abandon (0x0067de90 of 0x00c23adc), its title (+0xb4) as it is
+            // - so it still answers once the quest has left the log. No
+            // record (none set, or never answered): nil.
             auto* gh = getGameHandler(L);
             const uint32_t id = pendingAbandonQuest();
-            if (gh && id != 0) {
-                for (const auto& q : gh->getQuestLog()) {
-                    if (q.questId == id) {
-                        lua_pushstring(L, forPlayer(L, q.title).c_str());
-                        return 1;
-                    }
-                }
+            if (const auto* record = gh && id != 0 ? gh->questCacheRecord(id) : nullptr) {
+                lua_pushstring(L, record->title.c_str());
+                return 1;
             }
-            return luaReturnNil(L);   // no quest set to abandon: nil (0x005df0e0)
+            return luaReturnNil(L);
         }},
                 // What is destroyed along with the quest. Nothing here knows
                 // which items a quest would take back, and an invented list

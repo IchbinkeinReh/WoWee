@@ -469,6 +469,24 @@ TEST_CASE("GetQuestLogTitle answers a level -1 quest at the player's level", "[r
     CHECK(ui.is("links[912]:find('Hquest:912:78|h', 1, true) ~= nil"));
 }
 
+// 0x005df0e0: GetAbandonQuestName reads the quest cache's record of the quest
+// SetAbandonQuest named, not the log - it answers after the quest left it.
+TEST_CASE("GetAbandonQuestName answers from the quest cache", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::UNIT_FIELD_LEVEL, 80}});
+    Interface ui(s);
+    auto* quests = s.handler().getQuestHandler();
+    CHECK(ui.is("GetAbandonQuestName() == nil"));
+    quests->addQuestToLocalLogIfMissing(921, "Quest", "");
+    s.receive(questRecordAnswer(921));
+    ui.run("for i = 1, GetNumQuestLogEntries() do local _, _, _, _, h, _, _, _, id = GetQuestLogTitle(i) "
+           "if not h and id == 921 then SelectQuestLogEntry(i) end end SetAbandonQuest()");
+    CHECK(ui.is("GetAbandonQuestName() == 'Quest'"));
+    auto& log = quests->questLogRef();
+    log.erase(std::remove_if(log.begin(), log.end(), [](const auto& q) { return q.questId == 921; }), log.end());
+    CHECK(ui.is("GetAbandonQuestName() == 'Quest'"));
+}
+
 // P56: 0x0062f9e0 gives the tooltip the attachment's property and seed, as
 // every tooltip of an item is given what it rolled (0x006277f0).
 TEST_CASE("a letter's attachment is named and read with what it rolled", "[replay][interface]") {
