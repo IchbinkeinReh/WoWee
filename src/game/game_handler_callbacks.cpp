@@ -1,5 +1,6 @@
 #include "core/crt_round.hpp"
 #include "core/app_clock.hpp"
+#include "core/platform.hpp"
 #include "game/weapon_icon.hpp"
 #include "game/mail_text.hpp"
 #include "game/ground_target.hpp"
@@ -905,7 +906,13 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
     // needs spell/title/achievement data doesn't stall mid-gameplay (the
     // Spell.dbc cache alone is ~170ms on a cold load).
     if (initialWorldEntry) {
+#ifdef WOWEE_MOBILE
+        // Behind the world's loading screen instead (runPendingDbcPreload):
+        // here the character selection is still up, undrawn, for its length.
+        dbcPreloadPending_ = true;
+#else
         preloadDBCCaches();
+#endif
     }
     // A world entered: the player object of the world before is gone
     // (0x00403b70 -> 0x004d6750 -> 0x006e5090 -> 0x00528c30), and the

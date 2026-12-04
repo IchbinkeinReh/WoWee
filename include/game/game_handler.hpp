@@ -5200,6 +5200,14 @@ public:
     /// character selection, by a character that has been in it before. Asked once.
     bool takeLoadingTip() { return std::exchange(loadingTipDue_, false); }
 
+    /// On a phone the first entry's DBC pre-load runs behind the loading
+    /// screen (the world loader calls this), not in SMSG_LOGIN_VERIFY_WORLD's
+    /// handler on the character selection, where nothing is drawn and no
+    /// input answered meanwhile. A no-op when none is due (desktop).
+    void runPendingDbcPreload() {
+        if (std::exchange(dbcPreloadPending_, false)) preloadDBCCaches();
+    }
+
     /// Account data (AccountData.cpp): the eight copies the realm keeps.
     static constexpr uint32_t kAccountDataTypes = 8;
     /// What the interface layer gives the sync for the copies it owns: the
@@ -8356,6 +8364,8 @@ private:
     mutable bool lfgDungeonNameCacheLoaded_ = false;
     void loadLfgDungeonDbc() const;
     void preloadDBCCaches() const;
+    /// runPendingDbcPreload's: set by the first world entry on a phone.
+    bool dbcPreloadPending_ = false;
 
     // Callbacks
     WorldConnectSuccessCallback onSuccess;

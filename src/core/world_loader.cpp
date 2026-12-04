@@ -900,6 +900,12 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
 #endif
 
     showProgress("Entering world...", 0.0f);
+    // A phone's first entry: the DBC pre-load its SMSG_LOGIN_VERIFY_WORLD
+    // left for here, where the screen goes on while it reads.
+    if (gameHandler_) {
+        core::LoadStageScope stage("world load: DBC pre-load");
+        gameHandler_->runPendingDbcPreload();
+    }
     core::setLoadStage("world load: old map cleanup");
 
     // --- Clean up previous map's state on map change ---
