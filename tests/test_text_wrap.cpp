@@ -238,7 +238,7 @@ std::string shown(const std::string& text, float width, int most, bool nonSpaceW
     return fitText(text, [&](const std::string& t) {
         bool stopped = false;
         const auto lines = wrapText(plain(t), width, nonSpaceWrap, charWidth, 0.0f, &stopped);
-        return !stopped && (most == 0 || lines.size() <= static_cast<size_t>(most));
+        return !stopped && (most == 0 || wowee::ui::fittedLineCount(lines.size(), t) <= static_cast<size_t>(most));
     });
 }
 std::vector<std::string> linesOf(const std::string& text, float width, bool nonSpaceWrap = false, bool* stopped = nullptr) {
@@ -397,6 +397,24 @@ TEST_CASE("trailing breaks that 0x006c7b10 does not lay out", "[text_wrap]") {
     CHECK(trailingBreakLinesDropped("A\n\n\n") == 1);
     CHECK(trailingBreakLinesDropped("\n") == 1);
     CHECK(trailingBreakLinesDropped("") == 0);
+}
+
+// T637: the chat settings' class colour legend sets 'Krieger\n' into a font
+// string one line high. 12340 lays out 'Krieger' with its break (0x006c1d40
+// steps past it) and stops at the terminator (0x006bd390): all of it shown,
+// no dots.
+TEST_CASE("a break at the end of a text needs no room to fit (T637)", "[wrap][ellipsis]") {
+    using wowee::ui::fittedLineCount;
+    CHECK(fittedLineCount(2, "Krieger\n") == 1);
+    CHECK(fittedLineCount(1, "Krieger") == 1);
+    CHECK(fittedLineCount(3, "A\n\n") == 2);
+    CHECK(fittedLineCount(1, "\n") == 1);
+    CHECK(fittedLineCount(0, "") == 0);
+    CHECK(shown("Krieger\n", 10.0f, 1) == "Krieger\n");
+    // A blank line between two others, and text after a break, still count.
+    CHECK(shown("Krieger\n\n", 10.0f, 1) == "Krieger...");
+    CHECK(shown("Krieger\nJaeger", 10.0f, 1) == "Krieger...");
+    CHECK(shown("Krieger\nJaeger", 10.0f, 2) == "Krieger\nJaeger");
 }
 
 // T444: Grelin Weissbarts Tagebuch, page 1 21 lines, page 2 20, each set as

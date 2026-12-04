@@ -328,4 +328,14 @@ inline int trailingBreakLinesDropped(std::string_view text) {
     return !text.empty() && text.back() == '\n' ? 1 : 0;
 }
 
+/// The lines a box must have room for to show `text` whole (0x00483a40 ->
+/// 0x004bdef0 -> 0x006bd390): wrapText's lines less the one after a final
+/// break, which is never laid out - 0x006bd390 answers every byte as shown
+/// once the next line would start at the terminator. So 'Krieger\n' fits a
+/// box one line high (T637); 'A\n\n' needs two.
+[[nodiscard]] inline std::size_t fittedLineCount(std::size_t wrappedLines, std::string_view text) {
+    const auto dropped = static_cast<std::size_t>(trailingBreakLinesDropped(text));
+    return wrappedLines > dropped ? wrappedLines - dropped : std::min<std::size_t>(wrappedLines, 1);
+}
+
 }  // namespace wowee::ui

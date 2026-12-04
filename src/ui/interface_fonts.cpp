@@ -168,7 +168,10 @@ std::string interfaceFittedText(const std::string& text, ImFont* font, float siz
     return fitText(text, [&](const std::string& t) {
         bool stopped = false;
         const auto wrapped = wrapText(parseMarkup(t, pictures), wordWrap ? width : 0.0f, nonSpaceWrap, measure, indent, &stopped);
-        if (stopped || (lines > 0 && wrapped.size() > static_cast<size_t>(lines))) return false;
+        // The empty line after a final break is never laid out (0x006bd390
+        // stops where the next line would start at the string's end), so
+        // 'Krieger\n' in a box one line high fits whole (T637).
+        if (stopped || (lines > 0 && fittedLineCount(wrapped.size(), t) > static_cast<size_t>(lines))) return false;
         if (wordWrap) return true;
         if (lines <= 0 && wrapped.size() > 1) return true;   // its own breaks
         float wide = 0.0f;
