@@ -1143,9 +1143,6 @@ private:
     uint64_t currencySignatureNow() const;
     /// The inventory as the interface was last told of it (fireBagUpdates).
     Inventory announcedInventory_;
-    /// The last fireBagUpdates said UNIT_INVENTORY_CHANGED "player"; the item
-    /// change announced right after it (announceItemChanged) does not again.
-    bool diffToldPlayer_ = false;
     void announceInventoryChange(const InventoryChange& change);
     std::set<uint32_t> merchantWaits_;
     /// askMerchantRecord's callbacks still waiting, per item.
