@@ -936,8 +936,11 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
                         return item.itemGuid == itemGuid;
                     });
                 if (rejected != buybackItems_.end()) {
+                    // A row the interface showed (ring slot known) going away
+                    // is news; the hidden one of this sale is not.
+                    const bool shown = rejected->wireSlot != 0;
                     buybackItems_.erase(rejected);
-                    notifyBuybackChanged();
+                    if (shown) notifyBuybackChanged();
                 }
                 // The game error 0x006d1540 picks for the code, on screen
                 // only. This printed "Sell failed: Can't sell item" in
@@ -2426,9 +2429,10 @@ void InventoryHandler::sellItemBySlot(int backpackIndex) {
             sold.count = count;
             pendingSellToBuyback_[itemGuid] = sold;
             buybackItems_.push_back(sold);
-            // Shown straight away rather than when the server's ring update
-            // lands: the row is what tells the player the sale went through.
-            notifyBuybackChanged();
+            // No MERCHANT_UPDATE here: the row is no row of the interface's
+            // until its ring slot is known, and 12340 raises the event only
+            // from the player's field change (0x006da4a0 -> 0x005840c0,
+            // 006d0000.c:7949) - reconcileBuybackSlots does, once it lands.
         }
         sellItem(currentVendorItems_.vendorGuid, itemGuid, count);
     } else if (itemGuid == 0) {
@@ -2474,9 +2478,7 @@ void InventoryHandler::sellItemInBag(int bagIndex, int slotIndex) {
             sold.count = count;
             pendingSellToBuyback_[itemGuid] = sold;
             buybackItems_.push_back(sold);
-            // Shown straight away rather than when the server's ring update
-            // lands: the row is what tells the player the sale went through.
-            notifyBuybackChanged();
+            // No MERCHANT_UPDATE yet, as above.
         }
         sellItem(currentVendorItems_.vendorGuid, itemGuid, count);
     } else if (itemGuid == 0) {
