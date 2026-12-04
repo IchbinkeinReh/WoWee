@@ -1155,7 +1155,32 @@ void M2Renderer::censusInstance(const M2Instance& instance) {
                 " top=", instance.position.z + gpu.boundMax.z * instance.scale);
 }
 
+namespace {
+// A part of the parse for the loaded model: moved out of it when the caller
+// gave it over (`own` is the parse itself), copied otherwise.
+template <typename T>
+T takePart(const pipeline::M2Model& model, pipeline::M2Model* own, T pipeline::M2Model::*part) {
+    if (own) return std::move(own->*part);
+    return model.*part;
+}
+} // namespace
+
 bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
+    return loadModelFrom(model, nullptr, modelId);
+}
+
+bool M2Renderer::loadModel(pipeline::M2Model&& model, uint32_t modelId) {
+    const bool loaded = loadModelFrom(model, &model, modelId);
+    // The parse is the caller's no longer: what was not moved into the loaded
+    // model (vertices, indices, texture names, ...) is let go here, not when
+    // the tile or the spawn that held it is done.
+    model = pipeline::M2Model{};
+    return loaded;
+}
+
+bool M2Renderer::loadModelFrom(const pipeline::M2Model& model, pipeline::M2Model* own, uint32_t modelId) {
+    // From the copies below on, `model` reads only what was not taken from it:
+    // what was is read from gpuModel, which holds the same.
     if (models.find(modelId) != models.end()) {
         // Already loaded
         return true;
@@ -1367,14 +1392,14 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
     gpuModel.vertexCount = static_cast<uint32_t>(model.vertices.size());
 
     // Store bone/sequence data for animation
-    gpuModel.bones = model.bones;
-    gpuModel.attachments = model.attachments;
-    gpuModel.attachmentLookup = model.attachmentLookup;
-    gpuModel.sequences = model.sequences;
-    gpuModel.events = model.events;
-    gpuModel.globalSequenceDurations = model.globalSequenceDurations;
+    gpuModel.bones = takePart(model, own, &pipeline::M2Model::bones);
+    gpuModel.attachments = takePart(model, own, &pipeline::M2Model::attachments);
+    gpuModel.attachmentLookup = takePart(model, own, &pipeline::M2Model::attachmentLookup);
+    gpuModel.sequences = takePart(model, own, &pipeline::M2Model::sequences);
+    gpuModel.events = takePart(model, own, &pipeline::M2Model::events);
+    gpuModel.globalSequenceDurations = takePart(model, own, &pipeline::M2Model::globalSequenceDurations);
     gpuModel.hasAnimation = false;
-    for (const auto& bone : model.bones) {
+    for (const auto& bone : gpuModel.bones) {
         // A billboard bone turns toward the camera every frame, so a model
         // that has one is animated even when no track moves anything. Without
         // this the bones were posed once at spawn, and a glow card or a face
@@ -1387,12 +1412,12 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
         }
     }
     {
-        std::vector<int16_t> parents(model.bones.size());
-        std::vector<bool> billboard(model.bones.size());
+        std::vector<int16_t> parents(gpuModel.bones.size());
+        std::vector<bool> billboard(gpuModel.bones.size());
         bool any = false;
-        for (size_t b = 0; b < model.bones.size(); ++b) {
-            parents[b] = model.bones[b].parentBone;
-            billboard[b] = (model.bones[b].flags & kM2BoneAnyBillboard) != 0;
+        for (size_t b = 0; b < gpuModel.bones.size(); ++b) {
+            parents[b] = gpuModel.bones[b].parentBone;
+            billboard[b] = (gpuModel.bones[b].flags & kM2BoneAnyBillboard) != 0;
             any = any || billboard[b];
         }
         gpuModel.billboardOwner.clear();
@@ -1400,9 +1425,9 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
     }
 
     // Build collision mesh + spatial grid from M2 bounding geometry
-    gpuModel.collision.vertices = model.collisionVertices;
-    gpuModel.collision.indices = model.collisionIndices;
-    gpuModel.collision.normals = model.collisionNormals;
+    gpuModel.collision.vertices = takePart(model, own, &pipeline::M2Model::collisionVertices);
+    gpuModel.collision.indices = takePart(model, own, &pipeline::M2Model::collisionIndices);
+    gpuModel.collision.normals = takePart(model, own, &pipeline::M2Model::collisionNormals);
     gpuModel.collision.build();
     if (gpuModel.collision.valid()) {
         core::Logger::getInstance().debug("  M2 collision mesh: ", gpuModel.collision.triCount,
@@ -1556,16 +1581,16 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
     }
 
     // Copy particle emitter data and resolve textures
-    gpuModel.particleEmitters = model.particleEmitters;
+    gpuModel.particleEmitters = takePart(model, own, &pipeline::M2Model::particleEmitters);
     gpuModel.particleSplines.resize(gpuModel.particleEmitters.size());
     for (size_t i = 0; i < gpuModel.particleEmitters.size(); ++i) {
         if (gpuModel.particleEmitters[i].emitterType == 3) {
             gpuModel.particleSplines[i].setPoints(gpuModel.particleEmitters[i].splinePoints);
         }
     }
-    gpuModel.particleTextures.resize(model.particleEmitters.size(), whiteTexture_.get());
-    for (size_t ei = 0; ei < model.particleEmitters.size(); ei++) {
-        uint16_t texIdx = model.particleEmitters[ei].texture;
+    gpuModel.particleTextures.resize(gpuModel.particleEmitters.size(), whiteTexture_.get());
+    for (size_t ei = 0; ei < gpuModel.particleEmitters.size(); ei++) {
+        uint16_t texIdx = gpuModel.particleEmitters[ei].texture;
         if (texIdx < allTextures.size() && allTextures[texIdx] != nullptr) {
             gpuModel.particleTextures[ei] = allTextures[texIdx];
         } else {
@@ -1577,10 +1602,10 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
 
     // Pre-allocate one stable descriptor set per particle emitter to avoid per-frame allocation.
     // This prevents materialDescPool_ exhaustion when many emitters are active each frame.
-    if (particleTexLayout_ && materialDescPool_ && !model.particleEmitters.empty()) {
+    if (particleTexLayout_ && materialDescPool_ && !gpuModel.particleEmitters.empty()) {
         VkDevice device = vkCtx_->getDevice();
-        gpuModel.particleTexSets.resize(model.particleEmitters.size(), VK_NULL_HANDLE);
-        for (size_t ei = 0; ei < model.particleEmitters.size(); ei++) {
+        gpuModel.particleTexSets.resize(gpuModel.particleEmitters.size(), VK_NULL_HANDLE);
+        for (size_t ei = 0; ei < gpuModel.particleEmitters.size(); ei++) {
             VkDescriptorSetAllocateInfo ai{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
             ai.descriptorPool = materialDescPool_;
             ai.descriptorSetCount = 1;
@@ -1608,13 +1633,13 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
 
     // Copy ribbon emitter data and resolve each texture and material pair
     // (0x00832ea0): the texture a direct index into the model's textures.
-    gpuModel.ribbonEmitters = model.ribbonEmitters;
-    gpuModel.lights = model.lights;
-    if (!model.ribbonEmitters.empty()) {
+    gpuModel.ribbonEmitters = takePart(model, own, &pipeline::M2Model::ribbonEmitters);
+    gpuModel.lights = takePart(model, own, &pipeline::M2Model::lights);
+    if (!gpuModel.ribbonEmitters.empty()) {
         VkDevice device = vkCtx_->getDevice();
         gpuModel.ribbonMaterialStart.assign(1, 0u);
-        for (size_t ri = 0; ri < model.ribbonEmitters.size(); ri++) {
-            for (const auto& rm : model.ribbonEmitters[ri].materials) {
+        for (size_t ri = 0; ri < gpuModel.ribbonEmitters.size(); ri++) {
+            for (const auto& rm : gpuModel.ribbonEmitters[ri].materials) {
                 VkTexture* tex = rm.textureIndex < allTextures.size() ? allTextures[rm.textureIndex] : nullptr;
                 if (!tex) {
                     LOG_WARNING("M2 '", model.name, "' ribbon emitter[", ri, "] texture ", rm.textureIndex,
@@ -1647,15 +1672,15 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
             }
             gpuModel.ribbonMaterialStart.push_back(static_cast<uint32_t>(gpuModel.ribbonTexSets.size()));
         }
-        LOG_DEBUG("  Ribbon emitters loaded: ", model.ribbonEmitters.size());
+        LOG_DEBUG("  Ribbon emitters loaded: ", gpuModel.ribbonEmitters.size());
     }
 
     // Copy texture transform data for UV animation
-    gpuModel.textureTransforms = model.textureTransforms;
-    gpuModel.textureTransformLookup = model.textureTransformLookup;
-    gpuModel.colorRGBTracks = model.colorRGBTracks;
-    gpuModel.colorAlphaTracks = model.colorAlphaTracks;
-    gpuModel.textureWeightTracks = model.textureWeightTracks;
+    gpuModel.textureTransforms = takePart(model, own, &pipeline::M2Model::textureTransforms);
+    gpuModel.textureTransformLookup = takePart(model, own, &pipeline::M2Model::textureTransformLookup);
+    gpuModel.colorRGBTracks = takePart(model, own, &pipeline::M2Model::colorRGBTracks);
+    gpuModel.colorAlphaTracks = takePart(model, own, &pipeline::M2Model::colorAlphaTracks);
+    gpuModel.textureWeightTracks = takePart(model, own, &pipeline::M2Model::textureWeightTracks);
     gpuModel.hasTextureAnimation = false;
 
     // What of it hides what is behind it from the pointer: the batches that
@@ -1829,8 +1854,8 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
                 if (batch.transparencyIndex < model.textureWeightLookup.size()) {
                     weightIdx = model.textureWeightLookup[batch.transparencyIndex];
                 }
-                if (batch.colorIndex < model.colorAlphaTracks.size()) bgpu.colorTrackIndex = batch.colorIndex;
-                if (weightIdx < model.textureWeightTracks.size()) bgpu.weightTrackIndex = weightIdx;
+                if (batch.colorIndex < gpuModel.colorAlphaTracks.size()) bgpu.colorTrackIndex = batch.colorIndex;
+                if (weightIdx < gpuModel.textureWeightTracks.size()) bgpu.weightTrackIndex = weightIdx;
 
                 // A track moves if a sequence has more than one key, two
                 // sequences hold keys (each its own value), it runs on a
@@ -1854,9 +1879,9 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
                     }
                     return keyed > 1 || (keyed > 0 && empty > 0);
                 };
-                bgpu.colorAnimated = animates(model.colorAlphaTracks, bgpu.colorTrackIndex) ||
-                                     animates(model.colorRGBTracks, bgpu.colorTrackIndex) ||
-                                     animates(model.textureWeightTracks, bgpu.weightTrackIndex);
+                bgpu.colorAnimated = animates(gpuModel.colorAlphaTracks, bgpu.colorTrackIndex) ||
+                                     animates(gpuModel.colorRGBTracks, bgpu.colorTrackIndex) ||
+                                     animates(gpuModel.textureWeightTracks, bgpu.weightTrackIndex);
 
                 float staticAlpha = 1.0f;
                 if (batch.colorIndex < model.colorAlphas.size()) staticAlpha *= model.colorAlphas[batch.colorIndex];
@@ -2175,7 +2200,8 @@ void M2Renderer::logRtLightDiag(const glm::vec3& eye, float radius) const {
 void M2Renderer::computeGlow(M2ModelGPU& gpuModel, const pipeline::M2Model& model, const VkTexture* standIn) {
     gpuModel.glowPatches.clear();
     gpuModel.glowPulseBone = ~0u;
-    gpuModel.pulsingBones = rt_lights::pulsingBones(model.bones);
+    // The bones are the loaded model's: a parse given over has none left.
+    gpuModel.pulsingBones = rt_lights::pulsingBones(gpuModel.bones);
     if (model.vertices.empty() || model.indices.empty()) return;
     const bool anyPulse = std::find(gpuModel.pulsingBones.begin(), gpuModel.pulsingBones.end(), uint8_t{1}) !=
                           gpuModel.pulsingBones.end();
@@ -2484,7 +2510,9 @@ void M2Renderer::registerRtModel(M2ModelGPU& gpuModel, const pipeline::M2Model& 
         }
         return;
     }
-    if (src.indices.empty() || model.bones.empty()) return;
+    // The bones are the loaded model's: a parse given over has none left, and
+    // onRtActive's read-back carries none.
+    if (src.indices.empty() || gpuModel.bones.empty()) return;
     std::vector<std::array<uint8_t, 4>> boneIdx(model.vertices.size()), boneWgt(model.vertices.size());
     for (size_t i = 0; i < model.vertices.size(); ++i) {
         for (int k = 0; k < 4; ++k) {
@@ -2512,8 +2540,8 @@ void M2Renderer::registerRtModel(M2ModelGPU& gpuModel, const pipeline::M2Model& 
             return;
         }
     }
-    std::vector<int16_t> parents(model.bones.size());
-    for (size_t b = 0; b < model.bones.size(); ++b) parents[b] = model.bones[b].parentBone;
+    std::vector<int16_t> parents(gpuModel.bones.size());
+    for (size_t b = 0; b < gpuModel.bones.size(); ++b) parents[b] = gpuModel.bones[b].parentBone;
     constexpr uint32_t kMinPieceTriangles = 16;
     const auto parts = rt_parts::splitByBone(boneIdx, boneWgt, src.indices, parents, kMinPieceTriangles);
     // The parts on bones that never move are the model as it stands in every
@@ -2523,9 +2551,9 @@ void M2Renderer::registerRtModel(M2ModelGPU& gpuModel, const pipeline::M2Model& 
     // Teldrassil tree - animated for its wisp's turning bone - cast its
     // trunk and its 260-yard canopy only within 60 yards of the camera, and
     // the traced sun came through where the canopy stands (T447).
-    std::vector<bool> moves(model.bones.size(), false);
-    for (size_t b = 0; b < model.bones.size(); ++b) {
-        const auto& bone = model.bones[b];
+    std::vector<bool> moves(gpuModel.bones.size(), false);
+    for (size_t b = 0; b < gpuModel.bones.size(); ++b) {
+        const auto& bone = gpuModel.bones[b];
         moves[b] = bone.translation.hasData() || bone.rotation.hasData() || bone.scale.hasData() ||
                    (bone.flags & kM2BoneAnyBillboard) != 0;
     }
@@ -2654,7 +2682,6 @@ void M2Renderer::onRtActive(bool on) {
                 }
                 model.indices.resize(r.gm->indexCount);
                 std::memcpy(model.indices.data(), bytes + r.indexAt, model.indices.size() * sizeof(uint16_t));
-                model.bones = r.gm->bones;
                 registerRtModel(*r.gm, model);
             }
             vmaUnmapMemory(alloc, host.allocation);

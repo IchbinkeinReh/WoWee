@@ -1259,7 +1259,9 @@ bool TerrainManager::advanceFinalization(FinalizingTile& ft) {
             size_t uploaded = 0;
             while (ft.m2ModelIndex < pending->m2Models.size() && uploaded < kModelsPerStep) {
                 auto& m2Ready = pending->m2Models[ft.m2ModelIndex];
-                if (m2Renderer->loadModel(m2Ready.model, m2Ready.modelId)) {
+                // Given over: the parse is let go now, not when the tile is
+                // done (its instances name the model by id).
+                if (m2Renderer->loadModel(std::move(m2Ready.model), m2Ready.modelId)) {
                     ft.uploadedM2ModelIds.insert(m2Ready.modelId);
                     // Track uploaded model IDs so background threads can skip re-reading
                     modelClaims_->uploaded(m2Ready.modelId);
@@ -1459,7 +1461,7 @@ bool TerrainManager::advanceFinalization(FinalizingTile& ft) {
             size_t uploaded = 0;
             while (ft.wmoDoodadIndex < pending->wmoDoodads.size() && uploaded < kDoodadsPerStep) {
                 auto& doodad = pending->wmoDoodads[ft.wmoDoodadIndex];
-                if (!m2Renderer->loadModel(doodad.model, doodad.modelId)) {
+                if (!m2Renderer->loadModel(std::move(doodad.model), doodad.modelId)) {
                     ft.wmoDoodadIndex++;
                     uploaded++;
                     continue;

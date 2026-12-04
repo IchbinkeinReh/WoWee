@@ -1652,7 +1652,7 @@ void EntitySpawner::processPendingTransportDoodads() {
                     continue;
                 }
 
-                if (!m2Renderer->loadModel(m2Model, doodadModelId)) {
+                if (!m2Renderer->loadModel(std::move(m2Model), doodadModelId)) {
                     LOG_WARNING("Transport doodad failed to upload: ", doodadTemplate.m2Path);
                     continue;
                 }

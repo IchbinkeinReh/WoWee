@@ -617,6 +617,11 @@ public:
     /// A loaded model's vertex radius (the M2 header's +0xb8), 0 without one.
     [[nodiscard]] float getModelVertexRadius(uint32_t modelId) const;
     bool loadModel(const pipeline::M2Model& model, uint32_t modelId);
+    /// The same, taking the parse over: its animation, emitter, track and
+    /// collision data are moved into the loaded model instead of copied, and
+    /// what is left of it (vertices, indices, texture names) is freed on
+    /// return, whether the load succeeded or not.
+    bool loadModel(pipeline::M2Model&& model, uint32_t modelId);
     /** Force-remove a model and all its GPU resources. Caller must ensure no instances reference it. */
     void unloadModel(uint32_t modelId);
     /** Mark a loaded model as a spell effect (full-brightness particles, no collision). */
@@ -1595,6 +1600,9 @@ private:
     void releaseRtSkinned();
     void registerRtModel(M2ModelGPU& gpuModel, const pipeline::M2Model& model);
     void releaseRtModel(M2ModelGPU& gpuModel);
+    /// Both loadModel overloads: `own`, when set, is `model` itself and its
+    /// parts are moved out of it rather than copied.
+    bool loadModelFrom(const pipeline::M2Model& model, pipeline::M2Model* own, uint32_t modelId);
 
     // Dynamic ribbon vertex buffer (CPU-written triangle strip)
     static constexpr size_t MAX_RIBBON_VERTS = 8192;  // 9 floats each

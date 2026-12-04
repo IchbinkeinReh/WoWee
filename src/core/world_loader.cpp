@@ -526,7 +526,7 @@ void WorldLoader::loadMapGeometry(uint32_t mapId, const std::string& mapName,
                                 glm::vec3 worldPos = glm::vec3(worldMatrix[3]);
 
                                 uint32_t doodadModelId = static_cast<uint32_t>(std::hash<std::string>{}(m2Path));
-                                if (!m2Renderer->loadModel(m2Model, doodadModelId)) continue;
+                                if (!m2Renderer->loadModel(std::move(m2Model), doodadModelId)) continue;
                                 uint32_t doodadInstId = m2Renderer->createInstanceWithMatrix(doodadModelId, worldMatrix, worldPos);
                                 if (doodadInstId) {
                                     // A map doodad's events (0x007bef40 ->
