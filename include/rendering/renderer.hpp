@@ -799,17 +799,17 @@ private:
     /// Rebuilds the atlas at pendingShadowMapSize_ and pendingShadowCascades_.
     /// Between frames only.
     void applyPendingShadowMapSize();
-    // Per-frame shadow resources: each in-flight frame has its own depth image and
-    // framebuffer so that frame N's shadow read and frame N+1's shadow write don't
-    // race on the same image across concurrent GPU submissions.
-    // Array size must match MAX_FRAMES (= 2, defined in the private section below).
-    VkImage shadowDepthImage[2] = {};
-    VmaAllocation shadowDepthAlloc[2] = {};
-    VkImageView shadowDepthView[2] = {};
+    // The shadow atlas, one for both frames in flight (user memory item (4)).
+    // Frame N's write waits for frame N-1's reads: the shadow pass's first
+    // barrier has the readers' stages (fragment, compute) as its source, and a
+    // barrier orders against everything submitted before it on the one queue.
+    VkImage shadowDepthImage = VK_NULL_HANDLE;
+    VmaAllocation shadowDepthAlloc = VK_NULL_HANDLE;
+    VkImageView shadowDepthView = VK_NULL_HANDLE;
     VkSampler shadowSampler = VK_NULL_HANDLE;
     VkRenderPass shadowRenderPass = VK_NULL_HANDLE;
-    VkFramebuffer shadowFramebuffer[2] = {};
-    VkImageLayout shadowDepthLayout_[2] = {};
+    VkFramebuffer shadowFramebuffer = VK_NULL_HANDLE;
+    VkImageLayout shadowDepthLayout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     /// The outer cascade's clip-space matrix, zero before the player has a
     /// position; the cascades themselves are in shadowCascades_.
     glm::mat4 lightSpaceMatrix = glm::mat4(1.0f);

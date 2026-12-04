@@ -190,10 +190,10 @@ Renderer::~Renderer() = default;
 bool Renderer::createShadowMapImages() {
     VkDevice device = vkCtx->getDevice();
 
-    // --- Create per-frame shadow depth images (one per in-flight frame) ---
-    // Each frame slot has its own depth image so that frame N's shadow read and
-    // frame N+1's shadow write cannot race on the same image. Each is the
-    // whole atlas, every cascade's tile in it.
+    // --- The shadow atlas, every cascade's tile in it ---
+    // One for both frames in flight (user memory item (4)): frame N's write is
+    // ordered after frame N-1's reads by the shadow pass's first barrier
+    // (recordShadowPass, src FRAGMENT | COMPUTE on the one queue).
     const uint32_t atlasW = shadowAtlasWidth(shadowCascadeCount_, SHADOW_MAP_SIZE);
     const uint32_t atlasH = shadowAtlasHeight(shadowCascadeCount_, SHADOW_MAP_SIZE);
     VkImageCreateInfo imgCI{};
@@ -208,32 +208,25 @@ bool Renderer::createShadowMapImages() {
     imgCI.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     VmaAllocationCreateInfo imgAllocCI{};
     imgAllocCI.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-    for (uint32_t i = 0; i < MAX_FRAMES; i++) {
-        if (vmaCreateImage(vkCtx->getAllocator(), &imgCI, &imgAllocCI,
-                &shadowDepthImage[i], &shadowDepthAlloc[i], nullptr) != VK_SUCCESS) {
-            LOG_ERROR("Failed to create shadow depth image [", i, "] at ",
-                      atlasW, "x", atlasH);
-            return false;
-        }
-        setObjectName(device, VK_OBJECT_TYPE_IMAGE, reinterpret_cast<uint64_t>(shadowDepthImage[i]), "shadow atlas");
-        shadowDepthLayout_[i] = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vmaCreateImage(vkCtx->getAllocator(), &imgCI, &imgAllocCI,
+            &shadowDepthImage, &shadowDepthAlloc, nullptr) != VK_SUCCESS) {
+        LOG_ERROR("Failed to create the shadow atlas at ", atlasW, "x", atlasH);
+        return false;
     }
+    setObjectName(device, VK_OBJECT_TYPE_IMAGE, reinterpret_cast<uint64_t>(shadowDepthImage), "shadow atlas");
+    shadowDepthLayout_ = VK_IMAGE_LAYOUT_UNDEFINED;
 
-    // --- Create per-frame shadow depth image views ---
     VkImageViewCreateInfo viewCI{};
     viewCI.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     viewCI.viewType = VK_IMAGE_VIEW_TYPE_2D;
     viewCI.format = VK_FORMAT_D32_SFLOAT;
     viewCI.subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .baseMipLevel = 0, .levelCount = 1, .baseArrayLayer = 0, .layerCount = 1};
-    for (uint32_t i = 0; i < MAX_FRAMES; i++) {
-        viewCI.image = shadowDepthImage[i];
-        if (vkCreateImageView(device, &viewCI, nullptr, &shadowDepthView[i]) != VK_SUCCESS) {
-            LOG_ERROR("Failed to create shadow depth image view [", i, "]");
-            return false;
-        }
+    viewCI.image = shadowDepthImage;
+    if (vkCreateImageView(device, &viewCI, nullptr, &shadowDepthView) != VK_SUCCESS) {
+        LOG_ERROR("Failed to create the shadow atlas view");
+        return false;
     }
 
-    // --- Create per-frame shadow framebuffers ---
     VkFramebufferCreateInfo fbCI{};
     fbCI.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
     fbCI.renderPass = shadowRenderPass;
@@ -241,24 +234,20 @@ bool Renderer::createShadowMapImages() {
     fbCI.width = atlasW;
     fbCI.height = atlasH;
     fbCI.layers = 1;
-    for (uint32_t i = 0; i < MAX_FRAMES; i++) {
-        fbCI.pAttachments = &shadowDepthView[i];
-        if (vkCreateFramebuffer(device, &fbCI, nullptr, &shadowFramebuffer[i]) != VK_SUCCESS) {
-            LOG_ERROR("Failed to create shadow framebuffer [", i, "]");
-            return false;
-        }
+    fbCI.pAttachments = &shadowDepthView;
+    if (vkCreateFramebuffer(device, &fbCI, nullptr, &shadowFramebuffer) != VK_SUCCESS) {
+        LOG_ERROR("Failed to create the shadow framebuffer");
+        return false;
     }
     return true;
 }
 
 void Renderer::destroyShadowMapImages() {
     VkDevice device = vkCtx->getDevice();
-    for (uint32_t i = 0; i < MAX_FRAMES; i++) {
-        if (shadowFramebuffer[i]) { vkDestroyFramebuffer(device, shadowFramebuffer[i], nullptr); shadowFramebuffer[i] = VK_NULL_HANDLE; }
-        if (shadowDepthView[i]) { vkDestroyImageView(device, shadowDepthView[i], nullptr); shadowDepthView[i] = VK_NULL_HANDLE; }
-        if (shadowDepthImage[i]) { vmaDestroyImage(vkCtx->getAllocator(), shadowDepthImage[i], shadowDepthAlloc[i]); shadowDepthImage[i] = VK_NULL_HANDLE; shadowDepthAlloc[i] = VK_NULL_HANDLE; }
-        shadowDepthLayout_[i] = VK_IMAGE_LAYOUT_UNDEFINED;
-    }
+    if (shadowFramebuffer) { vkDestroyFramebuffer(device, shadowFramebuffer, nullptr); shadowFramebuffer = VK_NULL_HANDLE; }
+    if (shadowDepthView) { vkDestroyImageView(device, shadowDepthView, nullptr); shadowDepthView = VK_NULL_HANDLE; }
+    if (shadowDepthImage) { vmaDestroyImage(vkCtx->getAllocator(), shadowDepthImage, shadowDepthAlloc); shadowDepthImage = VK_NULL_HANDLE; shadowDepthAlloc = VK_NULL_HANDLE; }
+    shadowDepthLayout_ = VK_IMAGE_LAYOUT_UNDEFINED;
 }
 
 bool Renderer::createPerFrameResources() {
@@ -510,7 +499,7 @@ bool Renderer::createPerFrameResources() {
 
         VkDescriptorImageInfo shadowImgInfo{};
         // sampler is ignored: binding 1 declares it immutable in the layout.
-        shadowImgInfo.imageView = shadowDepthView[i];
+        shadowImgInfo.imageView = shadowDepthView;
         shadowImgInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
         // Neutral until the fog is switched on; writeFogVolumeBindings swaps
@@ -560,7 +549,9 @@ bool Renderer::createPerFrameResources() {
 
     // The compute side. Not fatal: without it the fog simply stays off, and
     // applyPendingQuality says so when it is asked for.
-    if (!volumetricFog_->createPipelines(perFrameSetLayout, shadowDepthView)) {
+    // Both frame slots' sets name the one atlas.
+    const VkImageView atlasForSlots[MAX_FRAMES] = {shadowDepthView, shadowDepthView};
+    if (!volumetricFog_->createPipelines(perFrameSetLayout, atlasForSlots)) {
         LOG_WARNING("Volumetric fog pipelines failed to build - volumetric fog unavailable");
     }
 
@@ -6874,11 +6865,7 @@ bool Renderer::shadowMapReadyThisFrame() const {
     if (skipShadows) return false;
     if (passAblation_ && passAblation_->skip(AblationPass::Shadows)) return false;
     if (!vkCtx) return false;
-    const uint32_t frame = vkCtx->getCurrentFrame();
-    if (frame >= MAX_FRAMES || shadowDepthImage[frame] == VK_NULL_HANDLE ||
-        shadowDepthView[frame] == VK_NULL_HANDLE) {
-        return false;
-    }
+    if (shadowDepthImage == VK_NULL_HANDLE || shadowDepthView == VK_NULL_HANDLE) return false;
     // lightSpaceMatrix is computed at frame start, before updatePerFrameUBO.
     // A zero matrix means the character has no position yet.
     return lightSpaceMatrix != glm::mat4(0.0f) && activeShadowCascades_ >= 1;
@@ -6909,7 +6896,7 @@ bool Renderer::shadowMapReadyThisFrame() const {
 
 void Renderer::planShadowPass() {
     shadowPlan_ = ShadowPlan();
-    if (shadowDepthImage[0] == VK_NULL_HANDLE) return;
+    if (shadowDepthImage == VK_NULL_HANDLE) return;
     if (currentCmd == VK_NULL_HANDLE) return;
     // Shadows render every frame - throttling causes visible flicker on player/NPCs
 
@@ -6929,7 +6916,7 @@ void Renderer::planShadowPass() {
     // map no shader read.
     const ShadowPassWork work = shadowPassWork(
         true, shadowsEnabled,
-        shadowDepthLayout_[frame] == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        shadowDepthLayout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     if (work == ShadowPassWork::None) return;
     const bool drawCasters = (work == ShadowPassWork::DrawCasters);
 
@@ -6937,11 +6924,11 @@ void Renderer::planShadowPass() {
     plan.cmd = vkCtx->getFramePrologue();
     if (plan.cmd == VK_NULL_HANDLE) return;
     plan.frame = frame;
-    plan.image = shadowDepthImage[frame];
-    plan.view = shadowDepthView[frame];
-    plan.framebuffer = shadowFramebuffer[frame];
+    plan.image = shadowDepthImage;
+    plan.view = shadowDepthView;
+    plan.framebuffer = shadowFramebuffer;
     plan.renderPass = shadowRenderPass;
-    plan.oldLayout = shadowDepthLayout_[frame];
+    plan.oldLayout = shadowDepthLayout_;
     plan.atlas = {.width = shadowAtlasWidth(shadowCascadeCount_, SHADOW_MAP_SIZE),
                   .height = shadowAtlasHeight(shadowCascadeCount_, SHADOW_MAP_SIZE)};
     // Copied, and the renderers' pointers with them: a worker reads nothing of
@@ -6990,7 +6977,7 @@ void Renderer::planShadowPass() {
     // The layout the map is in once the prologue has run, which is before
     // anything in this frame's own buffer - the fog recorded a moment from
     // now included - reads it.
-    shadowDepthLayout_[frame] = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    shadowDepthLayout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     plan.pending = true;
 }
 
@@ -7074,11 +7061,12 @@ void Renderer::recordShadowPass(const ShadowPlan& plan, bool onWorker) {
                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     b1.image = plan.image;
     b1.subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .baseMipLevel = 0, .levelCount = 1, .baseArrayLayer = 0, .layerCount = 1};
-    // The fog's compute pass reads the map as well as the fragment shaders.
-    // Those reads are the previous use of this slot's map, two frames back,
-    // and a barrier orders against everything submitted before it on the
-    // queue, so being in another command buffer than they were changes
-    // nothing.
+    // The fog's and the volumetric light's compute passes read the map as well
+    // as the fragment shaders. Those reads are the previous use of the one
+    // atlas, the last frame's (both frames in flight share it, memory item
+    // (4)), and a barrier orders against everything submitted before it on
+    // the queue, so being in another command buffer and another submission
+    // than they were changes nothing.
     VkPipelineStageFlags srcStage = (plan.oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
         ? (VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
         : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
@@ -8145,7 +8133,7 @@ void Renderer::writeShadowMapBindings() {
     for (uint32_t i = 0; i < MAX_FRAMES; i++) {
         VkDescriptorImageInfo shadowImgInfo{};
         // sampler is ignored: binding 1 declares it immutable in the layout.
-        shadowImgInfo.imageView = shadowDepthView[i];
+        shadowImgInfo.imageView = shadowDepthView;
         shadowImgInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         VkWriteDescriptorSet writes[1]{};
         const VkDescriptorSet sets[1] = {perFrameDescSets[i]};
@@ -8162,8 +8150,10 @@ void Renderer::writeShadowMapBindings() {
         }
         if (count > 0) vkUpdateDescriptorSets(vkCtx->getDevice(), count, writes, 0, nullptr);
     }
-    // The fog's inject pass reads the map through a set of its own.
-    if (volumetricFog_) volumetricFog_->setShadowViews(shadowDepthView);
+    // The fog's inject pass reads the map through a set of its own per slot,
+    // both naming the one atlas.
+    const VkImageView atlasForSlots[MAX_FRAMES] = {shadowDepthView, shadowDepthView};
+    if (volumetricFog_) volumetricFog_->setShadowViews(atlasForSlots);
 }
 
 void Renderer::applyPendingShadowMapSize() {
@@ -8220,7 +8210,8 @@ void Renderer::applyPendingShadowMapSize() {
         LOG_ERROR("Shadow map: no size could be made, down to 512x512");
         // The fog's sets still name the maps just destroyed. Handed the empty
         // views, it switches itself off rather than sample them.
-        if (volumetricFog_) volumetricFog_->setShadowViews(shadowDepthView);
+        const VkImageView none[MAX_FRAMES] = {};
+        if (volumetricFog_) volumetricFog_->setShadowViews(none);
         return;
     }
     // computeLightSpaceMatrix lays the cascades out in the atlas and snaps
@@ -8287,7 +8278,7 @@ void Renderer::renderVolumetricFog() {
     // validation layer reports for any dispatch that binds it. Skipping leaves
     // this slot's volume as it was - clear air, until the first real frame -
     // and the shaders read that.
-    if (shadowDepthLayout_[frame] != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return;
+    if (shadowDepthLayout_ != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return;
     const float dt = std::max(lastDeltaTime_, 0.0f);
 
     // The ground the mist lies on: the terrain under the player, or the
@@ -8664,10 +8655,10 @@ void Renderer::recordVolumetricLight() {
             in.sceneHasContent = rtScene_->hasContent();
             in.hardware = hardware;
         }
-        // This slot's shadow map, when its pass drew it this frame.
+        // The shadow atlas, when its pass drew it this frame.
         const bool mapReady = currentFrameData.shadowParams.x > 0.5f && shadowMapReadyThisFrame() &&
-                              shadowDepthLayout_[frame] == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        if (mapReady) in.shadowView = shadowDepthView[frame];
+                              shadowDepthLayout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        if (mapReady) in.shadowView = shadowDepthView;
 
         // How thick the air is (volumetric_light::airFactor): the zone's fog,
         // the morning, the weather. Rain and snow also put a lid over the sky
