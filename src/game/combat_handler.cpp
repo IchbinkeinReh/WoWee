@@ -69,7 +69,7 @@ std::string petCastFailureMessage(const GameHandler& owner, uint32_t spellId, ui
         if (name.empty()) return {};
         const std::string key = cast_failure::spellFailedKey(result);
         const char* enUS = getSpellCastResultString(result);
-        const std::string text = chat_channels::luaFormat(interfaceString(key.c_str(), enUS ? enUS : "%s"), {name});
+        const std::string text = chat_channels::luaFormat(interfaceGetText(key.c_str(), enUS ? enUS : "%s"), {name});
         return chat_channels::luaFormat(interfaceString(error, "%s"), {text});
     };
     owner.loadSpellNameCache();
@@ -86,10 +86,10 @@ std::string petCastFailureMessage(const GameHandler& owner, uint32_t spellId, ui
                                : std::string(),
                          "ERR_SPELL_FAILED_SHAPESHIFT_FORM_S");
         case 0x93: return named(cast_failure::rowName(table("SpellMechanic.dbc").get(), miscArg));
-        case 0xac: {  // CUSTOM_ERROR: the interface's line for its id (0x007fef10)
+        case 0xac: {  // CUSTOM_ERROR: the interface's line for its id (0x007fef10), "" for an id it has none for
             const std::string key = "SPELL_FAILED_CUSTOM_ERROR_" + std::to_string(miscArg);
             return chat_channels::luaFormat(interfaceString("ERR_SPELL_FAILED_S", "%s"),
-                                            {interfaceString(key.c_str(), key.c_str())});
+                                            {interfaceGetText(key.c_str(), key.c_str())});
         }
         case 0x01: return interfaceString("ERR_PET_SPELL_AFFECTING_COMBAT", "Your pet is in combat");
         case 0x17: return interfaceString("ERR_PET_SPELL_DEAD", "Your pet is dead");
@@ -121,10 +121,11 @@ std::string petCastFailureMessage(const GameHandler& owner, uint32_t spellId, ui
         default:
             break;
     }
+    // A SPELL_FAILED_ key 12340's GlobalStrings lack words nothing (0x00819d40).
     const std::string key = cast_failure::spellFailedKey(result);
     const char* enUS = getSpellCastResultString(result);
     return chat_channels::luaFormat(interfaceString("ERR_SPELL_FAILED_S", "%s"),
-                                    {interfaceString(key.c_str(), enUS ? enUS : "Unknown reason")});
+                                    {interfaceGetText(key.c_str(), enUS ? enUS : "Unknown reason")});
 }
 
 /// A pet spell's name as its learn lines give it, "Name (Rank)" where it has

@@ -158,11 +158,13 @@ std::string learnedSpellText(const GameHandler& owner, uint32_t spellId) {
 }
 
 /// The SPELL_FAILED_* text for a result, unformatted, or the English this
-/// client had where there is no interface.
+/// client had where there is no interface. "" for a key 12340's GlobalStrings
+/// lack (AUTOTRACK_INTERRUPTED, HUNGER_SATIATED, THIRST_SATIATED): 0x00808200
+/// reads 0x007fcca0's key through 0x00819d40 and the line is then empty.
 std::string spellFailedText(uint8_t result, int powerType) {
     const std::string key = cast_failure::spellFailedKey(result);
     const char* enUS = getSpellCastResultString(result, powerType);
-    return interfaceString(key.c_str(), enUS ? enUS : "Unknown reason");
+    return interfaceGetText(key.c_str(), enUS ? enUS : "Unknown reason");
 }
 
 /// What 0x00807f10 and 0x00808200 read off the failed spell's row
@@ -335,9 +337,9 @@ std::string castFailureMessage(const GameHandler& owner, uint32_t spellId,
         case 0xb5:  // FISHING_TOO_LOW: the rank it wants
             fill({std::to_string(miscArg)});
             break;
-        case 0xac: {  // CUSTOM_ERROR: the interface's line for its id (0x007fef10)
+        case 0xac: {  // CUSTOM_ERROR: the interface's line for its id (0x007fef10), "" for an id it has none for
             const std::string key = "SPELL_FAILED_CUSTOM_ERROR_" + std::to_string(miscArg);
-            text = interfaceString(key.c_str(), key.c_str());
+            text = interfaceGetText(key.c_str(), key.c_str());
             break;
         }
         case 0x1d: case 0x1e: case 0x1f: {  // EQUIPPED_ITEM_CLASS: the realm's, or of our own refusal the spell's

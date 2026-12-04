@@ -17,5 +17,14 @@ std::string interfaceString(const char* key, const char* enUS) {
     return enUS ? std::string(enUS) : std::string();
 }
 
+std::string interfaceGetText(const char* key, const char* enUS) {
+    std::function<std::string(const char*)> global;
+    if (auto* addons = core::Application::getInstance().getAddonManager()) {
+        if (auto* lua = addons->getLuaEngine(); lua && lua->isInitialized())
+            global = [lua](const char* name) { return lua->globalText(name); };
+    }
+    return interface_text::getText(global, key, enUS);
+}
+
 }  // namespace game
 }  // namespace wowee

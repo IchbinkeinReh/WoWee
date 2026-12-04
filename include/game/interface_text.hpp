@@ -30,6 +30,13 @@ namespace game {
 /// interface or no such string (FrameScript_GetText, 0x00819d40).
 std::string interfaceString(const char* key, const char* enUS);
 
+/// FrameScript_GetText (0x00819d40) as the C code asks it for a key it
+/// builds - SPELL_FAILED_<result> (0x007fcca0), SPELL_FAILED_CUSTOM_ERROR_<n>
+/// (0x007fef10): "" for a key the interface's GlobalStrings lack, and the
+/// caller then shows nothing. `enUS` only where there is no interface at all
+/// - no Lua, or no GlobalStrings.lua loaded (its OKAY missing).
+std::string interfaceGetText(const char* key, const char* enUS);
+
 /// That string with its arguments put in, as string.format would.
 inline std::string interfaceFormat(const char* key, const char* enUS,
                                    const std::vector<std::string>& args) {
@@ -48,6 +55,19 @@ namespace interface_text {
 /// Where a format comes from: a key and its enUS wording, answered with the
 /// localized text.
 using TextSource = std::function<std::string(const char* key, const char* enUS)>;
+
+/// interfaceGetText's choice, given the interface's globals (`global` answers
+/// a global string, "" for none; null for no interface at all): the key's
+/// text, "" for a key GlobalStrings lack once they are loaded (OKAY there),
+/// and `enUS` only without them.
+inline std::string getText(const std::function<std::string(const char*)>& global, const char* key,
+                           const char* enUS) {
+    if (global) {
+        std::string text = global(key);
+        if (!text.empty() || !global("OKAY").empty()) return text;
+    }
+    return enUS ? std::string(enUS) : std::string();
+}
 
 /// An amount of money as 0x007e7d80 writes it: GOLD_AMOUNT, SILVER_AMOUNT and
 /// COPPER_AMOUNT for the coins there are, highest first, joined by the

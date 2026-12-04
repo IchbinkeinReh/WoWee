@@ -58,6 +58,29 @@ TEST_CASE("the loot window's coin slot is worded one coin to a line", "[interfac
     CHECK(it::moneyText(10203, deDE, "\n") == "1 Gold\n2 Silber\n3 Kupfer");
 }
 
+TEST_CASE("a built key GlobalStrings lack is worded empty (0x00819d40)", "[interface_text]") {
+    // 0x00808200 reads 0x007fcca0's SPELL_FAILED_ key, 0x007fef10 its
+    // SPELL_FAILED_CUSTOM_ERROR_<n>, both through 0x00819d40: "" where 12340's
+    // GlobalStrings have no such key, so no line. English only without them.
+    const std::map<std::string, std::string> loaded = {
+        {"OKAY", "Okay"}, {"SPELL_FAILED_CUSTOM_ERROR_7", "Sieben"}};
+    const auto lookup = [](const std::map<std::string, std::string>& g) {
+        return std::function<std::string(const char*)>([&g](const char* k) {
+            const auto f = g.find(k);
+            return f == g.end() ? std::string() : f->second;
+        });
+    };
+    CHECK(it::getText(lookup(loaded), "SPELL_FAILED_CUSTOM_ERROR_7", "x") == "Sieben");
+    CHECK(it::getText(lookup(loaded), "SPELL_FAILED_AUTOTRACK_INTERRUPTED", "Autotrack interrupted").empty());
+    CHECK(it::getText(lookup(loaded), "SPELL_FAILED_CUSTOM_ERROR_4242", "SPELL_FAILED_CUSTOM_ERROR_4242").empty());
+    const std::map<std::string, std::string> none;
+    CHECK(it::getText(lookup(none), "SPELL_FAILED_AUTOTRACK_INTERRUPTED", "Autotrack interrupted") ==
+          "Autotrack interrupted");
+    CHECK(it::getText(nullptr, "SPELL_FAILED_CUSTOM_ERROR_7", "SPELL_FAILED_CUSTOM_ERROR_7") ==
+          "SPELL_FAILED_CUSTOM_ERROR_7");
+    CHECK(it::getText(nullptr, "X", nullptr).empty());
+}
+
 TEST_CASE("looted money is YOU_LOOT_MONEY alone and LOOT_MONEY_SPLIT shared", "[interface_text]") {
     CHECK(it::lootMoneyLine(5, true, deDE) == "Ihr plündert 5 Kupfer");
     CHECK(it::lootMoneyLine(150, false, deDE) == "Euer Anteil an der Beute ist 1 Silber, 50 Kupfer.");
