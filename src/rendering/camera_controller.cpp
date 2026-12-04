@@ -2950,8 +2950,14 @@ void CameraController::update(float deltaTime) {
             // this very frame went out first: the key starts the ascent and
             // tells the server (0x006ef860 case 6, 0x009898e0) before the
             // swim step meets the surface with it.
-            // Only for a swimmer: one that fell back in and out again in the
-            // same frame never swam there, and sends the jump alone.
+            // One that fell back in and out again in this frame swam there
+            // for 12340, which asks after the move (0x0073ab20 ->
+            // 0x00730d10): its START_SWIM goes out first (T635).
+            if (swimStartBeforeJump(moverStep())) {
+                movementCallback(static_cast<uint32_t>(game::Opcode::MSG_MOVE_START_SWIM));
+            }
+            // The rise only for a swimmer of the frames before: a key held
+            // as it fell in was pressed out of the water.
             if (wasSwimming && spaceHeld && !wasAscending_ && !moverNoStrafe_) {
                 movementCallback(static_cast<uint32_t>(game::Opcode::MSG_MOVE_START_ASCEND));
             }

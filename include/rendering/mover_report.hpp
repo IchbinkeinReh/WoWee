@@ -53,5 +53,19 @@ enum class SwimChange : uint8_t { None, Starts, Stops };
     return s.swimming ? SwimChange::Starts : SwimChange::Stops;
 }
 
+/// Out of the water by a jump this frame (the swim step rose into the
+/// surface, 0x009883f0): whether MSG_MOVE_START_SWIM goes out before the
+/// jump. 12340 asks whether the unit swims after its move (0x0073ab20: the
+/// move, then 0x00730d10), so one that fell into the water told the server
+/// its swim (0x00721210 -> 0x006ee940) a frame before the swim step that
+/// jumped it out. Here the swim is asked first in the frame and that step
+/// follows at once, so a swim begun and jumped out of in one frame still
+/// says its start first - when the flags do not say SWIMMING yet. Sent
+/// alone, the jump went out while still FALLING from the jump before: jump
+/// after jump with no START_SWIM between, and FALLING_FAR built up (T635).
+[[nodiscard]] constexpr bool swimStartBeforeJump(const MoverStep& s) noexcept {
+    return !s.carried && !s.saidSwimming;
+}
+
 }  // namespace rendering
 }  // namespace wowee

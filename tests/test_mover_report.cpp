@@ -72,6 +72,22 @@ TEST_CASE("a swim is told where the flags say otherwise, not where it began", "[
     CHECK(swimChange(s) == SwimChange::None);
 }
 
+// T635: Space held at the surface - fell back in and jumped out in one frame.
+TEST_CASE("a swim begun and jumped out of in one frame says its start before the jump", "[mover_report]") {
+    MoverStep s;
+    // Out of the water by the jump; the flags still FALLING from the last one.
+    s.saidFalling = true;
+    s.saidSwimming = false;
+    CHECK(swimStartBeforeJump(s));
+    // A swimmer of the frames before has said it already.
+    s.saidSwimming = true;
+    CHECK_FALSE(swimStartBeforeJump(s));
+    // Carried, nothing is said.
+    s.saidSwimming = false;
+    s.carried = true;
+    CHECK_FALSE(swimStartBeforeJump(s));
+}
+
 // P48: a fall a spline cut short has no landing, and Fall played on.
 TEST_CASE("the base animation is asked again as a spline takes the player or lets it go", "[mover_report]") {
     using wowee::rendering::PlayerAnimationSeen;
