@@ -26,6 +26,14 @@ env:
   # mtime and the date/time macros must not make every object a miss.
   CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
   CCACHE_MAXSIZE: 1500M
+  # The repository's Actions cache holds 10 GB, LRU-evicted past that, so the
+  # per-job sizes below add up to about 9 GB with apt / gradle / ffmpeg:
+  # Linux 2 x 1.5G, Windows x86-64 / arm64 1.5G each (full builds fill
+  # them), drop-in 0.75G, macOS 2 x 0.5G, iOS 0.5G, ThinLTO 2 x 0.3 GB.
+  # ccache 4 compresses with zstd anyway; level 5 packs a little tighter for
+  # little time, as only the misses (~100 a run) are compressed.
+  CCACHE_COMPRESS: "true"
+  CCACHE_COMPRESSLEVEL: "5"
 
 jobs:
   build:
@@ -194,8 +202,11 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CMAKE_C_COMPILER_LAUNCHER: ccache
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
-      # 1.5 GB was full (99.9 %) and evicted ~180 of ~1570 objects a run.
-      CCACHE_MAXSIZE: 3G
+      # A full build (all ~1570 objects, tests included) takes 0.2 GB (the
+      # f4784c1a7 run, 92 % misses into an empty cache); the 1.5 GB the old
+      # prefix filled was stale entries piling up to the cap. 0.5G keeps
+      # about two builds' worth inside the shared budget (top of file).
+      CCACHE_MAXSIZE: 500M
     strategy:
       fail-fast: false
       matrix:
@@ -297,14 +308,15 @@ jobs:
     - name: Bound the ThinLTO cache
       if: always() && !cancelled()
       run: |
-        # ld64 keeps adding entries; start it over once it passes 1.5 GB.
+        # ld64 keeps adding entries; start it over once it passes 300 MB (one
+        # run's links take ~85 MB; the shared budget is at the top of file).
         # Made when missing (a build that stopped before linking), so the
         # save below always has its path.
         D=build/thinlto-cache
         mkdir -p "$D"
         KB=$(du -sk "$D" | cut -f1)
         echo "ThinLTO cache: $((KB / 1024)) MB"
-        if [ "$KB" -gt 1572864 ]; then rm -rf "$D"; mkdir -p "$D"; fi
+        if [ "$KB" -gt 307200 ]; then rm -rf "$D"; mkdir -p "$D"; fi
 
     - name: Save ThinLTO cache
       if: always() && !cancelled()
@@ -918,9 +930,11 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CMAKE_C_COMPILER_LAUNCHER: ccache
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
-      # wowee and wowee_vr compile most sources twice, and the global 1500M
-      # evicted this job's cache (8.8 % hits, "1.5 / 1.5 GB" full).
-      CCACHE_MAXSIZE: 3G
+      # wowee and wowee_vr compile most sources twice. With GCC the global
+      # 1500M evicted this job's cache (8.8 % hits, "1.5 / 1.5 GB" full); the
+      # Clang build holds 0.3 GB at 85 % hits (f4784c1a7 run), so 0.75G
+      # leaves it room inside the shared budget (top of file).
+      CCACHE_MAXSIZE: 750M
       # Clang and LLD, as build-windows: the two Release links (wowee.exe,
       # wowee_vr.exe) are ThinLTO on every core rather than GCC's full LTO
       # through GNU ld on mostly one - each took 7.5 min of this job. The
@@ -1131,7 +1145,8 @@ jobs:
     # from ios/Info.plist.in, the assets / Data post-build copies).
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_MAXSIZE: 3G
+      # Release, no tests: fewer objects than macOS's 0.2 GB full build.
+      CCACHE_MAXSIZE: 500M
       CMAKE_C_COMPILER_LAUNCHER: ccache
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
       CMAKE_OBJC_COMPILER_LAUNCHER: ccache
