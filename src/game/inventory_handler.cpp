@@ -2511,13 +2511,6 @@ void InventoryHandler::buyBackItem(uint32_t row) {
     owner_.getSocket()->send(BuybackItemPacket::build(currentVendorItems_.vendorGuid, wireSlot));
 }
 
-// The armour indicator and the merchant's repair buttons both redraw from an
-// event rather than by polling. The optimistic repair below changes durability
-// without the server having said so yet, so it has to say so itself.
-void InventoryHandler::announceDurabilityChange() {
-    owner_.updateInventoryAlerts();
-}
-
 void InventoryHandler::repairItem(uint64_t vendorGuid, uint64_t itemGuid) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
 
@@ -2537,17 +2530,9 @@ void InventoryHandler::repairItem(uint64_t vendorGuid, uint64_t itemGuid) {
     packet.writeUInt64(itemGuid);
     if (!isClassicLikeExpansion()) packet.writeUInt8(0);
     owner_.getSocket()->send(packet);
-
-    // Only do optimistic update if we verified the player can afford it
-    if (cost > 0) {
-        owner_.playerMoneyCopperRef() -= cost;
-        auto it = owner_.onlineItemsRef().find(itemGuid);
-        if (it != owner_.onlineItemsRef().end()) {
-            it->second.curDurability = it->second.maxDurability;
-            rebuildOnlineInventory();
-            announceDurabilityChange();
-        }
-    }
+    // Nothing more: 12340 (0x005d8650 :7031-7048) changes neither the money
+    // nor the durability here - the server's field updates do, and they raise
+    // the alerts (entity_controller.cpp, durabilityChanged).
 }
 
 void InventoryHandler::repairAll(uint64_t vendorGuid, bool useGuildBank) {
@@ -2567,28 +2552,9 @@ void InventoryHandler::repairAll(uint64_t vendorGuid, bool useGuildBank) {
     packet.writeUInt64(0);
     if (!isClassicLikeExpansion()) packet.writeUInt8(useGuildBank ? 1 : 0);
     owner_.getSocket()->send(packet);
-
-    // Only do optimistic update for the player-funded path: we verified the
-    // player has the gold, so server acceptance is essentially guaranteed.
-    //
-    // Guild-bank repair (useGuildBank=true) cannot be confirmed client-side:
-    // the server silently rejects when the player has no guild, no
-    // GUILD_BANK_RIGHT_REPAIR permission, or the guild bank lacks funds -
-    // in all those cases Player::DurabilityRepair returns early WITHOUT
-    // setting durability and WITHOUT sending an UPDATE_OBJECT, so any
-    // optimistic durability bump would persist on screen until relog
-    // (when the server's actual state reloads). Wait for the server's
-    // UPDATE_OBJECT to confirm instead.
-    if (totalCost > 0 && !useGuildBank) {
-        owner_.playerMoneyCopperRef() -= totalCost;
-        for (auto& [guid, info] : owner_.onlineItemsRef()) {
-            if (info.maxDurability > 0 && info.curDurability < info.maxDurability) {
-                info.curDurability = info.maxDurability;
-            }
-        }
-        rebuildOnlineInventory();
-        announceDurabilityChange();
-    }
+    // Nothing more, as RepairAllItems (00580000.c ~4060-4085: the money check
+    // without the guild flag, then 0x2a8): money and durability change only
+    // with the server's field updates.
 }
 
 namespace {

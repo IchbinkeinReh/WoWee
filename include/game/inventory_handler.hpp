@@ -319,9 +319,6 @@ public:
     /// `row` is the number the buyback tab gave the row (BuybackItem(i) in
     /// FrameXML), resolved through buybackRow to the ring slot it stands for.
     void buyBackItem(uint32_t row);
-    /// Tell the interface durability moved - the armour indicator redraws
-    /// from an event, not by polling.
-    void announceDurabilityChange();
     void repairItem(uint64_t vendorGuid, uint64_t itemGuid);
     void repairAll(uint64_t vendorGuid, bool useGuildBank = false);
     uint32_t estimateRepairAllCost() const;
