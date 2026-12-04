@@ -3034,9 +3034,15 @@ TEST_CASE("away ends with a step, and is the server's", "[replay][playtest]") {
     const auto said = [&] { return s.sent().of(Opcode::CMSG_MESSAGECHAT).size(); };
     gh.toggleAfk();
     REQUIRE(gh.isAfk());
-    const size_t before = said();
+    // The jump key ends it too (T641): JumpOrAscendStart 0x005fbf80 calls
+    // 0x006d52d0(0) at 0x005fc069, before the jump goes out.
+    const size_t beforeJump = said();
     s.handler().sendMovement(Opcode::MSG_MOVE_JUMP);
-    CHECK(gh.isAfk());
+    CHECK_FALSE(gh.isAfk());
+    CHECK(said() == beforeJump + 1);
+    gh.toggleAfk();
+    REQUIRE(gh.isAfk());
+    const size_t before = said();
     s.handler().sendMovement(Opcode::MSG_MOVE_START_FORWARD);
     CHECK_FALSE(gh.isAfk());
     CHECK(said() == before + 1);

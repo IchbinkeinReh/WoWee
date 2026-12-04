@@ -703,6 +703,11 @@ void MovementHandler::sendMovement(Opcode opcode, std::optional<uint32_t> traile
          opcode == Opcode::MSG_MOVE_START_TURN_LEFT || opcode == Opcode::MSG_MOVE_START_TURN_RIGHT ||
          opcode == Opcode::MSG_MOVE_START_ASCEND || opcode == Opcode::MSG_MOVE_START_DESCEND))
         owner_.clearAfkMoving();
+    // And the jump key (T641): JumpOrAscendStart 0x005fbf80 calls 0x006d52d0(0)
+    // at 0x005fc069 - after the stand-up (0x0071a360), before the jump
+    // (0x0072eb80) - with no click-to-move gate, so the AFK line goes out
+    // ahead of MSG_MOVE_JUMP.
+    if (opcode == Opcode::MSG_MOVE_JUMP) owner_.clearAfkMoving();
 
     // Into the air before rising in it: the take-off's CMSG_MOVE_SET_FLY, and
     // the controls looked at again after it (0x007413f0 -> 0x005fbbc0). Not
