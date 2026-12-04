@@ -7227,6 +7227,13 @@ void SpellHandler::handlePetSpells(network::Packet& packet) {
     // 0x005d6900 notes whether the pet changed, for the dead player's check
     // after the bar is rebuilt.
     const uint64_t petBefore = owner_.petGuidRef();
+    // Every way out of 0x005d6b90 - no pet, a pet of guid 0, a pet's list -
+    // ends in 0x005d6900 (petChangedWhileDead its tail) and then 0x0053ca70,
+    // which rebuilds the spell book and always says SPELLS_CHANGED (0xf2).
+    const auto finish = [this, petBefore]() {
+        petChangedWhileDead(petBefore);
+        owner_.fireAddonEvent("SPELLS_CHANGED", {});
+    };
     // 0x005d6b90 begins by emptying the pet's spell history (0x00804420).
     petHistory_.clear();
     const size_t remaining = packet.getRemainingSize();
@@ -7255,7 +7262,7 @@ void SpellHandler::handlePetSpells(network::Packet& packet) {
             owner_.fireAddonEvent("UNIT_PET", {"player"});
         }
         owner_.updatePetActionBar();  // 0x005d4ad0
-        petChangedWhileDead(petBefore);
+        finish();
         return;
     }
 
@@ -7279,7 +7286,7 @@ void SpellHandler::handlePetSpells(network::Packet& packet) {
             owner_.fireAddonEvent("UNIT_PET", {"player"});
         }
         owner_.updatePetActionBar();  // 0x005d4ad0
-        petChangedWhileDead(petBefore);
+        finish();
         return;
     }
 
@@ -7399,7 +7406,7 @@ void SpellHandler::handlePetSpells(network::Packet& packet) {
     // The bonus bar takes the pet's actions or gives them back, and
     // PET_BAR_UPDATE (0x005d6xxx -> 0x005d4ad0).
     owner_.updatePetActionBar();
-    petChangedWhileDead(petBefore);
+    finish();
 }
 
 void SpellHandler::petChangedWhileDead(uint64_t petBefore) {

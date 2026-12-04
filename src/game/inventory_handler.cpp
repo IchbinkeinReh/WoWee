@@ -8989,12 +8989,18 @@ void InventoryHandler::fireEquipSlotEvents() {
         // raises from its item-change routine (0x006e1e10 via 0x006cef20, and
         // event 0x78), not from the equipment watcher - so a weapon change says
         // them here, where this client learns of it.
+        // 0x006e1e10 also makes the spell book again for the main hand (0xf)
+        // and the ranged slot (0x11) - 0x0053ca70, SPELLS_CHANGED - after
+        // their unit event; the off hand (0x10) has the unit event alone.
         if (slot == static_cast<int>(EquipSlot::MAIN_HAND) ||
             slot == static_cast<int>(EquipSlot::OFF_HAND)) {
             owner_.addonEventCallbackRef()("UNIT_ATTACK", {"player"});
+            if (slot == static_cast<int>(EquipSlot::MAIN_HAND))
+                owner_.addonEventCallbackRef()("SPELLS_CHANGED", {});
             handsMoved = true;
         } else if (slot == static_cast<int>(EquipSlot::RANGED)) {
             owner_.addonEventCallbackRef()("UNIT_RANGED_ATTACK_POWER", {"player"});
+            owner_.addonEventCallbackRef()("SPELLS_CHANGED", {});
             rangedMoved = true;
         }
         // Then the slot itself, by its Lua number: the wire order is the button

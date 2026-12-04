@@ -9262,6 +9262,34 @@ TEST_CASE("ResetChatWindows says the windows, then every chat colour (0x00501f00
     CHECK(ui.is("sayClass == nil"));
 }
 
+// Event review f2: every way out of SMSG_PET_SPELLS (0x005d6b90) ends in
+// 0x0053ca70, which says SPELLS_CHANGED - an empty packet (no pet) and a
+// pet's list alike.
+TEST_CASE("SMSG_PET_SPELLS always ends in SPELLS_CHANGED (0x005d6b90)", "[replay][interface]") {
+    constexpr uint64_t kImp = 0xCD;
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.receive(UpdateObject().create(kImp, wowee::game::ObjectType::UNIT, {{UF::UNIT_FIELD_HEALTH, 100}}));
+    ui.run("changed = 0 local f = CreateFrame('Frame') f:RegisterEvent('SPELLS_CHANGED') "
+           "f:SetScript('OnEvent', function() changed = changed + 1 end)");
+    wowee::network::Packet bar(wowee::game::wireOpcode(Opcode::SMSG_PET_SPELLS));
+    bar.writeUInt64(kImp);
+    bar.writeUInt16(0);
+    bar.writeUInt32(0);
+    bar.writeUInt8(0);
+    bar.writeUInt8(0);
+    bar.writeUInt16(0);
+    for (int i = 0; i < 10; ++i) bar.writeUInt32(0);
+    bar.writeUInt8(0);
+    bar.writeUInt8(0);
+    s.receive(bar);
+    CHECK(ui.is("changed == 1"));
+    wowee::network::Packet none(wowee::game::wireOpcode(Opcode::SMSG_PET_SPELLS));
+    s.receive(none);  // no pet
+    CHECK(ui.is("changed == 2"));
+}
+
 // FIXER W (found in code): IsSpellKnown(id, isPet) also finds a spell on a
 // slot of the pet's bar that its book lacks (0x0053c3a0 -> 0x005d3560).
 TEST_CASE("IsSpellKnown of the pet sees its bar (0x0053c3a0)", "[replay][interface]") {
