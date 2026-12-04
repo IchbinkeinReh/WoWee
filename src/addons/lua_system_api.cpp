@@ -1363,7 +1363,10 @@ static void pushCvarDefault(lua_State* L, const std::string& n,
     // zone's music as loud as the effects over it, which is what the original
     // does not do. The settings behind those two rows are the same numbers as
     // percentages; see the Sound page of the schema.
-    else if (n == "sound_mastervolume") lua_pushstring(L, "1");
+    //
+    // Each in the words it is registered with: GetCVarDefault (0x00510150)
+    // answers the CVar's default string (+0x40) as given, so "1.0", not "1".
+    else if (n == "sound_mastervolume") lua_pushstring(L, "1.0");
     else if (n == "sound_musicvolume") lua_pushstring(L, "0.4");
     else if (n == "sound_ambiencevolume") lua_pushstring(L, "0.6");
     // Both at their maximum, because this client has no lower setting to be
@@ -1406,7 +1409,8 @@ static void pushCvarDefault(lua_State* L, const std::string& n,
     // quality tier the original would have asked its backend for changes
     // nothing here - it is answered because cvarlist prints it.
     else if (n == "sound_outputquality") lua_pushstring(L, "1");
-    else if (n == "uiscale") lua_pushstring(L, "1");
+    // As registered (0x00520000 "1.0").
+    else if (n == "uiscale") lua_pushstring(L, "1.0");
     // The tracking menu's own entry, by name; none (0x0057e070).
     else if (n == "minimaptrackedinfo") lua_pushstring(L, "");
     // The tracked achievements, none (0x005b1fa0 writes the list at logout).
@@ -1433,17 +1437,19 @@ static void pushCvarDefault(lua_State* L, const std::string& n,
     else if (n == "sound_enabledspeffects") lua_pushstring(L, "1");
     // One, not zero: the slider is a multiple of the original client's limit
     // and zero is not a position on it. Answering zero pinned it at minimum.
-    else if (n == "cameradistancemaxfactor") lua_pushstring(L, "1");
+    // Registered "1.0" (0x005f0000), and answered in those words.
+    else if (n == "cameradistancemaxfactor") lua_pushstring(L, "1.0");
     // The zoom limit's other half, as registered and as the camera reads it.
     else if (n == "cameradistancemax") lua_pushstring(L, "15.0");
     else if (n == "weatherdensity") lua_pushstring(L, "2");
-    else if (n == "particledensity") lua_pushstring(L, "1");
-    else if (n == "environmentdetail") lua_pushstring(L, "1");
+    // Both registered "1.0" (0x00780000).
+    else if (n == "particledensity") lua_pushstring(L, "1.0");
+    else if (n == "environmentdetail") lua_pushstring(L, "1.0");
     // The top of the slider: this client has always drawn at 16x, so anything
     // less would be a quality setting the player never asked for.
     else if (n == "texturefilteringmode") lua_pushstring(L, "5");
-    // As registered (0x00767fc0): 70 yards of clutter.
-    else if (n == "groundeffectdist") lua_pushstring(L, "70");
+    // As registered (0x00767fc0, "70.0"): 70 yards of clutter.
+    else if (n == "groundeffectdist") lua_pushstring(L, "70.0");
     // Registered as level 0 (0x00767fc0), but unset this renderer builds its
     // shadow map at level 2 (Renderer::initialize, 2048 a side) - the answer
     // is what is drawn, which the Shadows page's row shows too.

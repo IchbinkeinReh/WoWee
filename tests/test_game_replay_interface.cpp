@@ -140,6 +140,21 @@ TEST_CASE("no Minimap_Ping and no SLASH_RELOADUI1, as in 12340", "[replay][inter
     CHECK(ui.is("SLASH_RELOAD1 == '/reload'"));
 }
 
+// GetCVarDefault (0x00510150) answers the default string a CVar was
+// registered with, word for word (0x00767fc0's fourth argument).
+TEST_CASE("GetCVarDefault answers the registered default string", "[replay][interface]") {
+    Session s;
+    Interface ui(s);
+    CHECK(ui.is("GetCVarDefault('uiScale') == '1.0'"));
+    CHECK(ui.is("GetCVarDefault('Sound_MasterVolume') == '1.0'"));
+    CHECK(ui.is("GetCVarDefault('cameraDistanceMaxFactor') == '1.0'"));
+    CHECK(ui.is("GetCVarDefault('particleDensity') == '1.0'"));
+    CHECK(ui.is("GetCVarDefault('environmentDetail') == '1.0'"));
+    CHECK(ui.is("GetCVarDefault('groundEffectDist') == '70.0'"));
+    CHECK(ui.is("GetCVarDefault('cameraDistanceMax') == '15.0'"));
+    CHECK(ui.is("GetCVarDefault('Sound_MusicVolume') == '0.4'"));
+}
+
 // P51: the wheel goes down the frames that take the wheel (0x00494890), to
 // one with the script (0x0048fdb0): a button over the list covers nothing.
 // P52: and a scroll bar that is not shown is the handler's to leave alone.
