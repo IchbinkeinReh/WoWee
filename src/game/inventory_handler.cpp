@@ -7857,12 +7857,24 @@ bool InventoryHandler::useEquipmentSet(const std::string& name, bool itemOnCurso
         return std::nullopt;
     };
     const auto swap = equipment_sets::swap(set->items, wornGuids(), inCombat, find);
-    if (swap.combat)
-        owner_.addUIError(interfaceFormat("EQUIPMENT_MANAGER_COMBAT_SWAP",
-                                          "You cannot swap your %s set's armor in combat.", {set->name}));
-    if (swap.missing)
-        owner_.addUIError(interfaceFormat("EQUIPMENT_MANAGER_MISSING_ITEM",
-                                          "Some items are missing from your %s set.", {set->name}));
+    // In slot order, as the loop of 0x005ada20 meets each (row bb).
+    const auto sayCombat = [&] {
+        if (swap.combat)
+            owner_.addUIError(interfaceFormat("EQUIPMENT_MANAGER_COMBAT_SWAP",
+                                              "You cannot swap your %s set's armor in combat.", {set->name}));
+    };
+    const auto sayMissing = [&] {
+        if (swap.missing)
+            owner_.addUIError(interfaceFormat("EQUIPMENT_MANAGER_MISSING_ITEM",
+                                              "Some items are missing from your %s set.", {set->name}));
+    };
+    if (swap.combatFirst) {
+        sayCombat();
+        sayMissing();
+    } else {
+        sayMissing();
+        sayCombat();
+    }
     network::Packet pkt(wire);
     for (const auto& slot : swap.slots) {
         pkt.writePackedGuid(slot.guid);

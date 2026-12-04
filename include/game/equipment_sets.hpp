@@ -128,6 +128,10 @@ struct Swap {
     std::array<SwapSlot, kSlots> slots;
     bool missing = false;   ///< EQUIPMENT_MANAGER_MISSING_ITEM is said
     bool combat = false;    ///< EQUIPMENT_MANAGER_COMBAT_SWAP is said
+    /// Each is said (UI_ERROR_MESSAGE) at the first slot that meets it, in
+    /// slot order: the combat line first only when its slot comes before the
+    /// missing item's (0x005ada20).
+    bool combatFirst = false;
 };
 
 /// What CMSG_EQUIPMENT_SET_USE says (0x005ada20): an item where it is, 0 to
@@ -140,7 +144,10 @@ inline Swap swap(const std::array<uint64_t, kSlots>& items, const Worn& worn, bo
     for (size_t i = 0; i < kSlots; ++i) {
         const bool weapon = i == 15 || i == 16 || i == 17;
         if (inCombat && !weapon) {
-            if (items[i] != kIgnored && items[i] != worn[i]) out.combat = true;
+            if (items[i] != kIgnored && items[i] != worn[i]) {
+                if (!out.combat && !out.missing) out.combatFirst = true;
+                out.combat = true;
+            }
             continue;
         }
         if (items[i] == kIgnored) continue;

@@ -124,3 +124,20 @@ TEST_CASE("in combat the weapons alone are changed", "[equipment_sets]") {
     items[0] = worn()[0];
     CHECK_FALSE(swap(items, worn(), true, find).combat);
 }
+
+TEST_CASE("the two set lines come in slot order (0x005ada20)", "[equipment_sets]") {
+    // In combat: a missing main hand (slot 15) and other armour in slot 18
+    // (tabard) - the missing one is met first.
+    std::array<uint64_t, kSlots> items = worn();
+    items[15] = 0x777;   // nowhere
+    items[18] = 0x500;
+    const auto none = [](uint64_t) -> std::optional<Place> { return std::nullopt; };
+    Swap s = swap(items, worn(), true, none);
+    CHECK(s.missing);
+    CHECK(s.combat);
+    CHECK_FALSE(s.combatFirst);
+    // The head's armour (slot 0) comes before the missing weapon.
+    items[0] = 0x501;
+    s = swap(items, worn(), true, none);
+    CHECK(s.combatFirst);
+}
