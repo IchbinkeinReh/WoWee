@@ -35,6 +35,8 @@
 #include <bit>
 #include <optional>
 #include <set>
+#include <string_view>
+#include <utility>
 #include <cstring>
 #include <zlib.h>
 
@@ -1094,10 +1096,12 @@ void EntityController::applyPlayerShapeshiftForm(const UpdateBlock& block) {
     const auto it = block.fields.find(bytes2);
     if (it == block.fields.end()) return;
     const auto events = owner_.setPlayerShapeshiftForm(static_cast<uint8_t>(it->second >> 24));
-    // A form changed: its 0x0053cf10 starts with the bars' usability
-    // (0x005aa470), ahead of SPELL_UPDATE_USABLE.
-    if (!events.empty()) pendingEvents_.emit(GameHandler::kNoticeActionUsability);
-    for (const char* event : events) pendingEvents_.emit(event);
+    // A form changed: 0x006da130 ends with the whole 0x0053cf10 (the bars'
+    // usability 0x005aa470, the reactive spells, UPDATE_SHAPESHIFT_USABLE,
+    // SPELL_UPDATE_USABLE), then the rest of formChangeEvents.
+    if (!events.empty()) pendingEvents_.emit(GameHandler::kNoticeCastCheck);
+    for (const char* event : events)
+        if (std::string_view(event) != "SPELL_UPDATE_USABLE") pendingEvents_.emit(event);
 }
 
 void EntityController::notePlayerPvpByte(const UpdateBlock& block, bool isCreate) {
@@ -1605,21 +1609,13 @@ EntityController::UnitFieldUpdateResult EntityController::applyUnitFieldsOnUpdat
         owner_.powerFieldsChanged(*unit, block.guid, powerTypeMoved, powersMoved, maxPowersMoved);
 
     applyPlayerShapeshiftForm(block);
-    // The rescan 0x0053cf10 where the player's flags, its flags 2, its health
-    // or its PLAYER_FLAGS decide what may be cast (0x0073c330 / 0x00728f70,
-    // 0x0073c5d0, 0x0073f330, 0x006e0fd0): the bars' usability first
-    // (0x005aa470, ACTIONBAR_UPDATE_USABLE only where a slot's answer moved),
-    // then the stance bar, when a button of it changed.
-    if (block.guid == owner_.getPlayerGuid() &&
-        (block.fields.find(ufi.flags) != block.fields.end() || block.fields.find(ufi.health) != block.fields.end() ||
-         block.fields.find(fieldIndex(UF::UNIT_FIELD_FLAGS_2)) != block.fields.end() ||
-         block.fields.find(fieldIndex(UF::PLAYER_FLAGS)) != block.fields.end()))
-        pendingEvents_.emit(GameHandler::kNoticeActionUsability);
-    if (block.guid == owner_.getPlayerGuid() && !isPreWotlk() &&
-        (block.fields.find(ufi.flags) != block.fields.end() || block.fields.find(ufi.health) != block.fields.end() ||
-         block.fields.find(fieldIndex(UF::PLAYER_FLAGS)) != block.fields.end()) &&
-        owner_.shapeshiftCastabilityChanged())
-        pendingEvents_.emit("UPDATE_SHAPESHIFT_USABLE", {});
+    // The whole cast check 0x0053cf10 where the player's flags, its flags 2,
+    // its health or its PLAYER_FLAGS moved one of the bits their watchers ask
+    // it for (0x0073c330 / 0x00728f70, 0x0073c5d0, 0x0073f330, 0x006e0fd0;
+    // handleValuesUpdate read them): the bars' usability (0x005aa470), the
+    // reactive spells, the stance bar, SPELL_UPDATE_USABLE.
+    if (block.guid == owner_.getPlayerGuid() && std::exchange(playerCastCheckOwed_, false))
+        pendingEvents_.emit(GameHandler::kNoticeCastCheck);
     notePlayerPvpByte(block, false);
     // UNIT_STATS, UNIT_RESISTANCES, UNIT_DAMAGE, UNIT_RANGEDDAMAGE,
     // UNIT_ATTACK_SPEED, UNIT_ATTACK_POWER, UNIT_RANGED_ATTACK_POWER and
@@ -4586,6 +4582,24 @@ void EntityController::handleValuesUpdate(const UpdateBlock& block) {
                 if (runMoved(questLog, 125u)) fieldEvents.push_back("UNIT_QUEST_LOG_CHANGED");
             }
         }
+    }
+
+    // The player's watchers that end in the whole cast check 0x0053cf10, on
+    // their own bits: UNIT_FIELD_FLAGS 0x1c20000 / 0x80000 (0x0073c330 ->
+    // 0x00728f70), UNIT_FIELD_FLAGS_2 0x80 / 0x400 (0x0073c5d0), any health
+    // (0x0073f330), PLAYER_FLAGS 0x1800000 (0x006e0fd0). Read against the
+    // fields as they were; applyUnitFieldsOnUpdate says it.
+    playerCastCheckOwed_ = false;
+    if (block.guid == owner_.getPlayerGuid()) {
+        const auto moved = [&](uint16_t index, uint32_t bits) {
+            if (index == 0xFFFF) return false;
+            const auto it = block.fields.find(index);
+            return it != block.fields.end() && ((entity->getField(index) ^ it->second) & bits) != 0;
+        };
+        playerCastCheckOwed_ = moved(fieldIndex(UF::UNIT_FIELD_FLAGS), 0x1c20000u | 0x80000u) ||
+                               moved(fieldIndex(UF::UNIT_FIELD_FLAGS_2), 0x80u | 0x400u) ||
+                               moved(fieldIndex(UF::UNIT_FIELD_HEALTH), 0xFFFFFFFFu) ||
+                               moved(fieldIndex(UF::PLAYER_FLAGS), 0x1800000u);
     }
 
     // Set fields (common)

@@ -5045,6 +5045,9 @@ public:
     /// kNoticeActionPower: its power leg (0x005a8d30).
     static constexpr const char* kNoticeActionUsability = "WOWEE_ACTION_USABILITY";
     static constexpr const char* kNoticeActionPower = "WOWEE_ACTION_POWER";
+    /// kNoticeCastCheck: the whole cast check 0x0053cf10 (castCheckRescan),
+    /// in its place among the field events.
+    static constexpr const char* kNoticeCastCheck = "WOWEE_CAST_CHECK";
     /// 0x005aa470 asked for, where the client asks for it outside 0x0053cf10.
     void rewriteActionUsability() { fireAddonEvent(kNoticeActionUsability); }
     /// The same, with arguments that keep the type the client's format string

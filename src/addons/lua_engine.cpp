@@ -17250,6 +17250,11 @@ void LuaEngine::fireEvent(const std::string& eventName,
         rewriteActionUsability();
         return;
     }
+    // The whole 0x0053cf10: its own events come back through here.
+    if (eventName == game::GameHandler::kNoticeCastCheck) {
+        if (gameHandler_) gameHandler_->castCheckRescan();
+        return;
+    }
     if (eventName == game::GameHandler::kNoticeActionPower) {
         if (L_ && gameHandler_ && gameHandler_->isInWorld() && wowee::addons::rescanActionPower(L_))
             fireEvent("ACTIONBAR_UPDATE_USABLE", {});
