@@ -175,9 +175,11 @@ TEST_CASE("values 12340 has nowhere are taken out, its own stay", "[lua]") {
           "SystemFont_Small = {}");
     wowee::addons::dropForeignGlobals(s.L);
     for (const char* gone : {"ACTION_BUTTON_SHOW_GRID_REASON_CVAR", "ACTION_BUTTON_SHOW_GRID_REASON_EVENT",
-                             "INVSLOT_FIRST_EQUIPPED", "SystemFont", "SystemFontSmall"})
+                             "SystemFont", "SystemFontSmall"})
         CHECK(s.run(std::string("return type(") + gone + ")") == "nil");
-    // Constants.lua's and Fonts.xml's.
+    // Constants.lua's and Fonts.xml's. 12340's Constants.lua sets
+    // INVSLOT_FIRST_EQUIPPED on INVSLOT_HEAD's line.
+    CHECK(s.run("return INVSLOT_FIRST_EQUIPPED") == "1");
     CHECK(s.run("return type(INVSLOT_LAST_EQUIPPED)") == "number");
     CHECK(s.run("return type(SystemFont_Small)") == "table");
 }

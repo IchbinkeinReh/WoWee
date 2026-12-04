@@ -465,7 +465,7 @@ void dropForeignGlobals(lua_State* L) {
         "AddSendMailMoney", "AddSendMailCOD", "PickupSendMailMoney", "PickupSendMailCOD", "SaveMacros",
         // Later clients'.
         "GetSpellBookItemInfo", "GetSpellBookItemName", "PickupSpellBookItem", "IsSpellPassive", "GetNumBagSlots",
-        "ACTION_BUTTON_SHOW_GRID_REASON_CVAR", "ACTION_BUTTON_SHOW_GRID_REASON_EVENT", "INVSLOT_FIRST_EQUIPPED",
+        "ACTION_BUTTON_SHOW_GRID_REASON_CVAR", "ACTION_BUTTON_SHOW_GRID_REASON_EVENT",
         // Fonts neither the exe nor 12340's Fonts.xml makes (its are
         // SystemFont_Small, SystemFont_Med1, ...).
         "SystemFont", "SystemFontSmall",
