@@ -3500,6 +3500,13 @@ struct QuestDetailsData {
     uint32_t rewardTitleId = 0;
     uint32_t rewardTalents = 0;
     uint32_t rewardArenaPoints = 0;
+    /// The word before the reputation arrays: the slots whose reward does not
+    /// spill over to related factions (0x006d0460 -> 0x0058dd50, 0x00c0d698).
+    uint32_t reputationMask = 0;
+    /// The five reputation slots: faction, QuestFactionReward value index and
+    /// override (0x00c01728 / 0x00c01714 / 0x00c01700), 3.x only.
+    struct FactionReward { uint32_t factionId = 0; int32_t valueId = 0; int32_t override = 0; };
+    std::array<FactionReward, 5> factionRewards{};
 };
 
 /** SMSG_QUESTGIVER_QUEST_DETAILS parser */
@@ -3560,6 +3567,9 @@ struct QuestOfferRewardData {
     uint32_t rewardTitleId = 0;  // CharTitles.dbc id of an awarded title, 0 = none
     uint32_t rewardSpellId = 0;      // the spell shown
     uint32_t rewardSpellCastId = 0;  // and the one cast at completion
+    /// The word before the reputation arrays, as in QuestDetailsData
+    /// (0x006d0ab0 -> 0x0058dd50, 0x00c0d698).
+    uint32_t reputationMask = 0;
     struct FactionReward { uint32_t factionId = 0; int32_t valueId = 0; int32_t override = 0; };
     std::array<FactionReward, 5> factionRewards{};
     std::vector<QuestRewardItem> choiceRewards;  // Pick one

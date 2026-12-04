@@ -363,152 +363,36 @@ static const game::QuestHandler::QuestLogEntry* questAtRowOrSelected(lua_State* 
     if (!lua_isnumber(L, arg)) return selectedQuest(gh);
     return questAtRow(gh, static_cast<int>(std::lround(lua_tonumber(L, arg))));
 }
-// The reputation lines of the reward panel, as 0x0058d050 works them out for
-// ProcessQuestLogRewardFactions (0x005df8a0) and as GetNumQuestLogRewardFactions
-// and GetQuestLogRewardFactionInfo (0x005df910 / 0x005df940) read them back.
-//
-// Each of the quest's five slots names a faction and a QuestFactionReward value
-// index; the slot counts only when that index's entry is not zero, and its
-// amount is then the override when one is set, else the entry in hundredths.
-// 0x0058c790 adds the line, clamped to a rank where a cap is given, and - unless
-// the quest's reputation mask has the slot's bit - spills it over: to the
-// faction's parent at its second rate and under its second cap, and to each of
-// its children at the child's first rate and under the child's first cap, each
-// of those spilling on in turn, never back to the faction it came from. A line
-// that would leave the standing where it is, and any past the tenth, is not
-// added. The standing the caps are weighed against is the player's whole one
-// in reputation points, against bounds counted in hundredths - the client's own
-// mix of units.
-//
-// The slots are the offer's own while the reward panel is up, the selected log
-// quest's otherwise (the log selection is not the offered quest); the mask is
-// the log quest's, which the offer packet does not repeat.
+// The reputation lines of the reward panel are one shared set in 12340
+// (0x00c0173c count, 0x00c01840 factions, 0x00c01818 amounts), worked out by
+// 0x0058d050 (QuestHandler::processRewardFactions) when a details or reward
+// page arrives - from that packet's slots and mask - and when
+// ProcessQuestLogRewardFactions (0x005df8a0) asks for the selected quest's.
+// GetNumQuestLogRewardFactions and GetQuestLogRewardFactionInfo (0x005df910 /
+// 0x005df940) only read the set back, whichever filled it last.
 namespace {
-struct RewardSlot { uint32_t factionId; int32_t valueId; int32_t override; };
-struct FactionSpill { uint32_t parent = 0; float rate[2] = {0, 0}; int32_t cap[2] = {-1, -1}; };
-
-const std::unordered_map<uint32_t, FactionSpill>& factionSpills(game::GameHandler* gh,
-                                                                std::vector<uint32_t>& order) {
-    static std::unordered_map<uint32_t, FactionSpill> spills;
-    static std::vector<uint32_t> rows;
-    static bool loaded = false;
-    if (!loaded) {
-        auto* am = gh ? gh->services().assetManager : nullptr;
-        if (am && am->isInitialized()) {
-            loaded = true;
-            auto dbc = am->loadDBC("Faction.dbc");
-            const auto* layouts = pipeline::getActiveDBCLayout();
-            const auto* l = layouts ? layouts->getLayout("Faction") : nullptr;
-            const uint32_t parentF = l ? l->tryField("ParentFactionID") : 0xFFFFFFFFu;
-            if (dbc && dbc->isLoaded() && parentF != 0xFFFFFFFFu) {
-                const uint32_t idF = (*l)["ID"];
-                const uint32_t rate0 = l->tryField("ParentFactionMod0"), rate1 = l->tryField("ParentFactionMod1");
-                const uint32_t cap0 = l->tryField("ParentFactionCap0"), cap1 = l->tryField("ParentFactionCap1");
-                for (uint32_t i = 0; i < dbc->getRecordCount(); ++i) {
-                    FactionSpill f;
-                    f.parent = dbc->getUInt32(i, parentF);
-                    f.rate[0] = dbc->getFloat(i, rate0);
-                    f.rate[1] = dbc->getFloat(i, rate1);
-                    f.cap[0] = static_cast<int32_t>(dbc->getUInt32(i, cap0));
-                    f.cap[1] = static_cast<int32_t>(dbc->getUInt32(i, cap1));
-                    const uint32_t id = dbc->getUInt32(i, idF);
-                    spills[id] = f;
-                    rows.push_back(id);
-                }
-            }
-        }
-    }
-    order = rows;
-    return spills;
-}
-
-/// The lowest standing of each rank and the one past Exalted (0x00a2d2fc).
-constexpr int32_t kRankFloor[9] = {-42000, -6000, -3000, 0, 3000, 9000, 21000, 42000, 43000};
-
-void addRewardLine(game::GameHandler* gh, const std::unordered_map<uint32_t, FactionSpill>& spills,
-                   const std::vector<uint32_t>& order, uint32_t factionId, int32_t amount,
-                   int32_t gainCap, int32_t lossCap, uint32_t from, bool noSpill,
-                   std::vector<std::pair<uint32_t, int32_t>>& lines) {
-    const auto it = spills.find(factionId);
-    if (it == spills.end()) return;
-    const int32_t standing = gh->getFactionStanding(factionId);
-    int32_t after = standing + amount;
-    if (amount < 1) {
-        if (lossCap >= 0 && lossCap < 9) {
-            const int32_t floor = kRankFloor[lossCap] * 100;
-            if (after <= std::min(standing, floor)) {
-                after = floor;
-                if (standing < floor) return;
-            }
-        }
-    } else if (gainCap >= 0 && gainCap < 8) {
-        const int32_t ceiling = kRankFloor[gainCap + 1] * 100 - 100;
-        if (std::max(standing, ceiling) <= after) {
-            after = ceiling;
-            if (ceiling < standing) return;
-        }
-    }
-    if (after == standing || lines.size() >= 10) return;
-    lines.emplace_back(factionId, amount);
-    if (noSpill) return;
-    const FactionSpill& f = it->second;
-    if (f.parent != 0 && f.parent != from) {
-        const auto up = static_cast<int32_t>(std::lrint(static_cast<float>(amount) * f.rate[1]));
-        if (up != 0) addRewardLine(gh, spills, order, f.parent, up, f.cap[1], -1, factionId, false, lines);
-    }
-    // The children, last first, as 0x006f6020's list is walked.
-    for (auto c = order.rbegin(); c != order.rend(); ++c) {
-        const auto ci = spills.find(*c);
-        if (ci == spills.end() || ci->second.parent != factionId || *c == from) continue;
-        const auto down = static_cast<int32_t>(std::lrint(static_cast<float>(amount) * ci->second.rate[0]));
-        if (down != 0) addRewardLine(gh, spills, order, *c, down, ci->second.cap[0], -1, factionId, false, lines);
-    }
+const std::vector<std::pair<uint32_t, int32_t>>& rewardReputationLines(game::GameHandler* gh) {
+    static const std::vector<std::pair<uint32_t, int32_t>> none;
+    auto* qh = gh ? gh->getQuestHandler() : nullptr;
+    return qh ? qh->rewardFactionLines() : none;
 }
 }  // namespace
 
-static std::vector<std::pair<uint32_t, int32_t>> rewardReputationLines(game::GameHandler* gh) {
-    std::vector<std::pair<uint32_t, int32_t>> lines;
-    if (!gh) return lines;
-    std::array<RewardSlot, 5> slots{};
-    uint32_t mask = 0;
-    const auto* logQuest = selectedQuest(gh);
-    if (gh->isQuestOfferRewardOpen()) {
-        const auto& offer = gh->getQuestOfferReward();
-        for (size_t i = 0; i < 5; ++i) {
-            const auto& fr = offer.factionRewards[i];
-            slots[i] = {fr.factionId, fr.valueId, fr.override};
-        }
-        for (const auto& q : gh->getQuestLog()) {
-            if (q.questId == offer.questId) { mask = q.reputationMask; break; }
-        }
-    } else if (logQuest) {
-        for (size_t i = 0; i < 5; ++i) {
-            const auto& fr = logQuest->factionRewards[i];
-            slots[i] = {fr.factionId, fr.valueId, fr.override};
-        }
-        mask = logQuest->reputationMask;
-    } else {
-        return lines;
-    }
-    auto* qh = gh->getQuestHandler();
-    std::vector<uint32_t> order;
-    const auto& spills = factionSpills(gh, order);
-    for (size_t i = 0; i < 5 && qh; ++i) {
-        const auto& slot = slots[i];
-        if (slot.factionId == 0 || std::abs(slot.valueId) >= 10) continue;
-        const int32_t entry = qh->getQuestRewardReputation(slot.valueId, 0);
-        if (entry == 0) continue;
-        const int32_t amount = slot.override != 0 ? slot.override : entry;
-        addRewardLine(gh, spills, order, slot.factionId, amount, -1, -1, 0,
-                      (mask & (1u << i)) != 0, lines);
-    }
-    return lines;
+// ProcessQuestLogRewardFactions() - 0x005df8a0: the selected quest's cached
+// record (0x00c23ad8; its slots at +0x28a4 / +0x28b8 / +0x28cc, its mask at
+// +0x28e0) through 0x0058d050. No selected quest, or none cached: the lines
+// stay as they are.
+static int lua_ProcessQuestLogRewardFactions(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    auto* qh = gh ? gh->getQuestHandler() : nullptr;
+    const auto* q = selectedQuest(gh);
+    if (!qh || !q) return 0;
+    std::array<game::QuestHandler::RewardFactionSlot, 5> slots{};
+    for (size_t i = 0; i < slots.size(); ++i)
+        slots[i] = {q->factionRewards[i].factionId, q->factionRewards[i].valueId, q->factionRewards[i].override};
+    qh->processRewardFactions(slots, q->reputationMask);
+    return 0;
 }
-
-// ProcessQuestLogRewardFactions() - works the lines out for the selected
-// quest. They are worked out here each time they are read instead, from the
-// same quest, so there is nothing for this to keep.
-static int lua_ProcessQuestLogRewardFactions(lua_State* L) { (void)L; return 0; }
 
 // GetNumQuestLogRewardFactions() → how many reputation lines there are.
 static int lua_GetNumQuestLogRewardFactions(lua_State* L) {

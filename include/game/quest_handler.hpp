@@ -345,6 +345,19 @@ public:
     /// value index (row 1 for a gain, row 2 for a loss), the same as
     /// AzerothCore's Player::RewardReputation display value.
     int32_t getQuestRewardReputation(int32_t valueId, int32_t override);
+
+    /// One reputation slot of a quest reward: faction, value index, override.
+    struct RewardFactionSlot { uint32_t factionId = 0; int32_t valueId = 0; int32_t override = 0; };
+    /// 0x0058d050: works the reward panel's reputation lines out of five
+    /// slots and the no-spill mask, against the standings of this moment, and
+    /// keeps them (0x00c0173c count, 0x00c01840 factions, 0x00c01818 amounts)
+    /// until the next call. Called for a details or reward page (0x0058dd50)
+    /// and by ProcessQuestLogRewardFactions (0x005df8a0).
+    void processRewardFactions(const std::array<RewardFactionSlot, 5>& slots, uint32_t mask);
+    /// The kept lines: (faction id, amount in hundredths), at most ten.
+    [[nodiscard]] const std::vector<std::pair<uint32_t, int32_t>>& rewardFactionLines() const {
+        return rewardFactionLines_;
+    }
     /// SelectQuestLogEntry (0x005dffa0): the selection is the quest's id
     /// (0x00c23ad8), that of the quest in the row - a header's leaves it as it
     /// is, and a row off either end clears it. What happens to the list after
@@ -611,6 +624,8 @@ private:
     std::unordered_map<uint32_t, std::pair<std::string, std::string>> pendingQuestAcceptTexts_;
     bool questOfferRewardOpen_ = false;
     QuestOfferRewardData currentQuestOfferReward_;
+    /// processRewardFactions' result (0x00c0173c / 0x00c01840 / 0x00c01818).
+    std::vector<std::pair<uint32_t, int32_t>> rewardFactionLines_;
 
     // Quest log
     std::vector<QuestLogEntry> questLog_;

@@ -972,9 +972,14 @@ bool QuestDetailsParser::parse(network::Packet& packet, QuestDetailsData& data) 
     if (packet.hasRemaining(4)) data.rewardTitleId = packet.readUInt32();
     if (packet.hasRemaining(4)) data.rewardTalents = packet.readUInt32();
     if (packet.hasRemaining(4)) data.rewardArenaPoints = packet.readUInt32();
+    // The mask and the three arrays go to 0x0058dd50, which keeps them for
+    // the reward panel's reputation lines (0x0058d050).
     constexpr size_t kAfterPoints = 4 + 15 * 4;
     if (packet.hasRemaining(kAfterPoints + 4)) {
-        packet.setReadPos(packet.getReadPos() + kAfterPoints);
+        data.reputationMask = packet.readUInt32();
+        for (auto& fr : data.factionRewards) fr.factionId = packet.readUInt32();
+        for (auto& fr : data.factionRewards) fr.valueId = static_cast<int32_t>(packet.readUInt32());
+        for (auto& fr : data.factionRewards) fr.override = static_cast<int32_t>(packet.readUInt32());
         const uint32_t emoteCount = packet.readUInt32();
         for (uint32_t i = 0; i < emoteCount && i < 32 && packet.hasRemaining(8); ++i) {
             DialogEmote e;
@@ -1394,10 +1399,11 @@ bool QuestOfferRewardParser::parse(network::Packet& packet, QuestOfferRewardData
         if (packet.hasRemaining(4)) data.rewardTitleId = packet.readUInt32();
         if (packet.hasRemaining(4)) data.rewardTalents = packet.readUInt32();
         if (packet.hasRemaining(4)) data.rewardArenaPoints = packet.readUInt32();
-        // An unused word, then the three reputation arrays as in the query
-        // response: five faction ids, five value indices, five overrides. Read
-        // as a block so a short packet leaves them all zero.
-        if (packet.hasRemaining(4)) packet.readUInt32();  // unused
+        // The reputation mask (0x006d0ab0 hands it to 0x0058dd50 as the slots
+        // that do not spill over), then the three reputation arrays as in the
+        // query response: five faction ids, five value indices, five
+        // overrides. Read as a block so a short packet leaves them all zero.
+        if (packet.hasRemaining(4)) data.reputationMask = packet.readUInt32();
         if (packet.hasRemaining(60)) {  // 15 × uint32
             for (auto& fr : data.factionRewards) fr.factionId = packet.readUInt32();
             for (auto& fr : data.factionRewards) fr.valueId = static_cast<int32_t>(packet.readUInt32());

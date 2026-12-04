@@ -363,8 +363,12 @@ TEST_CASE("Quest details: WotLK layout (AzerothCore)", "[quest_rewards]") {
     putU32(b, 0);               // titleId
     putU32(b, 0);               // bonusTalents
     putU32(b, 0);               // arenaPoints
-    putU32(b, 0);               // unk
-    for (int i = 0; i < 15; ++i) putU32(b, 0); // reputation arrays
+    putU32(b, 0x2);             // reputation mask (slot 2 does not spill)
+    // reputation arrays: factions 72 and 1037, value indices 3 and -2, an
+    // override of 1500 on the second
+    putU32(b, 72); putU32(b, 1037); putU32(b, 0); putU32(b, 0); putU32(b, 0);
+    putU32(b, 3); putU32(b, static_cast<uint32_t>(-2)); putU32(b, 0); putU32(b, 0); putU32(b, 0);
+    putU32(b, 0); putU32(b, 1500); putU32(b, 0); putU32(b, 0); putU32(b, 0);
     putU32(b, 4);               // emote count
     for (int i = 0; i < 4; ++i) { putU32(b, 0); putU32(b, 0); }
 
@@ -381,6 +385,16 @@ TEST_CASE("Quest details: WotLK layout (AzerothCore)", "[quest_rewards]") {
     CHECK(d.rewardItems[0].count == 2);
     CHECK(d.rewardMoney == 47400);
     CHECK(d.rewardXp == 20000);
+    // 0x006d0460 hands the mask and the three arrays to 0x0058dd50.
+    CHECK(d.reputationMask == 0x2);
+    CHECK(d.factionRewards[0].factionId == 72);
+    CHECK(d.factionRewards[0].valueId == 3);
+    CHECK(d.factionRewards[0].override == 0);
+    CHECK(d.factionRewards[1].factionId == 1037);
+    CHECK(d.factionRewards[1].valueId == -2);
+    CHECK(d.factionRewards[1].override == 1500);
+    CHECK(d.factionRewards[2].factionId == 0);
+    CHECK(d.emotes.size() == 4);
 }
 
 // ============================================================
@@ -474,7 +488,7 @@ TEST_CASE("Offer reward: WotLK layout (AzerothCore)", "[quest_rewards]") {
     putU32(b, 6);               // titleId
     putU32(b, 3);               // bonusTalents
     putU32(b, 100);             // arenaPoints
-    putU32(b, 0);               // unk
+    putU32(b, 0x1);             // reputation mask (slot 1 does not spill)
     // reputation arrays: one faction (id 69, value index 5)
     putU32(b, 69); putU32(b, 0); putU32(b, 0); putU32(b, 0); putU32(b, 0);  // factionId
     putU32(b, 5);  putU32(b, 0); putU32(b, 0); putU32(b, 0); putU32(b, 0);  // valueId
@@ -497,6 +511,8 @@ TEST_CASE("Offer reward: WotLK layout (AzerothCore)", "[quest_rewards]") {
     CHECK(d.factionRewards[0].factionId == 69);
     CHECK(d.factionRewards[0].valueId == 5);
     CHECK(d.factionRewards[1].factionId == 0);
+    // The packet's own mask, which 0x006d0ab0 hands to 0x0058dd50.
+    CHECK(d.reputationMask == 0x1);
 }
 
 // ============================================================
