@@ -23,6 +23,7 @@
 #include "game/game_utils.hpp"
 #include "game/entity.hpp"
 #include <set>
+#include <utility>
 #include "game/packet_parsers.hpp"
 #include "rendering/renderer.hpp"
 #include "audio/audio_coordinator.hpp"
@@ -3941,7 +3942,12 @@ void InventoryHandler::fireBagUpdates() {
     // item is in (inventory_change.hpp): the callers that reach here know the
     // inventory changed without knowing where. The bank's own twenty-eight
     // slots are not here: they are told through PLAYERBANKSLOTS_CHANGED.
-    const InventoryChange change = inventoryChange(announcedInventory_, owner_.inventoryRef());
+    const InventoryChange change = inventoryChange(announcedInventory_, owner_.inventoryRef(), owner_.getAmmoId(),
+                                                   isActiveExpansion("wotlk"));
+    // An item object's own change (announceItemChanged, right after the
+    // rebuild that ran this) is one 0x005e84c0 call: what this said of it
+    // already is not said twice.
+    diffToldPlayer_ = change.worn;
     if (!change.any()) return;
     announcedInventory_ = owner_.inventoryRef();
     announceInventoryChange(change);
@@ -3958,7 +3964,8 @@ void InventoryHandler::announceItemChanged(uint64_t itemGuid) {
             break;
         }
     }
-    const InventoryChange change = placeOfItem(owner_.inventoryRef(), itemGuid);
+    InventoryChange change = placeOfItem(owner_.inventoryRef(), itemGuid, owner_.getAmmoId());
+    if (std::exchange(diffToldPlayer_, false)) change.worn = false;
     if (change.any()) announceInventoryChange(change);
 }
 
