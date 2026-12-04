@@ -334,7 +334,7 @@ void AudioCoordinator::updateMusic(const ZoneAudioContext& ctx) {
     // 0x004c9910: the channel given what the slots pick, unless it plays it.
     const zm::Channel ch = music.zoneChannel();
     const zm::Pick want = zm::pick(musicSlots_, ch, musicContext());
-    if (!zm::shouldStart(want, ch, scriptMusic_.held)) return;
+    if (!zm::shouldStart(want, ch, scriptMusic_.held, cinematicHoldsMusic_)) return;
     if (want.slot >= zm::kSlotCount) {
         music.releaseZoneTrack(want.slot);
         return;

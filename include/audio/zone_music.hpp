@@ -207,9 +207,11 @@ struct ScriptMusicHold {
 };
 
 /// 0x004c9910: whether the channel is given what is picked - not while the
-/// script's music plays, nor the silence, nor what plays already.
-constexpr bool shouldStart(const Pick& p, const Channel& ch, bool scriptMusicPlaying) {
-    if (scriptMusicPlaying || p.sound == kSilence) return false;
+/// script's music plays, nor the silence, nor what plays already, nor while a
+/// cinematic holds it (004c0000.c:7882: 0x005124b0, the cinematic camera's
+/// sound DAT_00bd0ae8 still playing, and 0x005124d0, a cinematic running).
+constexpr bool shouldStart(const Pick& p, const Channel& ch, bool scriptMusicPlaying, bool cinematicHolds = false) {
+    if (scriptMusicPlaying || cinematicHolds || p.sound == kSilence) return false;
     return !ch.playing || ch.playingSound() != p.sound;
 }
 

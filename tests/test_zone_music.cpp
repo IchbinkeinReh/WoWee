@@ -123,6 +123,9 @@ TEST_CASE("the channel is given what is picked unless it plays it", "[audio][mus
     CHECK(zm::fadeInSeconds({}) == Catch::Approx(0.01f));
     // Not while the script's PlayMusic plays.
     CHECK_FALSE(zm::shouldStart(forest, {}, true));
+    // Nor while a cinematic holds it (0x005124b0 / 0x005124d0, 004c0000.c:7882).
+    CHECK_FALSE(zm::shouldStart(forest, {}, false, true));
+    CHECK(zm::shouldStart(forest, {}, false, false));
 }
 
 TEST_CASE("the script's PlayMusic holds the zone music until StopMusic", "[audio][music]") {

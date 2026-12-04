@@ -73,7 +73,17 @@ void CinematicPlayer::start(uint32_t sequenceId) {
 
 void CinematicPlayer::stop() { director_.stop(nowMs()); }
 
-void CinematicPlayer::update() { director_.update(nowMs()); }
+void CinematicPlayer::update() {
+    director_.update(nowMs());
+    // 0x004c9910 starts no zone track while a cinematic runs (0x005124d0) nor
+    // while its camera's sound still plays (0x005124b0) - that one may
+    // outlast the cinematic, whose end (0x0051d7c0) lets only the sequence's
+    // sound go.
+    const bool cameraSoundPlays =
+        cameraSound_ != 0 && audio::AudioEngine::instance().isStreamPlaying(cameraSound_);
+    if (auto* ac = renderer_.getAudioCoordinator())
+        ac->setCinematicHoldsMusic(gameHandler_.inCinematic() || cameraSoundPlays);
+}
 
 void CinematicPlayer::abandon() {
     stopCameraSound();
@@ -82,6 +92,7 @@ void CinematicPlayer::abandon() {
     model_.reset();
     director_.reset();
     gameHandler_.setInCinematic(false);
+    if (auto* ac = renderer_.getAudioCoordinator()) ac->setCinematicHoldsMusic(false);
 }
 
 std::optional<cin::SequenceRow> CinematicPlayer::sequenceRow(uint32_t id) {

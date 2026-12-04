@@ -96,6 +96,10 @@ public:
     /// and the zone music may start again.
     void stopScriptMusic();
     [[nodiscard]] bool scriptMusicPlaying() const { return scriptMusic_.held; }
+    /// Whether a cinematic keeps the zone music from starting (0x004c9910:
+    /// one runs, DAT_00bd07fc, or its camera's sound DAT_00bd0ae8 still
+    /// plays) - set each frame by the cinematic's player.
+    void setCinematicHoldsMusic(bool held) { cinematicHoldsMusic_ = held; }
     /// Sound_EnableMusic (0x004d1590): off stops the music at once as the
     /// unload does, and the script's as StopMusic does; the slots pick
     /// nothing while it is off.
@@ -161,6 +165,7 @@ private:
     bool musicEnabled_ = true;       ///< Sound_EnableMusic
     bool musicNoDelay_ = false;      ///< Sound_ZoneMusicNoDelay
     zone_music::ScriptMusicHold scriptMusic_;  ///< 0xb4aaa4
+    bool cinematicHoldsMusic_ = false;         ///< 0x005124b0 / 0x005124d0
     uint64_t silenceUntil_ = 0;      ///< 0xb4aaa0
     pipeline::AssetManager* cachedAssets_ = nullptr;
     std::unordered_map<int32_t, uint64_t> introDue_;  ///< 0xb4acd8
