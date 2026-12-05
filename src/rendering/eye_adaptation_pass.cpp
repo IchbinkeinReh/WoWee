@@ -91,7 +91,9 @@ bool EyeAdaptationPass::initialize(VkContext* ctx) {
         bufCI.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         VmaAllocationCreateInfo allocCI{};
         allocCI.usage = VMA_MEMORY_USAGE_GPU_TO_CPU;
-        allocCI.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        // Memory of its own size: 8 KB in VMA's first block of the host
+        // heap held a 32 MB block (256 MB / 8) for these two alone.
+        allocCI.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
         if (vmaCreateBuffer(ctx_->getAllocator(), &bufCI, &allocCI, &readback_[i].buffer,
                             &readback_[i].allocation, &readback_[i].info) != VK_SUCCESS ||
             readback_[i].info.pMappedData == nullptr) {

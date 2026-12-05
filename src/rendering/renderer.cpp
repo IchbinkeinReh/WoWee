@@ -2366,6 +2366,9 @@ bool Renderer::readFrame(std::vector<uint8_t>& bgra, uint32_t& width, uint32_t& 
     // seconds.
     VmaAllocationCreateInfo allocCI{};
     allocCI.usage = VMA_MEMORY_USAGE_GPU_TO_CPU;
+    // Memory of its own, given back with it: in a shared block, VMA keeps
+    // the emptied 32 MB block for good after the screenshot.
+    allocCI.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
 
     VkBuffer stagingBuf = VK_NULL_HANDLE;
     VmaAllocation stagingAlloc = VK_NULL_HANDLE;
