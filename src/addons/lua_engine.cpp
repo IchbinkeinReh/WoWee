@@ -20652,15 +20652,19 @@ void LuaEngine::applyLayoutCache(const std::string& text) {
 void LuaEngine::expireMessages(float elapsed) {
     for (size_t id = 1; id < widgets_.size(); ++id) {
         auto* w = widgets_.get(static_cast<uint32_t>(id));
-        if (!w || !w->isMessageFrame || !w->messageFading || w->messageDuration <= 0.0f) continue;
-        const bool readingBack = w->messageScroll > 0;
+        if (!w || !w->isMessageFrame || !w->messageFading) continue;
         // A line is held for the display time and fades over the fade time
         // after it - the two are counted one after the other, not the fade
         // inside the display time (0x00968a60 plain, 0x00969e60 scrolling:
         // the hold counter runs down first, then the fade counter). UIErrorsFrame
-        // (displayDuration 5, fade 3) shows an error for 8 s.
+        // (displayDuration 5, fade 3) shows an error for 8 s. A display time
+        // of 0 goes straight to the fade (a hold counter of 0 takes the fade
+        // branch); with both 0 neither counter runs and the line stays.
+        const float hold = w->messageDuration > 0.0f ? w->messageDuration : 0.0f;
         const float fade = w->messageFadeDuration > 0.0f ? w->messageFadeDuration : 0.0f;
-        const float life = w->messageDuration + fade;
+        if (hold <= 0.0f && fade <= 0.0f) continue;
+        const bool readingBack = w->messageScroll > 0;
+        const float life = hold + fade;
         for (auto& m : w->messages) {
             m.age += elapsed;
             if (readingBack) { m.color[3] = m.holdAlpha; continue; }

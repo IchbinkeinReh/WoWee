@@ -5004,6 +5004,30 @@ TEST_CASE("a plain message frame's line is white unless coloured, alpha at 6 (0x
     CHECK(w->messages[0].color[3] == 0.0f);
 }
 
+// A display time of 0 is no hold at all (0x00968a60: a hold counter of 0
+// takes the fade branch at once); with the fade 0 as well neither counter
+// runs and the line stays.
+TEST_CASE("a message frame with no display time fades its lines at once (0x00968a60)", "[replay][interface]") {
+    Session s;
+    Interface ui(s);
+    ui.run("m = CreateFrame('MessageFrame', 'QNoHoldMessages') m:SetTimeVisible(0) m:SetFadeDuration(2) "
+           "m:AddMessage('A') "
+           "n = CreateFrame('MessageFrame', 'QNeverMessages') n:SetTimeVisible(0) n:SetFadeDuration(0) "
+           "n:AddMessage('B')");
+    const auto* m = ui.engine.widgets().findByName("QNoHoldMessages");
+    const auto* n = ui.engine.widgets().findByName("QNeverMessages");
+    REQUIRE(m);
+    REQUIRE(n);
+    REQUIRE(m->messages.size() == 1);
+    REQUIRE(n->messages.size() == 1);
+    ui.engine.expireMessages(0.5f);   // 1.5 of the 2 fade seconds left
+    CHECK(m->messages[0].color[3] == Catch::Approx(0.75f));
+    ui.engine.expireMessages(2.0f);
+    CHECK(m->messages[0].color[3] == 0.0f);
+    ui.engine.expireMessages(100.0f);
+    CHECK(n->messages[0].color[3] == 1.0f);
+}
+
 // FIXER Q (trade review): 0x005873e0 case 1 takes a trade at once
 // (CMSG_BEGIN_TRADE, 0x00703e00) without TRADE_REQUEST; case 9 only clears the
 // partner's accept (0x00586390(0)); case 12 says why the trade failed

@@ -755,7 +755,8 @@ struct Widget {
     /// How long a message stays before it fades out, in seconds, and how long
     /// the fade itself takes: ten and three from both message frames'
     /// constructors (0x0096a2f0, CSimpleMessageFrame's), for a frame that
-    /// declares neither. Zero means it never goes.
+    /// declares neither. A display time of 0 fades at once; both 0 and the
+    /// line never goes (0x00968a60).
     float messageDuration = 10.0f;
     float messageFadeDuration = 3.0f;
     /// Whether a new message goes above the ones already there. UIErrorsFrame
