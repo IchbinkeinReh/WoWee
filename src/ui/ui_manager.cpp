@@ -47,15 +47,19 @@ UIManager::UIManager() {
     characterCreateScreen = std::make_unique<CharacterCreateScreen>();
     characterScreen = std::make_unique<CharacterScreen>();
     gameScreen = std::make_unique<GameScreen>();
-    authScreen->setOnResetGraphicsDefaults([gs = gameScreen.get()] { gs->resetGraphicsToDefaults(); });
-    // The login sheet shows and changes the game's own settings: the values
-    // the in-game pages drive, with their ranges and side effects, saved to
-    // the one file. The world takes the rest of them when it is entered
-    // (GameScreen re-reads the file and applies it then).
+    // The login card's gear and the character list's Settings button open
+    // the game's own settings window - every tab and row the world has, one
+    // implementation (user 2026-12-05) - drawn over them by render() through
+    // GameScreen::renderPreWorldSettings. The values are the in-game pages',
+    // with their ranges and side effects, saved to the one file; what needs
+    // the world takes effect when it is entered (GameScreen re-reads the file
+    // and applies it then).
+    const auto openSettings = [gs = gameScreen.get()] { gs->openSettings(); };
+    const auto settingsShown = [gs = gameScreen.get()] { return gs->settingsWindowShown(); };
+    characterScreen->setSettingsWindow(openSettings, settingsShown);
     AuthScreen::SettingsAccess access;
-    access.get = [gs = gameScreen.get()](const std::string& key) {
-        return gs->getSettingsPanel().settingValue(key);
-    };
+    access.open = openSettings;
+    access.shown = settingsShown;
     access.set = [gs = gameScreen.get()](const std::string& key, const std::string& value) {
         return gs->getSettingsPanel().setSettingValue(key, value);
     };
@@ -737,6 +741,13 @@ void UIManager::render(core::AppState appState, auth::AuthHandler* authHandler, 
             // be handled by application". Nothing handled it.
             authScreen->stopLoginMusic();
             break;
+    }
+
+    // The game's settings window over the two screens that open it (the login
+    // card's gear, the character list's Settings button): the world's own
+    // window, every tab and row. After the screen, so it is drawn over it.
+    if (appState == core::AppState::AUTHENTICATION || appState == core::AppState::CHARACTER_SELECTION) {
+        if (gameScreen) gameScreen->renderPreWorldSettings();
     }
 
     // The streaming data mode's fetch on the screens before the world: the

@@ -143,7 +143,6 @@ public:
     void setServices(const UIServices& services) {
         services_ = services;
         if (gameScreen) gameScreen->setServices(services);
-        if (authScreen) authScreen->setServices(services);
         if (characterScreen) characterScreen->setServices(services);
     }
     [[nodiscard]] const UIServices& getServices() const { return services_; }

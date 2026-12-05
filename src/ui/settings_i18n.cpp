@@ -1593,6 +1593,7 @@ constexpr Pair kWindowWords[] = {
     {"About", "Info"},
     {"Save Settings", "Speichern"},
     {"Back to Game", "Zurück zum Spiel"},
+    {"Close", "Schließen"},
     {"Restore Video Defaults", "Grafik zurücksetzen"},
     {"Restore Debug Graphics Defaults", "Debug zurücksetzen"},
     {"Restore Gameplay Defaults", "Spiel zurücksetzen"},

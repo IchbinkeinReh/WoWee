@@ -84,11 +84,8 @@ public:
     bool pendingRtRealisticFalloff = false;  ///< inverse-square point lights (Ray Tracing)
     bool pendingRtUnitSelfShadow = false;   ///< a unit's own body shadows itself (Ray Tracing)
     bool pendingRtPointSelfShadow = false;  ///< point lights shadowed by their own model (Ray Tracing)
-    /// Every graphics setting back to its schema default (graphicsDefaultRows),
-    /// with the side effects of each; nothing else is touched. Not saved here.
-    void restoreGraphicsDefaults();
     /// The resolution back to the first-run size (Window::getFirstRunWidth),
-    /// applied; part of restoreGraphicsDefaults and Restore Video Defaults.
+    /// applied; part of Restore Video Defaults.
     void restoreDefaultResolution();
     int pendingRtMinBrightness = 0;   ///< the traced darkening's floor, % (rt_min_brightness.hpp)
     int pendingRtLightReach = 100;    ///< how far the traced lights are shown, % of the view (rt_light_reach.hpp)

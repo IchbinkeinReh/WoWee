@@ -57,6 +57,14 @@ public:
     void setOnCreateCharacter(std::function<void()> cb) { onCreateCharacter = std::move(cb); }
     void setOnBack(std::function<void()> cb) { onBack = std::move(cb); }
     void setOnDeleteCharacter(std::function<void(uint64_t)> cb) { onDeleteCharacter = std::move(cb); }
+    /// The game's own settings window (GameScreen::openSettings), drawn over
+    /// this screen by UIManager - every tab and row the world has (user
+    /// 2026-12-05). `shown` says whether it is up, so the list underneath
+    /// takes no clicks or keys meanwhile.
+    void setSettingsWindow(std::function<void()> open, std::function<bool()> shown) {
+        openSettings_ = std::move(open);
+        settingsShown_ = std::move(shown);
+    }
 
     /// Set services (dependency injection)
     void setServices(const UIServices& services) { services_ = services; }
@@ -124,6 +132,8 @@ private:
     std::function<void()> onCreateCharacter;
     std::function<void()> onBack;
     std::function<void(uint64_t)> onDeleteCharacter;
+    std::function<void()> openSettings_;
+    std::function<bool()> settingsShown_;
     int deleteConfirmStage = 0;  // 0=none, 1=first warning, 2=final warning
 
     /**

@@ -45,22 +45,17 @@ public:
      */
     void setOnSuccess(std::function<void()> callback) { onSuccess = std::move(callback); }
 
-    /// Set services (dependency injection)
-    void setServices(const UIServices& services) { services_ = services; }
-
-    /// What the settings sheet's "Reset to default" runs: every graphics
-    /// setting back to its default, applied and saved (GameScreen).
-    void setOnResetGraphicsDefaults(std::function<void()> callback) {
-        onResetGraphicsDefaults_ = std::move(callback);
-    }
-
-    /// The game's own settings, which the sheet shows and changes: the same
-    /// SettingsPanel the in-game options pages drive, so a value, its range
-    /// and its side effects are one thing on both screens. Wired by UIManager.
+    /// The game's own settings. The gear opens the game's settings window
+    /// itself (GameScreen::openSettings), drawn over this screen by UIManager
+    /// with every tab and row the world has (user 2026-12-05) - no copy of its
+    /// own. The ray tracing crash dialog writes one setting through the same
+    /// SettingsPanel. Wired by UIManager.
     struct SettingsAccess {
-        /// A setting by schema key, as a string ("" for an unknown key).
-        std::function<std::string(const std::string& key)> get;
-        /// Writes and applies it, as the in-game pages do.
+        /// Opens the settings window.
+        std::function<void()> open;
+        /// Whether it is up: the card takes no clicks or keys meanwhile.
+        std::function<bool()> shown;
+        /// Writes and applies a setting, as the in-game pages do.
         std::function<bool(const std::string& key, const std::string& value)> set;
         /// Writes settings.cfg.
         std::function<void()> save;
@@ -95,7 +90,6 @@ public:
                    bool prominent = false);
 
 private:
-    UIServices services_;  // Injected service references
     // The top left of the display's safe area this frame (ui/safe_area.hpp):
     // the panels are laid out in its size and placed from here.
     ImVec2 safeOrigin_{0.0f, 0.0f};
@@ -253,20 +247,6 @@ private:
     bool loginMusicVolumeAdjusted_ = false;
     int savedMusicVolume_ = 30;
 
-    // ----- Login-screen graphics settings sheet -----
-    bool settingsOpen_ = false;
-
-    /// The graphics the sheet showed when it opened, every row by key, for
-    /// Cancel to put back. Everything applies as it is changed, as on the
-    /// in-game pages; Apply saves.
-    std::vector<std::pair<std::string, std::string>> sheetOpened_;
-    /// The page of the sheet shown: a graphics category of the schema.
-    std::string sheetCategory_;
-    /// Which part of that page, when it is too long for the sheet.
-    int sheetPart_ = 0;
-    bool sheetHookChecked_ = false;
-    /// "Reset to default" pressed: the yes/no over the sheet is showing.
-    bool confirmGraphicsReset_ = false;
     // The last session ended while ray tracing (core/rt_session_marker.hpp):
     // asked once at the first frame, then a dialog until answered.
     bool rtMarkerChecked_ = false;
@@ -274,21 +254,18 @@ private:
     uint64_t rtMarkerAvailableMB_ = 0;
     uint64_t rtMarkerTracingMB_ = 0;
     void renderRtCrashDialog(float screenW, float screenH);
-    std::function<void()> onResetGraphicsDefaults_;
 
     /// Draws the card and everything on it. Answers the rect it took, so the
     /// caller can hand the pointer over the whole sheet rather than only over
     /// the controls on it.
     void renderCard(auth::AuthHandler& authHandler, float screenW, float screenH);
-    void renderLoginSettingsSheet(float screenW, float screenH);
     /// The paper strip a disconnect is announced on, across the top of the
     /// screen rather than inside the card.
     void renderProminentStatus(float screenW, float screenH);
     /// The login music, which has nothing to do with the controls.
     void updateMusic();
-    void openLoginSettingsSheet();
-    /// Closes the sheet; without `keep`, what was changed on it goes back.
-    void closeLoginSettingsSheet(bool keep);
+    /// Whether the game's settings window is up over the card.
+    [[nodiscard]] bool settingsShown() const { return settingsAccess_.shown && settingsAccess_.shown(); }
     SettingsAccess settingsAccess_;
 };
 

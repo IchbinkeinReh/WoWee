@@ -136,7 +136,10 @@ void CharacterScreen::render(game::GameHandler& gameHandler) {
         restoredLastCharacter = true;
     }
 
-    const bool modalUp = (deleteConfirmStage != 0) || showAddonsWindow_;
+    // The settings window is an ImGui window over this page; the paper
+    // controls under it hear nothing while it is up.
+    const bool settingsUp = settingsShown_ && settingsShown_();
+    const bool modalUp = (deleteConfirmStage != 0) || showAddonsWindow_ || settingsUp;
     if (modalUp) ui_.pushInert();
 
     const float sheetW = std::min(px(kSheetWidth), screen.x - px(40));
@@ -355,6 +358,11 @@ void CharacterScreen::render(game::GameHandler& gameHandler) {
         }
         if (quiet("addons", "AddOns", px(110))) {
             showAddonsWindow_ = true;
+        }
+        // The same settings window as in the world, every tab and row
+        // (user 2026-12-05); what needs the world takes effect there.
+        if (openSettings_ && quiet("settings", "Settings", px(120))) {
+            openSettings_();
         }
 
         if (haveSelection) {

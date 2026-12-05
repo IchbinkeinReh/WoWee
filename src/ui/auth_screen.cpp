@@ -477,65 +477,37 @@ void AuthScreen::render(auth::AuthHandler& authHandler) {
 
     // Whether a dropdown was down when the frame began. Escape closes one
     // from inside the control, so asking afterwards would find it already
-    // shut and go on to close the settings sheet behind it - two things
-    // dismissed by one press.
+    // shut and go on to clear the keyboard behind it - two things dismissed
+    // by one press.
     const bool popupWasOpen = ui_.popupOpen();
 
-    // A picture of the sheet (WOWEE_SCREENSHOT): WOWEE_LOGIN_SHEET=<page>,
-    // with ":<part>" for a later part of a long page, ":reset" for the
-    // yes/no or ":resetdone" for after a Yes, opens it on that page. Only
-    // when a screenshot is asked for.
-    if (!sheetHookChecked_) {
-        sheetHookChecked_ = true;
-        const char* page = std::getenv("WOWEE_LOGIN_SHEET");
-        if (page && *page && std::getenv("WOWEE_SCREENSHOT")) {
-            const std::string spec = page;
-            const std::size_t colon = spec.find(':');
-            openLoginSettingsSheet();
-            sheetCategory_ = spec.substr(0, colon);
-            const std::string extra = colon == std::string::npos ? std::string() : spec.substr(colon + 1);
-            if (extra == "reset") {
-                confirmGraphicsReset_ = true;
-            } else if (extra == "resetdone") {
-                // As if Yes had been pressed: the picture after the reset.
-                if (onResetGraphicsDefaults_) onResetGraphicsDefaults_();
-                openLoginSettingsSheet();
-                sheetCategory_ = spec.substr(0, colon);
-            } else if (!extra.empty()) {
-                sheetPart_ = std::atoi(extra.c_str());
-            }
-        }
-    }
-    // The card hears nothing while the settings sheet is over it, but it is
-    // still drawn - a modal that blanks what it covers loses the player's
-    // place.
+    // The card hears nothing while the game's settings window is over it
+    // (the gear opens it; UIManager draws it after this screen, with every
+    // tab and row the world has - user 2026-12-05), but it is still drawn -
+    // a modal that blanks what it covers loses the player's place.
     //
-    // Asked once. The gear is on the card, so rendering it can turn the sheet
-    // on halfway through, and asking again afterwards popped an inertness
-    // that had never been pushed.
-    const bool sheetWasOpen = settingsOpen_;
+    // Asked once. The gear is on the card, so rendering it can turn the
+    // window on halfway through, and asking again afterwards popped an
+    // inertness that had never been pushed.
+    const bool sheetWasOpen = settingsShown();
     if (sheetWasOpen) ui_.pushInert();
     renderCard(authHandler, safe.size.x, safe.size.y);
     if (sheetWasOpen) ui_.popInert();
 
-    if (settingsOpen_) renderLoginSettingsSheet(safe.size.x, safe.size.y);
     if (rtMarkerShown_) renderRtCrashDialog(safe.size.x, safe.size.y);
 
     // Escape backs out of one thing per press: the open dropdown, then the
-    // settings sheet, then the keyboard.
-    if (!popupWasOpen && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-        if (settingsOpen_) {
-            closeLoginSettingsSheet(false);
-        } else {
-            ui_.clearFocus();
-        }
+    // keyboard. The settings window closes itself on Escape
+    // (GameScreen::renderPreWorldSettings).
+    if (!popupWasOpen && !sheetWasOpen && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        ui_.clearFocus();
     }
 
     // Enter with the keyboard in none of the boxes still means log in. The
     // screen opens with nothing focused - deliberately, so a phone does not
     // meet it with the on-screen keyboard already up over the card - and
     // pressing Enter there should do the obvious thing rather than nothing.
-    if (!settingsOpen_ && !authenticating && !ui_.wantsTextInput() &&
+    if (!settingsShown() && !authenticating && !ui_.wantsTextInput() &&
         (ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
          ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false))) {
         attemptAuth(authHandler);
@@ -564,7 +536,7 @@ void AuthScreen::render(auth::AuthHandler& authHandler) {
                               st == auth::AuthState::REALM_LIST_REQUESTED ||
                               st == auth::AuthState::REALM_LIST_RECEIVED;
         if (autoLogin && !loggedIn && autoLoginTries < 5 && now - lastAutoLogin > 5.0 && loginInfoLoaded &&
-            !authenticating && !settingsOpen_ && usingStoredHash &&
+            !authenticating && !settingsShown() && usingStoredHash &&
             password_.text() == PASSWORD_PLACEHOLDER) {
             ++autoLoginTries;
             lastAutoLogin = now;
@@ -1168,11 +1140,10 @@ void AuthScreen::renderCard(auth::AuthHandler& authHandler, float screenW, float
         }
         if (ui_.glyphButton("settings", ImVec2(col.x1 - r * 3.4f, cy), r,
                             PaperUI::Glyph::Gear)) {
-            openLoginSettingsSheet();
-            // The sheet lands under the pointer, and one of its controls is
-            // wherever this gear is. Without this the press carries into it:
-            // at 1280x760 the gear sits on the ground-clutter slider, which
-            // takes the value it was dropped on and drags while held.
+            // The game's own settings window, every tab and row the world
+            // has (user 2026-12-05), drawn over the card by UIManager.
+            if (settingsAccess_.open) settingsAccess_.open();
+            // The window lands under the pointer; the press is spent here.
             ui_.swallowPress();
         }
     }
@@ -1792,7 +1763,8 @@ bool AuthScreen::uploadBackgroundImage(const unsigned char* data) {
     return true;
 }
 // ---------------------------------------------------------------------------
-// Login-screen graphics settings sheet
+// The ray tracing crash dialog. The settings are the game's own window
+// (GameScreen::renderPreWorldSettings); this screen has no sheet of its own.
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -1807,161 +1779,7 @@ bool clientSpeaksGerman() {
     return false;
 }
 
-/// The graphics pages in the order the game's Video frame lists them: the
-/// schema's order, with the Debug pages last in their own (kLastOnVideo in
-/// the options pages' Lua).
-const std::vector<std::string>& sheetCategories() {
-    static const std::vector<std::string> order = [] {
-        static constexpr const char* kLast[] = {
-            "Debug Graphics", "Debug Time", "Debug Lights", "Debug Glow", "Debug Shadows",
-        };
-        const auto isLast = [](const std::string& c) {
-            for (const char* l : kLast) {
-                if (c == l) return true;
-            }
-            return false;
-        };
-        std::vector<std::string> out;
-        std::size_t count = 0;
-        const SettingDesc* rows = clientSettingsSchema(count);
-        for (std::size_t i = 0; i < count; ++i) {
-            const std::string c = rows[i].category;
-            if (!isGraphicsCategory(c) || isLast(c)) continue;
-            if (std::find(out.begin(), out.end(), c) == out.end()) out.push_back(c);
-        }
-        for (const char* l : kLast) {
-            if (isGraphicsCategory(l)) out.emplace_back(l);
-        }
-        return out;
-    }();
-    return order;
-}
-
-/// Every row on the sheet's pages.
-std::vector<const SettingDesc*> sheetRows() {
-    std::vector<const SettingDesc*> out;
-    std::size_t count = 0;
-    const SettingDesc* rows = clientSettingsSchema(count);
-    for (std::size_t i = 0; i < count; ++i) {
-        if (isGraphicsCategory(rows[i].category) && rows[i].store[0] == '\0') out.push_back(&rows[i]);
-    }
-    return out;
-}
-
-std::vector<std::string> splitChoices(const std::string& text) {
-    std::vector<std::string> out;
-    std::size_t at = 0;
-    while (true) {
-        const std::size_t bar = text.find('|', at);
-        out.push_back(text.substr(at, bar == std::string::npos ? std::string::npos : bar - at));
-        if (bar == std::string::npos) break;
-        at = bar + 1;
-    }
-    return out;
-}
-
-/// As many decimals as the row's step has.
-const char* sliderFormat(float step) {
-    if (step >= 1.0f) return "%.0f";
-    if (step >= 0.1f - 1e-4f) return "%.1f";
-    return "%.2f";
-}
-
-/// The text the interface has for a GlobalStrings name, or "" before there
-/// is an interface - the same lookup the client's own lines use.
-std::string interfaceGlobal(const char* name) { return game::interfaceString(name, ""); }
-
-/// What a greyed row waits on, in words: one line per clause of its
-/// enabledWhen, as the options pages say it (clauseInWords).
-std::string waitingInWords(const SettingDesc& desc, bool german) {
-    std::string out;
-    const std::string all = desc.enabledWhen;
-    std::size_t start = 0;
-    while (start <= all.size()) {
-        const std::size_t amp = all.find('&', start);
-        const std::string clause = all.substr(start, amp == std::string::npos ? std::string::npos : amp - start);
-        start = amp == std::string::npos ? all.size() + 1 : amp + 1;
-        if (clause.empty()) continue;
-        std::string key = clause, want;
-        bool negated = false, compare = false;
-        if (const std::size_t bang = clause.find("!="); bang != std::string::npos) {
-            key = clause.substr(0, bang);
-            want = clause.substr(bang + 2);
-            negated = compare = true;
-        } else if (const std::size_t eq = clause.find('='); eq != std::string::npos) {
-            key = clause.substr(0, eq);
-            want = clause.substr(eq + 1);
-            compare = true;
-        }
-        std::string name = key, choice = want;
-        std::size_t count = 0;
-        const SettingDesc* rows = clientSettingsSchema(count);
-        for (std::size_t i = 0; i < count; ++i) {
-            if (key != rows[i].key) continue;
-            const SettingText text = settingText(rows[i], german, interfaceGlobal);
-            name = text.label;
-            if (compare && !text.choices.empty()) {
-                const auto choices = splitChoices(text.choices);
-                const int index = std::atoi(want.c_str());
-                if (index >= 0 && index < static_cast<int>(choices.size())) choice = choices[static_cast<size_t>(index)];
-            }
-            break;
-        }
-        if (!out.empty()) out += "\n";
-        if (!compare) {
-            out += german ? "VerfÃ¼gbar, wenn " + name + " an ist." : "Available when " + name + " is on.";
-        } else if (negated) {
-            out += german ? "VerfÃ¼gbar, auÃŸer bei " + name + ": " + choice + "."
-                          : "Available when " + name + " is not " + choice + ".";
-        } else {
-            out += german ? "VerfÃ¼gbar bei " + name + ": " + choice + "."
-                          : "Available when " + name + " is " + choice + ".";
-        }
-    }
-    return out;
-}
-
 }  // namespace
-
-void AuthScreen::openLoginSettingsSheet() {
-    settingsOpen_ = true;
-    confirmGraphicsReset_ = false;
-    if (sheetCategory_.empty() && !sheetCategories().empty()) sheetCategory_ = sheetCategories().front();
-    // What Cancel puts back: every row, as it was.
-    sheetOpened_.clear();
-    if (settingsAccess_.get) {
-        for (const SettingDesc* row : sheetRows()) sheetOpened_.emplace_back(row->key, settingsAccess_.get(row->key));
-    }
-}
-
-void AuthScreen::closeLoginSettingsSheet(bool keep) {
-    settingsOpen_ = false;
-    confirmGraphicsReset_ = false;
-    if (keep) {
-        if (settingsAccess_.save) settingsAccess_.save();
-    } else if (settingsAccess_.get && settingsAccess_.set) {
-        // Only what differs, as the options pages' Cancel does: writing a
-        // setting applies it, and full screen or vertical sync written back
-        // unchanged would rebuild the window for nothing. The preset first,
-        // since choosing one assigns the rows after it.
-        for (int pass = 0; pass < 2; ++pass) {
-            for (const auto& [key, was] : sheetOpened_) {
-                if ((key == "graphicspreset") != (pass == 0)) continue;
-                const std::string now = settingsAccess_.get(key);
-                if (now == was) continue;
-                const char* a = now.c_str();
-                const char* b = was.c_str();
-                char* endA = nullptr;
-                char* endB = nullptr;
-                const double x = std::strtod(a, &endA);
-                const double y = std::strtod(b, &endB);
-                if (endA != a && endB != b && std::abs(x - y) <= 1e-5 * std::max(1.0, std::abs(y))) continue;
-                settingsAccess_.set(key, was);
-            }
-        }
-    }
-    sheetOpened_.clear();
-}
 
 void AuthScreen::renderRtCrashDialog(float screenW, float screenH) {
     namespace rtm = rendering::rt_memory;
@@ -2032,366 +1850,6 @@ void AuthScreen::renderRtCrashDialog(float screenW, float screenH) {
         std::ofstream out(SettingsPanel::getSettingsPath());
         for (const auto& [k, v] : cfg) out << k << "=" << v << "\n";
     }
-    ui_.setLayer(PaperLayer::Page);
-}
-
-void AuthScreen::renderLoginSettingsSheet(float screenW, float screenH) {
-    const PaperTheme& theme = ui_.theme();
-    const auto px = [this](float units) { return ui_.px(units); };
-    const bool german = clientSpeaksGerman();
-    const auto words = [german](const char* en, const char* de) { return german ? de : en; };
-
-    constexpr float kPad = 26.0f;
-    constexpr float kTitle = 30.0f;
-    constexpr float kLabel = 13.5f;
-    constexpr float kSmall = 12.5f;
-    constexpr float kControl = 32.0f;
-    constexpr float kCheckBox = 19.0f;
-    constexpr float kChip = 30.0f;
-    constexpr float kButton = 42.0f;
-
-    const float w = std::min(screenW - px(20), px(900));
-    const float h = std::min(screenH - px(20), px(720));
-
-    ui_.setLayer(PaperLayer::Overlay);
-    ui_.scrim(0.45f);
-
-    const ImVec2 a(safeOrigin_.x + (screenW - w) * 0.5f, safeOrigin_.y + (screenH - h) * 0.5f);
-    const ImVec2 b(a.x + w, a.y + h);
-    ui_.sheet(a, b, /*taped=*/false);
-    // The sheet eats every click that lands on it, including the ones that
-    // land on none of its controls.
-    ui_.claimMouse(a, b);
-    // The yes/no over it hears everything while it is up.
-    const bool confirming = confirmGraphicsReset_;
-    if (confirming) ui_.pushInert();
-
-    Column col{a.x + px(kPad), b.x - px(kPad), a.y + px(kPad)};
-
-    ui_.text(col.at(), words("Graphics", "Grafik"), px(kTitle), theme.ink, /*titleFace=*/true);
-    {
-        const float r = px(kSmall) * 0.95f;
-        if (ui_.glyphButton("gfx.close", ImVec2(col.x1 - r, col.y + r), r, PaperUI::Glyph::Cross)) {
-            closeLoginSettingsSheet(false);
-        }
-    }
-    // The title face's capitals stand above its line; the line under it starts
-    // below them, or an initial umlaut runs into the title.
-    col.gap(ui_.lineHeight(px(kTitle), /*titleFace=*/true) + px(4));
-    ui_.text(col.at(),
-             words("Changes show as you make them; what is in the world, once you enter it.",
-                   "Ã„nderungen wirken sofort; was die Welt betrifft, sobald Ihr sie betretet."),
-             px(kSmall), theme.pencil);
-    col.gap(ui_.lineHeight(px(kSmall)) + px(8));
-    ui_.rule(ImVec2(col.x0, col.y), ImVec2(col.x1, col.y), paperFade(theme.pencil, 0.6f), px(1.0f), 0x9A17u);
-    col.gap(px(10));
-
-    // ---- the pages, as chips wrapped across the sheet ----------------------
-    {
-        float x = col.x0;
-        for (const std::string& category : sheetCategories()) {
-            const std::string name = categoryText(category, german);
-            const float cw = ui_.chipWidth(name.c_str(), px(kChip));
-            if (x > col.x0 && x + cw > col.x1) {
-                x = col.x0;
-                col.gap(px(kChip) + px(6));
-            }
-            const std::string id = "gfx.page." + category;
-            if (ui_.chip(id.c_str(), ImVec2(x, col.y), ImVec2(x + cw, col.y + px(kChip)), name.c_str(),
-                         sheetCategory_ == category, theme.crayonBlue)) {
-                if (sheetCategory_ != category) sheetPart_ = 0;
-                sheetCategory_ = category;
-            }
-            x += cw + px(6);
-        }
-        col.gap(px(kChip) + px(14));
-    }
-
-    // ---- the page's rows, in two columns -----------------------------------
-    //
-    // The same rows the in-game Video pages are built from, with the same
-    // labels, ranges, choices, greying and hover text, so neither screen can
-    // offer a setting the other does not or say it differently.
-    const float footerTop = b.y - px(kPad) - px(kButton);
-    const float contentTop = col.y;
-    const float contentBottom = footerTop - px(30);
-    const float columnGap = px(28);
-    const float columnW = (col.width() - columnGap) * 0.5f;
-    const float labelSize = px(kLabel);
-
-    const auto read = [this](const std::string& key) {
-        return settingsAccess_.get ? settingsAccess_.get(key) : std::string();
-    };
-    // Why the ray traced rows are greyed on this device, and whether the
-    // tracing runs, for the rows it makes moot.
-    const std::string rtReason =
-        services_.renderer ? services_.renderer->rtUnavailableReason(german) : std::string();
-    const bool rtOn = rtReason.empty() && settingIsOn(read("raytracedlighting"));
-
-    struct Item {
-        const SettingDesc* desc = nullptr;  ///< nullptr for a heading
-        SettingText text;
-        float height = 0.0f;
-        bool labelInline = false;  ///< a checkbox whose label fits beside it
-    };
-    std::vector<Item> items;
-    {
-        std::string heading;
-        for (const SettingDesc* row : sheetRows()) {
-            if (sheetCategory_ != row->category) continue;
-            Item item;
-            item.desc = row;
-            item.text = settingText(*row, german, interfaceGlobal);
-            if (row->section[0] != '\0' && heading != row->section) {
-                heading = row->section;
-                Item head;
-                head.text.label = item.text.section;
-                head.height = ui_.lineHeight(labelSize) + px(12);
-                items.push_back(head);
-            }
-            if (row->kind == SettingKind::Bool) {
-                const float box = px(kCheckBox);
-                const float inlineW = box + px(9) + ui_.textWidth(item.text.label.c_str(), box * 0.78f);
-                item.labelInline = inlineW <= columnW;
-                const float labelH =
-                    item.labelInline ? 0.0f : ui_.wrappedHeight(columnW - box - px(9), item.text.label.c_str(), labelSize);
-                item.height = std::max(box, labelH) + px(11);
-            } else {
-                item.height = ui_.wrappedHeight(columnW, item.text.label.c_str(), labelSize) + px(3) + px(kControl) +
-                              px(10);
-            }
-            items.push_back(std::move(item));
-        }
-    }
-
-    // Laid down the first column and then the second; what is left over goes
-    // on to the next part of the page.
-    struct Placed {
-        std::size_t item;
-        float x;
-        float y;
-    };
-    std::vector<std::vector<Placed>> parts(1);
-    {
-        int column = 0;
-        float y = contentTop;
-        for (std::size_t i = 0; i < items.size(); ++i) {
-            // A heading keeps its first row with it.
-            const float need =
-                items[i].height + (!items[i].desc && i + 1 < items.size() ? items[i + 1].height : 0.0f);
-            if (y + need > contentBottom && y > contentTop) {
-                if (++column == 2) {
-                    column = 0;
-                    parts.emplace_back();
-                }
-                y = contentTop;
-            }
-            parts.back().push_back({i, column == 0 ? col.x0 : col.x0 + columnW + columnGap, y});
-            y += items[i].height;
-        }
-    }
-    sheetPart_ = std::clamp(sheetPart_, 0, static_cast<int>(parts.size()) - 1);
-    // The wheel turns the parts of a long page.
-    if (parts.size() > 1 && !ui_.popupOpen() &&
-        ImGui::IsMouseHoveringRect(ImVec2(col.x0, contentTop), ImVec2(col.x1, contentBottom), false)) {
-        const float wheel = ImGui::GetIO().MouseWheel;
-        if (wheel < 0.0f) sheetPart_ = std::min(sheetPart_ + 1, static_cast<int>(parts.size()) - 1);
-        if (wheel > 0.0f) sheetPart_ = std::max(sheetPart_ - 1, 0);
-    }
-
-    std::string hoverTitle, hoverText;
-    for (const Placed& place : parts[static_cast<size_t>(sheetPart_)]) {
-        const Item& item = items[place.item];
-        const ImVec2 at(place.x, place.y);
-        if (!item.desc) {
-            ui_.text(ImVec2(at.x, at.y + px(4)), item.text.label.c_str(), labelSize, theme.ink, /*titleFace=*/true);
-            const float ry = at.y + ui_.lineHeight(labelSize) + px(6);
-            ui_.rule(ImVec2(at.x, ry), ImVec2(at.x + columnW, ry), paperFade(theme.pencil, 0.5f), px(1.0f),
-                     0x51A7u + static_cast<uint32_t>(place.item));
-            continue;
-        }
-        const SettingDesc& d = *item.desc;
-        const std::string key = d.key;
-        const std::string id = "gfx." + key;
-
-        // Greyed rather than hidden, for the same three reasons the in-game
-        // pages grey a row, with the reason under its hover text.
-        std::string reason;
-        if (!rtReason.empty() && settingNeedsRayTracing(key)) {
-            reason = rtReason;
-        } else if (key == "texturecompression" && services_.renderer &&
-                   !services_.renderer->textureCompressionUnavailableReason(german).empty()) {
-            reason = services_.renderer->textureCompressionUnavailableReason(german);
-        } else if (const char* moot = rtOn ? rayTracingIgnoredText(key, german) : nullptr) {
-            reason = moot;
-        } else if (!settingEnabled(d, read)) {
-            reason = waitingInWords(d, german);
-        }
-        const bool enabled = reason.empty() && settingsAccess_.set;
-
-        const std::string value = read(key);
-        const double number = std::atof(value.c_str());
-        const ImVec2 rowEnd(at.x + columnW, at.y + item.height - px(6));
-        if (!enabled) ui_.pushInert();
-        const ImU32 labelColour = enabled ? theme.inkSoft : theme.pencil;
-
-        if (d.kind == SettingKind::Bool) {
-            bool on = settingIsOn(value);
-            const float box = px(kCheckBox);
-            bool changed = false;
-            if (item.labelInline) {
-                changed = ui_.checkbox(id.c_str(), at, box, item.text.label.c_str(), &on);
-            } else {
-                changed = ui_.checkbox(id.c_str(), at, box, "", &on);
-                ui_.wrapped(ImVec2(at.x + box + px(9), at.y), columnW - box - px(9), item.text.label.c_str(),
-                            labelSize, labelColour);
-            }
-            if (changed && enabled) settingsAccess_.set(key, on ? "1" : "0");
-        } else {
-            const float labelH = ui_.wrapped(at, columnW, item.text.label.c_str(), labelSize, labelColour);
-            const ImVec2 ca(at.x, at.y + labelH + px(3));
-            const ImVec2 cb(at.x + columnW, ca.y + px(kControl));
-            if (d.kind == SettingKind::Enum) {
-                const std::vector<std::string> choices = splitChoices(item.text.choices);
-                int index = std::clamp(static_cast<int>(number + 0.5), 0, static_cast<int>(choices.size()) - 1);
-                if (ui_.dropdown(id.c_str(), ca, cb, choices[static_cast<size_t>(index)], choices, &index) &&
-                    enabled) {
-                    settingsAccess_.set(key, std::to_string(index));
-                }
-            } else {
-                float v = static_cast<float>(number);
-                if (ui_.sliderFloat(id.c_str(), ca, cb, &v, d.minValue, d.maxValue, sliderFormat(d.step)) &&
-                    enabled) {
-                    // To the row's own step, and only when that moved it.
-                    double snapped = v;
-                    if (d.step > 0.0f) {
-                        snapped = d.minValue + std::round((v - d.minValue) / d.step) * d.step;
-                        snapped = std::clamp(snapped, static_cast<double>(d.minValue), static_cast<double>(d.maxValue));
-                    }
-                    if (d.kind == SettingKind::Int) snapped = std::round(snapped);
-                    if (std::abs(snapped - number) > 1e-6) settingsAccess_.set(key, settingNumberText(snapped));
-                }
-            }
-        }
-        if (!enabled) {
-            ui_.popInert();
-            ui_.veil(at, rowEnd, 0.45f);
-        }
-
-        if (ImGui::IsMouseHoveringRect(at, rowEnd, false)) {
-            hoverTitle = item.text.label;
-            hoverText = item.text.tooltip;
-            if (!reason.empty()) hoverText += (hoverText.empty() ? "" : "\n\n") + reason;
-        }
-    }
-
-    // ---- which part of a long page -----------------------------------------
-    if (parts.size() > 1) {
-        const float y = contentBottom + px(4);
-        const float bh = px(24);
-        const float bw = px(34);
-        if (ui_.button("gfx.part.prev", ImVec2(col.x0, y), ImVec2(col.x0 + bw, y + bh), "<", PaperUI::ButtonKind::Quiet,
-                       sheetPart_ > 0)) {
-            --sheetPart_;
-        }
-        const std::string where = std::to_string(sheetPart_ + 1) + " / " + std::to_string(parts.size());
-        ui_.textCentered(col.x0 + bw + px(30), y + px(3), where.c_str(), px(kSmall), theme.inkSoft);
-        if (ui_.button("gfx.part.next", ImVec2(col.x0 + bw + px(60), y), ImVec2(col.x0 + bw * 2.0f + px(60), y + bh),
-                       ">", PaperUI::ButtonKind::Quiet, sheetPart_ + 1 < static_cast<int>(parts.size()))) {
-            ++sheetPart_;
-        }
-    }
-
-    // ---- the way out ------------------------------------------------------
-    {
-        const float y = footerTop;
-        const float bh = px(kButton);
-        const float buttonText = px(16);
-        const auto widthFor = [&](const char* label, float least) {
-            return std::max(px(least), ui_.textWidth(label, buttonText) * 1.15f + px(48));
-        };
-        // Every graphics setting, not only the ones on this page: the ray
-        // tracing's and the Debug pages' with the rest. Asked first, since it
-        // cannot be undone.
-        const char* resetLabel = words("Reset to default", "Auf Standard zurÃ¼cksetzen");
-        if (ui_.button("gfx.reset", ImVec2(col.x0, y), ImVec2(col.x0 + widthFor(resetLabel, 170), y + bh),
-                       resetLabel)) {
-            confirmGraphicsReset_ = true;
-        }
-        const char* applyLabel = words("Apply", "Ãœbernehmen");
-        const char* cancelLabel = words("Cancel", "Abbrechen");
-        const float applyW = widthFor(applyLabel, 130);
-        const float cancelW = widthFor(cancelLabel, 110);
-        if (ui_.button("gfx.cancel", ImVec2(col.x1 - applyW - px(12) - cancelW, y),
-                       ImVec2(col.x1 - applyW - px(12), y + bh), cancelLabel)) {
-            closeLoginSettingsSheet(false);
-        }
-        if (ui_.button("gfx.apply", ImVec2(col.x1 - applyW, y), ImVec2(col.x1, y + bh), applyLabel,
-                       PaperUI::ButtonKind::Primary)) {
-            closeLoginSettingsSheet(true);
-        }
-    }
-    if (confirming) ui_.popInert();
-
-    // The hovered row's description, beside the pointer, as the game's own
-    // tooltip is.
-    if (settingsOpen_ && !confirming && !ui_.popupOpen() && !hoverText.empty()) {
-        const float tw = std::min(px(380), screenW - px(20));
-        const float inner = tw - px(28);
-        const float titleH = ui_.wrappedHeight(inner, hoverTitle.c_str(), labelSize);
-        const float bodyH = ui_.wrappedHeight(inner, hoverText.c_str(), px(kSmall));
-        const float th = px(14) * 2.0f + titleH + px(6) + bodyH;
-        const ImVec2 mouse = ImGui::GetIO().MousePos;
-        ImVec2 ta(mouse.x + px(18), mouse.y + px(18));
-        const float right = safeOrigin_.x + screenW;
-        const float bottom = safeOrigin_.y + screenH;
-        if (ta.x + tw > right - px(6)) ta.x = std::max(safeOrigin_.x + px(6), mouse.x - tw - px(12));
-        if (ta.y + th > bottom - px(6)) ta.y = std::max(safeOrigin_.y + px(6), bottom - px(6) - th);
-        const ImVec2 tb(ta.x + tw, ta.y + th);
-        ui_.sheet(ta, tb, /*taped=*/false);
-        ui_.wrapped(ImVec2(ta.x + px(14), ta.y + px(14)), inner, hoverTitle.c_str(), labelSize, theme.ink);
-        ui_.wrapped(ImVec2(ta.x + px(14), ta.y + px(14) + titleH + px(6)), inner, hoverText.c_str(), px(kSmall),
-                    theme.inkSoft);
-    }
-
-    if (settingsOpen_ && confirmGraphicsReset_) {
-        // Yes or no, over the sheet.
-        const char* line1 = words("Reset all graphics settings to their defaults?",
-                                  "Alle Grafikeinstellungen auf ihren Standard zurÃ¼cksetzen?");
-        const char* line2 = words("Every one, the resolution, ray tracing and the debug pages too.",
-                                  "Jede einzelne, auch AuflÃ¶sung, Raytracing und die Debug-Seiten.");
-        const char* line3 = words("Sound, controls, interface and chat stay as they are.",
-                                  "Sound, Steuerung, OberflÃ¤che und Chat bleiben, wie sie sind.");
-        const float textW = std::max({ui_.textWidth(line1, px(kLabel)), ui_.textWidth(line2, px(kSmall)),
-                                      ui_.textWidth(line3, px(kSmall))});
-        const float cw = std::min(screenW - px(20), std::max(px(440), textW + px(kPad) * 2.0f));
-        const float ch = px(kPad) * 2.0f + ui_.lineHeight(px(kLabel)) * 3.0f + px(28) + px(kButton);
-        const ImVec2 ca(safeOrigin_.x + (screenW - cw) * 0.5f, safeOrigin_.y + (screenH - ch) * 0.5f);
-        const ImVec2 cb(ca.x + cw, ca.y + ch);
-        ui_.sheet(ca, cb, /*taped=*/false);
-        ui_.claimMouse(ca, cb);
-        Column c{ca.x + px(kPad), cb.x - px(kPad), ca.y + px(kPad)};
-        ui_.text(c.at(), line1, px(kLabel), theme.ink);
-        c.gap(ui_.lineHeight(px(kLabel)) + px(4));
-        ui_.text(c.at(), line2, px(kSmall), theme.pencil);
-        c.gap(ui_.lineHeight(px(kSmall)) + px(4));
-        ui_.text(c.at(), line3, px(kSmall), theme.pencil);
-        const float y = cb.y - px(kPad) - px(kButton);
-        const float bw = px(110);
-        if (ui_.button("gfx.reset.no", ImVec2(c.x1 - bw * 2.0f - px(12), y), ImVec2(c.x1 - bw - px(12), y + px(kButton)),
-                       words("No", "Nein"))) {
-            confirmGraphicsReset_ = false;
-        }
-        if (ui_.button("gfx.reset.yes", ImVec2(c.x1 - bw, y), ImVec2(c.x1, y + px(kButton)), words("Yes", "Ja"),
-                       PaperUI::ButtonKind::Primary)) {
-            confirmGraphicsReset_ = false;
-            // Applied and saved (GameScreen::resetGraphicsToDefaults): what
-            // Cancel would put back is what there is now.
-            if (onResetGraphicsDefaults_) onResetGraphicsDefaults_();
-            openLoginSettingsSheet();
-        }
-    }
-
     ui_.setLayer(PaperLayer::Page);
 }
 

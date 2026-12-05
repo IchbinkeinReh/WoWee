@@ -603,24 +603,71 @@ TEST_CASE("the presets climb", "[settings]") {
 // its own loader, ranges, defaults and preset table. Each of those disagreed
 // with the game's at some point - a dropdown with two entries of a three-entry
 // scale, four keys with no clamp, a floor of 50 where the schema said 40, a
-// preset table four columns stale. Its sheet now draws the schema's graphics
-// pages over the game's own settings, so there is nothing of its own left to
-// drift.
+// preset table four columns stale. Then a sheet of the schema's graphics pages
+// alone. User 2026-12-05: the settings before the world offer ALL the world's
+// options - one implementation, no reduced copy. The login gear and the
+// character list's Settings button open the world's own window.
 
-TEST_CASE("the login sheet keeps no settings of its own", "[settings]") {
+TEST_CASE("the screens before the world open the world's own settings window", "[settings]") {
     const std::string login = wowee::test::slurp("src/ui/auth_screen.cpp");
     const std::string header = wowee::test::slurp("include/ui/auth_screen.hpp");
+    const std::string chars = wowee::test::slurp("src/ui/character_screen.cpp");
+    const std::string manager = wowee::test::slurp("src/ui/ui_manager.cpp");
+    const std::string game = wowee::test::slurp("src/ui/game_screen.cpp");
     REQUIRE(login.size() > 1000);
     REQUIRE(header.size() > 500);
+    REQUIRE(chars.size() > 1000);
+    REQUIRE(manager.size() > 1000);
+    REQUIRE(game.size() > 1000);
 
     CHECK(header.find("LoginGraphicsState") == std::string::npos);
     CHECK(login.find("loginGfx_") == std::string::npos);
     CHECK(login.find("saveLoginGraphicsState") == std::string::npos);
-    // Built from the schema's graphics pages, through the game's settings.
-    CHECK(login.find("clientSettingsSchema") != std::string::npos);
-    CHECK(login.find("isGraphicsCategory") != std::string::npos);
-    CHECK(login.find("settingsAccess_.set") != std::string::npos);
-    CHECK(login.find("settingEnabled(") != std::string::npos);
+    // No sheet of its own any more: no schema rows drawn on the login card.
+    CHECK(login.find("renderLoginSettingsSheet") == std::string::npos);
+    CHECK(login.find("clientSettingsSchema") == std::string::npos);
+    CHECK(login.find("isGraphicsCategory") == std::string::npos);
+    // The gear and the character list's button open the window...
+    CHECK(login.find("settingsAccess_.open()") != std::string::npos);
+    CHECK(chars.find("openSettings_()") != std::string::npos);
+    CHECK(manager.find("gs->openSettings()") != std::string::npos);
+    CHECK(manager.find("characterScreen->setSettingsWindow(") != std::string::npos);
+    // ...which UIManager draws on both screens...
+    const size_t draw = manager.find("gameScreen->renderPreWorldSettings()");
+    REQUIRE(draw != std::string::npos);
+    const std::string before = manager.substr(manager.rfind("if (appState", draw), draw - manager.rfind("if (appState", draw));
+    CHECK(before.find("AppState::AUTHENTICATION") != std::string::npos);
+    CHECK(before.find("AppState::CHARACTER_SELECTION") != std::string::npos);
+    // ...and that is the world's window, the same call render() makes, with
+    // every tab and row (the Android GPU driver rows among them).
+    const size_t at = game.find("void GameScreen::renderPreWorldSettings");
+    REQUIRE(at != std::string::npos);
+    const std::string body = game.substr(at, game.find("\n}\n", at) - at);
+    CHECK(body.find("settingsPanel_.renderSettingsWindow(chatPanel_") != std::string::npos);
+    // The paper underneath hears nothing while it is up.
+    CHECK(chars.find("|| settingsUp") != std::string::npos);
+    CHECK(login.find("const bool sheetWasOpen = settingsShown();") != std::string::npos);
+}
+
+TEST_CASE("the settings window holds up before the world", "[settings]") {
+    // Drawn over the login card and the character list too, where the world's
+    // parts are not built yet: what it reads of the renderer is null-checked,
+    // and the chat boxes' script runs only in the world.
+    const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
+    REQUIRE(panel.size() > 1000);
+    CHECK(panel.find("auto* post = renderer ? renderer->getPostProcessPipeline() : nullptr;") != std::string::npos);
+    CHECK(panel.find("pendingUpscalingMode == 2 && post)") != std::string::npos);
+    const size_t chat = panel.find("key == \"chatboxvisible\"");
+    REQUIRE(chat != std::string::npos);
+    const std::string branch = panel.substr(chat, panel.find("runInterfaceCommand", chat) - chat);
+    CHECK(branch.find("WorldState::IN_WORLD") != std::string::npos);
+    // The GPU driver rows stay Android's, inside the one window.
+    const size_t gpu = panel.find("Choose GPU driver (.zip)...");
+    REQUIRE(gpu != std::string::npos);
+    const size_t guard = panel.rfind("#if defined(__ANDROID__)", gpu);
+    REQUIRE(guard != std::string::npos);
+    CHECK(panel.find("#endif", guard) > gpu);
+    CHECK(guard > panel.find("void SettingsPanel::renderSettingsWindow"));
 }
 
 // ---------------------------------------------------------------------------
@@ -893,14 +940,15 @@ TEST_CASE("the enhanced water is gone, and a file that names it still loads", "[
 }
 
 TEST_CASE("resetting the graphics resets the resolution to the first-run size", "[settings]") {
-    // The login sheet's Reset and the settings window's Restore Video
-    // Defaults both put the resolution back, and to the size a first run
-    // opens at - the window's own - not to a number written beside it.
+    // The settings window's Restore Video Defaults puts the resolution back
+    // (the login screen's own Reset went with its sheet: the gear opens this
+    // window now), and to the size a first run opens at - the window's own -
+    // not to a number written beside it.
     const std::string panel = wowee::test::slurp("src/ui/settings_panel.cpp");
     REQUIRE(panel.size() > 1000);
-    const size_t at = panel.find("void SettingsPanel::restoreGraphicsDefaults");
+    const size_t at = panel.find("\"Restore Video Defaults\"");
     REQUIRE(at != std::string::npos);
-    const std::string body = panel.substr(at, panel.find("\n}\n", at) - at);
+    const std::string body = panel.substr(at, panel.find("saveCallback();", at) - at);
     CHECK(body.find("restoreDefaultResolution()") != std::string::npos);
 
     const size_t res = panel.find("void SettingsPanel::restoreDefaultResolution");

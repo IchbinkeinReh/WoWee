@@ -57,6 +57,15 @@ public:
         settingsPanel_.showSettingsWindow = true;
         if (tab) settingsPanel_.requestedTab_ = tab;
     }
+    [[nodiscard]] bool settingsWindowShown() const { return settingsPanel_.showSettingsWindow; }
+    /// The same settings window over the screens before the world - the
+    /// login card and the character list (user 2026-12-05: every option the
+    /// world's window has, one implementation). UIManager calls it on those
+    /// screens each frame; it draws nothing unless the window is open. What
+    /// needs the world (its renderer parts, the interface) takes effect when
+    /// the world is entered: each change is saved, and the world reads the
+    /// file once on its way in.
+    void renderPreWorldSettings();
 
     /// Put the inspect window up, whichever interface draws it.
     ///
@@ -159,13 +168,6 @@ public:
     void pollRtMemory(game::GameHandler& gameHandler);
     double rtMarkerWrittenAt_ = -1e9;
     bool rtMarkerPresent_ = false;
-    /// The login screen's "Reset to default": every graphics setting back to
-    /// its default, applied and saved; the rest of settings.cfg as it was.
-    void resetGraphicsToDefaults() {
-        settingsPanel_.restoreGraphicsDefaults();
-        saveSettings();
-    }
-
     /// The settings the client owns. Exposed so the Lua bridge can drive the
     /// same values FrameXML's own options panels are bound to.
     SettingsPanel& getSettingsPanel() { return settingsPanel_; }

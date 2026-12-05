@@ -366,6 +366,31 @@ void GameScreen::applyCameraControlSettings() {
     core::gamepad().setStickDeadzone(settingsPanel_.pendingGamepadDeadzone);
 }
 
+void GameScreen::renderPreWorldSettings() {
+    if (!settingsPanel_.showSettingsWindow) return;
+    // Nothing to draw it in yet (no window handed over): not left "open",
+    // or the screen under it would stay inert with nothing on top.
+    if (!services_.window) {
+        settingsPanel_.showSettingsWindow = false;
+        return;
+    }
+    // As render() does in the world: the window's scale before any Begin(),
+    // and the interface opacity over it. The trace resolution is not given
+    // to the renderer here - the tracing is the world's, and render() hands
+    // over one set meanwhile at the first frame in it.
+    settingsPanel_.applyWindowUiScale();
+    const float prevAlpha = ImGui::GetStyle().Alpha;
+    ImGui::GetStyle().Alpha = settingsPanel_.uiOpacity_;
+    settingsPanel_.renderSettingsWindow(chatPanel_, [this]() { saveSettings(); });
+    ImGui::GetStyle().Alpha = prevAlpha;
+    // Escape closes it, as in the world (EscapeAction::CloseSettingsWindow);
+    // not while one of its controls is held or typed in.
+    if (settingsPanel_.showSettingsWindow && !ImGui::IsAnyItemActive() &&
+        ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        settingsPanel_.showSettingsWindow = false;
+    }
+}
+
 void GameScreen::render(game::GameHandler& gameHandler) {
     // Apply before any Begin() calls so a scale change cannot alter style
     // metrics halfway through an ImGui frame.

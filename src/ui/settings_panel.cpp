@@ -607,8 +607,10 @@ void SettingsPanel::renderSettingsWindow(ChatPanel& chatPanel,
                 drawSchemaCategory("Upscaling", saveCallback);
                 // Not settings: what the machine can actually do, which is the
                 // half of frame generation no preference can decide.
-                if (pendingUpscalingMode == 2 && renderer) {
-                    auto* post = renderer->getPostProcessPipeline();
+                // The pipeline may not be built yet on the screens before
+                // the world, where this window is drawn too.
+                auto* post = renderer ? renderer->getPostProcessPipeline() : nullptr;
+                if (pendingUpscalingMode == 2 && post) {
                     ImGui::TextDisabled("FSR3 backend: %s",
                         post->isAmdFsr2SdkAvailable() ? "AMD FidelityFX SDK"
                                                       : "Internal fallback");
@@ -769,7 +771,11 @@ void SettingsPanel::renderSettingsWindow(ChatPanel& chatPanel,
             saveCallback();
         }
         ImGui::SameLine();
-        if (ImGui::Button(tr("Back to Game"), ImVec2(-1, 0))) {
+        // The same window over the login card and the character list
+        // (GameScreen::renderPreWorldSettings), where there is no game yet.
+        const bool inWorld =
+            services_.gameHandler && services_.gameHandler->getState() == game::WorldState::IN_WORLD;
+        if (ImGui::Button(tr(inWorld ? "Back to Game" : "Close"), ImVec2(-1, 0))) {
             showSettingsWindow = false;
         }
         ImGui::PopStyleVar();
@@ -983,18 +989,6 @@ void SettingsPanel::drawSchemaCategory(const char* category,
         if (!enabled) ImGui::EndDisabled();
         if (changed && saveCallback) saveCallback();
     }
-}
-
-void SettingsPanel::restoreGraphicsDefaults() {
-    // Each through setSettingValue, so each has the side effects a change by
-    // hand has - the pipelines rebuilt for the anti-aliasing, the tracing
-    // reconfigured for its mode - and the CVar store follows.
-    for (const SettingDesc* d : graphicsDefaultRows()) {
-        setSettingValue(d->key, settingNumberText(d->defaultValue));
-    }
-    // And the resolution, after full screen has gone back to its default.
-    restoreDefaultResolution();
-    updateGraphicsPresetFromCurrentSettings();
 }
 
 void SettingsPanel::restoreDefaultResolution() {
@@ -2030,7 +2024,10 @@ void SettingsPanel::applySettingSideEffects(const std::string& key) {
         // Applied by deactivating every box that is not being typed in - see
         // kChatBoxVisibilityLua, which is where the script lives so that
         // something parses it before a player does.
-        if (services_.gameHandler) {
+        // In the world only: before it (the settings window over the
+        // character list) there are no chat boxes, and the interface's
+        // own start reads the setting.
+        if (services_.gameHandler && services_.gameHandler->getState() == game::WorldState::IN_WORLD) {
             services_.gameHandler->runInterfaceCommand(
                 wowee::addons::kChatBoxVisibilityLua);
         }
