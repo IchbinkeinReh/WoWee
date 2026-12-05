@@ -114,6 +114,35 @@ AllocatedBuffer createBuffer(VmaAllocator allocator, VkDeviceSize size,
 
 void destroyBuffer(VmaAllocator allocator, AllocatedBuffer& buffer);
 
+// Buffers the CPU writes and the GPU reads (VMA_MEMORY_USAGE_CPU_TO_GPU) on a
+// GPU with a small host-visible video memory window (the 214-256 MB "BAR"
+// heap of a discrete card without resizable BAR). Drivers report that heap as
+// wholly used, so VMA sees no budget there and gives every such buffer a
+// vkAllocateMemory of its own - some 5400 device-memory objects in Dalaran,
+// past the 4096 maxMemoryAllocationCount many drivers report. VkContext then
+// makes a custom pool of fixed-size blocks on that same memory type, and
+// these take their buffers from it: the same memory, far fewer objects.
+struct HostWritePool {
+    VmaAllocator allocator = VK_NULL_HANDLE;
+    VmaPool pool = VK_NULL_HANDLE;
+    uint32_t memoryType = 0;
+    VkMemoryPropertyFlags flags = 0;  ///< the memory type's property flags
+    VkBufferUsageFlags usage = 0;     ///< buffers of these usages (or fewer) can take the type
+    VkDeviceSize blockSize = 0;
+    uint32_t maxBlocks = 0;
+};
+/// Set once the allocator exists (pool VK_NULL_HANDLE: none - the GPU has no
+/// such window), and cleared again before the allocator goes.
+void setHostWritePool(const HostWritePool& pool);
+HostWritePool hostWritePool();
+
+/// vmaCreateBuffer, taking a CPU_TO_GPU buffer from the host-write pool when
+/// there is one and the buffer fits it; anything else - and whatever the pool
+/// cannot take (full, too big) - goes the default way, as before.
+VkResult createVmaBuffer(VmaAllocator allocator, const VkBufferCreateInfo* bufferInfo,
+                         const VmaAllocationCreateInfo* allocInfo, ::VkBuffer* buffer,
+                         VmaAllocation* allocation, VmaAllocationInfo* info);
+
 /// The last allocation createBuffer or createImage could not make for want
 /// of memory (VK_ERROR_OUT_OF_DEVICE_MEMORY or _HOST_MEMORY): which, how many
 /// bytes, and a serial that counts them, 0 for none yet. What turns the ray

@@ -173,7 +173,7 @@ bool VolumetricLight::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameL
         allocCI.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
         allocCI.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
         VmaAllocationInfo mapInfo{};
-        if (vmaCreateBuffer(ctx_->getAllocator(), &bufCI, &allocCI, &paramsUBO_[i], &paramsAlloc_[i],
+        if (createVmaBuffer(ctx_->getAllocator(), &bufCI, &allocCI, &paramsUBO_[i], &paramsAlloc_[i],
                             &mapInfo) != VK_SUCCESS) {
             LOG_ERROR("VolumetricLight: failed to create parameter buffer ", i);
             return false;

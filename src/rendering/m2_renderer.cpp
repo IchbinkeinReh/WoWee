@@ -578,7 +578,7 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
         aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
         aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
         VmaAllocationInfo allocInfo{};
-        vmaCreateBuffer(ctx->getAllocator(), &bci, &aci,
+        createVmaBuffer(ctx->getAllocator(), &bci, &aci,
                         &dummyBoneBuffer_, &dummyBoneAlloc_, &allocInfo);
         if (allocInfo.pMappedData) {
             memcpy(allocInfo.pMappedData, &identity, sizeof(identity));
@@ -616,7 +616,7 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
             aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
             aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
             VmaAllocationInfo allocInfo{};
-            vmaCreateBuffer(ctx->getAllocator(), &bci, &aci,
+            createVmaBuffer(ctx->getAllocator(), &bci, &aci,
                             &megaBoneBuffer_[i], &megaBoneAlloc_[i], &allocInfo);
             megaBoneMapped_[i] = allocInfo.pMappedData;
 
@@ -676,7 +676,7 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
             aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
             aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
             VmaAllocationInfo allocInfo{};
-            vmaCreateBuffer(ctx->getAllocator(), &bci, &aci,
+            createVmaBuffer(ctx->getAllocator(), &bci, &aci,
                             &instanceBuffer_[i], &instanceAlloc_[i], &allocInfo);
             instanceMapped_[i] = allocInfo.pMappedData;
 
@@ -703,7 +703,7 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
             vbci.size = vlSize;
             vbci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
             VmaAllocationInfo vlInfo{};
-            vmaCreateBuffer(ctx->getAllocator(), &vbci, &aci, &vertexLightBuffer_[i], &vertexLightAlloc_[i], &vlInfo);
+            createVmaBuffer(ctx->getAllocator(), &vbci, &aci, &vertexLightBuffer_[i], &vertexLightAlloc_[i], &vlInfo);
             vertexLightMapped_[i] = vlInfo.pMappedData;
             if (vertexLightMapped_[i]) std::memset(vertexLightMapped_[i], 0, static_cast<size_t>(vlSize));
             const VkDescriptorBufferInfo vlBufInfo{vertexLightBuffer_[i], 0, vlSize};
@@ -778,12 +778,12 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
         static_assert(kDynamicVBSlots == MAX_FRAMES_IN_FLIGHT);
         for (uint32_t i = 0; i < kDynamicVBSlots; ++i) {
             bci.size = particleCapacity_ * kParticleVertexFloats * sizeof(float);
-            vmaCreateBuffer(vkCtx_->getAllocator(), &bci, &aci, &m2ParticleVB_[i], &m2ParticleVBAlloc_[i], &allocInfo);
+            createVmaBuffer(vkCtx_->getAllocator(), &bci, &aci, &m2ParticleVB_[i], &m2ParticleVBAlloc_[i], &allocInfo);
             m2ParticleVBMapped_[i] = allocInfo.pMappedData;
 
         // Ribbon vertex buffer - triangle strip: pos(3)+color(3)+alpha(1)+uv(2)=9 floats/vert
             bci.size = MAX_RIBBON_VERTS * 9 * sizeof(float);
-            vmaCreateBuffer(vkCtx_->getAllocator(), &bci, &aci, &ribbonVB_[i], &ribbonVBAlloc_[i], &allocInfo);
+            createVmaBuffer(vkCtx_->getAllocator(), &bci, &aci, &ribbonVB_[i], &ribbonVBAlloc_[i], &allocInfo);
             ribbonVBMapped_[i] = allocInfo.pMappedData;
         }
     }
@@ -1957,7 +1957,7 @@ bool M2Renderer::loadModelFrom(const pipeline::M2Model& model, pipeline::M2Model
             VmaAllocationCreateInfo aci{};
             aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
             aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
-            vmaCreateBuffer(vkCtx_->getAllocator(), &bci, &aci, &bgpu.materialUBO, &bgpu.materialUBOAlloc, &matAllocInfo);
+            createVmaBuffer(vkCtx_->getAllocator(), &bci, &aci, &bgpu.materialUBO, &bgpu.materialUBOAlloc, &matAllocInfo);
 
             // Write initial material data (static per-batch - fadeAlpha updated at draw time)
             M2MaterialUBO mat{};

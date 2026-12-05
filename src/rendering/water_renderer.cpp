@@ -755,7 +755,7 @@ void WaterRenderer::updateMaterialUBO(WaterSurface& surface) {
     allocCI.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
 
     VmaAllocationInfo mapInfo{};
-    vmaCreateBuffer(vkCtx->getAllocator(), &bufCI, &allocCI,
+    createVmaBuffer(vkCtx->getAllocator(), &bufCI, &allocCI,
                     &surface.materialUBO, &surface.materialAlloc, &mapInfo);
     if (mapInfo.pMappedData) {
         std::memcpy(mapInfo.pMappedData, &mat, sizeof(mat));
@@ -2373,7 +2373,7 @@ void WaterRenderer::createFrameUBO() {
     uboAllocCI.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
 
     VmaAllocationInfo mapInfo{};
-    if (vmaCreateBuffer(allocator, &bufCI, &uboAllocCI, &frameUBOBuffer_, &frameUBOAlloc_, &mapInfo) !=
+    if (createVmaBuffer(allocator, &bufCI, &uboAllocCI, &frameUBOBuffer_, &frameUBOAlloc_, &mapInfo) !=
         VK_SUCCESS) {
         LOG_ERROR("WaterRenderer: failed to create the frame UBO");
         return;
@@ -3005,7 +3005,7 @@ bool WaterRenderer::initClientLiquid(VkDescriptorSetLayout perFrameLayout) {
     aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
     aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
     VmaAllocationInfo mi{};
-    if (vmaCreateBuffer(vkCtx->getAllocator(), &bi, &aci, &clientRampUBO_, &clientRampAlloc_, &mi) != VK_SUCCESS)
+    if (createVmaBuffer(vkCtx->getAllocator(), &bi, &aci, &clientRampUBO_, &clientRampAlloc_, &mi) != VK_SUCCESS)
         return false;
     clientRampMapped_ = mi.pMappedData;
     for (uint32_t f = 0; f < 2; ++f) {
@@ -3324,7 +3324,7 @@ bool WaterRenderer::initProcWater(VkDescriptorSetLayout perFrameLayout) {
     aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
     aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
     VmaAllocationInfo mi{};
-    if (vmaCreateBuffer(vkCtx->getAllocator(), &bi, &aci, &procUBO_, &procAlloc_, &mi) != VK_SUCCESS) return false;
+    if (createVmaBuffer(vkCtx->getAllocator(), &bi, &aci, &procUBO_, &procAlloc_, &mi) != VK_SUCCESS) return false;
     procMapped_ = mi.pMappedData;
 
     // Cube maps filtered and clamped.

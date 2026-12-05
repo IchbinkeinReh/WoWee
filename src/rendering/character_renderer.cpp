@@ -677,7 +677,7 @@ bool CharacterRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFram
             aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
             aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
             VmaAllocationInfo allocInfo{};
-            vmaCreateBuffer(ctx->getAllocator(), &bci, &aci,
+            createVmaBuffer(ctx->getAllocator(), &bci, &aci,
                             &materialRingBuffer_[i], &materialRingAlloc_[i], &allocInfo);
             materialRingMapped_[i] = allocInfo.pMappedData;
         }
@@ -4417,7 +4417,7 @@ void CharacterRenderer::prepareRender(uint32_t frameIndex) {
             aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
             aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
             VmaAllocationInfo allocInfo{};
-            if (vmaCreateBuffer(vkCtx_->getAllocator(), &bci, &aci, &instance.boneBuffer[k],
+            if (createVmaBuffer(vkCtx_->getAllocator(), &bci, &aci, &instance.boneBuffer[k],
                                 &instance.boneAlloc[k], &allocInfo) != VK_SUCCESS) {
                 instance.boneBuffer[k] = VK_NULL_HANDLE;
                 instance.boneAlloc[k] = VK_NULL_HANDLE;

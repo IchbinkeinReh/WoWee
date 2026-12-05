@@ -10,6 +10,7 @@
 
 #include "rendering/m2_renderer_internal.h"
 #include "rendering/vk_context.hpp"
+#include "rendering/vk_utils.hpp"
 #include "core/env_flag.hpp"
 #include "core/logger.hpp"
 
@@ -33,7 +34,7 @@ bool makeBuffer(VmaAllocator allocator, VkDeviceSize size, ::VkBuffer& buffer, V
     aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
     aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
     VmaAllocationInfo info{};
-    if (vmaCreateBuffer(allocator, &bci, &aci, &buffer, &alloc, &info) != VK_SUCCESS) {
+    if (createVmaBuffer(allocator, &bci, &aci, &buffer, &alloc, &info) != VK_SUCCESS) {
         buffer = VK_NULL_HANDLE;
         alloc = VK_NULL_HANDLE;
         mapped = nullptr;

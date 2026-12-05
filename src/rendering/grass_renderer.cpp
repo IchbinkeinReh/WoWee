@@ -70,7 +70,7 @@ bool createMappedBuffer(VmaAllocator allocator, VkDeviceSize size, VkBufferUsage
     aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
     aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
     VmaAllocationInfo ai{};
-    if (vmaCreateBuffer(allocator, &bci, &aci, &outBuffer, &outAlloc, &ai) != VK_SUCCESS) {
+    if (createVmaBuffer(allocator, &bci, &aci, &outBuffer, &outAlloc, &ai) != VK_SUCCESS) {
         return false;
     }
     outMapped = ai.pMappedData;

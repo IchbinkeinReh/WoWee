@@ -312,6 +312,15 @@ void VkContext::shutdown() {
     // Paying a few seconds on the way out is worth a usable validation signal,
     // and it also means a genuine leak still shows up rather than hiding in the
     // noise. Players never take this path.
+    // The host-write pool goes with the allocator: forgotten first, so nothing
+    // takes a buffer from it any more, and destroyed where the allocator is.
+    if (const HostWritePool hostPool = hostWritePool(); hostPool.pool != VK_NULL_HANDLE) {
+        setHostWritePool({});
+        if (allocator && validationActive_) {
+            VmaPool pool = hostPool.pool;
+            vmaDestroyPool(allocator, pool);
+        }
+    }
     if (allocator) {
         if (validationActive_) {
             // What the allocator still holds, before it is torn down. Anything
@@ -1330,7 +1339,88 @@ bool VkContext::createAllocator() {
     }
 
     LOG_INFO("VMA allocator created");
+    createHostWritePool();
     return true;
+}
+
+void VkContext::createHostWritePool() {
+    setHostWritePool({});
+    if (!allocator) return;
+    // Every usage the CPU_TO_GPU buffers have. A buffer with fewer usage bits
+    // accepts at least the memory types this one does (Vulkan spec, buffer
+    // memory requirements), so the type checked here suits all of them.
+    VkBufferCreateInfo probe{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    probe.size = 65536;
+    probe.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                  VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                  VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (hardwareRayQuery_) {
+        probe.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                       VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+    }
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+    aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    uint32_t type = 0;
+    if (vmaFindMemoryTypeIndexForBufferInfo(allocator, &probe, &aci, &type) != VK_SUCCESS) return;
+    // The type the default path picks when every type is allowed: if that is
+    // another one, some buffers would have gone elsewhere - leave them be.
+    uint32_t anyType = 0;
+    if (vmaFindMemoryTypeIndex(allocator, UINT32_MAX, &aci, &anyType) != VK_SUCCESS || anyType != type) return;
+
+    const VkPhysicalDeviceMemoryProperties* mp = nullptr;
+    vmaGetMemoryProperties(allocator, &mp);
+    if (!mp || type >= mp->memoryTypeCount) return;
+    const VkMemoryPropertyFlags flags = mp->memoryTypes[type].propertyFlags;
+    const uint32_t heap = mp->memoryTypes[type].heapIndex;
+    const VkDeviceSize heapSize = mp->memoryHeaps[heap].size;
+    // Only a window: device-local and host-visible memory in a device-local
+    // heap smaller than another device-local heap. Not on one shared heap
+    // (phones, Apple, integrated GPUs) nor with resizable BAR (the type then
+    // lies in the whole video memory heap, whose budget the driver reports).
+    bool biggerLocalHeap = false;
+    for (uint32_t h = 0; h < mp->memoryHeapCount; ++h) {
+        if (h != heap && (mp->memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+            mp->memoryHeaps[h].size > heapSize)
+            biggerLocalHeap = true;
+    }
+    const bool window = (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+                        (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+                        (mp->memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && biggerLocalHeap;
+    if (!window) {
+        LOG_INFO("Host-write buffers: memory type ", type, " (heap ", heap, ", ", heapSize >> 20,
+                 " MB) is no small video memory window - default allocation");
+        return;
+    }
+    // Fixed-size blocks: VMA checks no budget for a pool with an explicit
+    // block size, so the blocks are made although the driver reports the heap
+    // full. At most three quarters of the heap in blocks; past that, buffers
+    // go the default way as before (createVmaBuffer).
+    constexpr VkDeviceSize kBlockSize = 4ull << 20;
+    const uint32_t maxBlocks = static_cast<uint32_t>(heapSize * 3 / 4 / kBlockSize);
+    if (maxBlocks < 2) return;
+    VmaPoolCreateInfo pci{};
+    pci.memoryTypeIndex = type;
+    pci.blockSize = kBlockSize;
+    pci.maxBlockCount = maxBlocks;
+    VmaPool pool = VK_NULL_HANDLE;
+    if (vmaCreatePool(allocator, &pci, &pool) != VK_SUCCESS || !pool) {
+        LOG_WARNING("Host-write buffers: no pool on memory type ", type, " - default allocation");
+        return;
+    }
+    vmaSetPoolName(allocator, pool, "host-write (BAR window)");
+    HostWritePool p;
+    p.allocator = allocator;
+    p.pool = pool;
+    p.memoryType = type;
+    p.flags = flags;
+    p.usage = probe.usage;
+    p.blockSize = kBlockSize;
+    p.maxBlocks = maxBlocks;
+    setHostWritePool(p);
+    LOG_INFO("Host-write buffers: pool on memory type ", type, " (heap ", heap, ", ", heapSize >> 20,
+             " MB window), blocks of ", kBlockSize >> 20, " MB, at most ", maxBlocks);
 }
 
 // ---------------------------------------------------------------------------

@@ -337,7 +337,7 @@ bool ModelFrameView::createTarget(int width, int height) {
         ai.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
         ai.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
         VmaAllocationInfo mi{};
-        if (vmaCreateBuffer(allocator, &bi, &ai, &ubo_[i], &uboAlloc_[i], &mi) != VK_SUCCESS) return false;
+        if (createVmaBuffer(allocator, &bi, &ai, &ubo_[i], &uboAlloc_[i], &mi) != VK_SUCCESS) return false;
         uboMapped_[i] = mi.pMappedData;
         VkDescriptorSetAllocateInfo sa{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         sa.descriptorPool = descPool_;

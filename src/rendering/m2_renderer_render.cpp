@@ -884,7 +884,7 @@ void M2Renderer::growSlotBuffers(uint32_t slot, uint32_t boneNeed, uint32_t inst
         ::VkBuffer buffer = VK_NULL_HANDLE;
         VmaAllocation a = VK_NULL_HANDLE;
         VmaAllocationInfo info{};
-        if (vmaCreateBuffer(alloc, &bci, &aci, &buffer, &a, &info) == VK_SUCCESS && info.pMappedData) {
+        if (createVmaBuffer(alloc, &bci, &aci, &buffer, &a, &info) == VK_SUCCESS && info.pMappedData) {
             retire(megaBoneBuffer_[slot], megaBoneAlloc_[slot]);
             megaBoneBuffer_[slot] = buffer;
             megaBoneAlloc_[slot] = a;
@@ -917,7 +917,7 @@ void M2Renderer::growSlotBuffers(uint32_t slot, uint32_t boneNeed, uint32_t inst
         ::VkBuffer buffer = VK_NULL_HANDLE;
         VmaAllocation a = VK_NULL_HANDLE;
         VmaAllocationInfo info{};
-        if (vmaCreateBuffer(alloc, &bci, &aci, &buffer, &a, &info) == VK_SUCCESS && info.pMappedData) {
+        if (createVmaBuffer(alloc, &bci, &aci, &buffer, &a, &info) == VK_SUCCESS && info.pMappedData) {
             retire(instanceBuffer_[slot], instanceAlloc_[slot]);
             instanceBuffer_[slot] = buffer;
             instanceAlloc_[slot] = a;
@@ -2416,7 +2416,7 @@ bool M2Renderer::initializeInstancedShadow(
         aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
         aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
         VmaAllocationInfo allocInfo{};
-        if (vmaCreateBuffer(vkCtx_->getAllocator(), &bci, &aci, &shadowInstanceBuffer_[i],
+        if (createVmaBuffer(vkCtx_->getAllocator(), &bci, &aci, &shadowInstanceBuffer_[i],
                             &shadowInstanceAlloc_[i], &allocInfo) != VK_SUCCESS) {
             return fail();
         }

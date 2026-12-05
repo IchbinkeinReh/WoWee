@@ -477,7 +477,7 @@ bool Renderer::createPerFrameResources() {
         allocInfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
 
         VmaAllocationInfo mapInfo{};
-        if (vmaCreateBuffer(vkCtx->getAllocator(), &bufInfo, &allocInfo,
+        if (createVmaBuffer(vkCtx->getAllocator(), &bufInfo, &allocInfo,
                 &perFrameUBOs[i], &perFrameUBOAllocs[i], &mapInfo) != VK_SUCCESS) {
             LOG_ERROR("Failed to create per-frame UBO ", i);
             return false;
@@ -8209,6 +8209,27 @@ std::vector<std::string> Renderer::memoryReport(const std::vector<MemoryEntry>& 
                       static_cast<unsigned long long>(mappableBlocks), mb(mappableBytes), mb(mappableLocalBytes),
                       static_cast<unsigned long long>(mappableAllocs), mb(mappableAllocBytes));
         lines.emplace_back(buf);
+        // Each block (a dedicated allocation is one too) is one
+        // vkAllocateMemory; many drivers refuse past their limit (4096 is
+        // common on Windows).
+        const VkPhysicalDeviceProperties* devProps = nullptr;
+        vmaGetPhysicalDeviceProperties(vkCtx->getAllocator(), &devProps);
+        std::snprintf(buf, sizeof(buf), "Device memory objects (VMA): %u, driver limit %u",
+                      total.total.statistics.blockCount, devProps ? devProps->limits.maxMemoryAllocationCount : 0u);
+        lines.emplace_back(buf);
+        if (const HostWritePool hostPool = hostWritePool();
+            hostPool.pool != VK_NULL_HANDLE && hostPool.allocator == vkCtx->getAllocator()) {
+            VmaStatistics ps{};
+            vmaGetPoolStatistics(hostPool.allocator, hostPool.pool, &ps);
+            std::snprintf(buf, sizeof(buf),
+                          "  Host-write pool (memory type %u): %u of at most %u blocks of %.0f MB, "
+                          "%u allocations %.1f MB",
+                          hostPool.memoryType, ps.blockCount, hostPool.maxBlocks, mb(hostPool.blockSize),
+                          ps.allocationCount, mb(ps.allocationBytes));
+            lines.emplace_back(buf);
+        } else {
+            lines.emplace_back("  Host-write pool: none (no small video memory window on this GPU)");
+        }
     }
     const std::vector<MemoryEntry> world = memoryOfWorld(extra);
     uint64_t worldGpu = 0, worldCpu = 0;

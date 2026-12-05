@@ -43,6 +43,52 @@ void noteUploadFailure(uint64_t bytes) {
     ++gUploadFailure.serial;
 }
 
+namespace {
+// Written while no renderer allocates (allocator creation / teardown); read
+// under the lock, which costs nothing beside a vmaCreateBuffer.
+std::mutex gHostWritePoolMutex;
+HostWritePool gHostWritePool;
+}  // namespace
+
+void setHostWritePool(const HostWritePool& pool) {
+    std::lock_guard<std::mutex> lock(gHostWritePoolMutex);
+    gHostWritePool = pool;
+}
+
+HostWritePool hostWritePool() {
+    std::lock_guard<std::mutex> lock(gHostWritePoolMutex);
+    return gHostWritePool;
+}
+
+VkResult createVmaBuffer(VmaAllocator allocator, const VkBufferCreateInfo* bufferInfo,
+                         const VmaAllocationCreateInfo* allocInfo, ::VkBuffer* buffer,
+                         VmaAllocation* allocation, VmaAllocationInfo* info) {
+    if (bufferInfo && allocInfo && allocInfo->usage == VMA_MEMORY_USAGE_CPU_TO_GPU &&
+        allocInfo->pool == VK_NULL_HANDLE &&
+        (allocInfo->flags & (VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT |
+                             VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT |
+                             VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT)) == 0) {
+        const HostWritePool p = hostWritePool();
+        // Only what the default path would have put on the same memory type:
+        // a usage the pool's type was checked for (a buffer of fewer usage
+        // bits accepts at least the same types), no create flags, and no
+        // flags asked for that the type lacks. Half a block at most, so a
+        // big buffer does not take a block for itself.
+        if (p.pool != VK_NULL_HANDLE && p.allocator == allocator && bufferInfo->flags == 0 &&
+            (bufferInfo->usage & ~p.usage) == 0 && bufferInfo->size <= p.blockSize / 2 &&
+            (allocInfo->requiredFlags & ~p.flags) == 0 && (allocInfo->preferredFlags & ~p.flags) == 0 &&
+            (allocInfo->memoryTypeBits == 0 || (allocInfo->memoryTypeBits & (1u << p.memoryType)) != 0)) {
+            VmaAllocationCreateInfo pooled = *allocInfo;
+            pooled.pool = p.pool;
+            if (vmaCreateBuffer(allocator, bufferInfo, &pooled, buffer, allocation, info) == VK_SUCCESS)
+                return VK_SUCCESS;
+            // The pool is at its block cap (or the driver refused a block):
+            // the default path, as before the pool.
+        }
+    }
+    return vmaCreateBuffer(allocator, bufferInfo, allocInfo, buffer, allocation, info);
+}
+
 AllocatedBuffer createBuffer(VmaAllocator allocator, VkDeviceSize size,
     VkBufferUsageFlags usage, VmaMemoryUsage memoryUsage, VmaPool pool)
 {
@@ -64,7 +110,7 @@ AllocatedBuffer createBuffer(VmaAllocator allocator, VkDeviceSize size,
         allocInfo.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
     }
 
-    if (const VkResult r = vmaCreateBuffer(allocator, &bufInfo, &allocInfo,
+    if (const VkResult r = createVmaBuffer(allocator, &bufInfo, &allocInfo,
             &result.buffer, &result.allocation, &result.info); r != VK_SUCCESS) {
         LOG_ERROR("Failed to create VMA buffer (size=", size, "): ", static_cast<int>(r));
         noteFailure(r, size);

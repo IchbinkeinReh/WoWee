@@ -384,7 +384,7 @@ void CharacterPreview::createFBO() {
         allocInfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
 
         VmaAllocationInfo mapInfo{};
-        if (vmaCreateBuffer(allocator, &bufInfo, &allocInfo,
+        if (createVmaBuffer(allocator, &bufInfo, &allocInfo,
                 &previewUBO_[i], &previewUBOAlloc_[i], &mapInfo) != VK_SUCCESS) {
             LOG_ERROR("CharacterPreview: failed to create UBO ", i);
             return;

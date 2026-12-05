@@ -289,7 +289,7 @@ bool TerrainRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameL
         indAllocCI.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
         for (uint32_t f = 0; f < kIndirectFrames; ++f) {
             VmaAllocationInfo indInfo{};
-            if (vmaCreateBuffer(allocator, &indCI, &indAllocCI,
+            if (createVmaBuffer(allocator, &indCI, &indAllocCI,
                     &indirectBuffer_[f], &indirectAlloc_[f], &indInfo) == VK_SUCCESS) {
                 indirectMapped_[f] = indInfo.pMappedData;
             } else {
@@ -636,7 +636,7 @@ bool TerrainRenderer::createChunkParamsUBO(TerrainChunkGPU& gpuChunk) {
     // Check the return value - a null UBO handle would leave the GPU reading
     // from an invalid descriptor, crashing the driver under memory pressure
     // rather than losing one chunk.
-    if (vmaCreateBuffer(vkCtx->getAllocator(), &bufCI, &allocCI,
+    if (createVmaBuffer(vkCtx->getAllocator(), &bufCI, &allocCI,
                         &gpuChunk.paramsUBO, &gpuChunk.paramsAlloc, &mapInfo) != VK_SUCCESS) {
         return false;
     }

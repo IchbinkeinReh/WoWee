@@ -555,6 +555,9 @@ private:
     void reportUnsuitableDevices() const;
     bool createLogicalDevice();
     bool createAllocator();
+    /// The host-write pool on a small device-local host-visible heap (the BAR
+    /// window), when the GPU has one (vk_utils.hpp HostWritePool).
+    void createHostWritePool();
     bool createSwapchain(int width, int height);
     void destroySwapchain();
     bool createCommandPools();
