@@ -438,13 +438,14 @@ bool uploadIntoBuffer(VkContext& ctx, const void* data, VkDeviceSize size,
         vkCmdCopyBuffer(cmd, staging.buffer, target, 1, &region);
     });
 
-    // See the header: the copy may not have been submitted yet, so the staging
-    // buffer goes when the frame it was recorded in is done with it.
-    const VmaAllocator allocator = ctx.getAllocator();
-    AllocatedBuffer pending = staging;
-    ctx.deferAfterFrameFence([allocator, pending]() mutable {
-        destroyBuffer(allocator, pending);
-    });
+    // See the header: in a batch the copy is not submitted yet, so the staging
+    // buffer goes with the batch, once its fence has passed. Otherwise the
+    // immediate submit above has already been waited on.
+    if (ctx.isInUploadBatch()) {
+        ctx.deferStagingCleanup(staging);
+    } else {
+        destroyBuffer(ctx.getAllocator(), staging);
+    }
     return true;
 }
 

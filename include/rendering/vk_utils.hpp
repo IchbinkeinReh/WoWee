@@ -191,11 +191,18 @@ AllocatedBuffer uploadBuffer(VkContext& ctx, const void* data, VkDeviceSize size
 /// The same, into a buffer that already exists.
 ///
 /// The staging buffer outlives the call. immediateSubmit does not submit while
-/// an upload batch is open - and one is open for the whole frame - so it
-/// records the copy and returns; destroying the source at that point frees
-/// memory the GPU has not read yet, and what lands in the target is whatever
-/// the allocator handed back. The grass field found that one: it came out of
-/// the copy in patches that popped in and out as it was rebuilt.
+/// an upload batch is open, so it records the copy and returns; destroying the
+/// source at that point frees memory the GPU has not read yet, and what lands
+/// in the target is whatever the allocator handed back. The grass field found
+/// that one: it came out of the copy in patches that popped in and out as it
+/// was rebuilt.
+///
+/// Inside a batch the staging goes with the batch, as uploadBuffer's does:
+/// freed once the batch's own fence has passed, and counted so the batch is
+/// submitted at all (a batch holding no staging is dropped unsubmitted). A
+/// frame slot's fence was not enough - the streaming finalize submits its
+/// batch before beginFrame, which frees the slot's queue after waiting for a
+/// frame that came before the batch.
 ///
 /// False when the staging buffer could not be made or mapped, in which case
 /// the target is untouched. `targetOffset`: where in the target it lands.
