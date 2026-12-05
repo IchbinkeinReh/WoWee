@@ -4029,6 +4029,24 @@ void Renderer::update(float deltaTime) {
         if (m2Renderer) {
             m2Renderer->cleanupUnusedModels();
         }
+        // The idle texture trim (user 2026-12-05): a few cached textures
+        // nothing points at and nothing asked for in five minutes - never in
+        // combat, while a world loads, or in the first minute on a new map.
+        {
+            const auto now = std::chrono::steady_clock::now();
+            auto& app = core::Application::getInstance();
+            const auto* gh = app.getGameHandler();
+            const auto* loader = app.getWorldLoader();
+            const uint32_t mapId = gh ? gh->getCurrentMapId() : 0xFFFFFFFFu;
+            if (mapId != textureTrimMapId_) {
+                textureTrimMapId_ = mapId;
+                textureTrimMapSince_ = now;
+            }
+            const bool loading = (loader && loader->isWorldEntryUnderway()) || app.loadingScreenUp();
+            if (gh && !loading && !gh->isInCombat() && now - textureTrimMapSince_ >= std::chrono::seconds(60)) {
+                if (m2Renderer) m2Renderer->trimIdleTextures();
+            }
+        }
         // A creature display's model five minutes after the last creature
         // drawn with it went: long enough that walking off and straight back
         // finds it still loaded, and the spawner loads it again in the

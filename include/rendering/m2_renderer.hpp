@@ -1001,6 +1001,13 @@ public:
      *  editor's rebuild loop where the same model is re-instanced repeatedly. */
     void clearInstances();
     void cleanupUnusedModels();
+    /// The idle texture trim (user 2026-12-05): drops at most a few cached
+    /// textures that nothing points at, that were last asked for five or more
+    /// minutes ago and that every load so far got from a worker - so a model
+    /// that comes back reads them on a worker again, never on the main thread.
+    /// The caller decides when it may run (not in combat, not while loading,
+    /// not right after a map change). Destroyed after the frame fences.
+    void trimIdleTextures();
     /// Keep a model resident even while it has no instances. Game object models
     /// are a small, bounded set (one per display ID actually encountered) that
     /// goes instance-free every time the player leaves an area and comes back -
@@ -1669,8 +1676,27 @@ private:
         std::unique_ptr<VkTexture> texture;
         size_t approxBytes = 0;
         uint64_t lastUse = 0;
+        /// When it was last asked for (every hit and the insert). Every new
+        /// reference to it goes through loadTexture, so this is also the last
+        /// time anything started to point at it.
+        std::chrono::steady_clock::time_point lastUsedAt{};
+        /// Every request so far found a worker-decoded copy waiting. One that
+        /// did not came from a load that reads on the main thread, and such a
+        /// texture is never trimmed: its next load would read there again.
+        bool workerFed = true;
     };
     std::unordered_map<std::string, TextureCacheEntry> textureCache;
+    // The idle trim (trimIdleTextures): keys found unreferenced at the last
+    // in-use walk, the time of that walk, and what it has let go of.
+    std::vector<std::string> idleTrimCandidates_;
+    std::chrono::steady_clock::time_point idleTrimWalkAt_{};
+    uint64_t idleTrimEvicted_ = 0;
+    uint64_t idleTrimEvictedBytes_ = 0;
+    /// Keys the trim let go of, and how often one of them was then read
+    /// again without a worker-decoded copy (the hitch the trim must not
+    /// cause; expected 0).
+    std::unordered_set<std::string> idleTrimmedKeys_;
+    uint64_t idleTrimMainThreadRereads_ = 0;
     struct TextureProperties {
         bool hasAlpha = false;
         bool alphaIsSilhouette = false;

@@ -3430,6 +3430,11 @@ void M2Renderer::memoryReport(std::vector<MemoryEntry>& out) const {
     out.push_back({name, 0, inst});
     std::snprintf(name, sizeof(name), "Doodad textures (%zu)", textureCache.size());
     out.push_back({name, static_cast<uint64_t>(textureCacheBytes_), 0});
+    std::snprintf(name, sizeof(name),
+                  "Doodad textures evicted (idle 5+ min) %llu, %.1f MB in all, read again on the main thread %llu",
+                  static_cast<unsigned long long>(idleTrimEvicted_), idleTrimEvictedBytes_ / (1024.0 * 1024.0),
+                  static_cast<unsigned long long>(idleTrimMainThreadRereads_));
+    out.push_back({name, 0, 0});
 }
 
 }  // namespace rendering

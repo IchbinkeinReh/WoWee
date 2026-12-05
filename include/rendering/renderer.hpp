@@ -1600,6 +1600,9 @@ private:
     double rtOfferAgainAt_ = 0.0;
     std::atomic<double> systemLowAt_{-1e9};  // set from the event watcher, maybe off the main thread
     double systemLowFreedAt_ = -1e9;         // the warning update() last acted on
+    // The idle texture trim waits 60 s after a map change (update()).
+    uint32_t textureTrimMapId_ = 0xFFFFFFFFu;
+    std::chrono::steady_clock::time_point textureTrimMapSince_{};
 public:
     /// The Debug Graphics views of the ray traced water: its reflection
     /// alone, and what comes up through it alone.

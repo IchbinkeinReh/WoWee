@@ -1164,6 +1164,8 @@ size_t M2Renderer::evictUnreferencedTextures(size_t bytesNeeded) {
     for (const auto& [modelId, model] : models) {
         for (const auto& batch : model.batches) {
             if (batch.texture) inUse.insert(batch.texture);
+            // The second stage's texture is held the same way.
+            if (batch.texture2) inUse.insert(batch.texture2);
         }
         for (const VkTexture* tex : model.particleTextures) {
             if (tex) inUse.insert(tex);
@@ -1221,6 +1223,96 @@ size_t M2Renderer::evictUnreferencedTextures(size_t bytesNeeded) {
     return freed;
 }
 
+void M2Renderer::trimIdleTextures() {
+    if (textureCache.empty() || !vkCtx_) return;
+    using Clock = std::chrono::steady_clock;
+    constexpr auto kIdle = std::chrono::minutes(5);
+    constexpr auto kWalkEvery = std::chrono::seconds(60);
+    constexpr size_t kMaxPerTick = 8;
+    constexpr size_t kMaxBytesPerTick = 16ull << 20;
+    const auto now = Clock::now();
+
+    if (idleTrimCandidates_.empty()) {
+        // The in-use walk costs a pass over every loaded model: once a minute
+        // at most, and only when some texture has been idle long enough.
+        if (idleTrimWalkAt_ != Clock::time_point{} && now - idleTrimWalkAt_ < kWalkEvery) return;
+        idleTrimWalkAt_ = now;
+        bool due = false;
+        for (const auto& [key, entry] : textureCache) {
+            if (entry.texture && entry.workerFed && now - entry.lastUsedAt >= kIdle) {
+                due = true;
+                break;
+            }
+        }
+        if (!due) return;
+
+        // What a loaded model still points at (as evictUnreferencedTextures).
+        std::unordered_set<const VkTexture*> inUse;
+        inUse.reserve(textureCache.size());
+        for (const auto& [modelId, model] : models) {
+            for (const auto& batch : model.batches) {
+                if (batch.texture) inUse.insert(batch.texture);
+                if (batch.texture2) inUse.insert(batch.texture2);
+            }
+            for (const VkTexture* tex : model.particleTextures) {
+                if (tex) inUse.insert(tex);
+            }
+            for (const VkTexture* tex : model.ribbonTextures) {
+                if (tex) inUse.insert(tex);
+            }
+        }
+        for (const auto& [path, strip] : stripTextures_) {
+            if (strip.texture) inUse.insert(strip.texture);
+        }
+        std::vector<std::pair<Clock::time_point, std::string>> found;
+        for (auto& [key, entry] : textureCache) {
+            if (!entry.texture) continue;
+            // Still pointed at counts as used: the five minutes start when
+            // the last model holding it has gone.
+            if (inUse.count(entry.texture.get()) != 0) {
+                entry.lastUsedAt = now;
+                continue;
+            }
+            if (entry.workerFed && now - entry.lastUsedAt >= kIdle) found.emplace_back(entry.lastUsedAt, key);
+        }
+        // Newest first, so the oldest come off the back.
+        std::sort(found.begin(), found.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        idleTrimCandidates_.reserve(found.size());
+        for (auto& [at, key] : found) idleTrimCandidates_.push_back(std::move(key));
+        if (idleTrimCandidates_.empty()) return;
+    }
+
+    size_t dropped = 0;
+    size_t freed = 0;
+    while (!idleTrimCandidates_.empty() && dropped < kMaxPerTick && freed < kMaxBytesPerTick) {
+        const std::string key = std::move(idleTrimCandidates_.back());
+        idleTrimCandidates_.pop_back();
+        auto it = textureCache.find(key);
+        // Every new reference is made through loadTexture, which sets
+        // lastUsedAt: one asked for since the walk is no candidate any more.
+        if (it == textureCache.end() || !it->second.texture || !it->second.workerFed ||
+            now - it->second.lastUsedAt < kIdle) {
+            continue;
+        }
+        freed += it->second.approxBytes;
+        textureCacheBytes_ -= std::min(textureCacheBytes_, it->second.approxBytes);
+        idleTrimEvictedBytes_ += it->second.approxBytes;
+        texturePropsByPtr_.erase(it->second.texture.get());
+        auto doomed = std::shared_ptr<VkTexture>(it->second.texture.release());
+        vkCtx_->deferAfterAllFrameFences([doomed]() mutable { doomed.reset(); });
+        textureCache.erase(it);
+        if (idleTrimmedKeys_.size() >= 65536) idleTrimmedKeys_.clear();
+        idleTrimmedKeys_.insert(key);
+        ++dropped;
+    }
+    idleTrimEvicted_ += dropped;
+    if (dropped > 0) {
+        LOG_DEBUG("M2 texture trim: let go of ", dropped, " idle texture(s), ", freed >> 20, " MB; ",
+                  idleTrimCandidates_.size(), " more waiting");
+    }
+}
+
 namespace {
 std::string g_substituteFrom;  // lower-cased file name
 std::string g_substituteTo;
@@ -1261,6 +1353,10 @@ VkTexture* M2Renderer::loadTexture(const std::string& requested, uint32_t texFla
     auto it = textureCache.find(cacheKey);
     if (it != textureCache.end()) {
         it->second.lastUse = ++textureCacheCounter_;
+        it->second.lastUsedAt = std::chrono::steady_clock::now();
+        // Asked for by a load no worker prepared: if the trim let it go,
+        // that load would read it here on the main thread.
+        if (!predecodedBLPCache_) it->second.workerFed = false;
         return it->second.texture.get();
     }
     auto failIt = failedTextureRetryAt_.find(key);
@@ -1276,6 +1372,11 @@ VkTexture* M2Renderer::loadTexture(const std::string& requested, uint32_t texFla
             blp = std::move(pit->second);
             predecodedBLPCache_->erase(pit);
         }
+    }
+    const bool workerFed = blp.isValid();
+    if (!idleTrimmedKeys_.empty() && idleTrimmedKeys_.erase(cacheKey) != 0 && !workerFed) {
+        ++idleTrimMainThreadRereads_;
+        LOG_WARNING("M2 texture trim: ", path, " read again on the main thread after it was trimmed");
     }
     if (!blp.isValid()) {
         // M2 skins are sampled and their transparency is read from the
@@ -1364,6 +1465,8 @@ VkTexture* M2Renderer::loadTexture(const std::string& requested, uint32_t texFla
     e.texture = std::move(tex);
     e.approxBytes = approxBytes;
     e.lastUse = ++textureCacheCounter_;
+    e.lastUsedAt = std::chrono::steady_clock::now();
+    e.workerFed = workerFed;
     textureCacheBytes_ += e.approxBytes;
     textureCache[cacheKey] = std::move(e);
     failedTextureCache_.erase(key);
