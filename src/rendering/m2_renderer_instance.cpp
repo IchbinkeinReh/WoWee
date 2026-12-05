@@ -744,7 +744,6 @@ void M2Renderer::removeInstance(uint32_t instanceId) {
 
     instanceDedup_.forget(inst.modelId, inst.position, instanceId);
 
-    destroyInstanceBones(inst, /*defer=*/true);
     // Out of the traced scene now (the sync no longer sweeps for it).
     releaseRtOf(inst);
     forgetRtLit(inst);
@@ -825,7 +824,6 @@ void M2Renderer::removeInstances(const std::vector<uint32_t>& instanceIds) {
                 for (int x = minCell.x; x <= maxCell.x; x++)
                     touchedCells.insert(GridCell{.x = x, .y = y, .z = z});
         instanceDedup_.forget(inst.modelId, inst.position, id);
-        destroyInstanceBones(inst, /*defer=*/true);
         releaseRtOf(inst);
         forgetRtLit(inst);
         instanceIndexById.erase(idxIt);
@@ -884,11 +882,8 @@ void M2Renderer::clear() {
         for (auto& [id, model] : models) {
             destroyModelGPU(model);
         }
-        for (auto& inst : instances) {
-            destroyInstanceBones(inst);
-        }
         // Reset descriptor pools so new allocations succeed after reload.
-        // destroyModelGPU/destroyInstanceBones don't free individual sets,
+        // destroyModelGPU doesn't free individual sets,
         // so the pools fill up across map changes without this reset. What
         // is still queued to free sets from them runs first (see
         // WMORenderer::clearAll).
@@ -972,7 +967,6 @@ void M2Renderer::clear() {
 void M2Renderer::clearInstances() {
     if (vkCtx_) ::wowee::rendering::deviceWaitIdle(vkCtx_->getDevice());
     for (auto& inst : instances) {
-        destroyInstanceBones(inst);
         releaseRtOf(inst);
     }
     rtUnsettledIds_.clear();

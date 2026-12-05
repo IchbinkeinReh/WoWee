@@ -18,7 +18,6 @@
 #include "rendering/render_constants.hpp"
 #include "rendering/m2_model_classifier.hpp"
 #include "rendering/vk_context.hpp"
-#include "rendering/bone_slots.hpp"
 #include "rendering/vk_buffer.hpp"
 #include "rendering/vk_texture.hpp"
 #include "rendering/vk_pipeline.hpp"
@@ -837,10 +836,6 @@ void M2Renderer::shutdown() {
     models.clear();
     pinnedModelIds_.clear();
 
-    // Destroy instance bone buffers
-    for (auto& inst : instances) {
-        destroyInstanceBones(inst);
-    }
     instances.clear();
     shadowCullDirty_ = true;
     spatialGrid.clear();
@@ -972,11 +967,6 @@ void M2Renderer::destroyModelGPU(M2ModelGPU& model) {
         if (rSet) { vkFreeDescriptorSets(device, materialDescPool_, 1, &rSet); rSet = VK_NULL_HANDLE; }
     }
     model.ribbonTexSets.clear();
-}
-
-void M2Renderer::destroyInstanceBones(M2Instance& inst, bool defer) {
-    if (!vkCtx_) return;
-    releaseInstanceBones(*vkCtx_, boneDescPool_, boneDescPoolGeneration_, inst, defer);
 }
 
 VkDescriptorSet M2Renderer::allocateMaterialSet() {

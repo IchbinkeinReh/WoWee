@@ -466,18 +466,6 @@ struct M2Instance {
     std::vector<uint8_t> emitterSplinePin;
     std::vector<M2Particle> particles;
 
-    // Ribbon emitter state
-    struct RibbonEdge {
-        glm::vec3 worldPos;   // Spine world position when this edge was born
-        glm::vec3 color;      // Interpolated color at birth
-        float     alpha;      // Interpolated alpha at birth
-        float     heightAbove;// Half-width above spine
-        float     heightBelow;// Half-width below spine
-        float     age;        // Seconds since spawned
-    };
-    // One deque of edges per ribbon emitter on this instance
-    std::vector<std::deque<RibbonEdge>> ribbonEdges;
-    std::vector<float> ribbonEdgeAccumulators; // fractional edge counter per emitter
     /// The client's ribbon emitters, one per model emitter (0x00828a00).
     std::vector<client_ribbon::Emitter> clientRibbons;
 
@@ -520,12 +508,6 @@ struct M2Instance {
     // index (0 = never uploaded; valid slots start at 1). Lets prepareRender
     // skip the memcpy when the bones are unchanged and still at the same slot.
     uint32_t megaBoneUploadedSlot[2] = {0, 0};
-
-    // Per-instance bone SSBO (double-buffered) - legacy; see mega bone SSBO in M2Renderer
-    ::VkBuffer boneBuffer[2] = {};
-    VmaAllocation boneAlloc[2] = {};
-    void* boneMapped[2] = {};
-    VkDescriptorSet boneSet[2] = {};
 
     // Mega bone SSBO offset - base bone index for this instance (set per-frame in prepareRender)
     uint32_t megaBoneOffset = 0;
@@ -1984,9 +1966,6 @@ private:
 
     // Helper to destroy model GPU resources
     void destroyModelGPU(M2ModelGPU& model);
-    // Helper to destroy instance bone buffers.
-    // When defer=true, destruction is scheduled via deferAfterFrameFence so
-    // in-flight command buffers are not invalidated (use for streaming unload).
     /// Starts a new instance's animation and seeds its bones from a
     /// sibling of the same model, so it draws on the frame it spawns.
     /// Both spawn paths need it and each used to have its own copy.
@@ -1995,8 +1974,6 @@ private:
     void seedUnanimatedSequence(const M2ModelGPU& model, M2Instance& instance);
     /// The sequence a model plays of itself put on an instance, at a place of its own in it.
     void seedIdleSequence(const M2ModelGPU& model, M2Instance& instance);
-
-    void destroyInstanceBones(M2Instance& inst, bool defer = false);
 };
 
 } // namespace rendering
