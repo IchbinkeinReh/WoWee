@@ -461,9 +461,15 @@ bool LoadingScreen::upload(const uint8_t* rgba, int imageWidth, int imageHeight,
         cmdPipelineBarrier2(cmd, toReadDep);
     });
 
-    // Cleanup staging
-    vkDestroyBuffer(device, stagingBuffer, nullptr);
-    vkFreeMemory(device, stagingMemory, nullptr);
+    // Cleanup staging. Inside an upload batch immediateSubmit only recorded
+    // the copy, so the batch frees the staging once the copy has run;
+    // otherwise the submit has already waited and it goes now.
+    if (vkCtx->isInUploadBatch()) {
+        vkCtx->deferRawStagingCleanup(stagingBuffer, stagingMemory);
+    } else {
+        vkDestroyBuffer(device, stagingBuffer, nullptr);
+        vkFreeMemory(device, stagingMemory, nullptr);
+    }
 
     // Create image view
     {

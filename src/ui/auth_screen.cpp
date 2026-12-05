@@ -1752,8 +1752,15 @@ bool AuthScreen::uploadBackgroundImage(const unsigned char* data) {
         rendering::cmdPipelineBarrier2(cmd, toReadDep);
     });
 
-    vkDestroyBuffer(device, stagingBuffer, nullptr);
-    vkFreeMemory(device, stagingMemory, nullptr);
+    // Inside an upload batch immediateSubmit only recorded the copy, so the
+    // batch frees the staging once the copy has run; otherwise the submit has
+    // already waited and it goes now.
+    if (bgVkCtx->isInUploadBatch()) {
+        bgVkCtx->deferRawStagingCleanup(stagingBuffer, stagingMemory);
+    } else {
+        vkDestroyBuffer(device, stagingBuffer, nullptr);
+        vkFreeMemory(device, stagingMemory, nullptr);
+    }
 
     // Image view
     {
