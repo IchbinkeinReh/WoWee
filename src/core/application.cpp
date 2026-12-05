@@ -4821,6 +4821,9 @@ std::vector<rendering::MemoryEntry> Application::memoryExtras(bool collectLuaFir
             std::snprintf(name, sizeof(name), "Interface textures (%zu, own device memory)", vk->uiTextureCount());
             extra.push_back({name, vk->uiTextureBytes(), 0});
         }
+        // Read here, on the main thread: a resize remakes them, and the map
+        // change's report counts the rest on a helper thread.
+        renderer->renderTargetMemory(extra);
     }
     const auto wav = audio::AudioEngine::decodedCacheStats();
     std::snprintf(name, sizeof(name), "Decoded sounds (%zu)", wav.sounds);

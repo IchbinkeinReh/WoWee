@@ -536,6 +536,12 @@ public:
     /// through the allocator, so no Vulkan heap row of /mem's counts them.
     [[nodiscard]] size_t uiTextureCount() const { return uiTextures_.size(); }
     [[nodiscard]] VkDeviceSize uiTextureBytes() const { return uiTextureBytes_; }
+    /// The shared scene targets' memory, for /mem: the depth buffer, the MSAA
+    /// colour image and the depth resolve image (0 for any not held).
+    struct SceneTargetBytes {
+        VkDeviceSize depth = 0, msaaColor = 0, depthResolve = 0;
+    };
+    [[nodiscard]] SceneTargetBytes sceneTargetBytes() const;
 
 public:
     /// Writes the pipeline cache to its file (also done at shutdown, and on

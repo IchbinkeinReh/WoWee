@@ -925,6 +925,11 @@ public:
     [[nodiscard]] std::vector<MemoryEntry> memoryOwners(const std::vector<MemoryEntry>& extra = {}) const;
     [[nodiscard]] std::vector<MemoryEntry> memoryOfWorld(const std::vector<MemoryEntry>& extra) const;
     [[nodiscard]] std::vector<MemoryEntry> memoryOfRt() const;
+    /// The render targets, for /mem: the scene's depth / MSAA / depth resolve,
+    /// the swapchain (its images are the driver's: an estimate from extent and
+    /// format), the post-process passes' targets, the screen passes' targets
+    /// and the shadow atlas. Main thread only (a resize remakes them).
+    void renderTargetMemory(std::vector<MemoryEntry>& out) const;
     /// The memory in use and to spare now (rt_memory_guard.hpp). Overridden
     /// for testing by WOWEE_FAKE_GPU_FREE_MB (the graphics budget left),
     /// WOWEE_FAKE_AVAIL_MB (the system's available RAM) and WOWEE_FAKE_UNIFIED.

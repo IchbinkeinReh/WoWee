@@ -125,6 +125,7 @@
 #include "rendering/spell_visual_system.hpp"
 #include "rendering/m2_event_sounds.hpp"
 #include "rendering/post_process_pipeline.hpp"
+#include "rendering/screen_target.hpp"
 #include "rendering/animation_controller.hpp"
 #include "rendering/animation/animation_ids.hpp"
 #include "rendering/render_graph.hpp"
@@ -8034,6 +8035,41 @@ std::vector<MemoryEntry> Renderer::memoryOfRt() const {
     if (rtLighting_) { WOWEE_STEP_TIMER("memory: RT lighting"); rtLighting_->memoryReport(owners); }
     owners.push_back({"RT hit textures, copies kept by the textures", 0, VkTexture::rtDetailBytes()});
     return owners;
+}
+
+void Renderer::renderTargetMemory(std::vector<MemoryEntry>& out) const {
+    if (!vkCtx || !vkCtx->getAllocator()) return;
+    char buf[192];
+    const auto scene = vkCtx->sceneTargetBytes();
+    std::snprintf(buf, sizeof(buf), "Render targets: scene depth, MSAA colour, depth resolve (%u x)",
+                  static_cast<unsigned>(vkCtx->getMsaaSamples()));
+    out.push_back({buf, scene.depth + scene.msaaColor + scene.depthResolve, 0});
+    // The swapchain's images are the driver's: extent x format x count.
+    const VkExtent2D ext = vkCtx->getSwapchainExtent();
+    const VkFormat fmt = vkCtx->getSwapchainFormat();
+    const uint64_t texel = (fmt == VK_FORMAT_R16G16B16A16_SFLOAT || fmt == VK_FORMAT_R16G16B16A16_UNORM) ? 8u : 4u;
+    const uint32_t images = vkCtx->getSwapchainImageCount();
+    std::snprintf(buf, sizeof(buf), "Render targets: swapchain (%u images %ux%u, estimate)", images, ext.width,
+                  ext.height);
+    out.push_back({buf, uint64_t(ext.width) * ext.height * texel * images, 0});
+    if (postProcessPipeline_) {
+        const auto pp = postProcessPipeline_->targetBytes();
+        out.push_back({"Render targets: post-process FSR 1 / FXAA", pp.fsr + pp.fxaa, 0});
+        out.push_back({"Render targets: FSR 2 (scene, motion vectors, history, frame generation)", pp.fsr2,
+                       pp.fsr2Scratch});
+    }
+    const auto& tally = screenTargetTally();
+    std::snprintf(buf, sizeof(buf),
+                  "Render targets: screen passes (%llu: sun shafts, screen effects, volumetric light, eye adaptation)",
+                  static_cast<unsigned long long>(tally.count.load(std::memory_order_relaxed)));
+    out.push_back({buf, tally.bytes.load(std::memory_order_relaxed), 0});
+    uint64_t shadow = 0;
+    if (shadowDepthAlloc) {
+        VmaAllocationInfo info{};
+        vmaGetAllocationInfo(vkCtx->getAllocator(), shadowDepthAlloc, &info);
+        shadow = info.size;
+    }
+    out.push_back({"Render targets: shadow atlas", shadow, 0});
 }
 
 std::vector<MemoryEntry> Renderer::memoryOwners(const std::vector<MemoryEntry>& extra) const {

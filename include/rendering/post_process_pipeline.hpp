@@ -57,6 +57,14 @@ public:
     /// Returns the render extent for the active post-process pipeline.
     /// Falls back to swapchain extent if nothing is active.
     [[nodiscard]] VkExtent2D getSceneRenderExtent() const;
+
+    /// The images the passes hold, for /mem: FSR 1 and FXAA scene targets,
+    /// FSR 2's scene targets, motion vectors, history and frame generation
+    /// output (GPU), and FSR 2's scratch buffer (CPU, 0 without the AMD SDK).
+    struct TargetBytes {
+        uint64_t fsr = 0, fxaa = 0, fsr2 = 0, fsr2Scratch = 0;
+    };
+    [[nodiscard]] TargetBytes targetBytes() const;
     // The images behind getSceneFramebuffer(), so the scene can be copied for
     // water refraction after it is drawn but before the water goes over it.
     [[nodiscard]] VkImage getSceneColorImage() const;

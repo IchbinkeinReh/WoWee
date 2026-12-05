@@ -7,6 +7,9 @@
 #include <vulkan/vulkan.h>
 #include <vk_mem_alloc.h>
 
+#include <atomic>
+#include <cstdint>
+
 #include "rendering/vk_context.hpp"
 
 namespace wowee {
@@ -18,9 +21,29 @@ struct ScreenTarget {
     VkImageView view = VK_NULL_HANDLE;
 };
 
+/// Every screen target held, and their memory, for /mem: counted where they
+/// are made and destroyed (sun shafts, screen effects, volumetric light, eye
+/// adaptation alike).
+struct ScreenTargetTally {
+    std::atomic<uint64_t> count{0};
+    std::atomic<uint64_t> bytes{0};
+};
+inline ScreenTargetTally& screenTargetTally() {
+    static ScreenTargetTally tally;
+    return tally;
+}
+
 inline void destroyScreenTarget(VkContext& ctx, ScreenTarget& t) {
     if (t.view) { vkDestroyImageView(ctx.getDevice(), t.view, nullptr); t.view = VK_NULL_HANDLE; }
-    if (t.image) { vmaDestroyImage(ctx.getAllocator(), t.image, t.alloc); t.image = VK_NULL_HANDLE; t.alloc = VK_NULL_HANDLE; }
+    if (t.image) {
+        if (t.alloc) {
+            VmaAllocationInfo info{};
+            vmaGetAllocationInfo(ctx.getAllocator(), t.alloc, &info);
+            screenTargetTally().count.fetch_sub(1, std::memory_order_relaxed);
+            screenTargetTally().bytes.fetch_sub(info.size, std::memory_order_relaxed);
+        }
+        vmaDestroyImage(ctx.getAllocator(), t.image, t.alloc); t.image = VK_NULL_HANDLE; t.alloc = VK_NULL_HANDLE;
+    }
 }
 
 /// One mip, one layer, optimal tiling, device local. False and nothing held
@@ -40,9 +63,12 @@ inline bool createScreenTarget(VkContext& ctx, ScreenTarget& t, VkExtent2D size,
     imgCI.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VmaAllocationCreateInfo allocCI{};
     allocCI.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-    if (vmaCreateImage(ctx.getAllocator(), &imgCI, &allocCI, &t.image, &t.alloc, nullptr) != VK_SUCCESS) {
+    VmaAllocationInfo allocInfo{};
+    if (vmaCreateImage(ctx.getAllocator(), &imgCI, &allocCI, &t.image, &t.alloc, &allocInfo) != VK_SUCCESS) {
         return false;
     }
+    screenTargetTally().count.fetch_add(1, std::memory_order_relaxed);
+    screenTargetTally().bytes.fetch_add(allocInfo.size, std::memory_order_relaxed);
     VkImageViewCreateInfo viewCI{};
     viewCI.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     viewCI.image = t.image;

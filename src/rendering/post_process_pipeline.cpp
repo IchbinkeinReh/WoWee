@@ -19,6 +19,29 @@ namespace rendering {
 PostProcessPipeline::PostProcessPipeline() = default;
 PostProcessPipeline::~PostProcessPipeline() { shutdown(); }
 
+PostProcessPipeline::TargetBytes PostProcessPipeline::targetBytes() const {
+    TargetBytes out;
+    if (!vkCtx_ || !vkCtx_->getAllocator()) return out;
+    VmaAllocator allocator = vkCtx_->getAllocator();
+    auto sizeOf = [allocator](const AllocatedImage& img) -> uint64_t {
+        if (!img.allocation) return 0;
+        VmaAllocationInfo info{};
+        vmaGetAllocationInfo(allocator, img.allocation, &info);
+        return info.size;
+    };
+    out.fsr = sizeOf(fsr_.sceneColor) + sizeOf(fsr_.sceneDepth) + sizeOf(fsr_.sceneMsaaColor) +
+              sizeOf(fsr_.sceneDepthResolve);
+    out.fxaa = sizeOf(fxaa_.sceneColor) + sizeOf(fxaa_.sceneDepth) + sizeOf(fxaa_.sceneMsaaColor) +
+               sizeOf(fxaa_.sceneDepthResolve);
+    out.fsr2 = sizeOf(fsr2_.sceneColor) + sizeOf(fsr2_.sceneDepth) + sizeOf(fsr2_.sceneMsaaColor) +
+               sizeOf(fsr2_.sceneDepthResolve) + sizeOf(fsr2_.motionVectors) + sizeOf(fsr2_.history[0]) +
+               sizeOf(fsr2_.history[1]) + sizeOf(fsr2_.framegenOutput);
+#if WOWEE_HAS_AMD_FSR2
+    out.fsr2Scratch = fsr2_.amdScratchBuffer ? fsr2_.amdScratchBufferSize : 0;
+#endif
+    return out;
+}
+
 void PostProcessPipeline::initialize(VkContext* ctx) {
     vkCtx_ = ctx;
 }

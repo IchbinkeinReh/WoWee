@@ -2704,6 +2704,20 @@ void VkContext::destroyOverlayRenderPass() {
     }
 }
 
+VkContext::SceneTargetBytes VkContext::sceneTargetBytes() const {
+    SceneTargetBytes out;
+    auto sizeOf = [this](VmaAllocation a) -> VkDeviceSize {
+        if (!allocator || !a) return 0;
+        VmaAllocationInfo info{};
+        vmaGetAllocationInfo(allocator, a, &info);
+        return info.size;
+    };
+    out.depth = sizeOf(depthAllocation);
+    out.msaaColor = sizeOf(msaaColorAllocation_);
+    out.depthResolve = sizeOf(depthResolveAllocation);
+    return out;
+}
+
 void VkContext::destroyImGuiResources() {
     // Destroy uploaded UI textures
     for (auto& tex : uiTextures_) {
