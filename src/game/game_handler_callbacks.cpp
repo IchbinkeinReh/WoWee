@@ -2,6 +2,7 @@
 #include "core/app_clock.hpp"
 #include "core/platform.hpp"
 #include "game/weapon_icon.hpp"
+#include "game/char_screen_results.hpp"
 #include "game/mail_text.hpp"
 #include "game/ground_target.hpp"
 #include <array>
@@ -370,7 +371,9 @@ void GameHandler::handleCharCreateResponse(network::Packet& packet) {
         return;
     }
 
-    if (data.result == CharCreateResult::SUCCESS || data.result == CharCreateResult::IN_PROGRESS) {
+    // 0x006b15c0: on WotLK only CHAR_CREATE_SUCCESS (0x2f) is a success.
+    if (char_screen_results::createSucceeded(static_cast<uint8_t>(data.result),
+                                             isActiveExpansion("wotlk"))) {
         LOG_INFO("Character created successfully (code=", static_cast<int>(data.result), ")");
         requestCharacterList();
         if (charCreateCallback_) {
@@ -475,18 +478,9 @@ void GameHandler::playGameErrorSound(std::string_view gameErrorKey) {
 void GameHandler::handleCharLoginFailed(network::Packet& packet) {
     uint8_t reason = packet.readUInt8();
 
-    static const char* reasonNames[] = {
-        "Login failed",          // 0
-        "World server is down",  // 1
-        "Duplicate character",   // 2 (session still active)
-        "No instance servers",   // 3
-        "Login disabled",        // 4
-        "Character not found",   // 5
-        "Locked for transfer",   // 6
-        "Locked by billing",     // 7
-        "Using remote",          // 8
-    };
-    const char* msg = (reason < 9) ? reasonNames[reason] : "Unknown reason";
+    // 0x006b2070: 1..8 name their CHAR_LOGIN_* result, the rest is
+    // CHAR_LOGIN_FAILED.
+    const char* msg = char_screen_results::loginFailedText(reason);
 
     LOG_ERROR("SMSG_CHARACTER_LOGIN_FAILED: reason=", static_cast<int>(reason), " (", msg, ")");
 

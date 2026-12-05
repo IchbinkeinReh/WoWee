@@ -1,4 +1,5 @@
 #include "game/mirror_image.hpp"
+#include "game/char_screen_results.hpp"
 #include "game/macro_slots.hpp"
 #include "ui/framexml_takeover.hpp"
 #include "core/env_flag.hpp"
@@ -536,21 +537,14 @@ void GameHandler::registerCoreOpcodes() {
         uint8_t result = packet.readUInt8();
         lastCharDeleteResult_ = result;
         pendingCharDeleteResponse_ = false;
-        bool success = (result == 0x00 || result == 0x47);
+        // 0x006b1a10: on WotLK only CHAR_DELETE_SUCCESS (0x47) is a success;
+        // 0x48..0x4b are its CHAR_DELETE_FAILED* results.
+        const bool wotlk = isActiveExpansion("wotlk");
+        const bool success = char_screen_results::deleteSucceeded(result, wotlk);
         LOG_INFO("SMSG_CHAR_DELETE result: ", static_cast<int>(result), success ? " (success)" : " (failed)");
         requestCharacterList();
-        std::string msg;
-        if (success) {
-            msg = "Character deleted.";
-        } else {
-            // Map known CHAR_DELETE_* result codes to user-friendly messages
-            switch (result) {
-                case 0x31: msg = "Delete failed: character is a guild leader. Transfer leadership first."; break;
-                case 0x32: msg = "Delete failed: character is in an arena team."; break;
-                case 0x3A: msg = "Delete failed: character has mail. Check mailbox first."; break;
-                default:   msg = "Delete failed (server error code " + std::to_string(static_cast<int>(result)) + ")."; break;
-            }
-        }
+        const std::string msg = success ? std::string("Character deleted.")
+                                        : char_screen_results::deleteFailureText(result, wotlk);
         if (charDeleteCallback_) charDeleteCallback_(success, msg);
     };
     dispatchTable_[Opcode::SMSG_CHAR_ENUM] = [this](network::Packet& packet) {

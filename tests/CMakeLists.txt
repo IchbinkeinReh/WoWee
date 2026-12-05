@@ -4883,6 +4883,10 @@ wowee_add_test(test_predicted_health SOURCES test_predicted_health.cpp)
 # CalculateAuctionDeposit's arithmetic (auction_deposit.hpp).
 wowee_add_test(test_auction_deposit SOURCES test_auction_deposit.cpp)
 
+# The character screen's create / delete / login-failed results
+# (char_screen_results.hpp). Header-only.
+wowee_add_test(test_char_screen_results SOURCES test_char_screen_results.cpp)
+
 # The cursor table looked up by art name (ui/cursor_art.hpp).
 wowee_add_test(test_cursor_art SOURCES test_cursor_art.cpp)
 
