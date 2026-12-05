@@ -246,10 +246,13 @@ bool screenIsTheUsers(ToolContext& context) {
     switch (context.app.getState()) {
         case core::AppState::AUTHENTICATION:
         case core::AppState::REALM_SELECTION:
-        case core::AppState::CHARACTER_CREATION:
         case core::AppState::DISCONNECTED:
         case core::AppState::FIRST_RUN:
         case core::AppState::DATA_FOLDER: return true;
+        // New characters: the tester may make one (user 2026-12-05), so keys,
+        // clicks and touches reach this screen - it alone of the ones before
+        // the character list. Nothing there sends a delete.
+        case core::AppState::CHARACTER_CREATION:
         case core::AppState::CHARACTER_SELECTION:
         case core::AppState::IN_GAME: break;
     }

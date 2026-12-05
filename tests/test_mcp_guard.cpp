@@ -15,6 +15,7 @@
 #include "mcp/origin.hpp"
 #include "mcp/send_guard.hpp"
 #include "mcp/settings_ledger.hpp"
+#include "test_support.hpp"
 
 using namespace wowee::mcp;
 
@@ -203,7 +204,7 @@ TEST_CASE("settings are kept on the realm only where that is allowed", "[mcp][gu
 
 TEST_CASE("what cannot be had back is not done, whatever is allowed", "[mcp][guard]") {
     for (const char* opcode :
-         {"CMSG_CHAR_DELETE", "CMSG_CHAR_CREATE", "CMSG_CHAR_RENAME", "CMSG_CHAR_CUSTOMIZE", "CMSG_CHAR_FACTION_CHANGE",
+         {"CMSG_CHAR_DELETE", "CMSG_CHAR_RENAME", "CMSG_CHAR_CUSTOMIZE", "CMSG_CHAR_FACTION_CHANGE",
           "CMSG_CHAR_RACE_CHANGE", "CMSG_DESTROYITEM", "CMSG_PET_ABANDON", "CMSG_UNLEARN_SKILL",
           "CMSG_GM_NUKE_CHARACTER", "CMSG_CHEAT_SETMONEY", "CMSG_LEVEL_CHEAT", "CMSG_DEBUG_AISTATE",
           "CMSG_WORLD_TELEPORT", "CMSG_WHOIS", "MSG_GM_SUMMON", "CMSG_SERVER_COMMAND"}) {
@@ -233,6 +234,37 @@ TEST_CASE("what cannot be had back is not done, whatever is allowed", "[mcp][gua
     Bytes attack;
     attack.u64(0xF140000000000001ULL).u32(0x07000002u).u64(kWolf);
     CHECK(sends("CMSG_PET_ACTION", attack));
+}
+
+// User 2026-12-05: the tester may make a new character (a tauren for the
+// barber's skin row). The new-character screen takes the server's keys and
+// clicks, and its packet goes - with no flag. Logging in, the realm list and
+// set-up stay the user's alone, and a character is still never deleted.
+TEST_CASE("a new character may be made, and nothing else before the list opens", "[mcp][guard]") {
+    CHECK(judgeSend("CMSG_CHAR_CREATE", {}, context(0)).allowed());
+    CHECK(judgeSend("CMSG_CHAR_DELETE", {}, context(0)).kind == Verdict::Kind::Never);
+
+    const std::string view = wowee::test::slurp("src/mcp/game_view.cpp");
+    const size_t at = view.find("bool screenIsTheUsers(ToolContext& context)");
+    REQUIRE(at != std::string::npos);
+    const std::string body = view.substr(at, view.find("\n}\n", at) - at);
+    const size_t blocked = body.find("return true;");
+    REQUIRE(blocked != std::string::npos);
+    const std::string refused = body.substr(0, blocked);
+    const std::string let = body.substr(blocked);
+    // Every screen named, each on one side: the switch has no default, so a
+    // new one is a compiler warning rather than a quiet yes.
+    CHECK(body.find("default:") == std::string::npos);
+    for (const char* state : {"AUTHENTICATION", "REALM_SELECTION", "DISCONNECTED", "FIRST_RUN", "DATA_FOLDER"}) {
+        INFO(state);
+        CHECK(refused.find(std::string("AppState::") + state + ":") != std::string::npos);
+        CHECK(let.find(std::string("AppState::") + state + ":") == std::string::npos);
+    }
+    for (const char* state : {"CHARACTER_CREATION", "CHARACTER_SELECTION", "IN_GAME"}) {
+        INFO(state);
+        CHECK(let.find(std::string("AppState::") + state + ":") != std::string::npos);
+        CHECK(refused.find(std::string("AppState::") + state + ":") == std::string::npos);
+    }
 }
 
 TEST_CASE("spells, items and attacks are not aimed at other players", "[mcp][guard]") {

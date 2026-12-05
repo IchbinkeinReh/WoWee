@@ -265,9 +265,11 @@ constexpr std::array<std::string_view, 43> kHarmless = {{
 }};
 
 /// What is not done at all through the MCP server, whatever it was started
-/// with: what cannot be had back.
-constexpr std::array<std::string_view, 18> kNever = {{
-    "CMSG_CHAR_DELETE", "CMSG_CHAR_CREATE", "CMSG_CHAR_RENAME", "CMSG_CHAR_CUSTOMIZE", "CMSG_CHAR_FACTION_CHANGE",
+/// with: what cannot be had back. Not a new character: the tester may make
+/// one (user 2026-12-05), and CMSG_CHAR_CREATE falls through to allowed in
+/// judgeSend - deleting one stays here.
+constexpr std::array<std::string_view, 17> kNever = {{
+    "CMSG_CHAR_DELETE", "CMSG_CHAR_RENAME", "CMSG_CHAR_CUSTOMIZE", "CMSG_CHAR_FACTION_CHANGE",
     "CMSG_CHAR_RACE_CHANGE", "CMSG_DESTROYITEM", "CMSG_DESTROY_ITEMS", "CMSG_PET_ABANDON", "CMSG_UNLEARN_SKILL",
     "CMSG_WHOIS", "CMSG_WORLD_TELEPORT", "CMSG_TELEPORT_TO_UNIT", "CMSG_SERVER_COMMAND", "CMSG_RUN_SCRIPT",
     "CMSG_BOOTME", "CMSG_SERVER_BROADCAST", "CMSG_GODMODE",

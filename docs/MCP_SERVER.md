@@ -148,8 +148,12 @@ held there (a steep bank, a wall under water) it jumps once, then swims off to o
 - No tool reads a file or runs a program, and none is given the name of one to write: a recording goes where `/record`
   puts it, under a name of the client's. Every string of an answer is held against the account's name, the streaming
   key and the token, and blanked where it has one. No pictures are taken of the login and set-up screens.
-- Nothing is pressed on the screens for logging in, realms, new characters and set-up (`enter_realm` calls the realm
-  list's own Enter Realm; no key or click reaches it and nothing is typed).
+- Nothing is pressed on the screens for logging in, realms and set-up (`enter_realm` calls the realm list's own Enter
+  Realm; no key or click reaches it and nothing is typed). The new-character screen (`char_create`) is the one exception
+  before the character list (user 2026-12-05: the tester may make a character): `key`, `key_down` / `key_up`, `mouse`
+  and `touch` reach it, and its name box is typed into with `key` presses (each writes its letter while the box has the
+  keyboard). `type_text` and `lua` stay in the world: the box is not an interface edit box and there is no interface
+  Lua there.
 - Lua runs only with `--mcp-lua`; without it `/run`, `/script`, `/dump` and macros that run Lua do nothing while the
   server acts.
 
@@ -177,7 +181,7 @@ selected and what the last `CMSG_SET_SELECTION` told the realm, both. The packet
 `slash`, a macro or an addon is refused like `gm`'s; `gm` selects the character itself before (above) and is judged by
 that.
 
-Never sent, whatever is allowed: deleting, creating or renaming characters, destroying items, abandoning a pet (a
+Never sent, whatever is allowed: deleting or renaming characters (making one is let through, see above), destroying items, abandoning a pet (a
 charmed creature - an enslaved demon - is let go of: it is the realm's again),
 unlearning a profession (`CMSG_UNLEARN_SKILL`, `AbandonSkill`) unless the server was started with
 `--mcp-allow=unlearn` - none of `all`, off by default -, the game masters' and developers' own packets. Quitting from inside the game is refused; the

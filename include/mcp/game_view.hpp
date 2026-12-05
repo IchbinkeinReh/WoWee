@@ -51,7 +51,7 @@ float turnTo(const glm::vec3& from, float facing, const glm::vec3& at);
 std::string clientState(ToolContext& context);
 bool inWorld(ToolContext& context);
 /// The screens an account, a realm or the game's data is chosen on, where the
-/// server presses nothing.
+/// server presses nothing. Not the new-character screen (user 2026-12-05).
 bool screenIsTheUsers(ToolContext& context);
 
 /// Where a world point (`.gps` coordinates) is on the screen, in window
