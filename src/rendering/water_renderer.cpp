@@ -1392,6 +1392,7 @@ void WaterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
     // The client's own liquid: all of it, or with the traced water its magma
     // and slime.
     clientTimeSeconds_ = time;
+    clientFrameSeen_ = true;
     if (renderingEnabled && !surfaces.empty()) renderClient(cmd, perFrameSet, camera, use1x, frameIndex, traced);
     if (!traced) return;
     frameUBO_.rtWater = glm::vec4(traced ? 1.0f : 0.0f, static_cast<float>(rtFrame_.view), rtFrame_.reflectReach,
@@ -2913,13 +2914,10 @@ WaterRenderer::ClientLiquid* WaterRenderer::clientLiquidFor(uint32_t liquidType)
     return &clientLiquids_.emplace(liquidType, std::move(liquid)).first->second;
 }
 
-void WaterRenderer::loadClientSlot(ClientTexSlot& slot, const std::string& name) {
-    slot.loaded = true;
-    if (name.empty() || !vkCtx || !assetManager_ || !clientTexPool_) return;
-    slot.procedural = client_liquid::proceduralTexFor(name);
-    if (slot.procedural != client_liquid::ProceduralTex::None) return;
+namespace {
 
-    // A "%d" name is frames 1 to 30 (0x008a2450); any other is one texture.
+// A "%d" name is frames 1 to 30 (0x008a2450); any other is one texture.
+std::vector<std::string> liquidSlotPaths(const std::string& name) {
     std::vector<std::string> paths;
     if (client_liquid::isFrameSequence(name)) {
         for (int n = 1; n <= client_liquid::kMaxAnimFrames; ++n)
@@ -2927,35 +2925,146 @@ void WaterRenderer::loadClientSlot(ClientTexSlot& slot, const std::string& name)
     } else {
         paths.push_back(name);
     }
-    VkDevice device = vkCtx->getDevice();
-    for (const auto& path : paths) {
+    return paths;
+}
+
+}  // namespace
+
+void WaterRenderer::loadClientSlot(ClientTexSlot& slot, const std::string& name) {
+    slot.loaded = true;
+    if (name.empty() || !vkCtx || !assetManager_ || !clientTexPool_) return;
+    slot.procedural = client_liquid::proceduralTexFor(name);
+    if (slot.procedural != client_liquid::ProceduralTex::None) return;
+
+    // Already read on a worker since the surface was set up (T648): finish
+    // it - waiting for the read if it is still going - rather than read it
+    // all again here.
+    if (auto pending = slotDecodes_.find(&slot); pending != slotDecodes_.end()) {
+        SlotDecode& d = pending->second;
+        if (!d.taken) {
+            d.ready = d.images.get();
+            d.taken = true;
+        }
+        for (; d.next < d.ready.size(); ++d.next) {
+            if (!uploadClientFrame(slot, d.ready[d.next])) break;
+        }
+        slotDecodes_.erase(pending);
+        if (slot.frames.empty()) LOG_WARNING("Water: no texture for liquid slot '", name, "'");
+        return;
+    }
+
+    for (const auto& path : liquidSlotPaths(name)) {
         pipeline::BLPImage blp = assetManager_->loadTexture(path, true);
-        if (!blp.isValid()) continue;
-        auto tex = std::make_unique<VkTexture>();
-        if (!tex->uploadBLP(*vkCtx, blp)) continue;
-        // Filtered and wrapped, as 0x008a2450 creates a file's texture.
-        tex->createSampler(device, VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT);
-        if (!tex->isValid()) continue;
-        VkDescriptorSetAllocateInfo ai{};
-        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-        ai.descriptorPool = clientTexPool_;
-        ai.descriptorSetCount = 1;
-        ai.pSetLayouts = &clientTexSetLayout_;
-        VkDescriptorSet set = VK_NULL_HANDLE;
-        if (vkAllocateDescriptorSets(device, &ai, &set) != VK_SUCCESS) break;
-        VkDescriptorImageInfo img = tex->descriptorInfo();
-        VkWriteDescriptorSet w{};
-        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        w.dstSet = set;
-        w.dstBinding = 0;
-        w.descriptorCount = 1;
-        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        w.pImageInfo = &img;
-        vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
-        slot.frames.push_back(std::move(tex));
-        slot.sets.push_back(set);
+        if (!uploadClientFrame(slot, blp)) break;
     }
     if (slot.frames.empty()) LOG_WARNING("Water: no texture for liquid slot '", name, "'");
+}
+
+bool WaterRenderer::uploadClientFrame(ClientTexSlot& slot, const pipeline::BLPImage& blp) {
+    if (!blp.isValid()) return true;
+    VkDevice device = vkCtx->getDevice();
+    auto tex = std::make_unique<VkTexture>();
+    if (!tex->uploadBLP(*vkCtx, blp)) return true;
+    // Filtered and wrapped, as 0x008a2450 creates a file's texture.
+    tex->createSampler(device, VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT);
+    if (!tex->isValid()) return true;
+    VkDescriptorSetAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = clientTexPool_;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &clientTexSetLayout_;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (vkAllocateDescriptorSets(device, &ai, &set) != VK_SUCCESS) return false;
+    VkDescriptorImageInfo img = tex->descriptorInfo();
+    VkWriteDescriptorSet w{};
+    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w.dstSet = set;
+    w.dstBinding = 0;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = &img;
+    vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
+    slot.frames.push_back(std::move(tex));
+    slot.sets.push_back(set);
+    return true;
+}
+
+void WaterRenderer::prefetchClientSlot(ClientTexSlot& slot, const std::string& name) {
+    if (slot.loaded || name.empty() || !assetManager_ || !clientTexPool_) return;
+    if (client_liquid::proceduralTexFor(name) != client_liquid::ProceduralTex::None) return;
+    if (slotDecodes_.count(&slot)) return;
+    SlotDecode d;
+    // AssetManager::loadTexture is the tile workers' call too (thread safe).
+    d.images = std::async(std::launch::async, [am = assetManager_, paths = liquidSlotPaths(name)] {
+        std::vector<pipeline::BLPImage> images;
+        images.reserve(paths.size());
+        for (const auto& path : paths) images.push_back(am->loadTexture(path, true));
+        return images;
+    });
+    slotDecodes_.emplace(&slot, std::move(d));
+}
+
+void WaterRenderer::prefetchClientLiquid(const WaterSurface& surface) {
+    if (!vkCtx || !clientTexPool_ || surface.indexCount == 0) return;
+    ClientLiquid* liquid = clientLiquidFor(surface.clientLiquidType);
+    if (!liquid) return;
+    const auto& rec = liquid->record;
+    if (liquid->kind == client_liquid::MaterialKind::Magma) {
+        prefetchClientSlot(liquid->slots[client_liquid::kMagmaSlot], rec.textures[client_liquid::kMagmaSlot]);
+        return;
+    }
+    // Procedural water's units load through loadProcCubeSlot at the first
+    // draw, as before.
+    if (liquid->kind != client_liquid::MaterialKind::Water) return;
+    const auto& st = client_liquid::kWaterStages;
+    // Only what this mode draws, so no texture is made that today's first
+    // draw would not make: with the traced water, renderClient leaves water
+    // and ocean to it and only a building's interior water reads the
+    // animated slot (interiorLiquidAverage). Before the first frame the mode
+    // is not known yet - only what both modes draw.
+    const bool drawnByClient = wave_surface::basicTypeOf(surface.look) >= 2 ||
+                               (clientFrameSeen_ && !rtWaterDrawn());
+    const bool interior = surface.wmoId != 0 && surface.wmoInterior;
+    if (drawnByClient) prefetchClientSlot(liquid->slots[st.depthSlot], rec.textures[st.depthSlot]);
+    if (drawnByClient || interior) prefetchClientSlot(liquid->slots[st.animSlot], rec.textures[st.animSlot]);
+}
+
+void WaterRenderer::pumpClientDecodes() {
+    if (slotDecodes_.empty()) return;
+    // A few frames a frame, in one upload batch (no wait per texture).
+    constexpr size_t kFramesPerPump = 4;
+    size_t budget = kFramesPerPump;
+    bool batched = false;
+    for (auto it = slotDecodes_.begin(); it != slotDecodes_.end() && budget > 0;) {
+        SlotDecode& d = it->second;
+        if (!d.taken) {
+            if (d.images.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                ++it;
+                continue;
+            }
+            d.ready = d.images.get();
+            d.taken = true;
+        }
+        ClientTexSlot& slot = *it->first;
+        bool ok = true;
+        while (ok && budget > 0 && d.next < d.ready.size()) {
+            if (!batched) {
+                vkCtx->beginUploadBatch();
+                batched = true;
+            }
+            ok = uploadClientFrame(slot, d.ready[d.next]);
+            ++d.next;
+            --budget;
+        }
+        if (!ok || d.next >= d.ready.size()) {
+            slot.loaded = true;
+            if (slot.frames.empty()) LOG_WARNING("Water: no texture for a prefetched liquid slot");
+            it = slotDecodes_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (batched) vkCtx->endUploadBatch();
 }
 
 bool WaterRenderer::initClientLiquid(VkDescriptorSetLayout perFrameLayout) {
@@ -3133,6 +3242,8 @@ void WaterRenderer::buildClientPipelines(VkRenderPass pass, VkSampleCountFlagBit
 }
 
 void WaterRenderer::destroyClientLiquid() {
+    // Their slots go with clientLiquids_; a read still running is waited for.
+    slotDecodes_.clear();
     if (!vkCtx) return;
     VkDevice device = vkCtx->getDevice();
     destroy(device, clientWaterPipeline_);
@@ -3250,6 +3361,7 @@ void WaterRenderer::createClientMesh(WaterSurface& surface) {
                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
     surface.clientVertexBuffer = vb.buffer;
     surface.clientVertexAlloc = vb.allocation;
+    if (surface.clientVertexBuffer) prefetchClientLiquid(surface);
 }
 
 // ==============================================================
@@ -3407,6 +3519,7 @@ void WaterRenderer::renderClient(VkCommandBuffer cmd, VkDescriptorSet perFrameSe
     VkPipeline magmaPipe = use1x && clientMagma1xPipeline_ ? clientMagma1xPipeline_ : clientMagmaPipeline_;
     VkPipeline procPipe = use1x && clientProc1xPipeline_ ? clientProc1xPipeline_ : clientProcPipeline_;
     if (!waterPipe || !magmaPipe || !clientPipelineLayout_) return;
+    pumpClientDecodes();
 
     const uint32_t slot = frameIndex % 2;
     writeClientRamps(slot);

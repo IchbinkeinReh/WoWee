@@ -532,6 +532,28 @@ private:
     std::unordered_map<uint32_t, glm::vec3> interiorLiquidAverages_;
     std::unordered_set<uint32_t> interiorColorsLogged_;
     void loadClientSlot(ClientTexSlot& slot, const std::string& name);
+    /// One decoded frame into a slot: texture, sampler and its set. False
+    /// when no set is left (the slot stops there).
+    bool uploadClientFrame(ClientTexSlot& slot, const pipeline::BLPImage& blp);
+    /// T648: 12340 creates a liquid kind's textures at the liquid's set-up
+    /// (0x008a28f0 -> 0x008a2450 from the chunk's 0x00793d20 and the WMO's
+    /// 0x007cf200), not at its first draw. Here the frames of the slots a
+    /// surface will draw are read and decoded on a worker as the surface is
+    /// set up; renderClient uploads the finished ones a few at a time, and a
+    /// first draw before that finishes the slot in loadClientSlot.
+    struct SlotDecode {
+        std::future<std::vector<pipeline::BLPImage>> images;
+        std::vector<pipeline::BLPImage> ready;
+        bool taken = false;
+        size_t next = 0;  // frames of `ready` uploaded so far
+    };
+    /// Keyed by the slot, which lives in a clientLiquids_ node (stable).
+    std::unordered_map<ClientTexSlot*, SlotDecode> slotDecodes_;
+    /// render() has run once, so rtWaterDrawn() tells which slots are drawn.
+    bool clientFrameSeen_ = false;
+    void prefetchClientLiquid(const WaterSurface& surface);
+    void prefetchClientSlot(ClientTexSlot& slot, const std::string& name);
+    void pumpClientDecodes();
     void createClientMesh(WaterSurface& surface);
     void writeClientRamps(uint32_t frameSlot);
     /// `tracedWater`: the traced water draws the water and the ocean, so
