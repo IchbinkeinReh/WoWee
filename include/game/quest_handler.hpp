@@ -318,6 +318,10 @@ public:
     /// The quest's QuestInfo name, its tag ("Elite", "Group", ...), empty
     /// for none or a quest not queried (0x005e0070).
     const std::string& questTagName(uint32_t questId);
+    /// /mem: the quest answers kept (queriedQuests_), and an estimate of
+    /// their bytes (node, record, strings).
+    [[nodiscard]] size_t queriedQuestCount() const { return queriedQuests_.size(); }
+    [[nodiscard]] uint64_t queriedQuestBytes() const;
     /// What the quest cache (0x0067de90) holds for a quest whose query has
     /// answered, as a log entry without progress; null for one never answered.
     [[nodiscard]] const QuestLogEntry* questCacheRecord(uint32_t questId) const {

@@ -77,6 +77,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include "core/memory_estimate.hpp"
 #include <openssl/sha.h>
 #include <openssl/hmac.h>
 
@@ -7372,6 +7373,82 @@ bool GameHandler::isKnownTaxiNode(uint32_t nodeId) const {
     // display and the Lua IsTaxiNodeKnown-equivalent. Delegate like the
     // other taxi accessors above.
     return movementHandler_ && movementHandler_->isKnownTaxiNode(nodeId);
+}
+
+void GameHandler::cacheMemory(std::vector<std::pair<std::string, uint64_t>>& out) const {
+    namespace me = core::memory_estimate;
+    char name[128];
+    uint64_t items = me::hashHeap(itemInfoCache_);
+    for (const auto& [id, it] : itemInfoCache_) {
+        items += me::stringHeap(it.name) + me::stringHeap(it.subclassName) + me::stringHeap(it.description) +
+                 me::vectorHeap(it.extraStats) + me::vectorHeap(it.statPairs);
+    }
+    std::snprintf(name, sizeof(name), "Game cache: item answers (%zu)", itemInfoCache_.size());
+    out.emplace_back(name, items);
+    if (entityController_) entityController_->cacheMemory(out);
+    if (questHandler_) {
+        std::snprintf(name, sizeof(name), "Game cache: quest answers (%zu)", questHandler_->queriedQuestCount());
+        out.emplace_back(name, questHandler_->queriedQuestBytes());
+    }
+    // The answers as the WDB files hold them, kept to be written back.
+    size_t records = 0;
+    uint64_t wdb = 0;
+    for (const WdbCache& c : wdbCaches_) {
+        records += c.records().size();
+        wdb += me::treeHeap(c.records());
+        for (const auto& [id, payload] : c.records()) wdb += me::vectorHeap(payload);
+    }
+    std::snprintf(name, sizeof(name), "Game cache: WDB records (%zu)", records);
+    out.emplace_back(name, wdb);
+    uint64_t spells = me::hashHeap(spellNameCache_) + me::hashHeap(spellDescriptionVariables_);
+    for (const auto& [id, s] : spellNameCache_) {
+        spells += me::stringHeap(s.name) + me::stringHeap(s.rank) + me::stringHeap(s.description) +
+                  me::stringHeap(s.auraDescription);
+    }
+    for (const auto& [id, s] : spellDescriptionVariables_) spells += me::stringHeap(s);
+    std::snprintf(name, sizeof(name), "Game cache: spell names (%zu)", spellNameCache_.size());
+    out.emplace_back(name, spells);
+    // The other lookups made from DBC tables and answers.
+    size_t entries = 0;
+    uint64_t other = 0;
+    auto strings = [&](const auto& m) {
+        entries += m.size();
+        other += me::hashHeap(m);
+        for (const auto& [k, s] : m) other += me::stringHeap(s);
+    };
+    auto plain = [&](const auto& m) {
+        entries += m.size();
+        other += me::hashHeap(m);
+    };
+    strings(factionNameCache_);
+    strings(guildNameCache_);
+    strings(achievementNameCache_);
+    strings(achievementDescCache_);
+    strings(achievementRewardCache_);
+    strings(areaNameCache_);
+    strings(mapNameCache_);
+    strings(lfgDungeonNameCache_);
+    plain(talentCache_);
+    plain(talentTabCache_);
+    plain(extendedCostCache_);
+    plain(achievementPointsCache_);
+    plain(achievementIconCache_);
+    plain(achievementFlagsCache_);
+    plain(achievementFactionCache_);
+    plain(achievementUiOrderCache_);
+    plain(achievementCategoryCache_);
+    plain(achievementSharedCache_);
+    plain(achievementMinimumCache_);
+    plain(glyphSpellCache_);
+    plain(glyphRowCache_);
+    plain(glyphSlotTypeCache_);
+    plain(areaPvpCache_);
+    plain(mapInstanceTypeCache_);
+    plain(mapFlagsCache_);
+    plain(titleNameCache_);
+    for (const auto& [bit, t] : titleNameCache_) other += me::stringHeap(t.male) + me::stringHeap(t.female);
+    std::snprintf(name, sizeof(name), "Game cache: other DBC lookups (%zu)", entries);
+    out.emplace_back(name, other);
 }
 
 } // namespace game

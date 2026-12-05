@@ -59,6 +59,8 @@ public:
     // Read-only cache access for other handlers
     [[nodiscard]] const std::unordered_map<uint64_t, std::string>& getPlayerNameCache() const { return playerNameCache; }
     [[nodiscard]] const std::unordered_map<uint32_t, CreatureQueryResponseData>& getCreatureInfoCache() const { return creatureInfoCache; }
+    /// /mem rows of the name and query caches held here (GameHandler::cacheMemory).
+    void cacheMemory(std::vector<std::pair<std::string, uint64_t>>& out) const;
     [[nodiscard]] std::string getCachedCreatureSubName(uint32_t entry) const {
         auto it = creatureInfoCache.find(entry);
         return (it != creatureInfoCache.end()) ? it->second.subName : "";

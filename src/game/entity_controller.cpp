@@ -27,6 +27,7 @@
 #include "core/logger.hpp"
 #include "game/interface_text.hpp"
 #include "core/coordinates.hpp"
+#include "core/memory_estimate.hpp"
 #include "network/world_socket.hpp"
 #include "rendering/animation_controller.hpp"
 #include "pipeline/asset_manager.hpp"
@@ -5523,6 +5524,29 @@ void EntityController::handlePageTextQueryResponse(network::Packet& packet) {
     owner_.fireAddonEvent("ITEM_TEXT_READY", {});
 }
 
+void EntityController::cacheMemory(std::vector<std::pair<std::string, uint64_t>>& out) const {
+    namespace me = core::memory_estimate;
+    char name[128];
+    uint64_t creatures = me::hashHeap(creatureInfoCache);
+    for (const auto& [entry, c] : creatureInfoCache) {
+        creatures += me::stringHeap(c.name) + me::stringHeap(c.subName) + me::stringHeap(c.iconName);
+    }
+    std::snprintf(name, sizeof(name), "Game cache: creature answers (%zu)", creatureInfoCache.size());
+    out.emplace_back(name, creatures);
+    uint64_t objects = me::hashHeap(gameObjectInfoCache_);
+    for (const auto& [entry, o] : gameObjectInfoCache_) {
+        objects += me::stringHeap(o.name) + me::stringHeap(o.iconName) + me::stringHeap(o.castBarCaption) +
+                   me::stringHeap(o.castBarCaption2);
+    }
+    std::snprintf(name, sizeof(name), "Game cache: game object answers (%zu)", gameObjectInfoCache_.size());
+    out.emplace_back(name, objects);
+    uint64_t names = me::hashHeap(playerNameCache) + me::hashHeap(playerRealmCache_) +
+                     me::hashHeap(playerClassRaceCache_);
+    for (const auto& [guid, n] : playerNameCache) names += me::stringHeap(n);
+    for (const auto& [guid, r] : playerRealmCache_) names += me::stringHeap(r);
+    std::snprintf(name, sizeof(name), "Game cache: player names (%zu)", playerNameCache.size());
+    out.emplace_back(name, names);
+}
 
 } // namespace game
 } // namespace wowee

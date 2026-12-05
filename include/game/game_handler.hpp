@@ -6061,6 +6061,12 @@ public:
     /// Every cache file written whose answers changed (0x0066a980 and its
     /// siblings).
     void saveWdbCaches();
+    /// What the game's caches hold, for /mem: one row per cache (its name with
+    /// the entry count in brackets, and an estimate of its bytes - node,
+    /// struct and strings, core/memory_estimate.hpp). Query answers (item,
+    /// creature, game object, quest), the WDB records kept for the files,
+    /// player names, spell names and the other DBC lookups. Main thread.
+    void cacheMemory(std::vector<std::pair<std::string, uint64_t>>& out) const;
     /// A trainer service's description waiting on the item it makes
     /// (0x005959d0 asks with 0x00593ca0 as the answer's callback), which
     /// says TRAINER_DESCRIPTION_UPDATE when the item arrives.

@@ -26,6 +26,7 @@
 #include "core/application.hpp"
 #include "core/logger.hpp"
 #include "game/interface_text.hpp"
+#include "core/memory_estimate.hpp"
 #include <algorithm>
 #include <bit>
 #include <cstring>
@@ -3337,6 +3338,19 @@ void QuestHandler::handleQuestConfirmAccept(network::Packet& packet) {
                           {sharedQuestSharerName_, sharedQuestTitle_});
     LOG_INFO("SMSG_QUEST_CONFIRM_ACCEPT: questId=", sharedQuestId_,
              " title=", sharedQuestTitle_, " sharer=", sharedQuestSharerName_);
+}
+
+uint64_t QuestHandler::queriedQuestBytes() const {
+    namespace me = core::memory_estimate;
+    uint64_t bytes = me::hashHeap(queriedQuests_);
+    for (const auto& [id, q] : queriedQuests_) {
+        const QuestLogEntry& r = q.record;
+        bytes += me::stringHeap(q.title) + me::stringHeap(r.title) + me::stringHeap(r.objectives) +
+                 me::stringHeap(r.description) + me::stringHeap(r.completionText) + me::stringHeap(r.endText);
+        for (const std::string& s : r.objectiveTexts) bytes += me::stringHeap(s);
+        bytes += me::hashHeap(r.killCounts) + me::hashHeap(r.itemCounts) + me::hashHeap(r.requiredItemCounts);
+    }
+    return bytes;
 }
 
 } // namespace game

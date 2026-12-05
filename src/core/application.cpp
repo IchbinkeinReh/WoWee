@@ -4835,6 +4835,12 @@ std::vector<rendering::MemoryEntry> Application::memoryExtras(bool collectLuaFir
         }
     }
     if (entitySpawner_) entitySpawner_->memoryReport(extra);
+    // The game's caches: query answers, WDB records, names, DBC lookups.
+    if (gameHandler) {
+        std::vector<std::pair<std::string, uint64_t>> caches;
+        gameHandler->cacheMemory(caches);
+        for (auto& [cacheName, bytes] : caches) extra.push_back({std::move(cacheName), 0, bytes});
+    }
     return extra;
 }
 
