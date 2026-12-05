@@ -21,6 +21,7 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <algorithm>
+#include <cassert>
 #include <cstdlib>
 #include <unordered_set>
 #include <limits>
@@ -392,8 +393,8 @@ void TerrainRenderer::shutdown() {
             indirectMapped_[f] = nullptr;
         }
     }
-    megaVBUsed_ = 0;
-    megaIBUsed_ = 0;
+    // A fresh slot list for the next buffers; frees still queued go to the old.
+    megaSlots_ = std::make_shared<TerrainMegaSlots>(kMegaSlots);
 
     vkCtx = nullptr;
 }
@@ -654,6 +655,34 @@ TerrainChunkGPU TerrainRenderer::uploadChunk(const pipeline::ChunkMesh& chunk) {
     gpuChunk.indexCount = static_cast<uint32_t>(chunk.indices.size());
     gpuChunk.vertexCount = static_cast<uint32_t>(chunk.vertices.size());
 
+    uint32_t vertCount = static_cast<uint32_t>(chunk.vertices.size());
+    uint32_t idxCount = static_cast<uint32_t>(chunk.indices.size());
+    // Into a slot of the mega buffers, staged in the frame's upload batch so
+    // the range is filled by the time a draw that names it runs. Only a chunk
+    // with no slot (none free, a copy that could not be staged) gets buffers
+    // of its own, which the draws then bind instead.
+    static_assert(sizeof(pipeline::TerrainIndex) == sizeof(uint32_t), "the mega index buffer is 32-bit");
+    if (megaVB_ && megaIB_ && vertCount > 0 && idxCount > 0 && vertCount <= kMegaSlotVerts &&
+        idxCount <= kMegaSlotIndices) {
+        const int32_t slot = takeMegaSlot();
+        const uint32_t baseVertex = slot >= 0 ? static_cast<uint32_t>(slot) * kMegaSlotVerts : 0;
+        const uint32_t firstIndex = slot >= 0 ? static_cast<uint32_t>(slot) * kMegaSlotIndices : 0;
+        if (slot >= 0 &&
+            uploadIntoBuffer(*vkCtx, chunk.vertices.data(),
+                             VkDeviceSize(vertCount) * sizeof(pipeline::TerrainVertex), megaVB_,
+                             VkDeviceSize(baseVertex) * sizeof(pipeline::TerrainVertex)) &&
+            uploadIntoBuffer(*vkCtx, chunk.indices.data(), VkDeviceSize(idxCount) * sizeof(uint32_t), megaIB_,
+                             VkDeviceSize(firstIndex) * sizeof(uint32_t))) {
+            gpuChunk.megaSlot = slot;
+            gpuChunk.megaBaseVertex = static_cast<int32_t>(baseVertex);
+            gpuChunk.megaFirstIndex = firstIndex;
+            megaCopiesPending_ = true;
+            return gpuChunk;
+        }
+        // Nothing was drawn from it: back at once.
+        if (slot >= 0) giveMegaSlot(*megaSlots_, slot);
+    }
+
     VkDeviceSize vbSize = chunk.vertices.size() * sizeof(pipeline::TerrainVertex);
     AllocatedBuffer vb = uploadBuffer(*vkCtx, chunk.vertices.data(), vbSize,
         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
@@ -666,28 +695,34 @@ TerrainChunkGPU TerrainRenderer::uploadChunk(const pipeline::ChunkMesh& chunk) {
     gpuChunk.indexBuffer = ib.buffer;
     gpuChunk.indexAlloc = ib.allocation;
 
-    // Also copy into mega buffers for indirect drawing
-    uint32_t vertCount = static_cast<uint32_t>(chunk.vertices.size());
-    uint32_t idxCount = static_cast<uint32_t>(chunk.indices.size());
-    // Staged in the same upload batch as the chunk's own buffers above, so the
-    // ranges are filled by the time a draw that names them runs, as those are.
-    // A copy that could not be staged leaves the chunk on its own buffers.
-    static_assert(sizeof(pipeline::TerrainIndex) == sizeof(uint32_t), "the mega index buffer is 32-bit");
-    if (megaVB_ && megaIB_ && vertCount > 0 && idxCount > 0 &&
-        megaVBUsed_ + vertCount <= MEGA_VB_MAX_VERTS &&
-        megaIBUsed_ + idxCount <= MEGA_IB_MAX_INDICES &&
-        uploadIntoBuffer(*vkCtx, chunk.vertices.data(), VkDeviceSize(vertCount) * sizeof(pipeline::TerrainVertex),
-                         megaVB_, VkDeviceSize(megaVBUsed_) * sizeof(pipeline::TerrainVertex)) &&
-        uploadIntoBuffer(*vkCtx, chunk.indices.data(), VkDeviceSize(idxCount) * sizeof(uint32_t), megaIB_,
-                         VkDeviceSize(megaIBUsed_) * sizeof(uint32_t))) {
-        gpuChunk.megaBaseVertex = static_cast<int32_t>(megaVBUsed_);
-        gpuChunk.megaFirstIndex = megaIBUsed_;
-        megaVBUsed_ += vertCount;
-        megaIBUsed_ += idxCount;
-        megaCopiesPending_ = true;
-    }
-
     return gpuChunk;
+}
+
+int32_t TerrainRenderer::takeMegaSlot() {
+    bool refused = false;
+    const int32_t slot = megaSlots_->take(&refused);
+    if (refused) {
+        // A slot on the free list still held: two live chunks would have
+        // drawn from one slot. Skipped; said once, with the count in /mem.
+        static bool said = false;
+        if (!said) {
+            said = true;
+            LOG_ERROR("Terrain mega buffers: a slot on the free list was still held - skipped (double take)");
+        }
+        assert(!"terrain mega slot taken twice");
+    }
+    return slot;
+}
+
+void TerrainRenderer::giveMegaSlot(TerrainMegaSlots& slots, int32_t slot) {
+    if (slot >= 0 && slots.give(static_cast<uint32_t>(slot))) return;
+    // Given back twice (or never taken): refused, so it cannot reach two chunks.
+    static bool said = false;
+    if (!said) {
+        said = true;
+        LOG_ERROR("Terrain mega buffers: slot ", slot, " given back while not held - refused (double free)");
+    }
+    assert(!"terrain mega slot given back twice");
 }
 
 void TerrainRenderer::megaCopiesVisible() {
@@ -1584,6 +1619,11 @@ void TerrainRenderer::destroyChunkGPU(TerrainChunkGPU& chunk) {
         }
     }
 
+    // Its mega-buffer slot is free again once no frame in flight reads it.
+    const int32_t megaSlot = chunk.megaSlot;
+    std::shared_ptr<TerrainMegaSlots> megaSlots = megaSlot >= 0 ? megaSlots_ : nullptr;
+    chunk.megaSlot = -1;
+    chunk.megaBaseVertex = -1;
     chunk.vertexBuffer = VK_NULL_HANDLE;
     chunk.vertexAlloc = VK_NULL_HANDLE;
     chunk.indexBuffer = VK_NULL_HANDLE;
@@ -1597,7 +1637,9 @@ void TerrainRenderer::destroyChunkGPU(TerrainChunkGPU& chunk) {
     chunk.shadowTexture = nullptr;
 
     vkCtx->deferAfterAllFrameFences([device, allocator, vertexBuffer, vertexAlloc, indexBuffer, indexAlloc,
-                                     paramsUBO, paramsAlloc, pool, materialSet, blend]() {
+                                     paramsUBO, paramsAlloc, pool, materialSet, blend, megaSlot,
+                                     megaSlots = std::move(megaSlots)]() {
+        if (megaSlots) giveMegaSlot(*megaSlots, megaSlot);
         if (blend) {
             blend->destroy(device, allocator);
             delete blend;
@@ -1672,13 +1714,23 @@ namespace rendering {
 void TerrainRenderer::memoryReport(std::vector<MemoryEntry>& out) const {
     VmaAllocator alloc = vkCtx ? vkCtx->getAllocator() : VK_NULL_HANDLE;
     uint64_t gpu = 0;
+    size_t inSlots = 0;
     for (const auto& c : chunks) {
         gpu += allocationBytes(alloc, c.vertexAlloc) + allocationBytes(alloc, c.indexAlloc) +
                allocationBytes(alloc, c.paramsAlloc);
+        if (c.megaSlot >= 0) ++inSlots;
     }
     char name[192];
-    std::snprintf(name, sizeof(name), "Terrain chunks (%zu): geometry", chunks.size());
+    std::snprintf(name, sizeof(name), "Terrain chunks (%zu, %zu with buffers of their own): geometry", chunks.size(),
+                  chunks.size() - inSlots);
     out.push_back({name, gpu, vectorBytes(chunks)});
+    // Held counts the slots of chunks still waiting for the frame fences too;
+    // refused are double takes / double frees, which must stay 0.
+    std::snprintf(name, sizeof(name),
+                  "Terrain mega buffers (%zu chunks in slots, %u of %u slots held, %u free, %u refused)", inSlots,
+                  static_cast<unsigned>(megaSlots_->heldCount()), static_cast<unsigned>(kMegaSlots),
+                  static_cast<unsigned>(megaSlots_->freeCount()), static_cast<unsigned>(megaSlots_->refusals()));
+    out.push_back({name, allocationBytes(alloc, megaVBAlloc_) + allocationBytes(alloc, megaIBAlloc_), 0});
     std::snprintf(name, sizeof(name), "Terrain textures (%zu)", textureCache.size());
     out.push_back({name, static_cast<uint64_t>(textureCacheBytes_), 0});
 }

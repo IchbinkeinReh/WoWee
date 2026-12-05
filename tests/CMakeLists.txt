@@ -4133,6 +4133,13 @@ wowee_add_test(test_wdl_loader
 wowee_add_test(test_terrain_stream_set
     SOURCES test_terrain_stream_set.cpp)
 
+# ── test_terrain_mega_slots ─────────────────────────────────
+# The terrain mega buffers' fixed slots (rendering/terrain_mega_slots.hpp)
+# through a long multi-zone flight: no slot ever reaches two live chunks, none
+# is reused while a frame in flight may still read it.
+wowee_add_test(test_terrain_mega_slots
+    SOURCES test_terrain_mega_slots.cpp)
+
 # ── test_horizon_coverage ───────────────────────────────────
 # The ground's far-clip cube and the .wdl horizon together cover the view out
 # to the far clip at any field of view, turn and pitch (pipeline::wdl::tileDraw).
