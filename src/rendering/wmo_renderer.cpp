@@ -3451,6 +3451,8 @@ void WMORenderer::GroupResources::buildCollisionGrid() {
     if (collisionVertices.empty() || collisionIndices.size() < 3) {
         gridCellsX = 0;
         gridCellsY = 0;
+        cellFloorTriangles.clear();
+        cellWallTriangles.clear();
         return;
     }
 
@@ -3466,9 +3468,8 @@ void WMORenderer::GroupResources::buildCollisionGrid() {
     if (gridCellsY > 64) gridCellsY = 64;
 
     size_t totalCells = static_cast<size_t>(gridCellsX) * static_cast<size_t>(gridCellsY);
-    cellTriangles.resize(totalCells);
-    cellFloorTriangles.resize(totalCells);
-    cellWallTriangles.resize(totalCells);
+    cellFloorTriangles.begin(totalCells);
+    cellWallTriangles.begin(totalCells);
 
     size_t numTriangles = collisionIndices.size() / 3;
     triBounds.resize(numTriangles);
@@ -3483,13 +3484,13 @@ void WMORenderer::GroupResources::buildCollisionGrid() {
     // final size. Filled by push_back alone, the three arrays of up to 4096
     // cells grew a reallocation at a time, and that was most of what
     // finalizing a building cost the loading screen - half a second of
-    // Dalaran's entry. The cells hold the same triangles in the same order.
+    // Dalaran's entry. The cells hold the same triangles in the same order,
+    // now in one array per kind (CollisionCellLists).
     struct TriCells {
         int x0, y0, x1, y1;
         bool floor;
     };
     std::vector<TriCells> triCells(numTriangles);
-    std::vector<uint32_t> countAll(totalCells, 0), countFloor(totalCells, 0);
     for (size_t t = 0; t < numTriangles; ++t) {
         const size_t i = t * 3;
         const glm::vec3& v0 = collisionVertices[collisionIndices[i]];
@@ -3526,32 +3527,27 @@ void WMORenderer::GroupResources::buildCollisionGrid() {
         c.y0 = std::max(0, static_cast<int>((triMinY - gridOrigin.y) * invCellH));
         c.x1 = std::min(gridCellsX - 1, static_cast<int>((triMaxX - gridOrigin.x) * invCellW));
         c.y1 = std::min(gridCellsY - 1, static_cast<int>((triMaxY - gridOrigin.y) * invCellH));
+        CollisionCellLists& lists = c.floor ? cellFloorTriangles : cellWallTriangles;
         for (int cy = c.y0; cy <= c.y1; ++cy) {
             for (int cx = c.x0; cx <= c.x1; ++cx) {
-                const int cellIdx = cy * gridCellsX + cx;
-                ++countAll[cellIdx];
-                if (c.floor) ++countFloor[cellIdx];
+                lists.count(static_cast<size_t>(cy * gridCellsX + cx));
             }
         }
     }
-    for (size_t cell = 0; cell < totalCells; ++cell) {
-        if (countAll[cell] == 0) continue;
-        cellTriangles[cell].reserve(countAll[cell]);
-        if (countFloor[cell] != 0) cellFloorTriangles[cell].reserve(countFloor[cell]);
-        if (countAll[cell] != countFloor[cell]) cellWallTriangles[cell].reserve(countAll[cell] - countFloor[cell]);
-    }
+    cellFloorTriangles.allocate();
+    cellWallTriangles.allocate();
     for (size_t t = 0; t < numTriangles; ++t) {
         const TriCells& c = triCells[t];
         const uint32_t triIdx = static_cast<uint32_t>(t * 3);
+        CollisionCellLists& lists = c.floor ? cellFloorTriangles : cellWallTriangles;
         for (int cy = c.y0; cy <= c.y1; ++cy) {
             for (int cx = c.x0; cx <= c.x1; ++cx) {
-                const int cellIdx = cy * gridCellsX + cx;
-                cellTriangles[cellIdx].push_back(triIdx);
-                if (c.floor) cellFloorTriangles[cellIdx].push_back(triIdx);
-                else cellWallTriangles[cellIdx].push_back(triIdx);
+                lists.add(static_cast<size_t>(cy * gridCellsX + cx), triIdx);
             }
         }
     }
+    cellFloorTriangles.end();
+    cellWallTriangles.end();
 }
 /// The triangles of one cell array that a query box reaches.
 ///
@@ -3566,11 +3562,22 @@ void WMORenderer::GroupResources::buildCollisionGrid() {
 /// then reports an even number of crossings where there was one surface, which
 /// is how a solid wall reads as empty air.
 void WMORenderer::GroupResources::gatherCellTriangles(
-        const std::vector<std::vector<uint32_t>>& cells,
+        CellKind kind,
         float minX, float minY, float maxX, float maxY,
         std::vector<uint32_t>& out) const {
     out.clear();
-    if (gridCellsX == 0 || gridCellsY == 0 || cells.empty()) return;
+    if (gridCellsX == 0 || gridCellsY == 0 || cellFloorTriangles.cellCount() == 0) return;
+    // One cell's list of the kind asked for, in triangle order: both kinds
+    // merged for All, which is the one list a cell used to keep.
+    const auto visitCell = [&](size_t cell, auto&& visit) {
+        if (kind == CellKind::Floor) {
+            for (uint32_t tri : cellFloorTriangles.cell(cell)) visit(tri);
+        } else if (kind == CellKind::Wall) {
+            for (uint32_t tri : cellWallTriangles.cell(cell)) visit(tri);
+        } else {
+            forEachMerged(cellFloorTriangles.cell(cell), cellWallTriangles.cell(cell), visit);
+        }
+    };
 
     const auto range = cellRangeCovering(
         gridCellsX, gridCellsY,
@@ -3587,21 +3594,20 @@ void WMORenderer::GroupResources::gatherCellTriangles(
     if (multiCell && !triVisited.empty()) {
         for (int cy = range->minY; cy <= range->maxY; ++cy) {
             for (int cx = range->minX; cx <= range->maxX; ++cx) {
-                for (uint32_t tri : cells[cy * gridCellsX + cx]) {
+                visitCell(static_cast<size_t>(cy * gridCellsX + cx), [&](uint32_t tri) {
                     const uint32_t index = tri / 3;
                     if (!triVisited[index]) {
                         triVisited[index] = 1;
                         out.push_back(tri);
                     }
-                }
+                });
             }
         }
         for (uint32_t tri : out) triVisited[tri / 3] = 0;
     } else {
         for (int cy = range->minY; cy <= range->maxY; ++cy) {
             for (int cx = range->minX; cx <= range->maxX; ++cx) {
-                const auto& cell = cells[cy * gridCellsX + cx];
-                out.insert(out.end(), cell.begin(), cell.end());
+                visitCell(static_cast<size_t>(cy * gridCellsX + cx), [&](uint32_t tri) { out.push_back(tri); });
             }
         }
     }
@@ -3610,19 +3616,19 @@ void WMORenderer::GroupResources::gatherCellTriangles(
 void WMORenderer::GroupResources::getTrianglesInRange(
         float minX, float minY, float maxX, float maxY,
         std::vector<uint32_t>& out) const {
-    gatherCellTriangles(cellTriangles, minX, minY, maxX, maxY, out);
+    gatherCellTriangles(CellKind::All, minX, minY, maxX, maxY, out);
 }
 
 void WMORenderer::GroupResources::getFloorTrianglesInRange(
         float minX, float minY, float maxX, float maxY,
         std::vector<uint32_t>& out) const {
-    gatherCellTriangles(cellFloorTriangles, minX, minY, maxX, maxY, out);
+    gatherCellTriangles(CellKind::Floor, minX, minY, maxX, maxY, out);
 }
 
 void WMORenderer::GroupResources::getWallTrianglesInRange(
         float minX, float minY, float maxX, float maxY,
         std::vector<uint32_t>& out) const {
-    gatherCellTriangles(cellWallTriangles, minX, minY, maxX, maxY, out);
+    gatherCellTriangles(CellKind::Wall, minX, minY, maxX, maxY, out);
 }
 
 void WMORenderer::gatherBlobShadowGround(const glm::vec3& boxMin, const glm::vec3& boxMax,
@@ -5929,11 +5935,7 @@ void WMORenderer::memoryReport(std::vector<MemoryEntry>& out) const {
                          vectorBytes(g.collisionColors) + vectorBytes(g.triBounds) +
                          vectorBytes(g.triNormals) + vectorBytes(g.triMopyFlags) +
                          vectorBytes(g.triMaterials) + vectorBytes(g.triVisited) +
-                         vectorBytes(g.cellTriangles) + vectorBytes(g.cellFloorTriangles) +
-                         vectorBytes(g.cellWallTriangles);
-            for (const auto& c : g.cellTriangles) collision += vectorBytes(c);
-            for (const auto& c : g.cellFloorTriangles) collision += vectorBytes(c);
-            for (const auto& c : g.cellWallTriangles) collision += vectorBytes(c);
+                         g.cellFloorTriangles.bytes() + g.cellWallTriangles.bytes();
         }
     }
     uint64_t inst = vectorBytes(instances);

@@ -7,6 +7,7 @@
 #include "rendering/liquid_place.hpp"
 #include "rendering/minimap_indoor.hpp"
 #include "rendering/wmo_portal_walk.hpp"
+#include "rendering/collision_cell_lists.hpp"
 #include "rendering/collision_geometry.hpp"
 #include "rendering/collision_facets.hpp"
 #include "rendering/vk_shader.hpp"
@@ -851,12 +852,12 @@ private:
         int gridCellsX = 0;
         int gridCellsY = 0;
         glm::vec2 gridOrigin;  // XY of bounding box min
-        // cellTriangles[cellY * gridCellsX + cellX] = list of triangle start indices
-        std::vector<std::vector<uint32_t>> cellTriangles;
-
-        // Pre-classified triangle lists per cell (built at load time)
-        std::vector<std::vector<uint32_t>> cellFloorTriangles;  // abs(normal.z) >= 0.35
-        std::vector<std::vector<uint32_t>> cellWallTriangles;   // abs(normal.z) < 0.35
+        // Pre-classified triangle lists per cell (built at load time), cell
+        // cellY * gridCellsX + cellX, each a list of triangle start indices in
+        // triangle order. A cell's whole list is the two merged
+        // (forEachMerged), so it is not kept a third time.
+        CollisionCellLists cellFloorTriangles;  // abs(normal.z) >= 0.35
+        CollisionCellLists cellWallTriangles;   // abs(normal.z) < 0.35
 
         // Pre-computed per-triangle Z bounds for fast vertical reject
         struct TriBounds { float minZ; float maxZ; };
@@ -890,10 +891,11 @@ private:
 
 
         // Get triangle indices for a local-space XY range (for wall collision)
-        /// The triangles of one of the three cell arrays that a query box
-        /// reaches, deduplicated. The three queries below differ only in
-        /// which array they pass.
-        void gatherCellTriangles(const std::vector<std::vector<uint32_t>>& cells,
+        /// The triangles of the cell lists that a query box reaches,
+        /// deduplicated: floors, walls, or both (merged per cell into
+        /// triangle order). The three queries below differ only in which.
+        enum class CellKind : uint8_t { All, Floor, Wall };
+        void gatherCellTriangles(CellKind kind,
                                  float minX, float minY, float maxX, float maxY,
                                  std::vector<uint32_t>& out) const;
 

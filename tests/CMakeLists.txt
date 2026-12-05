@@ -4140,6 +4140,13 @@ wowee_add_test(test_terrain_stream_set
 wowee_add_test(test_terrain_mega_slots
     SOURCES test_terrain_mega_slots.cpp)
 
+# ── test_collision_cell_lists ───────────────────────────────
+# A building group's collision cells in one array each
+# (rendering/collision_cell_lists.hpp): the same triangles in the same order
+# per cell, floors and walls merged back into the one list.
+wowee_add_test(test_collision_cell_lists
+    SOURCES test_collision_cell_lists.cpp)
+
 # ── test_horizon_coverage ───────────────────────────────────
 # The ground's far-clip cube and the .wdl horizon together cover the view out
 # to the far clip at any field of view, turn and pitch (pipeline::wdl::tileDraw).
