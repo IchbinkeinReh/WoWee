@@ -3298,11 +3298,15 @@ void MovementHandler::handleNewWorld(network::Packet& packet) {
         } else if (entity->getType() == ObjectType::GAMEOBJECT && owner_.gameObjectDespawnCallbackRef()) {
             owner_.gameObjectDespawnCallbackRef()(guid);
         }
+        if (entity->getType() == ObjectType::PLAYER) {
+            if (auto* inv = owner_.getInventoryHandler()) inv->forgetPlayerHideBits(guid);
+        }
     }
     owner_.otherPlayerVisibleItemEntriesRef().clear();
     owner_.otherPlayerVisibleItemEnchantsRef().clear();
     owner_.otherPlayerVisibleDirtyRef().clear();
     otherPlayerMoveTimeMs_.clear();
+    otherPlayerSmoothedIntervalMs_.clear();
     if (owner_.getSpellHandler()) owner_.getSpellHandler()->clearUnitCastStates();
     owner_.unitAurasCacheRef().clear();
     owner_.clearCombatText();

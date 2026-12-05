@@ -379,6 +379,12 @@ public:
     // Other-player movement timing (for cleanup on despawn etc.)
     std::unordered_map<uint64_t, uint32_t>& otherPlayerMoveTimeMsRef() { return otherPlayerMoveTimeMs_; }
     std::unordered_map<uint64_t, float>& otherPlayerSmoothedIntervalMsRef() { return otherPlayerSmoothedIntervalMs_; }
+    /// A unit that left the world: its last movement time and smoothed
+    /// packet interval go with it (both are filled for every moving unit).
+    void forgetMover(uint64_t guid) {
+        otherPlayerMoveTimeMs_.erase(guid);
+        otherPlayerSmoothedIntervalMs_.erase(guid);
+    }
 
     // Methods also called from GameHandler's registerOpcodeHandlers
     void splineMoveFlags(uint64_t guid, Opcode opcode, uint32_t set, uint32_t mask);

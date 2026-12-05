@@ -327,6 +327,9 @@ public:
     /// The sale mirror, in the order the sales happened.  What the interface
     /// sees is buybackRowCount / buybackRow.
     const std::deque<BuybackItem>& getBuybackItems() const { return buybackItems_; }
+    /// A player who left the world: its helm / cloak switches go with it, as
+    /// its visible items do (the next create brings PLAYER_FLAGS again).
+    void forgetPlayerHideBits(uint64_t guid) { otherPlayerHideBits_.erase(guid); }
     /// What taking a ring slot back costs, straight out of the player fields.
     ///
     /// The realm sets this, not the item's record: 0x00584b00 reads

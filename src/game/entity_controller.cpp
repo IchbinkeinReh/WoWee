@@ -46,6 +46,18 @@ namespace game {
 
 namespace {
 
+/// What the handlers keep per unit that has no other end: a unit's last
+/// movement time and smoothed packet interval (MovementHandler, filled for
+/// every moving unit) and a player's helm / cloak switches (InventoryHandler).
+/// Let go as the unit leaves the world, out of range or destroyed.
+void forgetUnitState(GameHandler& owner, const Entity& entity, uint64_t guid) {
+    if (!entity.isUnit()) return;
+    if (auto* movement = owner.getMovementHandler()) movement->forgetMover(guid);
+    if (entity.getType() == ObjectType::PLAYER) {
+        if (auto* inv = owner.getInventoryHandler()) inv->forgetPlayerHideBits(guid);
+    }
+}
+
 /// The player's PLAYER_FLAGS as last seen, for the PvP flag's change - the
 /// one change 0x006e0fd0 speaks about. Taken from the create block without a
 /// word, so logging in flagged says nothing.
@@ -267,6 +279,7 @@ void EntityController::processOutOfRangeObjects(const std::vector<uint64_t>& gui
         if (entity->isUnit() && owner_.getSpellHandler()) owner_.getSpellHandler()->unitLeftWorld(guid);
         // The player object's teardown (0x006e6020) whether or not a renderer listens.
         if (entity->getType() == ObjectType::PLAYER) owner_.playerLeftSight(guid);
+        forgetUnitState(owner_, *entity, guid);
         // Trigger despawn callbacks before removing entity
         if (entity->getType() == ObjectType::UNIT && owner_.creatureDespawnCallbackRef()) {
             owner_.creatureDespawnCallbackRef()(guid);
@@ -4946,6 +4959,7 @@ void EntityController::handleDestroyObject(network::Packet& packet) {
         if (entity && entity->isUnit() && owner_.getSpellHandler())
             owner_.getSpellHandler()->unitLeftWorld(data.guid);
         if (entity && entity->getType() == ObjectType::PLAYER) owner_.playerLeftSight(data.guid);   // 0x006e6020
+        if (entity) forgetUnitState(owner_, *entity, data.guid);
         if (entity) {
             if (entity->getType() == ObjectType::UNIT && owner_.creatureDespawnCallbackRef()) {
                 owner_.creatureDespawnCallbackRef()(data.guid);
