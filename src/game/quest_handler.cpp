@@ -2874,6 +2874,13 @@ void QuestHandler::handleNpcTextUpdate(network::Packet& packet) {
 }
 
 void QuestHandler::showGossipWithText() {
+    // 0x0058ac30, once the text is cached: with no player object or no object
+    // for the gossip's guid (0x004d4db0(DAT_00c016f0, 1)) it returns there -
+    // no text chosen, no GOSSIP_SHOW, the gossip left as the message set it.
+    if (!owner_.getEntityManager().getEntity(owner_.getPlayerGuid()) ||
+        !owner_.getEntityManager().getEntity(currentGossip_.npcGuid)) {
+        return;
+    }
     if (chooseGossipText()) {
         if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("GOSSIP_SHOW", {});
         return;

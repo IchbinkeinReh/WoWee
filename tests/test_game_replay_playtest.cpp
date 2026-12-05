@@ -7215,6 +7215,9 @@ TEST_CASE("creature, object, quest, npc and page answers are kept between runs",
         const auto* quest = s.handler().questCacheRecord(kQuest);
         REQUIRE(quest != nullptr);
         CHECK(quest->title == "Die Probe");
+        // The one spoken to is there: 0x0058ac30 shows nothing for an absent object.
+        s.receive(UpdateObject().create(kSomeGuid, wowee::game::ObjectType::UNIT,
+                                        {{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}}, false));
         wowee::network::Packet gossip(wowee::game::wireOpcode(Opcode::SMSG_GOSSIP_MESSAGE));
         gossip.writeUInt64(kSomeGuid);
         for (uint32_t v : {0u, kText, 0u, 0u}) gossip.writeUInt32(v);
@@ -7422,6 +7425,17 @@ TEST_CASE("the gossip text outlives its window, and a missing one shows none", "
         return gossip;
     };
 
+    // The giver absent: 0x0058ac30 returns before choosing a text - no
+    // GOSSIP_SHOW, nothing written, the gossip not let go either.
+    s.receive(gossipWith(kText));
+    CHECK(count("GOSSIP_SHOW") == 0);
+    CHECK(count("GOSSIP_CLOSED") == 0);
+    CHECK(s.handler().gossipText().empty());
+    s.handler().closeGossip();
+    events.clear();
+
+    s.receive(UpdateObject().create(kGiver, wowee::game::ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}}, false));
     s.receive(gossipWith(kText));
     CHECK(count("GOSSIP_SHOW") == 1);
     CHECK(s.handler().gossipText() == "Seid gegruesst.");
