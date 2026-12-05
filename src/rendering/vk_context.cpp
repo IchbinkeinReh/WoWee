@@ -4275,16 +4275,12 @@ void VkContext::endUploadBatch() {
         return;
     }
 
-    // Raw staging counts too. Checking only the allocator's list meant a batch
-    // holding nothing but ImGui texture uploads looked empty, so the command
-    // buffer holding every one of those copies was thrown away unsubmitted and
-    // the images stayed blank.
-    if (batchStagingBuffers_.empty() && batchRawStaging_.empty()) {
-        // No GPU copies were recorded - skip the submit entirely.
-        vkEndCommandBuffer(batchCmd_);
-        destroyBatchPool();
-        return;
-    }
+    // Submitted whenever something recorded into it, staging or not. A batch
+    // with no staging on its lists used to count as empty and was thrown away
+    // unsubmitted - twice that dropped real copies (ImGui's raw staging, then
+    // uploadIntoBuffer's), and it still dropped every barrier and layout
+    // transition recorded on its own. The command buffer is opened only by a
+    // recording (ensureBatchCmd), so a batch nothing wrote to never gets here.
 
     // Submit commands with a NEW fence - don't wait, let GPU work in parallel.
     vkEndCommandBuffer(batchCmd_);
@@ -4372,11 +4368,7 @@ void VkContext::endUploadBatchSync() {
         return;
     }
 
-    if (batchStagingBuffers_.empty() && batchRawStaging_.empty()) {
-        vkEndCommandBuffer(batchCmd_);
-        destroyBatchPool();
-        return;
-    }
+    // As endUploadBatch: recorded means submitted, staging or not.
 
     // Synchronous path - submit and wait on the target queue.
     //
