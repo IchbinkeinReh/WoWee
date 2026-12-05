@@ -106,7 +106,11 @@ AllocatedBuffer createBuffer(VmaAllocator allocator, VkDeviceSize size,
         allocInfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
     }
     allocInfo.pool = pool;
-    if (pool == VK_NULL_HANDLE && size >= kDedicatedBytes) {
+    // A readback buffer (GPU_TO_CPU) lives for one read - the grass cull
+    // report, the M2 geometry read when the ray tracing comes on - so it has
+    // memory of its own, given back with it: in a shared block VMA keeps the
+    // emptied block (32 MB, the first one in the host heap) for good.
+    if (pool == VK_NULL_HANDLE && (size >= kDedicatedBytes || memoryUsage == VMA_MEMORY_USAGE_GPU_TO_CPU)) {
         allocInfo.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
     }
 
