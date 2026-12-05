@@ -4838,6 +4838,36 @@ TEST_CASE("leaving the barber's chair keeps the paid style (V661)", "[replay][in
     CHECK(ch->appearanceBytes == 0x01000000u);
 }
 
+// BarberShopReset (0x0052f7d0 -> 0x0052e630), isCurrent (0x0052e790), the
+// price (0x0052eba0) and the buy (0x0052eda0) read the player's fields on
+// every call: a style the realm sets while the player still sits is the one
+// Reset goes back to - not the hair worn when the chair opened.
+TEST_CASE("the barber measures against the hair worn now, not at sitting down", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    auto& gh = s.handler();
+    wowee::game::GameHandlerTestAccess::setCharacter(gh, "A", "Locki", Session::kPlayerGuid + 1);
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_BYTES, 0x000F0000},
+                                                           {UF::PLAYER_BYTES_2, 0x00000002}}));
+    wowee::network::Packet stand(wowee::game::wireOpcode(Opcode::SMSG_STANDSTATE_UPDATE));
+    stand.writeUInt8(5);
+    s.receive(wowee::network::Packet(wowee::game::wireOpcode(Opcode::SMSG_ENABLE_BARBER_SHOP)));
+    s.receive(stand);
+    REQUIRE(gh.isBarberShopOpen());
+    wowee::ui::WindowManager wm;
+    (void)wm.barberSelection(gh);   // the chair opens on 0x000F0000 / facial 2
+    // The realm's new bytes while the player still sits (shop stays open).
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_BYTES, 0x01030000},
+                                                           {UF::PLAYER_BYTES_2, 0x00000004}}));
+    REQUIRE(gh.isBarberShopOpen());
+    wm.barberResetSelections(gh);
+    const auto* ch = gh.getActiveCharacter();
+    REQUIRE(ch != nullptr);
+    CHECK(ch->appearanceBytes == 0x01030000u);
+    CHECK(ch->facialFeatures == 4);
+    CHECK(wm.barberTotalCostCopper(gh) == 0);
+}
+
 // 0x006e2b30: sitting (any stand state but 0) closes and releases a loot as
 // moving does (0x0071b6b0 -> 0x00523640(1,1,0)) - an item's loot stays - and
 // stops an auto attack (0x0071af90 -> 0x006e1660); standing up does neither.

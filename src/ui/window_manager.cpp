@@ -133,7 +133,28 @@ void WindowManager::ensureBarberState(game::GameHandler& gameHandler) {
         barberInitialized_ = false;
         return;
     }
-    if (barberInitialized_) return;
+    if (barberInitialized_) {
+        // 12340 measures every answer against the player's fields as they are
+        // now, not as they were when the chair opened: isCurrent (0x0052e790),
+        // the price (0x0052eba0), the buy (0x0052eda0) and BarberShopReset
+        // (0x0052f7d0, then 0x0052e630) all read player +0x1008 on each call.
+        // A style the realm sets while the player still sits (the shop stays
+        // open, 0x0052e5b0) is the one worn from then on: no price, 'current',
+        // and what Reset goes back to. The selectors stay where they are.
+        uint32_t wornBytes = barberOrigAppearanceBytes_;
+        uint8_t wornFacial = barberOrigFacialHair_;
+        if (gameHandler.getPlayerAppearanceFromFields(wornBytes, wornFacial) &&
+            (wornBytes != barberOrigAppearanceBytes_ || wornFacial != barberOrigFacialHair_)) {
+            barberOrigAppearanceBytes_ = wornBytes;
+            barberOrigSkinColor_ = static_cast<uint8_t>(wornBytes & 0xFF);
+            barberOrigHairStyle_ = static_cast<uint8_t>((wornBytes >> 16) & 0xFF);
+            barberOrigHairColor_ = static_cast<uint8_t>((wornBytes >> 24) & 0xFF);
+            barberOrigFacialHair_ = wornFacial;
+            // The 'keep the skin' entry stands for the skin worn now.
+            if (!barberSkinStyles_.empty()) barberSkinStyles_.front().appearanceId = barberOrigSkinColor_;
+        }
+        return;
+    }
     const auto* ch = gameHandler.getActiveCharacter();
     if (!ch) return;
 
