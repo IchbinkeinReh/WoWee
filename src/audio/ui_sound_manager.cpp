@@ -342,6 +342,27 @@ bool UiSoundManager::playFile(const std::string& path) {
     return AudioEngine::instance().playSound2D(cached->second.data, 1.0f, 1.0f);
 }
 
+UiSoundManager::KeptSounds UiSoundManager::keptSounds() const {
+    KeptSounds kept;
+    const auto add = [&kept](const UISample& s) {
+        if (s.data.capacity() == 0) return;
+        ++kept.count;
+        kept.bytes += s.data.capacity();
+    };
+    for (const auto* library :
+         {&bagOpenSounds_, &bagCloseSounds_, &questLogOpenSounds_, &questLogCloseSounds_,
+          &characterSheetOpenSounds_, &characterSheetCloseSounds_, &auctionOpenSounds_, &auctionCloseSounds_,
+          &guildBankOpenSounds_, &guildBankCloseSounds_, &buttonClickSounds_, &menuButtonSounds_,
+          &questActivateSounds_, &questCompleteSounds_, &questFailedSounds_, &questUpdateSounds_,
+          &lootCoinSmallSounds_, &pickupBookSounds_, &levelUpSounds_, &errorSounds_, &selectTargetSounds_,
+          &deselectTargetSounds_, &whisperSounds_, &minimapPingSounds_}) {
+        for (const UISample& s : *library) add(s);
+    }
+    for (const auto& [id, s] : idSamples_) add(s);
+    for (const auto& [path, s] : namedSamples_) add(s);
+    return kept;
+}
+
 void UiSoundManager::playSound(const std::vector<UISample>& library) {
     if (!initialized_ || library.empty() || !library[0].loaded) return;
     ensureSoundEntriesLoaded();

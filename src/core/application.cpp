@@ -4833,6 +4833,18 @@ std::vector<rendering::MemoryEntry> Application::memoryExtras(bool collectLuaFir
             std::snprintf(name, sizeof(name), "Music files kept (%zu)", music->cachedMusicCount());
             extra.push_back({name, 0, music->cachedMusicBytes()});
         }
+        // The sound files themselves, kept beside their decoded copies.
+        if (const auto* ui = audioCoordinator_->getUiSoundManager()) {
+            const auto kept = ui->keptSounds();
+            std::snprintf(name, sizeof(name), "Interface sound files kept (%zu)", kept.count);
+            extra.push_back({name, 0, kept.bytes});
+        }
+    }
+    if (renderer) {
+        if (const auto* visuals = renderer->getSpellVisualSystem()) {
+            std::snprintf(name, sizeof(name), "Spell sound files kept (%zu)", visuals->keptSoundCount());
+            extra.push_back({name, 0, visuals->keptSoundBytes()});
+        }
     }
     if (entitySpawner_) entitySpawner_->memoryReport(extra);
     // The game's caches: query answers, WDB records, names, DBC lookups.

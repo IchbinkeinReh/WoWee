@@ -55,6 +55,15 @@ public:
     /// by path.
     bool playFile(const std::string& path);
 
+    /// /mem: the sound files this manager keeps (its libraries and the samples
+    /// loaded on demand, which are never let go): how many hold a file, and
+    /// the bytes of their file buffers.
+    struct KeptSounds {
+        size_t count = 0;
+        uint64_t bytes = 0;
+    };
+    [[nodiscard]] KeptSounds keptSounds() const;
+
     // Volume control
     void setVolumeScale(float scale);
     [[nodiscard]] float getVolumeScale() const { return volumeScale_; }

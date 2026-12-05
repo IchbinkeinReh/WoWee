@@ -75,6 +75,10 @@ public:
     /// through 0x008006c0) play one on a unit.
     /// A SoundEntries row's sound once at a place, as a kit's without a unit.
     void playSoundEntry(uint32_t soundId, const glm::vec3& worldPosition);
+    /// /mem: the SoundEntries rows whose file a spell's sound has read and
+    /// keeps (never let go), and the bytes of those files.
+    [[nodiscard]] size_t keptSoundCount() const;
+    [[nodiscard]] uint64_t keptSoundBytes() const;
     void playKit(uint32_t kitId, spell_kit::KitType type, const glm::vec3& worldPosition, uint32_t renderInstanceId);
     /// One SpellVisualEffectName model on a unit's attachment, played once as
     /// a kit's impact model is (0x006f94c0 with 0x00744870) - a blood spurt.

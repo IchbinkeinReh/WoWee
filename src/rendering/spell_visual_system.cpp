@@ -1528,6 +1528,21 @@ const spell_missile::SpellMissileRow* SpellVisualSystem::spellMissileRow(uint32_
     return it != spellMissileRows_.end() ? &it->second : nullptr;
 }
 
+size_t SpellVisualSystem::keptSoundCount() const {
+    size_t n = 0;
+    for (const auto& [id, sound] : soundEntries_) n += sound.data.empty() ? 0u : 1u;
+    return n;
+}
+
+uint64_t SpellVisualSystem::keptSoundBytes() const {
+    uint64_t bytes = 0;
+    for (const auto& [id, sound] : soundEntries_) bytes += sound.data.capacity();
+    // Each row's node, a file or not (rows without one are remembered too).
+    bytes += uint64_t(soundEntries_.size()) * (sizeof(std::pair<const uint32_t, LoadedSound>) + 2u * sizeof(void*)) +
+             uint64_t(soundEntries_.bucket_count()) * sizeof(void*);
+    return bytes;
+}
+
 // A SoundEntries row as a spell's sounds play it: the row's file at its
 // VolumeFloat, with the reach and the Flags its play is held to (the loop bit and
 // the pitch and volume swings, audio/sound_entry.hpp). Null when it has none this
