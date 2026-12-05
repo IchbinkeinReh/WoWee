@@ -667,6 +667,13 @@ public:
         out.clear();
         out.swap(changedBounds_);
     }
+    /// The same boxes, kept apart for the ray traced lights' storey cache
+    /// (Renderer::recordRtLighting): it forgets only the lights inside them
+    /// rather than every light at each instance added or removed anywhere.
+    void takeStoreyChangedBounds(std::vector<std::pair<glm::vec3, glm::vec3>>& out) {
+        out.clear();
+        out.swap(storeyChangedBounds_);
+    }
 
     /**
      * Raycast against WMO bounding boxes for camera collision
@@ -1403,12 +1410,19 @@ private:
     uint64_t instanceGeneration_ = 0;
     /// See takeChangedBounds; held to a bound when nobody takes them.
     std::vector<std::pair<glm::vec3, glm::vec3>> changedBounds_;
-    void noteChangedBounds(const glm::vec3& lo, const glm::vec3& hi) {
-        if (changedBounds_.size() >= 1024) {
-            changedBounds_.assign(1, {glm::vec3(-1e9f), glm::vec3(1e9f)});
+    /// The same boxes for takeStoreyChangedBounds (its own taker).
+    std::vector<std::pair<glm::vec3, glm::vec3>> storeyChangedBounds_;
+    static void appendChangedBounds(std::vector<std::pair<glm::vec3, glm::vec3>>& list,
+                                    const glm::vec3& lo, const glm::vec3& hi) {
+        if (list.size() >= 1024) {
+            list.assign(1, {glm::vec3(-1e9f), glm::vec3(1e9f)});
             return;
         }
-        changedBounds_.emplace_back(lo, hi);
+        list.emplace_back(lo, hi);
+    }
+    void noteChangedBounds(const glm::vec3& lo, const glm::vec3& hi) {
+        appendChangedBounds(changedBounds_, lo, hi);
+        appendChangedBounds(storeyChangedBounds_, lo, hi);
     }
 
     // Collision query profiling - atomic because getFloorHeight is dispatched

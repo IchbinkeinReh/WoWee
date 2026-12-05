@@ -7698,15 +7698,34 @@ void Renderer::recordRtLighting() {
                   });
         // A building's light shades the baked colours of its own storey only
         // (rt_light_storey.hpp): found once per place, a quarter yard apart,
-        // and again when the buildings change. WOWEE_RT_LIGHT_STOREY=0: every
-        // storey, as before, to compare.
+        // and again when a building is added or removed over it. Only there:
+        // forgetting every light at any instance added or removed anywhere (a
+        // transport coming back into range across the map) searched all the
+        // lights in view again in one frame - 1.3-1.5 s with Dalaran's city in
+        // view (T647). WOWEE_RT_LIGHT_STOREY=0: every storey, as before, to
+        // compare.
         static const bool storeys = core::envFlagEnabled("WOWEE_RT_LIGHT_STOREY", true);
         if (wmoRenderer && storeys) {
-            static std::unordered_map<uint64_t, std::optional<rt_light_storey::Storey>> storeyCache;
+            struct StoreyEntry {
+                glm::vec3 position;
+                std::optional<rt_light_storey::Storey> storey;
+            };
+            static std::unordered_map<uint64_t, StoreyEntry> storeyCache;
             static uint64_t storeyGeneration = ~uint64_t{0};
-            if (storeyGeneration != wmoRenderer->instanceGeneration() || storeyCache.size() > 8192) {
-                storeyCache.clear();
+            static std::vector<std::pair<glm::vec3, glm::vec3>> storeyChanges;
+            if (storeyCache.size() > 8192) storeyCache.clear();
+            if (storeyGeneration != wmoRenderer->instanceGeneration()) {
                 storeyGeneration = wmoRenderer->instanceGeneration();
+                wmoRenderer->takeStoreyChangedBounds(storeyChanges);
+                // lightStorey asks only the buildings whose box holds the
+                // light; a yard of slack for the box's own rounding.
+                for (auto it = storeyCache.begin(); it != storeyCache.end();) {
+                    if (rt_light_storey::inAnyBox(it->second.position, storeyChanges, 1.0f)) {
+                        it = storeyCache.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
             }
             for (rt_lights::PointLight& l : lightScratch) {
                 if (!l.baked) continue;
@@ -7714,11 +7733,13 @@ void Renderer::recordRtLighting() {
                 const uint64_t key = (uint64_t(uint32_t(q.x) & 0x1FFFFFu) << 42) |
                                      (uint64_t(uint32_t(q.y) & 0x1FFFFFu) << 21) | uint64_t(uint32_t(q.z) & 0x1FFFFFu);
                 auto it = storeyCache.find(key);
-                if (it == storeyCache.end()) it = storeyCache.emplace(key, wmoRenderer->lightStorey(l.position)).first;
-                if (!it->second) continue;
+                if (it == storeyCache.end()) {
+                    it = storeyCache.emplace(key, StoreyEntry{l.position, wmoRenderer->lightStorey(l.position)}).first;
+                }
+                if (!it->second.storey) continue;
                 l.hasStorey = true;
-                l.storeyFloor = it->second->floorZ;
-                l.storeyCeiling = it->second->ceilingZ;
+                l.storeyFloor = it->second.storey->floorZ;
+                l.storeyCeiling = it->second.storey->ceilingZ;
             }
         }
         rtLighting_->setPointLights(lightScratch);

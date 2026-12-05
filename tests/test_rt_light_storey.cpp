@@ -197,3 +197,36 @@ TEST_CASE("The vertical through a light meets each floor and ceiling once", "[rt
     for (float u : ups) upward += u > 0.0f ? 1 : 0;
     CHECK(upward == 3);  // the two floors and the roof's top
 }
+
+TEST_CASE("A storey from one walk is floorBelow's floor and ceilingAbove's ceiling", "[rt_light_storey]") {
+    const Inn inn;
+    // Hall, under the hall's ceiling, upstairs, on a floor, outside, under
+    // the roof's top, above everything.
+    const std::vector<glm::vec3> points{{0.06f, -6.14f, 2.14f}, {-9.13f, -1.13f, 4.48f},
+                                        {-8.24f, -3.81f, 13.06f}, {0.0f, 0.0f, 0.43f},
+                                        {40.0f, 0.0f, 3.0f},      {1.0f, 3.0f, 16.0f},
+                                        {1.0f, 3.0f, 30.0f},      {0.0f, 50.0f, 3.0f}};
+    for (const glm::vec3& p : points) {
+        const auto s = storeyAt(p, inn.groups);
+        const auto f = floorBelow(p, inn.groups);
+        const auto c = ceilingAbove(p, inn.groups);
+        REQUIRE(s.has_value() == f.has_value());
+        if (!s) continue;
+        CHECK(s->floorZ == *f);
+        if (c) {
+            CHECK(s->ceilingZ == *c);
+        } else {
+            CHECK(std::isinf(s->ceilingZ));
+        }
+    }
+}
+
+TEST_CASE("A building added or removed forgets the storeys inside its box only", "[rt_light_storey]") {
+    const std::vector<std::pair<glm::vec3, glm::vec3>> boxes{{{0.0f, 0.0f, 0.0f}, {10.0f, 10.0f, 10.0f}}};
+    CHECK(inAnyBox({5.0f, 5.0f, 5.0f}, boxes, 0.0f));
+    CHECK(inAnyBox({0.0f, 10.0f, 0.0f}, boxes, 0.0f));
+    CHECK_FALSE(inAnyBox({10.5f, 5.0f, 5.0f}, boxes, 0.0f));
+    CHECK(inAnyBox({10.5f, 5.0f, 5.0f}, boxes, 1.0f));
+    CHECK_FALSE(inAnyBox({5.0f, 5.0f, -2.0f}, boxes, 1.0f));
+    CHECK_FALSE(inAnyBox({5.0f, 5.0f, 5.0f}, {}, 1.0f));
+}

@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <glm/glm.hpp>
@@ -138,12 +139,36 @@ inline std::optional<float> ceilingAbove(const glm::vec3& p, const std::vector<G
     return best;
 }
 
-/// The storey of a light at `p`: none without a floor below it.
+/// The storey of a light at `p`: none without a floor below it. The floor
+/// and the ceiling of floorBelow / ceilingAbove, from one walk over the faces
+/// rather than two (a city's groups hold tens of thousands of them).
 inline std::optional<Storey> storeyAt(const glm::vec3& p, const std::vector<GroupMesh>& groups) {
-    const auto floorZ = floorBelow(p, groups);
+    std::optional<float> floorZ;
+    std::optional<float> ceilingZ;
+    const auto visit = [&](float z, float up) {
+        if (z > p.z + kFloorAbove) {
+            if (!ceilingZ || z < *ceilingZ) ceilingZ = z;
+        }
+        if (up < kFloorMinUp || z > p.z + kFloorAbove) return;
+        if (!floorZ || z > *floorZ) floorZ = z;
+    };
+    detail::facesOnVertical(p, groups, visit);
     if (!floorZ) return std::nullopt;
-    const auto ceilingZ = ceilingAbove(p, groups);
     return Storey{*floorZ, ceilingZ ? *ceilingZ : std::numeric_limits<float>::infinity()};
+}
+
+/// Whether `p` lies in one of `boxes` (min, max), grown by `pad`: a building
+/// added or removed there may change the storey of a light at `p`
+/// (WMORenderer::lightStorey looks only at the buildings whose box holds it).
+inline bool inAnyBox(const glm::vec3& p, const std::vector<std::pair<glm::vec3, glm::vec3>>& boxes,
+                     float pad) {
+    for (const auto& b : boxes) {
+        if (p.x >= b.first.x - pad && p.y >= b.first.y - pad && p.z >= b.first.z - pad &&
+            p.x <= b.second.x + pad && p.y <= b.second.y + pad && p.z <= b.second.z + pad) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// Whether a building light of storey `storey` (none: everywhere) shades the
