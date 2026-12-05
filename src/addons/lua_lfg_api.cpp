@@ -129,6 +129,17 @@ const game::LfgDungeon* lfgDungeonById(game::GameHandler* gh, uint32_t id) {
     return nullptr;
 }
 
+/// The random-dungeon reward record SMSG_LFG_PLAYER_INFO left under a key -
+/// the entry as sent, the type in its high byte (0x00557480 / 0x005574c0 walk
+/// the records comparing record +8 with it). Null when there is none.
+const game::LfgReward* lfgRewardByEntry(game::GameHandler* gh, uint32_t entry) {
+    if (gh == nullptr) return nullptr;
+    for (const auto& r : gh->getLfgRewards()) {
+        if (r.entry == entry) return &r;
+    }
+    return nullptr;
+}
+
 /// A catalogue row's values as GetLFGDungeonInfo answers them (0x005553f0),
 /// pushed; how many, none for an id without a row.
 int pushLfgDungeonInfo(lua_State* L, game::GameHandler* gh, uint32_t id) {
@@ -918,23 +929,24 @@ void registerLfgLuaAPI(lua_State* L) {
     // raises - and it runs from the same branch of the ready dialog that draws
     // the rest, which is the branch a fresh pop opens in.
     //
-    // The server sends one money and one experience figure with the variable
-    // parts zeroed, so the totals come out right either way.
+    // 0x00557aa0: nothing at all for an id LFGDungeons has no row for; else
+    // the record keyed id | row type << 24 (0x00557480) - done, money (+0x14),
+    // var money (+0x1c), xp (+0x18), var xp (+0x20), each a signed int
+    // (fild), and the item count; without a record false and five noughts.
     {"GetLFGDungeonRewards", [](lua_State* L) -> int {
         if (!lua_isnumber(L, 1)) return luaL_error(L, "Usage: GetLFGDungeonRewards(dungeonID)");   // 0x00557aa0
         auto* gh = getGameHandler(L);
         const uint32_t dungeonId = static_cast<uint32_t>(luaL_optinteger(L, 1, 0));
-        const game::LfgReward* r = nullptr;
-        if (gh) {
-            for (const auto& e : gh->getLfgRewards()) {
-                if (e.dungeonId == dungeonId) { r = &e; break; }
-            }
-        }
+        const game::LfgDungeon* row = lfgDungeonById(gh, dungeonId);
+        if (!row) return 0;
+        const game::LfgReward* r = lfgRewardByEntry(
+            gh, (dungeonId & 0x00FFFFFFu) | (row->typeId << 24));
+        const auto asInt = [](uint32_t v) { return static_cast<double>(static_cast<int32_t>(v)); };
         lua_pushboolean(L, r && r->done ? 1 : 0);                    // doneToday
-        lua_pushnumber(L, r ? r->money : 0);                         // moneyBase
-        lua_pushnumber(L, 0);                                        // moneyVar
-        lua_pushnumber(L, r ? r->experience : 0);                    // experienceBase
-        lua_pushnumber(L, 0);                                        // experienceVar
+        lua_pushnumber(L, r ? asInt(r->money) : 0);                  // moneyBase
+        lua_pushnumber(L, r ? asInt(r->moneyVar) : 0);               // moneyVar
+        lua_pushnumber(L, r ? asInt(r->experience) : 0);             // experienceBase
+        lua_pushnumber(L, r ? asInt(r->experienceVar) : 0);          // experienceVar
         lua_pushnumber(L, r ? static_cast<double>(r->items.size()) : 0);  // numRewards
         return 6;
     }},
@@ -991,46 +1003,48 @@ void registerLfgLuaAPI(lua_State* L) {
     // GetLFGDungeonRewardLink(dungeonID, index) → the item link for a reward,
     // which shift-clicking a reward icon puts in chat. Same row
     // GetLFGDungeonRewardInfo below reads, said as a link.
+    // 0x00557d60 looks the record up as a RANDOM dungeon's whatever the id
+    // (id | 0x6000000, no LFGDungeons row asked) and answers nothing at all
+    // for no item there or one the cache does not hold.
     {"GetLFGDungeonRewardLink", [](lua_State* L) -> int {
         if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2)) return luaL_error(L, "Usage: GetLFGDungeonRewardLink(dungeonID, lootIndex)");   // 0x00557d60
         auto* gh = getGameHandler(L);
         const uint32_t dungeonId = static_cast<uint32_t>(luaL_optinteger(L, 1, 0));
         const int index = static_cast<int>(luaL_optinteger(L, 2, 0));
-        if (!gh || index < 1) return luaReturnNil(L);
-        for (const auto& e : gh->getLfgRewards()) {
-            if (e.dungeonId != dungeonId) continue;
-            if (index > static_cast<int>(e.items.size())) return luaReturnNil(L);
-            const auto& item = e.items[static_cast<size_t>(index) - 1];
-            gh->ensureItemInfo(item.itemId);
-            const auto* info = gh->getItemInfo(item.itemId);
-            if (!info || !info->valid) return luaReturnNil(L);
-            lua_pushstring(L, game::buildItemLink(item.itemId, info->quality,
-                                                  info->name, gh->getPlayerLevel()).c_str());
-            return 1;
-        }
-        return luaReturnNil(L);
+        const game::LfgReward* e = lfgRewardByEntry(gh, (dungeonId & 0x00FFFFFFu) | 0x06000000u);
+        if (!e || index < 1 || index > static_cast<int>(e->items.size())) return 0;
+        const auto& item = e->items[static_cast<size_t>(index) - 1];
+        // 0x0067ca30 with no callback: the cache is read, nothing is asked.
+        const auto* info = gh->getItemInfo(item.itemId);
+        if (!info || !info->valid) return 0;
+        lua_pushstring(L, game::buildItemLink(item.itemId, info->quality,
+                                              info->name, gh->getPlayerLevel()).c_str());
+        return 1;
     }},
+    // 0x00557be0: nothing at all for an id LFGDungeons has no row for, for a
+    // row that is neither type 6 (random) nor flagged 4 (the holiday rows),
+    // or for an index with no item in the record keyed id | row type << 24
+    // (0x005574c0).
     {"GetLFGDungeonRewardInfo", [](lua_State* L) -> int {
         auto* gh = getGameHandler(L);
         const uint32_t dungeonId = static_cast<uint32_t>(luaL_optinteger(L, 1, 0));
         const int index = static_cast<int>(luaL_optinteger(L, 2, 0));
-        if (!gh || index < 1) return luaReturnNil(L);
-        for (const auto& e : gh->getLfgRewards()) {
-            if (e.dungeonId != dungeonId) continue;
-            if (index > static_cast<int>(e.items.size())) return luaReturnNil(L);
-            const auto& item = e.items[static_cast<size_t>(index) - 1];
-            const auto* info = gh->getItemInfo(item.itemId);
-            // An item not known yet answers an empty name and is asked for;
-            // the answer that finds it raises LFG_UPDATE_RANDOM_INFO, so the
-            // reward list fills itself in (0x00557be0 with 0x00552950).
-            if (!info || !info->valid) askItemForEvent(gh, item.itemId, "LFG_UPDATE_RANDOM_INFO");
-            lua_pushstring(L, info && info->valid ? info->name.c_str() : "");
-            const std::string icon = gh->getItemIconPath(item.displayInfoId);
-            if (icon.empty()) lua_pushnil(L); else lua_pushstring(L, icon.c_str());
-            lua_pushnumber(L, item.count);
-            return 3;
-        }
-        return luaReturnNil(L);
+        const game::LfgDungeon* row = lfgDungeonById(gh, dungeonId);
+        if (!row || (row->typeId != 6 && (row->flags & 4u) == 0)) return 0;
+        const game::LfgReward* e = lfgRewardByEntry(
+            gh, (dungeonId & 0x00FFFFFFu) | (row->typeId << 24));
+        if (!e || index < 1 || index > static_cast<int>(e->items.size())) return 0;
+        const auto& item = e->items[static_cast<size_t>(index) - 1];
+        const auto* info = gh->getItemInfo(item.itemId);
+        // An item not known yet answers an empty name and is asked for;
+        // the answer that finds it raises LFG_UPDATE_RANDOM_INFO, so the
+        // reward list fills itself in (0x00557be0 with 0x00552950).
+        if (!info || !info->valid) askItemForEvent(gh, item.itemId, "LFG_UPDATE_RANDOM_INFO");
+        lua_pushstring(L, info && info->valid ? info->name.c_str() : "");
+        const std::string icon = gh->getItemIconPath(item.displayInfoId);
+        if (icon.empty()) lua_pushnil(L); else lua_pushstring(L, icon.c_str());
+        lua_pushnumber(L, item.count);
+        return 3;
     }},
     // The random dungeon the picker opens on. The first one offered that is
     // not locked, which is what "best choice" means with nothing better to

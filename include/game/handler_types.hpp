@@ -452,10 +452,13 @@ struct LfgRewardItem {
     uint32_t count = 0;
 };
 struct LfgReward {
-    uint32_t dungeonId = 0;
+    uint32_t dungeonId = 0;     // the entry's low 24 bits
+    uint32_t entry = 0;         // as sent, the type in the high byte (0x00559840 key)
     bool done = false;          // already claimed today
     uint32_t money = 0;
     uint32_t experience = 0;
+    uint32_t moneyVar = 0;      // record +0x1c (case 0x36f of 0x0055bdc0)
+    uint32_t experienceVar = 0; // record +0x20
     std::vector<LfgRewardItem> items;
 };
 

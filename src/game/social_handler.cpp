@@ -6172,10 +6172,9 @@ void SocialHandler::handleLfgJoinResult(network::Packet& packet) {
 // SMSG_LFG_PLAYER_INFO - what the random dungeons pay out, and what this
 // character is not allowed to queue for.
 //
-// The reward block has to be walked even though none of it is kept, because
-// the locks are behind it and its length depends on how many items each
-// random dungeon rewards. Skipping to the end was not an option; the whole
-// packet was being skipped instead.
+// The reward block is kept per random dungeon (the GetLFGDungeonReward*
+// calls read it) and walked whole, because the locks are behind it and its
+// length depends on how many items each random dungeon rewards.
 void SocialHandler::handleLfgPlayerInfo(network::Packet& packet) {
     if (!packet.hasRemaining(1)) { packet.skipAll(); return; }
     const uint8_t randomCount = packet.readUInt8();
@@ -6183,12 +6182,17 @@ void SocialHandler::handleLfgPlayerInfo(network::Packet& packet) {
     for (uint8_t i = 0; i < randomCount; ++i) {
         if (!packet.hasRemaining(4 + 1 + 4 * 4 + 1)) { packet.skipAll(); return; }
         LfgReward r;
-        r.dungeonId  = packet.readUInt32() & 0x00FFFFFFu;
-        r.done       = packet.readUInt8() != 0;
-        r.money      = packet.readUInt32();
-        r.experience = packet.readUInt32();
-        packet.readUInt32();          // the variable parts, which the server
-        packet.readUInt32();          // sends as zero
+        // Case 0x36f of 0x0055bdc0: the entry (type in the high byte, the
+        // record's key), done, then money, xp, var money, var xp into record
+        // +0x14 / +0x18 / +0x1c / +0x20 - all four kept, as
+        // GetLFGDungeonRewards answers them (0x00557aa0).
+        r.entry         = packet.readUInt32();
+        r.dungeonId     = r.entry & 0x00FFFFFFu;
+        r.done          = packet.readUInt8() != 0;
+        r.money         = packet.readUInt32();
+        r.experience    = packet.readUInt32();
+        r.moneyVar      = packet.readUInt32();
+        r.experienceVar = packet.readUInt32();
         const uint8_t items = packet.readUInt8();
         for (uint8_t j = 0; j < items; ++j) {
             if (!packet.hasRemaining(12)) { packet.skipAll(); return; }

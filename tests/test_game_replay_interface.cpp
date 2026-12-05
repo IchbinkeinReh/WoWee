@@ -7055,11 +7055,59 @@ TEST_CASE("the dungeon reward carries the strangers' share (0x00557e40)", "[repl
     CHECK(ui.is("select(7, GetLFGCompletionReward()) == 20"));
     CHECK(ui.is("select(8, GetLFGCompletionReward()) == 2"));
     CHECK(ui.is("select(9, GetLFGCompletionReward()) == 0"));
+    // Past the reward list: nothing at all (0x00557f70).
+    CHECK(ui.is("select('#', GetLFGCompletionRewardItem(1)) == 0"));
     // T607: the group size is MapDifficulty.dbc's for the row's map and
     // difficulty (0x005553f0 -> 0x00634950); with no such row, nil - not a
     // size made up from the type.
     CHECK(ui.is("select('#', GetLFGDungeonInfo(205)) == 14"));
     CHECK(ui.is("(select(12, GetLFGDungeonInfo(205))) == nil"));
+}
+
+// The random dungeons' rewards from SMSG_LFG_PLAYER_INFO (case 0x36f of
+// 0x0055bdc0: money, xp, var money, var xp) as GetLFGDungeonRewards answers
+// them (0x00557aa0: nothing without an LFGDungeons row; record keyed id |
+// row type << 24) and GetLFGDungeonRewardInfo / Link (0x00557be0 only for a
+// type 6 or flag 4 row, 0x00557d60 keyed id | 0x6000000; nothing for an
+// index without an item).
+TEST_CASE("the random dungeon rewards keep their variable parts (0x00557aa0)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}, {UF::UNIT_FIELD_LEVEL, 80}});
+    Interface ui(s);
+    s.setConnected(true);
+    wowee::game::GameHandlerTestAccess::addLfgDungeon(s.handler(), 262, "Random Lich King Heroic", 6, "Random");
+    wowee::game::GameHandlerTestAccess::addLfgDungeon(s.handler(), 205, "Utgarde Keep", 1, "UtgardeKeep");
+    wowee::network::Packet p(wowee::game::wireOpcode(Opcode::SMSG_LFG_PLAYER_INFO));
+    p.writeUInt8(1);
+    p.writeUInt32((6u << 24) | 262u);
+    p.writeUInt8(1);                                                    // done today
+    for (uint32_t v : {1000u, 500u, 30u, 20u}) p.writeUInt32(v);        // money, xp, var money, var xp
+    p.writeUInt8(1);
+    for (uint32_t v : {12345u, 0u, 2u}) p.writeUInt32(v);               // item, display, count
+    p.writeUInt32(0);                                                   // no locks
+    s.receive(p);
+
+    // No LFGDungeons row: nothing at all.
+    CHECK(ui.is("select('#', GetLFGDungeonRewards(999)) == 0"));
+    REQUIRE(ui.is("select('#', GetLFGDungeonRewards(262)) == 6"));
+    CHECK(ui.is("select(1, GetLFGDungeonRewards(262)) == true"));
+    CHECK(ui.is("select(2, GetLFGDungeonRewards(262)) == 1000"));
+    CHECK(ui.is("select(3, GetLFGDungeonRewards(262)) == 30"));
+    CHECK(ui.is("select(4, GetLFGDungeonRewards(262)) == 500"));
+    CHECK(ui.is("select(5, GetLFGDungeonRewards(262)) == 20"));
+    CHECK(ui.is("select(6, GetLFGDungeonRewards(262)) == 1"));
+    // A row without a record: false and noughts.
+    REQUIRE(ui.is("select('#', GetLFGDungeonRewards(205)) == 6"));
+    CHECK(ui.is("select(1, GetLFGDungeonRewards(205)) == false"));
+    CHECK(ui.is("select(6, GetLFGDungeonRewards(205)) == 0"));
+
+    REQUIRE(ui.is("select('#', GetLFGDungeonRewardInfo(262, 1)) == 3"));
+    CHECK(ui.is("select(3, GetLFGDungeonRewardInfo(262, 1)) == 2"));
+    CHECK(ui.is("select('#', GetLFGDungeonRewardInfo(262, 2)) == 0"));
+    CHECK(ui.is("select('#', GetLFGDungeonRewardInfo(205, 1)) == 0"));
+    CHECK(ui.is("select('#', GetLFGDungeonRewardInfo(999, 1)) == 0"));
+    CHECK(ui.is("select('#', GetLFGDungeonRewardLink(262, 2)) == 0"));
+    CHECK(ui.is("select('#', GetLFGDungeonRewardLink(205, 1)) == 0"));
 }
 
 // T463: the giver's quest list is a quest page (0x006d0240 -> 0x0058c5a0 with

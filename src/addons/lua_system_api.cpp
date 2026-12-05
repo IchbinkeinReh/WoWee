@@ -8121,11 +8121,10 @@ static int lua_GetLFGCompletionRewardItem(lua_State* L) {
     auto* gh = getGameHandler(L);
     const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
     const game::LfgCompletionReward* r = gh ? &gh->getLfgCompletionReward() : nullptr;
+    // Nothing at all past the list (0x00557f70 walks it and returns 0).
     if (!r || !r->valid || index < 1 ||
         index > static_cast<int>(r->items.size())) {
-        lua_pushnil(L);
-        lua_pushnumber(L, 0);
-        return 2;
+        return 0;
     }
     const auto& item = r->items[static_cast<size_t>(index) - 1];
     const std::string icon = gh->getItemIconPath(item.displayId);
