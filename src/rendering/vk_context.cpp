@@ -2712,6 +2712,7 @@ void VkContext::destroyImGuiResources() {
         if (tex.memory) vkFreeMemory(device, tex.memory, nullptr);
     }
     uiTextures_.clear();
+    uiTextureBytes_ = 0;
     uiTextureSampler_ = VK_NULL_HANDLE; // Owned by sampler cache
     for (auto& sampler : uiTileSamplers_) sampler = VK_NULL_HANDLE;
 
@@ -2850,6 +2851,7 @@ VkDescriptorSet VkContext::uploadImGuiTexture(const uint8_t* rgba, int width, in
     // Create image
     VkImage image;
     VkDeviceMemory imageMemory;
+    VkDeviceSize imageMemoryBytes = 0;
     {
         VkImageCreateInfo imgInfo{};
         imgInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -2883,6 +2885,7 @@ VkDescriptorSet VkContext::uploadImGuiTexture(const uint8_t* rgba, int width, in
             vkFreeMemory(device, stagingMemory, nullptr);
             return VK_NULL_HANDLE;
         }
+        imageMemoryBytes = memReqs.size;
         vkBindImageMemory(device, image, imageMemory, 0);
     }
 
@@ -2988,7 +2991,8 @@ VkDescriptorSet VkContext::uploadImGuiTexture(const uint8_t* rgba, int width, in
     }
 
     // Track for cleanup
-    uiTextures_.push_back({.image = image, .memory = imageMemory, .view = imageView});
+    uiTextures_.push_back({.image = image, .memory = imageMemory, .view = imageView, .bytes = imageMemoryBytes});
+    uiTextureBytes_ += imageMemoryBytes;
 
     return ds;
 }

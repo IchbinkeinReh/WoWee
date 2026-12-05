@@ -4806,6 +4806,20 @@ std::vector<rendering::MemoryEntry> Application::memoryExtras(bool collectLuaFir
             const uint64_t kb = static_cast<uint64_t>(lua_gc(L, LUA_GCCOUNT, 0));
             const uint64_t rest = static_cast<uint64_t>(lua_gc(L, LUA_GCCOUNTB, 0));
             extra.push_back({"Lua state", 0, kb * 1024 + rest});
+            // The interface's frames, textures and font strings (an estimate:
+            // each widget's struct, lists and strings).
+            const auto ui = engine->widgets().memoryUse();
+            std::snprintf(name, sizeof(name), "Interface widgets (%zu frames, %zu textures, %zu font strings)",
+                          ui.frames, ui.textures, ui.fontStrings);
+            extra.push_back({name, 0, ui.bytes});
+        }
+    }
+    // The interface's pictures: device memory of their own, outside the
+    // allocator, so no Vulkan heap row counts them.
+    if (renderer) {
+        if (const auto* vk = renderer->getVkContext()) {
+            std::snprintf(name, sizeof(name), "Interface textures (%zu, own device memory)", vk->uiTextureCount());
+            extra.push_back({name, vk->uiTextureBytes(), 0});
         }
     }
     const auto wav = audio::AudioEngine::decodedCacheStats();

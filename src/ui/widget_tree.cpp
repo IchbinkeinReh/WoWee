@@ -1,6 +1,7 @@
 #include "ui/widget_tree.hpp"
 #include "ui/text_markup.hpp"
 #include "ui/layout_cache.hpp"
+#include "core/memory_estimate.hpp"
 
 #include <unordered_map>
 #include <map>
@@ -120,6 +121,42 @@ const char* strataName(FrameStrata strata) {
 
 WidgetTree::WidgetTree() {
     reset();
+}
+
+WidgetTree::MemoryUse WidgetTree::memoryUse() const {
+    namespace me = core::memory_estimate;
+    MemoryUse use;
+    use.bytes = uint64_t(widgets_.size()) * sizeof(Widget);
+    for (const Widget& w : widgets_) {
+        if (w.id == 0) continue;   // the placeholder at index 0
+        switch (w.kind) {
+            case WidgetKind::Frame: ++use.frames; break;
+            case WidgetKind::Texture: ++use.textures; break;
+            case WidgetKind::FontString: ++use.fontStrings; break;
+        }
+        uint64_t b = me::vectorHeap(w.children) + me::vectorHeap(w.anchors) + me::vectorHeap(w.editStarts) +
+                     me::vectorHeap(w.tooltipLines) + me::vectorHeap(w.tooltipLineAnchors) +
+                     me::vectorHeap(w.tooltipRightStrings) + me::vectorHeap(w.tryOnItems) +
+                     me::vectorHeap(w.tryOnAsked);
+        for (const Anchor& a : w.anchors) b += me::stringHeap(a.point) + me::stringHeap(a.relativePoint);
+        for (const std::string* s : std::initializer_list<const std::string*>
+             {&w.name, &w.objectType, &w.measuredText, &w.measuredFace, &w.texturePath, &w.bgFile, &w.edgeFile,
+              &w.editText, &w.editStartsText, &w.editStartsFace, &w.thumbTexture, &w.barTexture, &w.htmlLinkFormat,
+              &w.tooltipUnit, &w.text, &w.modelShown, &w.modelFile, &w.modelIconTexture, &w.fontObjectName,
+              &w.fontFace, &w.fontOutline, &w.fittedText, &w.fittedFrom, &w.fittedFace, &w.justifyH, &w.justifyV}) {
+            b += me::stringHeap(*s);
+        }
+        b += uint64_t(w.messages.size()) * sizeof(Widget::Message);
+        for (const auto& m : w.messages) b += me::stringHeap(m.text) + me::stringHeap(m.extra);
+        for (const auto& l : w.tooltipLines) {
+            b += me::stringHeap(l.left) + me::stringHeap(l.right) + me::stringHeap(l.icon);
+        }
+        use.bytes += b;
+    }
+    use.bytes += me::vectorHeap(drawOrder_) + me::vectorHeap(drawParts_) + me::vectorHeap(drawEntries_) +
+                 me::vectorHeap(linkRects_) + me::vectorHeap(protectedMarks_) + me::treeHeap(nameMemo_);
+    for (const auto& [name, memo] : nameMemo_) use.bytes += me::stringHeap(name);
+    return use;
 }
 
 void WidgetTree::reset() {

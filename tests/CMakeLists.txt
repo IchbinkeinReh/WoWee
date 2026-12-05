@@ -4147,6 +4147,12 @@ wowee_add_test(test_terrain_mega_slots
 wowee_add_test(test_collision_cell_lists
     SOURCES test_collision_cell_lists.cpp)
 
+# ── test_memory_estimate ────────────────────────────────────
+# /mem's container estimates (core/memory_estimate.hpp): strings past their
+# short buffer, vectors, hash and ordered maps in 16-byte heap blocks.
+wowee_add_test(test_memory_estimate
+    SOURCES test_memory_estimate.cpp)
+
 # ── test_horizon_coverage ───────────────────────────────────
 # The ground's far-clip cube and the .wdl horizon together cover the view out
 # to the far clip at any field of view, turn and pitch (pipeline::wdl::tileDraw).

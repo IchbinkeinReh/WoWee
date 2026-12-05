@@ -532,6 +532,10 @@ public:
     /// from its other side, rather than its last pixel.
     VkDescriptorSet uploadImGuiTexture(const uint8_t* rgba, int width, int height, bool repeatU = false,
                                        bool repeatV = false);
+    /// The UI textures held and their device memory - allocated directly, not
+    /// through the allocator, so no Vulkan heap row of /mem's counts them.
+    [[nodiscard]] size_t uiTextureCount() const { return uiTextures_.size(); }
+    [[nodiscard]] VkDeviceSize uiTextureBytes() const { return uiTextureBytes_; }
 
 public:
     /// Writes the pipeline cache to its file (also done at shutdown, and on
@@ -859,8 +863,10 @@ private:
         VkImage image;
         VkDeviceMemory memory;
         VkImageView view;
+        VkDeviceSize bytes = 0;   ///< the memory's size, for /mem
     };
     std::vector<UiTexture> uiTextures_;
+    VkDeviceSize uiTextureBytes_ = 0;
 
     // Sampler cache - deduplicates VkSamplers by configuration hash.
     std::mutex samplerCacheMutex_;

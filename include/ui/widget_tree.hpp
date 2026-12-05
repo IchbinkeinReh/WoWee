@@ -1203,6 +1203,16 @@ public:
     /// effective scale is derived from it at each layout, so it needs nothing.
     void reset();
 
+    /// What the tree holds, for /mem: its widgets by kind and an estimate of
+    /// their bytes - each Widget struct, its lists and strings, its chat
+    /// messages and tooltip lines, and the tree's own indexes
+    /// (core/memory_estimate.hpp). Walks every widget; for /mem only.
+    struct MemoryUse {
+        size_t frames = 0, textures = 0, fontStrings = 0;
+        uint64_t bytes = 0;
+    };
+    [[nodiscard]] MemoryUse memoryUse() const;
+
     /// Links drawn this frame. Cleared at the start of each draw and refilled
     /// by it, so a link that stopped being drawn stops being clickable in the
     /// same frame rather than one later.
