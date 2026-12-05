@@ -5309,6 +5309,9 @@ void InventoryHandler::handleMailListResult(network::Packet& packet) {
     // (0x00571590). The auto-loot's letter is kept, so a list that comes
     // while it runs does not end it.
     mailTakePending_ = false;
+    // Every record is rebuilt from zero (0x00571c50 memsets each), the
+    // delete / return mark (+0x2940) with it.
+    mailDeleting_.clear();
     if (!owner_.getPacketParsers()->parseMailList(packet, mailInbox_)) return;
     mailTotalCount_ = owner_.getPacketParsers()->mailListTotal();
     // 0x00571c50: a player's letter from someone on the ignore list is not
@@ -5439,8 +5442,11 @@ void InventoryHandler::handleSendMailResult(network::Packet& packet) {
             if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_INBOX_UPDATE", {});
         }
     } else if (action == MAIL_DELETED || action == MAIL_RETURNED_TO_SENDER) {
-        mailDeleting_.erase(mailId);
+        // 0x005717b0 leaves the letter's mark (+0x2940) alone: a refused
+        // delete / return stays refused until the next list; a letter gone
+        // takes its mark with it (0x0056dc70).
         if (error == 0) {
+            mailDeleting_.erase(mailId);
             if (mailIt != mailInbox_.end()) {
                 const int erasedIndex = static_cast<int>(std::distance(mailInbox_.begin(), mailIt));
                 mailInbox_.erase(mailIt);

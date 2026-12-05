@@ -5896,6 +5896,49 @@ TEST_CASE("a mail answer asks for no list (0x005717b0)", "[replay][interface]") 
     CHECK(s.sent().of(Opcode::CMSG_GET_MAIL_LIST).size() == asked);
 }
 
+// 0x0056f140 marks the letter (+0x2940) and 0x005717b0 leaves the mark: a
+// refused delete is not asked again until the next list (0x00571c50 rebuilds
+// every record from zero).
+TEST_CASE("a refused delete waits for the next list (0x0056f140, 0x00571c50)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    s.handler().getInventoryHandler()->openMailbox(0xF110000000000099ull);
+    const auto sendList = [&] {
+        wowee::network::Packet m;
+        m.writeUInt32(601);
+        m.writeUInt8(0);
+        m.writeUInt64(0x77);
+        for (uint32_t v : {0u, 0u, 41u, 0u, 0u}) m.writeUInt32(v);
+        m.writeFloat(29.0f);
+        m.writeUInt32(0);
+        m.writeString("Note");
+        m.writeString("Hello");
+        m.writeUInt8(0);
+        wowee::network::Packet list(wowee::game::wireOpcode(Opcode::SMSG_MAIL_LIST_RESULT));
+        list.writeUInt32(1);
+        list.writeUInt8(1);
+        list.writeUInt16(static_cast<uint16_t>(m.getData().size() + 2));
+        list.writeBytes(m.getData().data(), m.getData().size());
+        s.receive(list);
+    };
+    sendList();
+    REQUIRE(ui.is("GetInboxNumItems() == 1"));
+    const auto deletes = [&] { return s.sent().of(Opcode::CMSG_MAIL_DELETE).size(); };
+    ui.run("DeleteInboxItem(1)");
+    REQUIRE(deletes() == 1);
+    wowee::network::Packet refused(wowee::game::wireOpcode(Opcode::SMSG_SEND_MAIL_RESULT));
+    for (uint32_t v : {601u, 4u, 6u}) refused.writeUInt32(v);
+    s.receive(refused);
+    CHECK(ui.is("GetInboxNumItems() == 1"));
+    ui.run("DeleteInboxItem(1)");
+    CHECK(deletes() == 1);
+    sendList();
+    ui.run("DeleteInboxItem(1)");
+    CHECK(deletes() == 2);
+}
+
 // Event review: CloseMail (0x00571a40, 0x00571730(0) inline) says MAIL_CLOSED
 // only with a mailbox held (0xbeb030) - a second CloseMail, as the frame's
 // OnHide gives after the event, says nothing.

@@ -1456,7 +1456,9 @@ private:
     /// A take the auto-loot sent and has had no answer to (0x00beb1e4):
     /// nothing more is sent until it comes.
     bool mailTakePending_ = false;
-    /// The letters being deleted as they were emptied (+0x2940), until the server has.
+    /// The letters asked to be deleted or sent back (+0x2940, set by 0x0056f140 / 0x0056f000 and
+    /// the emptied-letter delete): kept until the letter goes or the next list comes (0x00571c50
+    /// clears every record), so a refused one is not asked again before that.
     std::set<uint32_t> mailDeleting_;
     /// 0x0056f770, 0x0056f8d0: a letter that had something taken from it: an auction's, one flagged
     /// 0x8, or one with no text, that holds nothing more, is deleted with `reason`.
