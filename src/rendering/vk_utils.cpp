@@ -6,6 +6,7 @@
 #include "rendering/vk_context.hpp"
 #include "core/logger.hpp"
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace wowee {
@@ -57,6 +58,45 @@ constexpr uint32_t kPoolGrowRetry = 256;
 std::atomic<bool> gPoolNoGrow{false};
 std::atomic<uint32_t> gPoolFallbacks{0};
 std::atomic<uint32_t> gPoolGrowRefusals{0};
+std::atomic<bool> gPoolRefusalProbed{false};
+
+// Once per run, at the pool's first refused growth: which sizes the driver
+// still gives on that memory type (one dedicated try each, freed at once),
+// and the heap's budget then. Measurement only - it decides the block size.
+void logPoolRefusal(VmaAllocator allocator, const HostWritePool& p, VkResult result) {
+    if (gPoolRefusalProbed.exchange(true, std::memory_order_relaxed)) return;
+    std::string sizes;
+    for (VkDeviceSize size = p.blockSize; size >= (256ull << 10); size /= 2) {
+        VkMemoryRequirements req{};
+        req.size = size;
+        req.alignment = 65536;
+        req.memoryTypeBits = 1u << p.memoryType;
+        VmaAllocationCreateInfo ci{};
+        ci.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+        ci.memoryTypeBits = 1u << p.memoryType;
+        VmaAllocation a = VK_NULL_HANDLE;
+        const VkResult r = vmaAllocateMemory(allocator, &req, &ci, &a, nullptr);
+        if (r == VK_SUCCESS) vmaFreeMemory(allocator, a);
+        char part[48];
+        std::snprintf(part, sizeof(part), "%s%llu KB %s", sizes.empty() ? "" : ", ",
+                      static_cast<unsigned long long>(size >> 10), r == VK_SUCCESS ? "ok" : "refused");
+        sizes += part;
+    }
+    const VkPhysicalDeviceMemoryProperties* mp = nullptr;
+    vmaGetMemoryProperties(allocator, &mp);
+    unsigned long long usage = 0, budget = 0, ours = 0;
+    if (mp && p.memoryType < mp->memoryTypeCount) {
+        std::vector<VmaBudget> budgets(mp->memoryHeapCount);
+        vmaGetHeapBudgets(allocator, budgets.data());
+        const VmaBudget& b = budgets[mp->memoryTypes[p.memoryType].heapIndex];
+        usage = b.usage >> 20;
+        budget = b.budget >> 20;
+        ours = b.statistics.blockBytes >> 20;
+    }
+    LOG_INFO("Host-write pool: first refused block (VkResult ", static_cast<int>(result),
+             "); heap ours ", ours, " MB, process uses ", usage, " of ", budget,
+             " MB budget; dedicated tries on memory type ", p.memoryType, ": ", sizes);
+}
 }  // namespace
 
 void setHostWritePool(const HostWritePool& pool) {
@@ -98,13 +138,15 @@ VkResult createVmaBuffer(VmaAllocator allocator, const VkBufferCreateInfo* buffe
             pooled.pool = p.pool;
             const bool noGrow = gPoolNoGrow.load(std::memory_order_relaxed);
             if (noGrow) pooled.flags |= VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT;
-            if (vmaCreateBuffer(allocator, bufferInfo, &pooled, buffer, allocation, info) == VK_SUCCESS)
+            const VkResult pooledResult = vmaCreateBuffer(allocator, bufferInfo, &pooled, buffer, allocation, info);
+            if (pooledResult == VK_SUCCESS)
                 return VK_SUCCESS;
             // The pool's blocks are full and no new one came (the driver
             // refused it, or the cap): the default path, as before the pool.
             if (!noGrow) {
                 gPoolNoGrow.store(true, std::memory_order_relaxed);
                 gPoolGrowRefusals.fetch_add(1, std::memory_order_relaxed);
+                logPoolRefusal(allocator, p, pooledResult);
             } else if (gPoolFallbacks.fetch_add(1, std::memory_order_relaxed) + 1 >= kPoolGrowRetry) {
                 gPoolFallbacks.store(0, std::memory_order_relaxed);
                 gPoolNoGrow.store(false, std::memory_order_relaxed);
