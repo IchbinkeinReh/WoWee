@@ -8085,7 +8085,9 @@ std::vector<std::string> Renderer::memoryReport(const std::vector<MemoryEntry>& 
                   memorySnapshot().ramIsAppHeadroom ? "app's headroom" : "system available",
                   mb(mon.getAvailableRAM()), mb(mon.getTotalRAM()));
     lines.emplace_back(buf);
-    if (const auto heap = core::MemoryMonitor::heapUse(); heap.heaps != 0) {
+    // Walked once (every block under each heap's lock), read again at the end.
+    const auto heap = core::MemoryMonitor::heapUse();
+    if (heap.heaps != 0) {
         std::snprintf(buf, sizeof(buf),
                       "Heaps (%u): %.0f MB given out, %.0f MB held; address space: private %.0f MB, mapped %.0f MB, "
                       "write-combined %.0f MB of them",
@@ -8185,6 +8187,17 @@ std::vector<std::string> Renderer::memoryReport(const std::vector<MemoryEntry>& 
                   pm.residentBytes > named ? mb(pm.residentBytes - named) : 0.0,
                   pm.privateBytes > named ? mb(pm.privateBytes - named) : 0.0, mb(hostHeap), mb(sharedGpuBlocks));
     lines.emplace_back(buf);
+    // Of that, what the heaps have given out that no row above names: blocks
+    // some owner holds without a row (interface, caches, libraries), as
+    // against pages outside the heaps (driver, mapped, stacks). The named
+    // CPU rows are heap blocks too.
+    if (heap.heaps != 0) {
+        const uint64_t namedCpu = worldCpu + cpuSum;
+        std::snprintf(buf, sizeof(buf), "Heap given out, not named: %.0f MB (given out %.0f MB, named CPU rows %.0f MB)",
+                      heap.allocatedBytes > namedCpu ? mb(heap.allocatedBytes - namedCpu) : 0.0,
+                      mb(heap.allocatedBytes), mb(namedCpu));
+        lines.emplace_back(buf);
+    }
     return lines;
 }
 
