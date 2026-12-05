@@ -825,6 +825,90 @@ bool TerrainRenderer::evictTexturesFor(size_t needBytes) {
     return textureCacheBytes_ + needBytes <= textureCacheBudgetBytes_;
 }
 
+void TerrainRenderer::trimIdleTextures() {
+    if (textureCache.empty() || !vkCtx) return;
+    using Clock = std::chrono::steady_clock;
+    constexpr auto kIdle = std::chrono::minutes(5);
+    constexpr auto kWalkEvery = std::chrono::seconds(60);
+    constexpr size_t kMaxPerTick = 8;
+    constexpr size_t kMaxBytesPerTick = 16ull << 20;
+    const auto now = Clock::now();
+    // A tileset texture, no chunk's blend map (those go with their chunk),
+    // and nothing handed to a chunk still being built.
+    auto eligible = [&](const TextureCacheEntry& e) {
+        return e.texture && e.workerFed && e.lastUse < evictProtectFrom_ &&
+               blendTextureKeys_.count(e.texture.get()) == 0 && now - e.lastUsedAt >= kIdle;
+    };
+
+    if (idleTrimCandidates_.empty()) {
+        if (idleTrimWalkAt_ != Clock::time_point{} && now - idleTrimWalkAt_ < kWalkEvery) return;
+        idleTrimWalkAt_ = now;
+        bool due = false;
+        for (const auto& [key, entry] : textureCache) {
+            if (eligible(entry)) {
+                due = true;
+                break;
+            }
+        }
+        if (!due) return;
+        // What the live chunks hold (as evictTexturesFor).
+        std::unordered_set<const VkTexture*> inUse;
+        inUse.reserve(chunks.size() * 4);
+        for (const auto& c : chunks) {
+            if (c.baseTexture) inUse.insert(c.baseTexture);
+            for (VkTexture* t : c.layerTextures) if (t) inUse.insert(t);
+            for (VkTexture* t : c.alphaTextures) if (t) inUse.insert(t);
+            if (c.shadowTexture) inUse.insert(c.shadowTexture);
+        }
+        std::vector<std::pair<Clock::time_point, std::string>> found;
+        for (auto& [key, entry] : textureCache) {
+            if (!entry.texture) continue;
+            // Still named by a chunk counts as used: the five minutes start
+            // when the last chunk naming it has gone.
+            if (inUse.count(entry.texture.get()) != 0) {
+                entry.lastUsedAt = now;
+                continue;
+            }
+            if (eligible(entry)) found.emplace_back(entry.lastUsedAt, key);
+        }
+        std::sort(found.begin(), found.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        idleTrimCandidates_.reserve(found.size());
+        for (auto& [at, key] : found) idleTrimCandidates_.push_back(std::move(key));
+        if (idleTrimCandidates_.empty()) return;
+    }
+
+    std::vector<VkTexture*> retired;
+    size_t freed = 0;
+    while (!idleTrimCandidates_.empty() && retired.size() < kMaxPerTick && freed < kMaxBytesPerTick) {
+        const std::string key = std::move(idleTrimCandidates_.back());
+        idleTrimCandidates_.pop_back();
+        auto it = textureCache.find(key);
+        // A chunk that took it since the walk did so through loadTexture,
+        // which set lastUsedAt.
+        if (it == textureCache.end() || !eligible(it->second)) continue;
+        freed += it->second.approxBytes;
+        textureCacheBytes_ -= std::min(textureCacheBytes_, it->second.approxBytes);
+        idleTrimEvictedBytes_ += it->second.approxBytes;
+        retired.push_back(it->second.texture.release());
+        textureCache.erase(it);
+        if (idleTrimmedKeys_.size() >= 65536) idleTrimmedKeys_.clear();
+        idleTrimmedKeys_.insert(key);
+    }
+    if (retired.empty()) return;
+    idleTrimEvicted_ += retired.size();
+    VkDevice device = vkCtx->getDevice();
+    VmaAllocator allocator = vkCtx->getAllocator();
+    vkCtx->deferAfterAllFrameFences([device, allocator, retired]() {
+        for (VkTexture* tex : retired) {
+            tex->destroy(device, allocator);
+            delete tex;
+        }
+    });
+    LOG_DEBUG("Terrain texture trim: let go of ", retired.size(), " idle texture(s), ", freed >> 20, " MB; ",
+              idleTrimCandidates_.size(), " more waiting");
+}
+
 VkTexture* TerrainRenderer::greenTexture() {
     if (!greenTexture_) {
         greenTexture_ = std::make_unique<VkTexture>();
@@ -867,7 +951,14 @@ VkTexture* TerrainRenderer::loadTexture(const std::string& path) {
     auto it = textureCache.find(key);
     if (it != textureCache.end()) {
         it->second.lastUse = ++textureCacheCounter_;
+        it->second.lastUsedAt = std::chrono::steady_clock::now();
         return it->second.texture.get();
+    }
+    // A read here is on the main thread: one the idle trim let go of must
+    // never come back this way (the tile worker preloads what a tile names).
+    if (!idleTrimmedKeys_.empty() && idleTrimmedKeys_.erase(key) != 0) {
+        ++idleTrimMainThreadRereads_;
+        LOG_WARNING("Terrain texture trim: ", path, " read again on the main thread after it was trimmed");
     }
     // Terrain tileset textures are sampled and never read back, so they go
     // up as blocks with the file's own mip levels.
@@ -910,6 +1001,8 @@ VkTexture* TerrainRenderer::loadTexture(const std::string& path) {
     e.texture = std::move(tex);
     e.approxBytes = approxBytes;
     e.lastUse = ++textureCacheCounter_;
+    e.lastUsedAt = std::chrono::steady_clock::now();
+    e.workerFed = false;  // read just now on the main thread
     textureCacheBytes_ += e.approxBytes;
     textureCache[key] = std::move(e);
 
@@ -947,8 +1040,10 @@ void TerrainRenderer::uploadPreloadedTextures(
         e.texture = std::move(tex);
         e.approxBytes = blp.approxUploadBytes();
         e.lastUse = ++textureCacheCounter_;
+        e.lastUsedAt = std::chrono::steady_clock::now();
         textureCacheBytes_ += e.approxBytes;
         textureCache[key] = std::move(e);
+        idleTrimmedKeys_.erase(key);
     }
 
     vkCtx->endUploadBatch();
@@ -1012,6 +1107,8 @@ VkTexture* TerrainRenderer::createBlendTexture(const std::vector<uint8_t>* const
     e.texture = std::move(tex);
     e.approxBytes = bytes;
     e.lastUse = ++textureCacheCounter_;
+    e.lastUsedAt = std::chrono::steady_clock::now();
+    e.workerFed = false;  // the chunk's own; it goes with the chunk
     textureCacheBytes_ += e.approxBytes;
     textureCache[key] = std::move(e);
 
@@ -1749,6 +1846,11 @@ void TerrainRenderer::memoryReport(std::vector<MemoryEntry>& out) const {
     out.push_back({name, allocationBytes(alloc, megaVBAlloc_) + allocationBytes(alloc, megaIBAlloc_), 0});
     std::snprintf(name, sizeof(name), "Terrain textures (%zu)", textureCache.size());
     out.push_back({name, static_cast<uint64_t>(textureCacheBytes_), 0});
+    std::snprintf(name, sizeof(name),
+                  "Terrain textures evicted (idle 5+ min) %llu, %.1f MB in all, read again on the main thread %llu",
+                  static_cast<unsigned long long>(idleTrimEvicted_), idleTrimEvictedBytes_ / (1024.0 * 1024.0),
+                  static_cast<unsigned long long>(idleTrimMainThreadRereads_));
+    out.push_back({name, 0, 0});
 }
 
 }  // namespace rendering

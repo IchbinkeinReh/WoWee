@@ -4,6 +4,7 @@
 #include "rendering/terrain_mega_slots.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 
 #include "rendering/vk_shader.hpp"
@@ -225,6 +226,13 @@ public:
     /// from the tiles' meshes; off: every one let go of (RtScene keeps none).
     void onRtActive(bool on);
 
+    /// The idle texture trim (user 2026-12-05): drops at most a few tileset
+    /// textures no loaded chunk names, that no chunk took in five or more
+    /// minutes and that came from a tile worker's preload (never read on the
+    /// main thread). The caller decides when it may run. Destroyed after the
+    /// frame fences.
+    void trimIdleTextures();
+
 private:
     TerrainChunkGPU uploadChunk(const pipeline::ChunkMesh& chunk);
     VkTexture* loadTexture(const std::string& path);
@@ -294,8 +302,23 @@ private:
         std::unique_ptr<VkTexture> texture;
         size_t approxBytes = 0;
         uint64_t lastUse = 0;
+        /// When a chunk last took it (or it came in); a chunk can only take
+        /// one through loadTexture, which sets this.
+        std::chrono::steady_clock::time_point lastUsedAt{};
+        /// Came from a tile worker's preload, and no chunk ever had to read
+        /// it on the main thread (loadTexture's miss). Only such a texture is
+        /// trimmed: the next tile that names it has it preloaded again.
+        bool workerFed = true;
     };
     std::unordered_map<std::string, TextureCacheEntry> textureCache;
+    // The idle trim (trimIdleTextures): keys unreferenced at the last walk,
+    // when that walk was, and what the trim has let go of.
+    std::vector<std::string> idleTrimCandidates_;
+    std::chrono::steady_clock::time_point idleTrimWalkAt_{};
+    uint64_t idleTrimEvicted_ = 0;
+    uint64_t idleTrimEvictedBytes_ = 0;
+    std::unordered_set<std::string> idleTrimmedKeys_;
+    uint64_t idleTrimMainThreadRereads_ = 0;
     size_t textureCacheBytes_ = 0;
     uint64_t textureCacheCounter_ = 0;
     size_t textureCacheBudgetBytes_ = 4096ull * 1024 * 1024;

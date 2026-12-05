@@ -4045,6 +4045,7 @@ void Renderer::update(float deltaTime) {
             const bool loading = (loader && loader->isWorldEntryUnderway()) || app.loadingScreenUp();
             if (gh && !loading && !gh->isInCombat() && now - textureTrimMapSince_ >= std::chrono::seconds(60)) {
                 if (m2Renderer) m2Renderer->trimIdleTextures();
+                if (terrainRenderer) terrainRenderer->trimIdleTextures();
             }
         }
         // A creature display's model five minutes after the last creature
