@@ -1,8 +1,19 @@
+// Google's public mirror of Maven Central comes first: a CI runner that asks
+// repo.maven.apache.org for every AGP dependency afresh gets HTTP 429 (Too
+// Many Requests) before anything compiles. Artifacts the mirror lacks (the
+// Android plugin, androidx) fall through to google(); mavenCentral() and the
+// plugin portal stay as the fallbacks they were.
 pluginManagement {
-    repositories { google(); mavenCentral(); gradlePluginPortal() }
+    repositories {
+        maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+        google(); mavenCentral(); gradlePluginPortal()
+    }
 }
 dependencyResolutionManagement {
-    repositories { google(); mavenCentral() }
+    repositories {
+        maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+        google(); mavenCentral()
+    }
 }
 rootProject.name = "wowee"
 include ":app"
