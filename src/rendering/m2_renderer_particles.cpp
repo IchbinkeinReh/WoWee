@@ -63,12 +63,13 @@ std::vector<glm::vec3> M2Renderer::getWaterVegetationPositions(const glm::vec3& 
 }
 
 void M2Renderer::emitParticles(M2Instance& inst, const M2ModelGPU& gpu, float dt) {
-    if (inst.emitterAccumulators.size() != gpu.particleEmitters.size()) {
-        inst.emitterAccumulators.resize(gpu.particleEmitters.size(), 0.0f);
+    M2InstanceEffects& fx = inst.fx();
+    if (fx.emitterAccumulators.size() != gpu.particleEmitters.size()) {
+        fx.emitterAccumulators.resize(gpu.particleEmitters.size(), 0.0f);
     }
-    if (inst.emitterSplineEnd.size() != gpu.particleEmitters.size()) {
-        inst.emitterSplineEnd.assign(gpu.particleEmitters.size(), 0.0f);
-        inst.emitterSplinePin.assign(gpu.particleEmitters.size(), 0);
+    if (fx.emitterSplineEnd.size() != gpu.particleEmitters.size()) {
+        fx.emitterSplineEnd.assign(gpu.particleEmitters.size(), 0.0f);
+        fx.emitterSplinePin.assign(gpu.particleEmitters.size(), 0);
     }
 
     std::uniform_real_distribution<float> dist01(0.0f, 1.0f);
@@ -130,10 +131,10 @@ void M2Renderer::emitParticles(M2Instance& inst, const M2ModelGPU& gpu, float dt
             continue;
         }
 
-        inst.emitterAccumulators[ei] += rate * dt;
+        fx.emitterAccumulators[ei] += rate * dt;
 
-        while (inst.emitterAccumulators[ei] >= 1.0f && inst.particles.size() < MAX_M2_PARTICLES) {
-            inst.emitterAccumulators[ei] -= 1.0f;
+        while (fx.emitterAccumulators[ei] >= 1.0f && fx.particles.size() < MAX_M2_PARTICLES) {
+            fx.emitterAccumulators[ei] -= 1.0f;
 
             M2Particle p;
             p.emitterIndex = static_cast<int>(ei);
@@ -209,17 +210,17 @@ void M2Renderer::emitParticles(M2Instance& inst, const M2ModelGPU& gpu, float dt
                 const float t0 = std::clamp(track(em.emissionAreaLength), 0.0f, 1.0f);
                 if (em.emissionAreaWidth.hasData()) {
                     const float t1 = std::clamp(track(em.emissionAreaWidth), 0.0f, 1.0f);
-                    if (std::fabs(t1 - inst.emitterSplineEnd[ei]) >= 2.3841858e-07f) {
-                        inst.emitterSplineEnd[ei] = t1;
-                        inst.emitterSplinePin[ei] = 1;
+                    if (std::fabs(t1 - fx.emitterSplineEnd[ei]) >= 2.3841858e-07f) {
+                        fx.emitterSplineEnd[ei] = t1;
+                        fx.emitterSplinePin[ei] = 1;
                     }
                 }
                 float t;
-                if (inst.emitterSplinePin[ei]) {
-                    t = inst.emitterSplineEnd[ei];
-                    inst.emitterSplinePin[ei] = 0;
+                if (fx.emitterSplinePin[ei]) {
+                    t = fx.emitterSplineEnd[ei];
+                    fx.emitterSplinePin[ei] = 0;
                 } else {
-                    t = t0 + dist01(particleRng_) * (inst.emitterSplineEnd[ei] - t0);
+                    t = t0 + dist01(particleRng_) * (fx.emitterSplineEnd[ei] - t0);
                 }
                 offset = spline.position(t);
                 if (zSource != 0.0f) {
@@ -291,10 +292,10 @@ void M2Renderer::emitParticles(M2Instance& inst, const M2ModelGPU& gpu, float dt
                 p.tileIndex = static_cast<float>(distTile(particleRng_));
             }
 
-            inst.particles.push_back(p);
+            fx.particles.push_back(p);
 
             // Diagnostic: log first particle birth per spell effect instance
-            if (gpu.isSpellEffect && inst.particles.size() == 1) {
+            if (gpu.isSpellEffect && fx.particles.size() == 1) {
                 LOG_INFO("SpellEffect: first particle for '", gpu.name,
                          "' pos=(", p.position.x, ",", p.position.y, ",", p.position.z,
                          ") rate=", rate, " life=", life,
@@ -303,8 +304,8 @@ void M2Renderer::emitParticles(M2Instance& inst, const M2ModelGPU& gpu, float dt
             }
         }
         // Cap accumulator to avoid bursts after lag
-        if (inst.emitterAccumulators[ei] > 2.0f) {
-            inst.emitterAccumulators[ei] = 0.0f;
+        if (fx.emitterAccumulators[ei] > 2.0f) {
+            fx.emitterAccumulators[ei] = 0.0f;
         }
     }
 }
@@ -371,9 +372,10 @@ rt_lights::ParticleGlow M2Renderer::steadyEmitterGlow(const M2Instance& inst, co
     }
     const float life = track(em.lifespan);
     // Its colour keys, or the display's ParticleColor slot's in their place.
-    const glm::vec3* colorOverride = (inst.hasParticleColors && em.particleColorIndex >= 11 &&
+    const M2InstanceEffects& fx = inst.fxView();
+    const glm::vec3* colorOverride = (fx.hasParticleColors && em.particleColorIndex >= 11 &&
                                       em.particleColorIndex <= 13)
-        ? &inst.particleColors[(em.particleColorIndex - 11u) * 3u] : nullptr;
+        ? &fx.particleColors[(em.particleColorIndex - 11u) * 3u] : nullptr;
     pipeline::M2FBlock overrideBlock;
     if (colorOverride) {
         overrideBlock.timestamps = em.particleColor.timestamps.size() == 3 ? em.particleColor.timestamps
@@ -423,14 +425,15 @@ void M2Renderer::updateParticles(M2Instance& inst, float dt) {
     }
     static const m2_particle::StepParams kNoEmitter;
 
-    for (size_t i = 0; i < inst.particles.size(); ) {
-        auto& p = inst.particles[i];
+    M2InstanceEffects& fx = inst.fx();
+    for (size_t i = 0; i < fx.particles.size(); ) {
+        auto& p = fx.particles[i];
         const float age = p.life;
         p.life += dt;
         if (p.life >= p.maxLife) {
             // Swap-and-pop removal
-            inst.particles[i] = inst.particles.back();
-            inst.particles.pop_back();
+            fx.particles[i] = fx.particles.back();
+            fx.particles.pop_back();
             continue;
         }
         const auto& sp = (p.emitterIndex >= 0 && static_cast<size_t>(p.emitterIndex) < numEm)
@@ -481,7 +484,7 @@ void M2Renderer::prepareM2Particles() {
     for (size_t idx : particleInstanceIndices_) {
         if (idx >= instances.size()) continue;
         const auto& candidate = instances[idx];
-        if (candidate.particles.empty() || !candidate.cachedModel) continue;
+        if (!candidate.effects || candidate.effects->particles.empty() || !candidate.cachedModel) continue;
         const glm::vec3 toCam = candidate.position - cachedCamPos_;
         particleDrawOrder_.emplace_back(glm::dot(toCam, toCam), idx);
     }
@@ -492,6 +495,7 @@ void M2Renderer::prepareM2Particles() {
         const size_t idx = particleDrawOrder_[instOrder].second;
         auto& inst = instances[idx];
         const auto& gpu = *inst.cachedModel;
+        const M2InstanceEffects& fx = *inst.effects;  // only instances with particles are in the order
 
         // One light per emitter for the ray traced lighting (rt_lights::
         // ParticleGlow), its emitter's steady state, shining while any of its
@@ -592,8 +596,8 @@ void M2Renderer::prepareM2Particles() {
             return glm::vec3(world * glm::vec4(q.position, 1.0f));
         };
         particleSortScratch_.clear();
-        for (uint32_t pi = 0; pi < inst.particles.size(); ++pi) {
-            const auto& sp = inst.particles[pi];
+        for (uint32_t pi = 0; pi < fx.particles.size(); ++pi) {
+            const auto& sp = fx.particles[pi];
             float key = 0.0f;
             if (sp.emitterIndex >= 0 && sp.emitterIndex < static_cast<int>(gpu.particleEmitters.size()) &&
                 (gpu.particleEmitters[sp.emitterIndex].flags & 0x2)) {
@@ -603,24 +607,24 @@ void M2Renderer::prepareM2Particles() {
             particleSortScratch_.emplace_back(key, pi);
         }
         std::sort(particleSortScratch_.begin(), particleSortScratch_.end(),
-                  [&inst](const auto& a, const auto& b) {
-                      const int ea = inst.particles[a.second].emitterIndex;
-                      const int eb = inst.particles[b.second].emitterIndex;
+                  [&fx](const auto& a, const auto& b) {
+                      const int ea = fx.particles[a.second].emitterIndex;
+                      const int eb = fx.particles[b.second].emitterIndex;
                       return ea != eb ? ea > eb : a.first < b.first;
                   });
 
         for (const auto& [sortKey, particleIdx] : particleSortScratch_) {
-            const auto& p = inst.particles[particleIdx];
+            const auto& p = fx.particles[particleIdx];
             const glm::vec3 pWorld = particleWorld(p);
             if (p.emitterIndex < 0 || p.emitterIndex >= static_cast<int>(gpu.particleEmitters.size())) continue;
 
             if (p.emitterIndex != lastEmitterIdx) {
                 lastEmitterIdx = p.emitterIndex;
                 cachedEm = &gpu.particleEmitters[p.emitterIndex];
-                cachedColorOverride = (inst.hasParticleColors &&
+                cachedColorOverride = (fx.hasParticleColors &&
                                        cachedEm->particleColorIndex >= 11 &&
                                        cachedEm->particleColorIndex <= 13)
-                    ? &inst.particleColors[(cachedEm->particleColorIndex - 11u) * 3u] : nullptr;
+                    ? &fx.particleColors[(cachedEm->particleColorIndex - 11u) * 3u] : nullptr;
                 if (cachedColorOverride) {
                     // The record's start, mid and end replace the emitter's
                     // three colour keys, over the emitter's own key times.
@@ -909,7 +913,7 @@ void M2Renderer::prepareM2Particles() {
                     LOG_WARNING("Particles reach ", reach, " yd above '", gpu.name,
                                 "' (model bound ", gpu.boundMax.z, " yd, scale ", inst.scale,
                                 ", ", gpu.particleEmitters.size(), " emitters, ",
-                                inst.particles.size(), " live, largest ", widestParticle, " yd)");
+                                fx.particles.size(), " live, largest ", widestParticle, " yd)");
                 }
             }
         }
@@ -933,7 +937,7 @@ void M2Renderer::prepareM2Particles() {
             size_t spellPtc = 0;
             for (const auto& inst : instances) {
                 if (inst.cachedModel && inst.cachedModel->isSpellEffect)
-                    spellPtc += inst.particles.size();
+                    spellPtc += inst.fxView().particles.size();
             }
             if (spellPtc > 0) {
                 LOG_INFO("SpellEffect: rendering ", spellPtc, " spell particles (",

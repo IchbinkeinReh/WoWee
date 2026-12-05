@@ -29,13 +29,14 @@ bool trackHasKeys(const pipeline::M2AnimationTrack& track) {
 
 void M2Renderer::updateClientRibbons(M2Instance& inst, const M2ModelGPU& gpu, float dt) {
     const auto& emitters = gpu.ribbonEmitters;
-    if (inst.clientRibbons.size() != emitters.size()) {
+    std::vector<client_ribbon::Emitter>& clientRibbons = inst.fx().clientRibbons;
+    if (clientRibbons.size() != emitters.size()) {
         // 0x00832ea0: each emitter made from its record, its gravity set,
         // hidden until the first frame's visibility.
-        inst.clientRibbons.assign(emitters.size(), client_ribbon::Emitter{});
+        clientRibbons.assign(emitters.size(), client_ribbon::Emitter{});
         for (size_t i = 0; i < emitters.size(); ++i) {
             const auto& em = emitters[i];
-            auto& r = inst.clientRibbons[i];
+            auto& r = clientRibbons[i];
             r.init(em.edgesPerSecond, em.edgeLifetime, em.textureRows, em.textureCols);
             r.setGravity(em.gravity);
             r.setVisible(false);
@@ -48,7 +49,7 @@ void M2Renderer::updateClientRibbons(M2Instance& inst, const M2ModelGPU& gpu, fl
     const auto& gs = gpu.globalSequenceDurations;
     for (size_t i = 0; i < emitters.size(); ++i) {
         const auto& em = emitters[i];
-        auto& r = inst.clientRibbons[i];
+        auto& r = clientRibbons[i];
         if (trackHasKeys(em.colorTrack)) {
             r.setColor(m2_track::sampleVec3(em.colorTrack, seq, t, g, gs, glm::vec3(1.0f)));
         }
@@ -86,15 +87,16 @@ void M2Renderer::renderClientRibbons(VkCommandBuffer cmd, VkDescriptorSet perFra
     std::vector<client_ribbon::Vertex> strip;
 
     for (const auto& inst : instances) {
-        if (!inst.cachedModel) continue;
+        if (!inst.cachedModel || !inst.effects) continue;
         const auto& gpu = *inst.cachedModel;
-        for (size_t ri = 0; ri < gpu.ribbonEmitters.size() && ri < inst.clientRibbons.size(); ++ri) {
+        const auto& ribbons = inst.effects->clientRibbons;
+        for (size_t ri = 0; ri < gpu.ribbonEmitters.size() && ri < ribbons.size(); ++ri) {
             if (ri + 1 >= gpu.ribbonMaterialStart.size()) break;
             const uint32_t matBegin = gpu.ribbonMaterialStart[ri];
             const uint32_t matEnd = gpu.ribbonMaterialStart[ri + 1];
             if (matBegin == matEnd) continue;
             strip.clear();
-            inst.clientRibbons[ri].appendStrip(strip);
+            ribbons[ri].appendStrip(strip);
             if (strip.size() < 4) continue;
             if (written + strip.size() > MAX_RIBBON_VERTS) break;
 

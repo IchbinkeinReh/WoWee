@@ -327,6 +327,32 @@ struct M2Particle {
     bool modelSpace = false;
 };
 
+/// An M2 instance's particle and ribbon state - kept apart from the instance
+/// (M2Instance::effects) because most doodads never emit, and every one of
+/// them carried it (memory_round2 item 11).
+struct M2InstanceEffects {
+    /// A display's ParticleColor record: start, mid and end for each of the
+    /// three slots an emitter can name (11, 12, 13), in that order. Applied
+    /// in place of an emitter's own colours where hasParticleColors is set.
+    std::array<glm::vec3, 9> particleColors{};
+    bool hasParticleColors = false;
+
+    // Particle emitter state
+    std::vector<float> emitterAccumulators;  // fractional particle counter per emitter
+    /// A spline emitter's end of the curve as last set (+0x23c, 0 at
+    /// construction) and whether the next particle is born exactly there
+    /// (+0x248): its setter 0x00981cd0 pins one whenever the end moves.
+    std::vector<float> emitterSplineEnd;
+    std::vector<uint8_t> emitterSplinePin;
+    std::vector<M2Particle> particles;
+
+    /// The client's ribbon emitters, one per model emitter (0x00828a00).
+    std::vector<client_ribbon::Emitter> clientRibbons;
+};
+
+/// What an instance without effects reads (M2Instance::fxView).
+inline const M2InstanceEffects kNoInstanceEffects{};
+
 /**
  * Instance of an M2 model in the world
  */
@@ -451,23 +477,16 @@ struct M2Instance {
     /// alone, every layer of it, since an opaque layer cannot fade otherwise.
     float fade = 1.0f;
 
-    /// A display's ParticleColor record: start, mid and end for each of the
-    /// three slots an emitter can name (11, 12, 13), in that order. Applied
-    /// in place of an emitter's own colours where hasParticleColors is set.
-    std::array<glm::vec3, 9> particleColors{};
-    bool hasParticleColors = false;
-
-    // Particle emitter state
-    std::vector<float> emitterAccumulators;  // fractional particle counter per emitter
-    /// A spline emitter's end of the curve as last set (+0x23c, 0 at
-    /// construction) and whether the next particle is born exactly there
-    /// (+0x248): its setter 0x00981cd0 pins one whenever the end moves.
-    std::vector<float> emitterSplineEnd;
-    std::vector<uint8_t> emitterSplinePin;
-    std::vector<M2Particle> particles;
-
-    /// The client's ribbon emitters, one per model emitter (0x00828a00).
-    std::vector<client_ribbon::Emitter> clientRibbons;
+    /// Its particles, ribbons and ParticleColor (M2InstanceEffects), made the
+    /// first time it emits or is given colours; most doodads never are.
+    std::unique_ptr<M2InstanceEffects> effects;
+    /// Its effects, made now if it has none yet.
+    M2InstanceEffects& fx() {
+        if (!effects) effects = std::make_unique<M2InstanceEffects>();
+        return *effects;
+    }
+    /// Its effects to read: an empty set when it has none.
+    [[nodiscard]] const M2InstanceEffects& fxView() const { return effects ? *effects : kNoInstanceEffects; }
 
     // Cached model flags (set at creation to avoid per-frame hash lookups)
     bool cachedHasAnimation = false;

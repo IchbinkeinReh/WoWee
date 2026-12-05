@@ -289,7 +289,8 @@ uint32_t M2Renderer::createInstance(uint32_t modelId, const glm::vec3& position,
     // authored at. The load-time census gives the authored height; a game
     // object's scale comes from the server and is only known here.
     censusInstance(instance);
-    instances.push_back(instance);
+    // Moved: only its plain fields (id, bounds) are read below.
+    instances.push_back(std::move(instance));
     size_t idx = instances.size() - 1;
     // One entry on the end of the shadow cull copy, rather than all of it
     // rebuilt at the next shadow pass: a city creates and removes spell
@@ -390,7 +391,8 @@ uint32_t M2Renderer::createInstanceWithMatrix(uint32_t modelId, const glm::mat4&
     // authored at. The load-time census gives the authored height; a game
     // object's scale comes from the server and is only known here.
     censusInstance(instance);
-    instances.push_back(instance);
+    // Moved: only its plain fields (id, bounds) are read below.
+    instances.push_back(std::move(instance));
     size_t idx = instances.size() - 1;
     // One entry on the end of the shadow cull copy, rather than all of it
     // rebuilt at the next shadow pass: a city creates and removes spell

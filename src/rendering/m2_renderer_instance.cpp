@@ -635,9 +635,9 @@ void M2Renderer::setInstanceExternalPose(uint32_t instanceId, const glm::mat4& m
 void M2Renderer::setInstanceParticleColors(uint32_t instanceId, const std::array<glm::vec3, 9>& colors) {
     auto idxIt = instanceIndexById.find(instanceId);
     if (idxIt == instanceIndexById.end()) return;
-    auto& inst = instances[idxIt->second];
-    inst.particleColors = colors;
-    inst.hasParticleColors = true;
+    M2InstanceEffects& fx = instances[idxIt->second].fx();
+    fx.particleColors = colors;
+    fx.hasParticleColors = true;
 }
 
 std::optional<glm::mat4> M2Renderer::getInstanceModelMatrix(uint32_t instanceId) const {

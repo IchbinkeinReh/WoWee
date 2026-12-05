@@ -2137,7 +2137,7 @@ Emission emission(const M2ModelGPU& model, const M2Instance& inst) {
             break;
         }
     }
-    e.live = !inst.particles.empty();
+    e.live = !inst.fxView().particles.empty();
     for (const auto& batch : model.batches) {
         if (!glowBatch(batch) || batch.batchOpacity < 0.01f) continue;
         e.hasSource = true;
@@ -2164,7 +2164,7 @@ void M2Renderer::logRtLightDiag(const glm::vec3& eye, float radius) const {
         LOG_WARNING("RT doodad '", model->name, "' at ", glm::length(inst.position - eye), " yd (", inst.position.x, ", ", inst.position.y, ", ", inst.position.z, "): lights ",
                  model->lights.size(), model->isBrazierOrFire ? " fire" : "", model->isTorch ? " torch" : "",
                  model->isLamp ? " lamp" : "", " glow ", model->glowPatches.size(), " emitters ",
-                 model->particleEmitters.size(), " live ", inst.particles.size(),
+                 model->particleEmitters.size(), " live ", inst.fxView().particles.size(),
                  inst.interiorLit ? " interior" : "", listed ? " listed" : "", " lampBone ", model->lampBone, " bones ", inst.boneMatrices.size());
         {
             const Emission e = emission(*model, inst);
@@ -3267,7 +3267,7 @@ void M2Renderer::collectRtLights(const glm::vec3& eye, float range,
             // WOWEE_RT_FLAME_SHARE=0: the share left at 1, to tell whether
             // it is what makes fires' light jump (T443) or fall off near (U24).
             static const bool flameShare = core::envFlagEnabled("WOWEE_RT_FLAME_SHARE", true);
-            l.flameShare = flameShare ? rt_lights::visibleFlameShare(model->particleEmitters, inst.particles) : 1.0f;
+            l.flameShare = flameShare ? rt_lights::visibleFlameShare(model->particleEmitters, inst.fxView().particles) : 1.0f;
             l.color *= fireTint(*model) * l.flameShare;
             // At its flames where it has any (rt_lights::flameCentre).
             if (const auto flame = rt_lights::flameCentre(
