@@ -1,4 +1,5 @@
 #include "rendering/vk_utils.hpp"
+#include <atomic>
 #include <mutex>
 
 #include <cstdio>
@@ -48,11 +49,26 @@ namespace {
 // under the lock, which costs nothing beside a vmaCreateBuffer.
 std::mutex gHostWritePoolMutex;
 HostWritePool gHostWritePool;
+// Set once a buffer found the pool full and no new block came (the driver
+// refused it, or the cap): the following ones look only in the blocks there
+// are, so none pays a failed vkAllocateMemory on its way to the default path.
+// After kPoolGrowRetry such fallbacks one try may make a block again.
+constexpr uint32_t kPoolGrowRetry = 256;
+std::atomic<bool> gPoolNoGrow{false};
+std::atomic<uint32_t> gPoolFallbacks{0};
+std::atomic<uint32_t> gPoolGrowRefusals{0};
 }  // namespace
 
 void setHostWritePool(const HostWritePool& pool) {
     std::lock_guard<std::mutex> lock(gHostWritePoolMutex);
     gHostWritePool = pool;
+    gPoolNoGrow.store(false, std::memory_order_relaxed);
+    gPoolFallbacks.store(0, std::memory_order_relaxed);
+    gPoolGrowRefusals.store(0, std::memory_order_relaxed);
+}
+
+uint32_t hostWritePoolGrowthRefusals() {
+    return gPoolGrowRefusals.load(std::memory_order_relaxed);
 }
 
 HostWritePool hostWritePool() {
@@ -80,10 +96,19 @@ VkResult createVmaBuffer(VmaAllocator allocator, const VkBufferCreateInfo* buffe
             (allocInfo->memoryTypeBits == 0 || (allocInfo->memoryTypeBits & (1u << p.memoryType)) != 0)) {
             VmaAllocationCreateInfo pooled = *allocInfo;
             pooled.pool = p.pool;
+            const bool noGrow = gPoolNoGrow.load(std::memory_order_relaxed);
+            if (noGrow) pooled.flags |= VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT;
             if (vmaCreateBuffer(allocator, bufferInfo, &pooled, buffer, allocation, info) == VK_SUCCESS)
                 return VK_SUCCESS;
-            // The pool is at its block cap (or the driver refused a block):
-            // the default path, as before the pool.
+            // The pool's blocks are full and no new one came (the driver
+            // refused it, or the cap): the default path, as before the pool.
+            if (!noGrow) {
+                gPoolNoGrow.store(true, std::memory_order_relaxed);
+                gPoolGrowRefusals.fetch_add(1, std::memory_order_relaxed);
+            } else if (gPoolFallbacks.fetch_add(1, std::memory_order_relaxed) + 1 >= kPoolGrowRetry) {
+                gPoolFallbacks.store(0, std::memory_order_relaxed);
+                gPoolNoGrow.store(false, std::memory_order_relaxed);
+            }
         }
     }
     return vmaCreateBuffer(allocator, bufferInfo, allocInfo, buffer, allocation, info);

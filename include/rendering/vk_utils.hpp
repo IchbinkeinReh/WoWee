@@ -135,6 +135,9 @@ struct HostWritePool {
 /// such window), and cleared again before the allocator goes.
 void setHostWritePool(const HostWritePool& pool);
 HostWritePool hostWritePool();
+/// How often a buffer found the pool full and it could not grow (the driver
+/// refused a block, or the cap); /mem.
+uint32_t hostWritePoolGrowthRefusals();
 
 /// vmaCreateBuffer, taking a CPU_TO_GPU buffer from the host-write pool when
 /// there is one and the buffer fits it; anything else - and whatever the pool

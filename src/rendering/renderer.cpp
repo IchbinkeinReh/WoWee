@@ -8226,9 +8226,9 @@ std::vector<std::string> Renderer::memoryReport(const std::vector<MemoryEntry>& 
             vmaGetPoolStatistics(hostPool.allocator, hostPool.pool, &ps);
             std::snprintf(buf, sizeof(buf),
                           "  Host-write pool (memory type %u): %u of at most %u blocks of %.0f MB, "
-                          "%u allocations %.1f MB",
+                          "%u allocations %.1f MB; could not grow %u times",
                           hostPool.memoryType, ps.blockCount, hostPool.maxBlocks, mb(hostPool.blockSize),
-                          ps.allocationCount, mb(ps.allocationBytes));
+                          ps.allocationCount, mb(ps.allocationBytes), hostWritePoolGrowthRefusals());
             lines.emplace_back(buf);
         } else {
             lines.emplace_back("  Host-write pool: none (no small video memory window on this GPU)");
