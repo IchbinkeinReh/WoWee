@@ -8167,6 +8167,48 @@ std::vector<std::string> Renderer::memoryReport(const std::vector<MemoryEntry>& 
             }
             lines.push_back(std::move(line));
         }
+        // By memory type: what each holds, and which of it can be mapped. A
+        // persistently mapped allocation maps its whole block, and VMA counts
+        // mappings per block only inside its full allocation walk (a stall at
+        // this size), so the host-visible blocks stand for the mapped bytes.
+        // Walks VMA's block lists under their locks - /mem only.
+        VmaTotalStatistics total{};
+        vmaCalculateStatistics(vkCtx->getAllocator(), &total);
+        uint64_t mappableBlocks = 0, mappableBytes = 0, mappableLocalBytes = 0;
+        uint64_t mappableAllocs = 0, mappableAllocBytes = 0;
+        for (uint32_t t = 0; props && t < props->memoryTypeCount; ++t) {
+            const VmaStatistics& st = total.memoryType[t].statistics;
+            if (st.blockCount == 0) continue;
+            const VkMemoryPropertyFlags f = props->memoryTypes[t].propertyFlags;
+            const uint32_t heapIndex = props->memoryTypes[t].heapIndex;
+            std::string flags;
+            if (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) flags += " device-local";
+            if (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) flags += " host-visible";
+            if (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) flags += " coherent";
+            if (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) flags += " cached";
+            if (f & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) flags += " lazy";
+            if (flags.empty()) flags = " none";
+            std::snprintf(buf, sizeof(buf),
+                          "  Memory type %u (heap %u,%s): %u blocks %.1f MB, %u allocations %.1f MB", t, heapIndex,
+                          flags.c_str(), st.blockCount, mb(st.blockBytes), st.allocationCount,
+                          mb(st.allocationBytes));
+            lines.emplace_back(buf);
+            if (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+                mappableBlocks += st.blockCount;
+                mappableBytes += st.blockBytes;
+                mappableAllocs += st.allocationCount;
+                mappableAllocBytes += st.allocationBytes;
+                if (heapIndex < props->memoryHeapCount &&
+                    (props->memoryHeaps[heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
+                    mappableLocalBytes += st.blockBytes;
+            }
+        }
+        std::snprintf(buf, sizeof(buf),
+                      "Host-visible (mappable) memory: %llu blocks %.0f MB (%.0f MB of them in device-local heaps), "
+                      "%llu allocations %.0f MB",
+                      static_cast<unsigned long long>(mappableBlocks), mb(mappableBytes), mb(mappableLocalBytes),
+                      static_cast<unsigned long long>(mappableAllocs), mb(mappableAllocBytes));
+        lines.emplace_back(buf);
     }
     const std::vector<MemoryEntry> world = memoryOfWorld(extra);
     uint64_t worldGpu = 0, worldCpu = 0;
