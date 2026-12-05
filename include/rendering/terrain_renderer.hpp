@@ -10,6 +10,7 @@
 #include "rendering/shadow_params.hpp"
 
 #include "pipeline/terrain_mesh.hpp"
+#include "rendering/terrain_vertex.hpp"
 #include <functional>
 #include "pipeline/blp_loader.hpp"
 #include "rendering/camera.hpp"
@@ -365,6 +366,13 @@ private:
     // tiles long gone.
     static constexpr uint32_t kMegaSlotVerts = 145;
     static constexpr uint32_t kMegaSlotIndices = 768;
+    // The buffers hold TerrainGpuVertex (28 bytes, terrain_vertex.hpp) and
+    // 16-bit indices, which a chunk's 145 vertices fit with room to spare;
+    // each draw names its slot's first vertex as its vertexOffset.
+    /// uploadChunk's packed copy of a chunk, kept so it is not allocated
+    /// again for every chunk (main thread only, as the uploads are).
+    std::vector<TerrainGpuVertex> gpuVertexScratch_;
+    std::vector<uint16_t> gpuIndexScratch_;
     static constexpr uint32_t kMegaSlots = 8192;  // 32 tiles of 256 chunks
     static constexpr uint32_t MEGA_VB_MAX_VERTS = kMegaSlots * kMegaSlotVerts;
     static constexpr uint32_t MEGA_IB_MAX_INDICES = kMegaSlots * kMegaSlotIndices;

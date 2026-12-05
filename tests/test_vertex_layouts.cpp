@@ -16,8 +16,11 @@
 #include <catch_amalgamated.hpp>
 #include "test_support.hpp"
 
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
+#include <iterator>
 #include <regex>
 #include <string>
 #include <vector>
@@ -38,6 +41,8 @@ struct ShaderInput {
     uint32_t location = 0;
     uint32_t componentCount = 0;
     std::string name;
+    /// Declared uvecN rather than vecN.
+    bool unsignedInts = false;
 };
 
 /// The vertex inputs a GLSL source declares, in location order.
@@ -48,17 +53,17 @@ std::vector<ShaderInput> readShaderInputs(const std::string& path) {
     std::ifstream file(path);
     if (!file) return {};
 
-    // layout(location = 0) in vec3 aPos;
+    // layout(location = 0) in vec3 aPos;   layout(location = 2) in uvec4 aShade;
     const std::regex pattern(
-        R"(layout\s*\(\s*location\s*=\s*(\d+)\s*\)\s*in\s+vec([234])\s+(\w+)\s*;)");
+        R"(layout\s*\(\s*location\s*=\s*(\d+)\s*\)\s*in\s+(u?)vec([234])\s+(\w+)\s*;)");
     std::vector<ShaderInput> inputs;
     std::string line;
     while (std::getline(file, line)) {
         std::smatch match;
         if (!std::regex_search(line, match, pattern)) continue;
         inputs.push_back({static_cast<uint32_t>(std::stoul(match[1].str())),
-                          static_cast<uint32_t>(std::stoul(match[2].str())),
-                          match[3].str()});
+                          static_cast<uint32_t>(std::stoul(match[3].str())),
+                          match[4].str(), !match[2].str().empty()});
     }
     return inputs;
 }
@@ -170,6 +175,7 @@ TEST_CASE("the terrain attributes match what terrain.vert.glsl declares",
         INFO("shader input " << inputs[i].name);
         CHECK(kTerrainVertexAttributes[i].location == inputs[i].location);
         CHECK(kTerrainVertexAttributes[i].componentCount == inputs[i].componentCount);
+        CHECK(kTerrainVertexAttributes[i].uintBytes == inputs[i].unsignedInts);
     }
 }
 
@@ -194,15 +200,107 @@ TEST_CASE("every terrain attribute sits inside the vertex", "[terrainvertex]") {
     // The trailing chunkIndex byte means the stride is a padded number rather
     // than the sum of the fields, so "in bounds" is the check that matters
     // and the old comment asserting 44 was not one.
-    using wowee::pipeline::TerrainVertex;
+    using wowee::rendering::TerrainGpuVertex;
     for (const VertexAttribute& attribute : kTerrainVertexAttributes) {
         INFO("location " << attribute.location);
-        CHECK(attribute.offset + attribute.componentCount * sizeof(float) <=
-              sizeof(TerrainVertex));
+        CHECK(attribute.offset + attribute.byteSize() <= sizeof(TerrainGpuVertex));
     }
     for (const VertexAttribute& attribute : kTerrainShadowVertexAttributes) {
         INFO("shadow location " << attribute.location);
-        CHECK(attribute.offset + attribute.componentCount * sizeof(float) <=
-              sizeof(TerrainVertex));
+        CHECK(attribute.offset + attribute.byteSize() <= sizeof(TerrainGpuVertex));
     }
+}
+
+namespace {
+
+/// A mesh vertex at grid index `index`, made as terrain_mesh.cpp makes one.
+wowee::pipeline::TerrainVertex meshVertexAt(int index, float worldX, float worldY) {
+    wowee::pipeline::TerrainVertex v;
+    const int y = index / 17;
+    const int x = index % 17;
+    float offsetX = static_cast<float>(x);
+    float offsetY = static_cast<float>(y);
+    if (x > 8) {
+        offsetY += 0.5f;
+        offsetX -= 8.5f;
+    }
+    v.position[0] = worldX - offsetY * 4.1666665f;
+    v.position[1] = worldY - offsetX * 4.1666665f;
+    v.position[2] = 12.5f + static_cast<float>(index) * 0.37f;
+    v.normal[0] = 0.12f;
+    v.normal[1] = -0.3f;
+    v.normal[2] = 0.946f;
+    constexpr float texScale = wowee::pipeline::kTerrainTextureRepeatsPerChunk /
+                               (wowee::core::coords::TILE_SIZE / 16.0f);
+    v.texCoord[0] = -v.position[1] * texScale;
+    v.texCoord[1] = -v.position[0] * texScale;
+    v.layerUV[0] = wowee::pipeline::terrainLayerUV(offsetX);
+    v.layerUV[1] = wowee::pipeline::terrainLayerUV(offsetY);
+    return v;
+}
+
+uint32_t floatBits(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+}  // namespace
+
+TEST_CASE("the terrain's GPU vertex gives the vertex program the mesh's values",
+          "[terrainvertex]") {
+    using namespace wowee::rendering;
+    STATIC_REQUIRE(sizeof(TerrainGpuVertex) == 28);
+
+    // The scale the program multiplies by is the mesh's, to the bit.
+    CHECK(floatBits(kTerrainTexCoordScale) == kTerrainTexCoordScaleBits);
+
+    for (int index = 0; index < 145; ++index) {
+        INFO("grid index " << index);
+        const auto mesh = meshVertexAt(index, -1234.5f, 8765.25f);
+
+        // The grid code, and the layer coordinates the program makes of it.
+        const uint32_t code = terrainGridCode(mesh.layerUV);
+        CHECK(code == static_cast<uint32_t>(index));
+        float layer[2];
+        terrainLayerUVFromCode(code, layer);
+        CHECK(floatBits(layer[0]) == floatBits(mesh.layerUV[0]));
+        CHECK(floatBits(layer[1]) == floatBits(mesh.layerUV[1]));
+
+        // Without MCCV: neutral flag, code in the first byte.
+        const TerrainGpuVertex plain = packTerrainGpuVertex(mesh, static_cast<uint32_t>(index));
+        CHECK(plain.shade[3] == kTerrainNoShading);
+        CHECK(plain.shade[0] == index);
+        for (int i = 0; i < 3; ++i) {
+            CHECK(floatBits(plain.position[i]) == floatBits(mesh.position[i]));
+            CHECK(floatBits(plain.normal[i]) == floatBits(mesh.normal[i]));
+        }
+        // The texture coordinates, as the program makes them from the position.
+        CHECK(floatBits(-plain.position[1] * kTerrainTexCoordScale) == floatBits(mesh.texCoord[0]));
+        CHECK(floatBits(-plain.position[0] * kTerrainTexCoordScale) == floatBits(mesh.texCoord[1]));
+
+        // With MCCV: its bytes back, the code in the fourth.
+        auto shaded = mesh;
+        const uint8_t bgr[3] = {static_cast<uint8_t>(index), static_cast<uint8_t>(255 - index),
+                                static_cast<uint8_t>((index * 7) & 0xff)};
+        for (int i = 0; i < 3; ++i) shaded.shading[i] = static_cast<float>(bgr[i]) / 127.5f;
+        const TerrainGpuVertex coloured = packTerrainGpuVertex(shaded, static_cast<uint32_t>(index));
+        CHECK(coloured.shade[3] == index);
+        for (int i = 0; i < 3; ++i) {
+            CHECK(coloured.shade[i] == bgr[i]);
+            CHECK(floatBits(static_cast<float>(coloured.shade[i]) / 127.5f) == floatBits(shaded.shading[i]));
+        }
+    }
+}
+
+TEST_CASE("terrain.vert.glsl multiplies by the mesh's texture scale", "[terrainvertex]") {
+    std::ifstream file(shaderPath("terrain.vert.glsl"));
+    if (!file) {
+        WARN("assets/shaders/terrain.vert.glsl not readable from here, skipping");
+        return;
+    }
+    const std::string source((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    char bits[32];
+    std::snprintf(bits, sizeof(bits), "uintBitsToFloat(0x%08xu)", wowee::rendering::kTerrainTexCoordScaleBits);
+    CHECK(source.find(bits) != std::string::npos);
 }

@@ -22,10 +22,18 @@ namespace rendering {
 /// the tree.
 struct VertexAttribute {
     uint32_t location = 0;
-    /// Floats in the attribute: 2 for a vec2, 3 for a vec3, 4 for a vec4.
+    /// Components in the attribute: 2 for a vec2, 3 for a vec3, 4 for a vec4.
     uint32_t componentCount = 0;
     /// Bytes from the start of the vertex.
     uint32_t offset = 0;
+    /// Unsigned bytes read as integers (a uvec4 in the shader, four bytes),
+    /// rather than floats. Only four of them is a width there is.
+    bool uintBytes = false;
+
+    /// Bytes the attribute reads.
+    [[nodiscard]] constexpr uint32_t byteSize() const {
+        return componentCount * (uintBytes ? 1u : static_cast<uint32_t>(sizeof(float)));
+    }
 };
 
 }  // namespace rendering

@@ -60,7 +60,7 @@ bool TerrainRenderer::buildMainPassPipelines(VkDevice device,
                                              wowee::rendering::VkShaderModule& vertShader,
                                              wowee::rendering::VkShaderModule& fragShader) {
     VkVertexInputBindingDescription vertexBinding{};
-    vertexBinding = perVertexBinding(sizeof(pipeline::TerrainVertex));
+    vertexBinding = perVertexBinding(sizeof(TerrainGpuVertex));
     const std::vector<VkVertexInputAttributeDescription> vertexAttribs =
         toVkAttributes(kTerrainVertexAttributes);
 
@@ -251,7 +251,7 @@ bool TerrainRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameL
         // went over that heap's budget (/mem heap 2).
         VkBufferCreateInfo vbCI{};
         vbCI.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        vbCI.size = static_cast<VkDeviceSize>(MEGA_VB_MAX_VERTS) * sizeof(pipeline::TerrainVertex);
+        vbCI.size = static_cast<VkDeviceSize>(MEGA_VB_MAX_VERTS) * sizeof(TerrainGpuVertex);
         vbCI.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         VmaAllocationCreateInfo vbAllocCI{};
         vbAllocCI.usage = VMA_MEMORY_USAGE_GPU_ONLY;
@@ -265,7 +265,7 @@ bool TerrainRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameL
         // Mega index buffer, the same way.
         VkBufferCreateInfo ibCI{};
         ibCI.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        ibCI.size = static_cast<VkDeviceSize>(MEGA_IB_MAX_INDICES) * sizeof(uint32_t);
+        ibCI.size = static_cast<VkDeviceSize>(MEGA_IB_MAX_INDICES) * sizeof(uint16_t);
         ibCI.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         VmaAllocationCreateInfo ibAllocCI{};
         ibAllocCI.usage = VMA_MEMORY_USAGE_GPU_ONLY;
@@ -657,22 +657,38 @@ TerrainChunkGPU TerrainRenderer::uploadChunk(const pipeline::ChunkMesh& chunk) {
 
     uint32_t vertCount = static_cast<uint32_t>(chunk.vertices.size());
     uint32_t idxCount = static_cast<uint32_t>(chunk.indices.size());
+    // The GPU's copy is packed (TerrainGpuVertex, 16-bit indices); see
+    // terrain_vertex.hpp for what the vertex program makes again from it.
+    // 16-bit indices reach 65536 vertices - a chunk has 145.
+    if (vertCount > 65536u) {
+        LOG_ERROR("Terrain chunk with ", vertCount, " vertices - more than 16-bit indices reach; not drawn");
+        gpuChunk.indexCount = 0;
+        gpuChunk.vertexCount = 0;
+        return gpuChunk;
+    }
+    gpuVertexScratch_.resize(vertCount);
+    for (uint32_t i = 0; i < vertCount; ++i) {
+        gpuVertexScratch_[i] = packTerrainGpuVertex(chunk.vertices[i], i);
+    }
+    gpuIndexScratch_.resize(idxCount);
+    for (uint32_t i = 0; i < idxCount; ++i) {
+        gpuIndexScratch_[i] = static_cast<uint16_t>(chunk.indices[i]);
+    }
     // Into a slot of the mega buffers, staged in the frame's upload batch so
     // the range is filled by the time a draw that names it runs. Only a chunk
     // with no slot (none free, a copy that could not be staged) gets buffers
     // of its own, which the draws then bind instead.
-    static_assert(sizeof(pipeline::TerrainIndex) == sizeof(uint32_t), "the mega index buffer is 32-bit");
     if (megaVB_ && megaIB_ && vertCount > 0 && idxCount > 0 && vertCount <= kMegaSlotVerts &&
         idxCount <= kMegaSlotIndices) {
         const int32_t slot = takeMegaSlot();
         const uint32_t baseVertex = slot >= 0 ? static_cast<uint32_t>(slot) * kMegaSlotVerts : 0;
         const uint32_t firstIndex = slot >= 0 ? static_cast<uint32_t>(slot) * kMegaSlotIndices : 0;
         if (slot >= 0 &&
-            uploadIntoBuffer(*vkCtx, chunk.vertices.data(),
-                             VkDeviceSize(vertCount) * sizeof(pipeline::TerrainVertex), megaVB_,
-                             VkDeviceSize(baseVertex) * sizeof(pipeline::TerrainVertex)) &&
-            uploadIntoBuffer(*vkCtx, chunk.indices.data(), VkDeviceSize(idxCount) * sizeof(uint32_t), megaIB_,
-                             VkDeviceSize(firstIndex) * sizeof(uint32_t))) {
+            uploadIntoBuffer(*vkCtx, gpuVertexScratch_.data(),
+                             VkDeviceSize(vertCount) * sizeof(TerrainGpuVertex), megaVB_,
+                             VkDeviceSize(baseVertex) * sizeof(TerrainGpuVertex)) &&
+            uploadIntoBuffer(*vkCtx, gpuIndexScratch_.data(), VkDeviceSize(idxCount) * sizeof(uint16_t), megaIB_,
+                             VkDeviceSize(firstIndex) * sizeof(uint16_t))) {
             gpuChunk.megaSlot = slot;
             gpuChunk.megaBaseVertex = static_cast<int32_t>(baseVertex);
             gpuChunk.megaFirstIndex = firstIndex;
@@ -683,14 +699,14 @@ TerrainChunkGPU TerrainRenderer::uploadChunk(const pipeline::ChunkMesh& chunk) {
         if (slot >= 0) giveMegaSlot(*megaSlots_, slot);
     }
 
-    VkDeviceSize vbSize = chunk.vertices.size() * sizeof(pipeline::TerrainVertex);
-    AllocatedBuffer vb = uploadBuffer(*vkCtx, chunk.vertices.data(), vbSize,
+    VkDeviceSize vbSize = VkDeviceSize(vertCount) * sizeof(TerrainGpuVertex);
+    AllocatedBuffer vb = uploadBuffer(*vkCtx, gpuVertexScratch_.data(), vbSize,
         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
     gpuChunk.vertexBuffer = vb.buffer;
     gpuChunk.vertexAlloc = vb.allocation;
 
-    VkDeviceSize ibSize = chunk.indices.size() * sizeof(pipeline::TerrainIndex);
-    AllocatedBuffer ib = uploadBuffer(*vkCtx, chunk.indices.data(), ibSize,
+    VkDeviceSize ibSize = VkDeviceSize(idxCount) * sizeof(uint16_t);
+    AllocatedBuffer ib = uploadBuffer(*vkCtx, gpuIndexScratch_.data(), ibSize,
         VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
     gpuChunk.indexBuffer = ib.buffer;
     gpuChunk.indexAlloc = ib.allocation;
@@ -1175,7 +1191,7 @@ void TerrainRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, c
     if (useMegaBuffers) {
         VkDeviceSize megaOffset = 0;
         vkCmdBindVertexBuffers(cmd, 0, 1, &megaVB_, &megaOffset);
-        vkCmdBindIndexBuffer(cmd, megaIB_, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdBindIndexBuffer(cmd, megaIB_, 0, VK_INDEX_TYPE_UINT16);
         megaBuffersBound = true;
     }
 
@@ -1217,7 +1233,7 @@ void TerrainRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, c
             if (!megaBuffersBound) {
                 VkDeviceSize megaOffset = 0;
                 vkCmdBindVertexBuffers(cmd, 0, 1, &megaVB_, &megaOffset);
-                vkCmdBindIndexBuffer(cmd, megaIB_, 0, VK_INDEX_TYPE_UINT32);
+                vkCmdBindIndexBuffer(cmd, megaIB_, 0, VK_INDEX_TYPE_UINT16);
                 megaBuffersBound = true;
             }
             vkCmdDrawIndexed(cmd, chunk.indexCount, 1,
@@ -1226,7 +1242,7 @@ void TerrainRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, c
             // Fallback: per-chunk VB/IB bind + direct draw
             VkDeviceSize offset = 0;
             vkCmdBindVertexBuffers(cmd, 0, 1, &chunk.vertexBuffer, &offset);
-            vkCmdBindIndexBuffer(cmd, chunk.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdBindIndexBuffer(cmd, chunk.indexBuffer, 0, VK_INDEX_TYPE_UINT16);
             vkCmdDrawIndexed(cmd, chunk.indexCount, 1, 0, 0, 0);
             megaBuffersBound = false;
         }
@@ -1276,7 +1292,7 @@ bool TerrainRenderer::initializeShadow(VkRenderPass shadowRenderPass) {
     // bone inputs terrain has none of; kTerrainShadowVertexAttributes says
     // where they point and why.
     const VkVertexInputBindingDescription vertBind =
-        perVertexBinding(sizeof(pipeline::TerrainVertex));
+        perVertexBinding(sizeof(TerrainGpuVertex));
     const std::vector<VkVertexInputAttributeDescription> vertAttrs =
         toVkAttributes(kTerrainShadowVertexAttributes);
 
@@ -1338,7 +1354,7 @@ void TerrainRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSp
     if (useMegaShadow) {
         VkDeviceSize megaOffset = 0;
         vkCmdBindVertexBuffers(cmd, 0, 1, &megaVB_, &megaOffset);
-        vkCmdBindIndexBuffer(cmd, megaIB_, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdBindIndexBuffer(cmd, megaIB_, 0, VK_INDEX_TYPE_UINT16);
         megaShadowBound = true;
     }
 
@@ -1411,14 +1427,14 @@ void TerrainRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSp
             if (!megaShadowBound) {
                 VkDeviceSize megaOffset = 0;
                 vkCmdBindVertexBuffers(cmd, 0, 1, &megaVB_, &megaOffset);
-                vkCmdBindIndexBuffer(cmd, megaIB_, 0, VK_INDEX_TYPE_UINT32);
+                vkCmdBindIndexBuffer(cmd, megaIB_, 0, VK_INDEX_TYPE_UINT16);
                 megaShadowBound = true;
             }
             vkCmdDrawIndexed(cmd, chunk.indexCount, 1, chunk.megaFirstIndex, chunk.megaBaseVertex, 0);
         } else {
             VkDeviceSize offset = 0;
             vkCmdBindVertexBuffers(cmd, 0, 1, &chunk.vertexBuffer, &offset);
-            vkCmdBindIndexBuffer(cmd, chunk.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdBindIndexBuffer(cmd, chunk.indexBuffer, 0, VK_INDEX_TYPE_UINT16);
             vkCmdDrawIndexed(cmd, chunk.indexCount, 1, 0, 0, 0);
             megaShadowBound = false;
         }
@@ -1434,7 +1450,7 @@ void TerrainRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSp
         if (!megaShadowBound) {
             VkDeviceSize megaOffset = 0;
             vkCmdBindVertexBuffers(cmd, 0, 1, &megaVB_, &megaOffset);
-            vkCmdBindIndexBuffer(cmd, megaIB_, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdBindIndexBuffer(cmd, megaIB_, 0, VK_INDEX_TYPE_UINT16);
         }
         // In pieces no larger than the device takes in one call; with
         // multi-draw that is at least 2^16, so in practice this is one draw.

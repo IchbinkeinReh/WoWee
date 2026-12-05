@@ -225,16 +225,20 @@ inline std::vector<VkDynamicState> viewportAndScissorDynamic() {
 
 /// A vertex attribute description, from the layout stated without Vulkan.
 ///
-/// The component count is the whole mapping: every vertex attribute in this
-/// renderer is floats, so 2, 3 and 4 are the only widths there are.
+/// Floats by their count, 2, 3 or 4; four unsigned bytes as integers
+/// (R8G8B8A8_UINT, which every device reads as a vertex format).
 inline VkVertexInputAttributeDescription toVkAttribute(const VertexAttribute& attribute,
                                                        uint32_t binding = 0) {
     VkFormat format = VK_FORMAT_UNDEFINED;
-    switch (attribute.componentCount) {
-        case 2: format = VK_FORMAT_R32G32_SFLOAT; break;
-        case 3: format = VK_FORMAT_R32G32B32_SFLOAT; break;
-        case 4: format = VK_FORMAT_R32G32B32A32_SFLOAT; break;
-        default: break;
+    if (attribute.uintBytes) {
+        if (attribute.componentCount == 4) format = VK_FORMAT_R8G8B8A8_UINT;
+    } else {
+        switch (attribute.componentCount) {
+            case 2: format = VK_FORMAT_R32G32_SFLOAT; break;
+            case 3: format = VK_FORMAT_R32G32B32_SFLOAT; break;
+            case 4: format = VK_FORMAT_R32G32B32A32_SFLOAT; break;
+            default: break;
+        }
     }
     return VkVertexInputAttributeDescription{.location = attribute.location, .binding = binding, .format = format,
                                              .offset = attribute.offset};
