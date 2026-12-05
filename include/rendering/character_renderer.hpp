@@ -1051,6 +1051,8 @@ private:
     /// The seat's world matrix for a seated instance (0x007490f0 on the
     /// vehicle model's attachment, or its matrix).
     [[nodiscard]] std::optional<glm::mat4> seatWorld(const CharacterInstance& inst) const;
+    /// The model's vertex and index buffers: the shared pair of its parsed
+    /// model if another id built it, else built and shared (sharedGeometry_).
     void setupModelBuffers(M2ModelGPU& gpuModel);
     void calculateBindPose(M2ModelGPU& gpuModel);
     void calculateBoneMatrices(CharacterInstance& instance);
@@ -1255,6 +1257,21 @@ private:
     std::unique_ptr<VkTexture> flatNormalTexture_;
 
     std::unordered_map<uint32_t, M2ModelGPU> models;
+    /// The vertex and index buffers of one parsed model, shared by every
+    /// model id that holds it (shareModel): each display of a body kept a
+    /// buffer pair of its own, built from the same vertices. Made by the
+    /// first setupModelBuffers, destroyed by the destroyModelGPU of the last
+    /// id. `model` guards the key: a pointer whose model is gone is never
+    /// matched to a new one at the same address.
+    struct SharedGeometry {
+        std::weak_ptr<const pipeline::M2Model> model;
+        VkBuffer vertexBuffer = VK_NULL_HANDLE;
+        VmaAllocation vertexAlloc = VK_NULL_HANDLE;
+        VkBuffer indexBuffer = VK_NULL_HANDLE;
+        VmaAllocation indexAlloc = VK_NULL_HANDLE;
+        uint32_t holders = 0;
+    };
+    std::unordered_map<const pipeline::M2Model*, SharedGeometry> sharedGeometry_;
     std::unordered_map<std::string, uint32_t> sharedItemModels_;
     std::unordered_set<uint32_t> sharedItemModelIds_;
     // cleanupUnusedModels: the models it may unload, since when each has had

@@ -790,6 +790,7 @@ void CharacterRenderer::shutdown() {
     flatNormalTexture_.reset();
 
     models.clear();
+    sharedGeometry_.clear();  // emptied by the destroyModelGPU calls above
     sharedItemModels_.clear();
     sharedItemModelIds_.clear();
     instances.clear();
@@ -922,6 +923,7 @@ void CharacterRenderer::clear() {
     // every character cast nothing until the next map.
 
     models.clear();
+    sharedGeometry_.clear();  // emptied by the destroyModelGPU calls above
     sharedItemModels_.clear();
     sharedItemModelIds_.clear();
     instances.clear();
@@ -995,6 +997,19 @@ void CharacterRenderer::destroyModelGPU(M2ModelGPU& gpuModel, bool defer) {
     gpuModel.vertexAlloc = VK_NULL_HANDLE;
     gpuModel.indexBuffer = VK_NULL_HANDLE;
     gpuModel.indexAlloc = VK_NULL_HANDLE;
+    if (!vb && !ib) return;
+
+    // A pair shared with other ids of the same parsed model goes with the
+    // last of them.
+    const auto shared = sharedGeometry_.find(gpuModel.dataPtr.get());
+    if (shared != sharedGeometry_.end() && shared->second.vertexBuffer == vb &&
+        shared->second.indexBuffer == ib) {
+        if (shared->second.holders > 1) {
+            --shared->second.holders;
+            return;
+        }
+        sharedGeometry_.erase(shared);
+    }
 
     if (!defer) {
         // Safe after vkDeviceWaitIdle (shutdown / clear paths)
@@ -2320,6 +2335,31 @@ void CharacterRenderer::setupModelBuffers(M2ModelGPU& gpuModel) {
     const size_t vertCount = model.vertices.size();
     const size_t idxCount = model.indices.size();
 
+    // Another id of the same parsed model built them already: the buffers
+    // depend on nothing but the model, so it draws from that pair.
+    const pipeline::M2Model* key = gpuModel.dataPtr.get();
+    if (const auto it = sharedGeometry_.find(key); it != sharedGeometry_.end()) {
+        SharedGeometry& shared = it->second;
+        if (shared.model.lock().get() == key) {
+            ++shared.holders;
+            gpuModel.vertexBuffer = shared.vertexBuffer;
+            gpuModel.vertexAlloc = shared.vertexAlloc;
+            gpuModel.indexBuffer = shared.indexBuffer;
+            gpuModel.indexAlloc = shared.indexAlloc;
+            gpuModel.vertexCount = static_cast<uint32_t>(vertCount);
+            gpuModel.indexCount = static_cast<uint32_t>(idxCount);
+            return;
+        }
+        // Left by a model that is gone: nothing draws from it any more.
+        VmaAllocator alloc = vkCtx_->getAllocator();
+        const SharedGeometry stale = shared;
+        sharedGeometry_.erase(it);
+        vkCtx_->deferAfterAllFrameFences([alloc, stale]() {
+            if (stale.vertexBuffer) vmaDestroyBuffer(alloc, stale.vertexBuffer, stale.vertexAlloc);
+            if (stale.indexBuffer) vmaDestroyBuffer(alloc, stale.indexBuffer, stale.indexAlloc);
+        });
+    }
+
     // Build expanded GPU vertex buffer with tangents (Lengyel's method)
     std::vector<CharVertexGPU> gpuVerts(vertCount);
     std::vector<glm::vec3> tanAccum(vertCount, glm::vec3(0.0f));
@@ -2423,6 +2463,16 @@ void CharacterRenderer::setupModelBuffers(M2ModelGPU& gpuModel) {
     gpuModel.indexBuffer = ib.buffer;
     gpuModel.indexAlloc = ib.allocation;
     gpuModel.indexCount = static_cast<uint32_t>(idxCount);
+
+    if (key && vb.buffer && ib.buffer) {
+        SharedGeometry& shared = sharedGeometry_[key];
+        shared.model = gpuModel.dataPtr;
+        shared.vertexBuffer = vb.buffer;
+        shared.vertexAlloc = vb.allocation;
+        shared.indexBuffer = ib.buffer;
+        shared.indexAlloc = ib.allocation;
+        shared.holders = 1;
+    }
 }
 
 void CharacterRenderer::calculateBindPose(M2ModelGPU& gpuModel) {
@@ -7135,6 +7185,7 @@ void CharacterRenderer::memoryReport(std::vector<MemoryEntry>& out) const {
     // A parsed model shared by several ids (shareModel) is counted once; one
     // is idle only when no id with an instance holds it.
     std::unordered_set<const pipeline::M2Model*> usedData, counted, idleCounted;
+    std::unordered_set<VmaAllocation> geomAllocs;
     for (const auto& [id, m] : models) {
         if (used.count(id)) usedData.insert(m.dataPtr.get());
     }
@@ -7146,7 +7197,9 @@ void CharacterRenderer::memoryReport(std::vector<MemoryEntry>& out) const {
             if (!usedData.count(m.dataPtr.get()) && idleCounted.insert(m.dataPtr.get()).second)
                 idle += m2ModelBytes(data);
         }
-        gpu += allocationBytes(alloc, m.vertexAlloc) + allocationBytes(alloc, m.indexAlloc);
+        // A buffer pair shared by several ids (sharedGeometry_) counted once.
+        if (m.vertexAlloc && geomAllocs.insert(m.vertexAlloc).second) gpu += allocationBytes(alloc, m.vertexAlloc);
+        if (m.indexAlloc && geomAllocs.insert(m.indexAlloc).second) gpu += allocationBytes(alloc, m.indexAlloc);
         cpu += vectorBytes(m.bindPose) + vectorBytes(m.rtStandPose) + vectorBytes(m.textureIds) +
                vectorBytes(m.sortedBatchIndices);
         if (!counted.insert(m.dataPtr.get()).second) continue;
@@ -7165,7 +7218,8 @@ void CharacterRenderer::memoryReport(std::vector<MemoryEntry>& out) const {
                 vectorBytes(i.weaponAttachments);
     }
     char name[192];
-    std::snprintf(name, sizeof(name), "Character models (%zu): geometry", models.size());
+    std::snprintf(name, sizeof(name), "Character models (%zu): geometry, %zu shared buffer pairs", models.size(),
+                  sharedGeometry_.size());
     out.push_back({name, gpu, 0});
     std::snprintf(name, sizeof(name),
                   "Character models: the whole M2 kept, %zu distinct, %zu shared files (vertices %.0f MB, bones %.0f MB "
