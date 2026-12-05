@@ -163,7 +163,13 @@ android {
 
         externalNativeBuild {
             cmake {
-                targets 'wowee'
+                // AGP packages only the shared libraries of the targets named
+                // here (and what they link), so libadrenotools' hook
+                // libraries, which wowee only depends on (CMakeLists.txt
+                // add_dependencies) and opens from nativeLibraryDir at run
+                // time, are named too - without them a custom GPU driver can
+                // never load (release build-776 held no hook .so).
+                targets 'wowee', 'main_hook', 'file_redirect_hook', 'gsl_alloc_hook'
                 arguments '-DANDROID_STL=c++_shared',
                           "-DOPENSSL_ROOT_DIR=${opensslFor('arm64-v8a')}",
                           "-DCMAKE_FIND_ROOT_PATH=${opensslFor('arm64-v8a')}"
