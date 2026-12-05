@@ -28,6 +28,7 @@
 #include "core/application.hpp"
 #include "core/config_paths.hpp"
 #include "core/logger.hpp"
+#include "core/android_gpu_driver.hpp"
 #include "core/version.hpp"
 #include "rendering/renderer.hpp"
 #include "rendering/lens_flare.hpp"
@@ -627,6 +628,35 @@ void SettingsPanel::renderSettingsWindow(ChatPanel& chatPanel,
                         }
                     }
                 }
+
+#if defined(__ANDROID__)
+                // A custom Vulkan driver (user 2026-12-05), Android only: a
+                // driver package the player picks, used from the next start.
+                {
+                    ImGui::Spacing();
+                    ImGui::SeparatorText(tr("GPU driver"));
+                    const core::AndroidGpuDriverStatus gpu = core::androidGpuDriverStatus();
+                    if (gpu.active) {
+                        ImGui::TextWrapped("In use: %s", gpu.name.c_str());
+                    } else {
+                        ImGui::TextWrapped("In use: the system driver");
+                    }
+                    if (!gpu.failed.empty()) {
+                        ImGui::TextWrapped("%s did not reach its first frame at the last start, so the "
+                                           "system driver is used again.", gpu.failed.c_str());
+                    }
+                    if (!gpu.loadError.empty()) {
+                        ImGui::TextWrapped("The chosen driver could not be loaded: %s", gpu.loadError.c_str());
+                    }
+                    const std::string next = gpu.chosen.empty() ? std::string("the system driver") : gpu.chosen;
+                    ImGui::TextDisabled("Next start: %s", next.c_str());
+                    if (ImGui::Button(tr("Choose GPU driver (.zip)..."))) core::androidPickGpuDriver();
+                    ImGui::SameLine();
+                    if (ImGui::Button(tr("Use system driver"))) core::androidUseSystemGpuDriver();
+                    ImGui::TextDisabled("A driver package such as Mesa Turnip: a .zip with meta.json and the "
+                                        "driver library. Takes effect when the app is started again.");
+                }
+#endif
 
                 ImGui::Spacing();
                 ImGui::Separator();

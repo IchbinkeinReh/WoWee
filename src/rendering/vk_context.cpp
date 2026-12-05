@@ -5,6 +5,12 @@
 #include <mutex>
 #include <memory>
 #include "rendering/vk_context.hpp"
+#if defined(__ANDROID__)
+#include "core/android_gpu_driver.hpp"
+#include <SDL3/SDL_properties.h>
+#include <SDL3/SDL_video.h>
+#include <vulkan/vulkan_android.h>
+#endif
 #include "rendering/gpu_park.hpp"
 #include "rendering/frame_gpu_ledger.hpp"
 #include "core/platform.hpp"
@@ -549,6 +555,13 @@ bool VkContext::createInstance([[maybe_unused]] SDL_Window* window) {
     // own entry point. The portability enumeration and subset it enables for
     // MoltenVK on its own, as on macOS.
     vkb::InstanceBuilder builder{vkGetInstanceProcAddr};
+#elif defined(__ANDROID__)
+    // A custom driver the player chose (core/android_gpu_driver.hpp): the
+    // instance - and through it the device - comes from that driver's own
+    // libvulkan. The calls made through the system libvulkan afterwards
+    // dispatch through those handles, which carry the driver's tables.
+    const PFN_vkGetInstanceProcAddr customDriver = core::androidCustomVulkanProcAddr();
+    vkb::InstanceBuilder builder = customDriver ? vkb::InstanceBuilder{customDriver} : vkb::InstanceBuilder{};
 #else
     vkb::InstanceBuilder builder;
 #endif
@@ -611,8 +624,20 @@ bool VkContext::createInstance([[maybe_unused]] SDL_Window* window) {
 
     // Query the actual instance API version for gating core 1.2+ calls
     uint32_t instVer = VK_API_VERSION_1_1;
+#if defined(__ANDROID__)
+    // Asked of the custom driver's libvulkan when there is one: the system's
+    // would load the system driver beside it for this one answer.
+    PFN_vkEnumerateInstanceVersion enumerateVersion = vkEnumerateInstanceVersion;
+    if (customDriver) {
+        enumerateVersion = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+            customDriver(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
+    }
+    if (!enumerateVersion || enumerateVersion(&instVer) != VK_SUCCESS)
+        instVer = VK_API_VERSION_1_1;
+#else
     if (vkEnumerateInstanceVersion(&instVer) != VK_SUCCESS)
         instVer = VK_API_VERSION_1_1;
+#endif
     instanceApiVersion_ = instVer;
     LOG_INFO("Vulkan instance created (instance API version: ",
              VK_VERSION_MAJOR(instVer), ".", VK_VERSION_MINOR(instVer), ".",
@@ -621,6 +646,24 @@ bool VkContext::createInstance([[maybe_unused]] SDL_Window* window) {
 }
 
 bool VkContext::createSurface(SDL_Window* window) {
+#if defined(__ANDROID__)
+    // With a custom driver the surface is made through its libvulkan too,
+    // not through the system one SDL loaded.
+    if (const PFN_vkGetInstanceProcAddr customDriver = core::androidCustomVulkanProcAddr()) {
+        auto create = reinterpret_cast<PFN_vkCreateAndroidSurfaceKHR>(
+            customDriver(instance, "vkCreateAndroidSurfaceKHR"));
+        auto* nativeWindow = static_cast<ANativeWindow*>(SDL_GetPointerProperty(
+            SDL_GetWindowProperties(window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
+        VkAndroidSurfaceCreateInfoKHR info{};
+        info.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+        info.window = nativeWindow;
+        if (!create || !nativeWindow || create(instance, &info, nullptr, &surface) != VK_SUCCESS) {
+            LOG_ERROR("Failed to create the Vulkan surface through the custom GPU driver");
+            return false;
+        }
+        return true;
+    }
+#endif
     // SDL3 takes a host allocator here; nullptr keeps Vulkan's own.
     if (!SDL_Vulkan_CreateSurface(window, instance, nullptr, &surface)) {
         LOG_ERROR("Failed to create Vulkan surface: ", SDL_GetError());
@@ -709,6 +752,19 @@ bool VkContext::selectPhysicalDevice() {
     // terminates and truncates on its own.
     std::snprintf(gpuName_, sizeof(gpuName_), "%s", props.deviceName);
     LOG_INFO("GPU: ", gpuName_, " (vendor 0x", std::hex, gpuVendorId_, std::dec, ")");
+#if defined(__ANDROID__)
+    // Which driver draws: the system's or one the player chose.
+    {
+        VkPhysicalDeviceDriverProperties driver{};
+        driver.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+        VkPhysicalDeviceProperties2 props2{};
+        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props2.pNext = &driver;
+        vkGetPhysicalDeviceProperties2(physicalDevice, &props2);
+        LOG_WARNING("GPU driver: ", driver.driverName, " - ", driver.driverInfo, " (",
+                    core::androidCustomVulkanProcAddr() ? "custom" : "system", ")");
+    }
+#endif
 
     // What a timestamp tick is worth. Whether the queue can actually write one
     // is asked in createGpuQueryPools, which runs after the queue family has
@@ -3935,6 +3991,10 @@ void VkContext::endFrame(VkCommandBuffer cmd, uint32_t imageIndex) {
         // here rather than entering the queue alongside the present.
         result = queuePresent(presentQueue, &presentInfo);
     }
+#if defined(__ANDROID__)
+    // The first frame on the screen: a custom GPU driver passed its trial.
+    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) core::androidGpuDriverPresented();
+#endif
     // Presenting unrotated onto a rotated surface is suboptimal by definition,
     // and says so on every frame for as long as the swapchain lives. Rebuilding
     // on that answer rebuilds every frame, which is what stopped the client

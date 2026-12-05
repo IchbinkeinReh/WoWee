@@ -180,6 +180,16 @@ android {
         }
     }
 
+    // The native libraries unpacked on install, into nativeLibraryDir: a
+    // custom GPU driver (src/core/android_gpu_driver.cpp) is opened through
+    // libadrenotools, whose hook libraries are loaded from that directory by
+    // path - which a library kept inside the APK does not have.
+    packaging {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
+
     sourceSets.main.assets.srcDirs = [stagedAssets]
     // The music is the project's own and is git-tracked, but the release
     // archives leave it out, so the release APK does too. A debug build is what

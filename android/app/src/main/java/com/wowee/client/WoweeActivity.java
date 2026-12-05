@@ -3,6 +3,7 @@ package com.wowee.client;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
 import android.system.ErrnoException;
@@ -17,7 +18,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
+import org.json.JSONObject;
 import org.libsdl.app.SDLActivity;
 
 /**
@@ -102,6 +107,7 @@ public class WoweeActivity extends SDLActivity {
         setEnv("WOWEE_CONFIG_ROOT", new File(root, "config").getAbsolutePath());
         new File(root, "config").mkdirs();
         writeStreamChoice(new File(root, "config"));
+        prepareGpuDriver();
 
         super.onCreate(savedInstanceState);
         watchKeyboard();
@@ -278,6 +284,180 @@ public class WoweeActivity extends SDLActivity {
             e.putString(KEY_STREAM_URL, url).putString(KEY_STREAM_KEY, key == null ? "" : key);
         }
         e.commit();
+    }
+
+    // ---------------------------------------------------------------------
+    // A custom Vulkan driver (user 2026-12-05), e.g. Mesa Turnip for Adreno:
+    // a .zip with meta.json and the driver library, picked by the player,
+    // unpacked into the app's own files (files/gpu_drivers/current) and
+    // opened by the client through libadrenotools (src/core/android_gpu_driver.cpp).
+    // Nothing outside the app's own directories is written.
+
+    private static final int REQUEST_GPU_DRIVER = 0x5747;
+    private static final String KEY_GPU_DRIVER_LIB = "gpuDriverLib";
+    private static final String KEY_GPU_DRIVER_NAME = "gpuDriverName";
+
+    private File gpuDriverRoot() {
+        return new File(getFilesDir(), "gpu_drivers");
+    }
+
+    /**
+     * Before the client starts: names the chosen driver in its environment,
+     * with a trial marker the client removes at its first presented frame. A
+     * marker still there means the last start with that driver never got that
+     * far (a crash or a kill) - the driver is dropped and the system's used.
+     */
+    private void prepareGpuDriver() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String lib = prefs.getString(KEY_GPU_DRIVER_LIB, null);
+        String name = prefs.getString(KEY_GPU_DRIVER_NAME, "");
+        File dir = new File(gpuDriverRoot(), "current");
+        File trial = new File(gpuDriverRoot(), "trial");
+        if (trial.exists()) {
+            Log.w(TAG, "GPU driver '" + name + "' did not reach its first frame last time - using the system driver");
+            if (!trial.delete()) Log.w(TAG, "could not remove " + trial);
+            setEnv("WOWEE_GPU_DRIVER_FAILED", name.isEmpty() ? "custom driver" : name);
+            prefs.edit().remove(KEY_GPU_DRIVER_LIB).remove(KEY_GPU_DRIVER_NAME).commit();
+            return;
+        }
+        if (lib == null || lib.isEmpty() || !new File(dir, lib).isFile()) return;
+        try (OutputStream out = new FileOutputStream(trial)) {
+            out.write('\n');
+        } catch (IOException e) {
+            // Without the marker a crash could not be told from a good start:
+            // the driver is not tried at all.
+            Log.e(TAG, "could not write the GPU driver trial marker - using the system driver", e);
+            return;
+        }
+        setEnv("WOWEE_GPU_DRIVER_DIR", dir.getAbsolutePath() + "/");
+        setEnv("WOWEE_GPU_DRIVER_LIB", lib);
+        setEnv("WOWEE_GPU_DRIVER_NAME", name);
+        setEnv("WOWEE_GPU_DRIVER_TRIAL", trial.getAbsolutePath());
+        setEnv("WOWEE_NATIVE_LIB_DIR", getApplicationInfo().nativeLibraryDir);
+        Log.i(TAG, "GPU driver: trying '" + name + "' (" + lib + ")");
+    }
+
+    /** What the next start uses: the driver's name and version, or "" for the system's. */
+    @SuppressWarnings("unused")
+    public String gpuDriverChoice() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (prefs.getString(KEY_GPU_DRIVER_LIB, null) == null) return "";
+        return prefs.getString(KEY_GPU_DRIVER_NAME, "custom driver");
+    }
+
+    /** The settings' "Choose GPU driver (.zip)" (through JNI): the system's document picker. */
+    @SuppressWarnings("unused")
+    public void pickGpuDriver() {
+        runOnUiThread(() -> {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {
+                    "application/zip", "application/x-zip-compressed", "application/octet-stream" });
+            try {
+                startActivityForResult(intent, REQUEST_GPU_DRIVER);
+            } catch (RuntimeException e) {
+                Log.e(TAG, "no document picker for the GPU driver", e);
+            }
+        });
+    }
+
+    /** The settings' "Use system driver": the next start uses the system's. */
+    @SuppressWarnings("unused")
+    public void useSystemGpuDriver() {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .remove(KEY_GPU_DRIVER_LIB).remove(KEY_GPU_DRIVER_NAME).commit();
+        Log.i(TAG, "GPU driver: back to the system driver at the next start");
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQUEST_GPU_DRIVER) return;
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        final Uri uri = data.getData();
+        new Thread(() -> installGpuDriver(uri), "wowee-gpu-driver").start();
+    }
+
+    /**
+     * Copies the picked zip into the app's files, unpacks it into a fresh
+     * directory, reads meta.json, and only then replaces the current driver.
+     * Takes effect at the next start.
+     */
+    private void installGpuDriver(Uri uri) {
+        File root = gpuDriverRoot();
+        File zip = new File(root, "incoming.zip");
+        File staging = new File(root, "incoming");
+        File current = new File(root, "current");
+        try {
+            root.mkdirs();
+            deleteTree(staging);
+            try (InputStream in = getContentResolver().openInputStream(uri);
+                 OutputStream out = new FileOutputStream(zip)) {
+                if (in == null) throw new IOException("the picked file cannot be read");
+                byte[] buffer = new byte[64 * 1024];
+                int read;
+                while ((read = in.read(buffer)) != -1) out.write(buffer, 0, read);
+            }
+            unzip(zip, staging);
+            File meta = new File(staging, "meta.json");
+            if (!meta.isFile()) throw new IOException("no meta.json in the package");
+            JSONObject json = new JSONObject(new String(java.nio.file.Files.readAllBytes(meta.toPath()),
+                                                        StandardCharsets.UTF_8));
+            String lib = json.optString("libraryName", "");
+            if (lib.isEmpty() || lib.contains("/") || lib.contains("..") || !new File(staging, lib).isFile()) {
+                throw new IOException("meta.json names no driver library in the package");
+            }
+            String name = json.optString("name", lib);
+            String version = json.optString("driverVersion", json.optString("packageVersion", ""));
+            String label = version.isEmpty() ? name : name + " " + version;
+
+            deleteTree(current);
+            if (!staging.renameTo(current)) throw new IOException("could not move the driver into place");
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putString(KEY_GPU_DRIVER_LIB, lib).putString(KEY_GPU_DRIVER_NAME, label).commit();
+            Log.i(TAG, "GPU driver '" + label + "' (" + lib + ") installed - used from the next start");
+        } catch (Exception e) {
+            Log.e(TAG, "could not install the picked GPU driver", e);
+            deleteTree(staging);
+        } finally {
+            if (zip.exists() && !zip.delete()) Log.w(TAG, "could not remove " + zip);
+        }
+    }
+
+    /** Unpacks a zip into dest, refusing any entry that would land outside it. */
+    private static void unzip(File zip, File dest) throws IOException {
+        if (!dest.isDirectory() && !dest.mkdirs()) throw new IOException("could not create " + dest);
+        String destPath = dest.getCanonicalPath() + File.separator;
+        try (ZipInputStream in = new ZipInputStream(new java.io.FileInputStream(zip))) {
+            byte[] buffer = new byte[64 * 1024];
+            ZipEntry entry;
+            while ((entry = in.getNextEntry()) != null) {
+                File out = new File(dest, entry.getName());
+                if (!out.getCanonicalPath().startsWith(destPath)) {
+                    throw new IOException("zip entry outside the package: " + entry.getName());
+                }
+                if (entry.isDirectory()) {
+                    out.mkdirs();
+                    continue;
+                }
+                File parent = out.getParentFile();
+                if (parent != null) parent.mkdirs();
+                try (OutputStream o = new FileOutputStream(out)) {
+                    int read;
+                    while ((read = in.read(buffer)) != -1) o.write(buffer, 0, read);
+                }
+            }
+        }
+    }
+
+    private static void deleteTree(File f) {
+        if (!f.exists()) return;
+        File[] children = f.listFiles();
+        if (children != null) {
+            for (File c : children) deleteTree(c);
+        }
+        if (!f.delete()) Log.w(TAG, "could not remove " + f);
     }
 
     private void setEnv(String name, String value) {

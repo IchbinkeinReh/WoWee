@@ -787,6 +787,7 @@ set(WOWEE_SOURCES
     src/core/application_unit_models.cpp
     src/core/stall_report.cpp
     src/core/android_crash.cpp
+    src/core/android_gpu_driver.cpp
     src/core/pointer_speed.cpp
     src/core/screen_recorder.cpp
     src/ui/movie_playback.cpp
@@ -1781,6 +1782,32 @@ endif()
 # compiled out there, so there is nothing to link.
 if(UNIX AND NOT APPLE AND NOT ANDROID)
     target_link_libraries(wowee PRIVATE X11)
+endif()
+if(ANDROID)
+    # A custom Vulkan driver the player picks (user 2026-12-05, e.g. Mesa
+    # Turnip for Adreno), opened the way the emulators open theirs: libadrenotools
+    # (BSD-2-Clause, its LICENSE comes with the fetched source) loads a private
+    # copy of libvulkan in its own linker namespace with the driver hooked in.
+    # src/core/android_gpu_driver.cpp. Pinned to a commit: it has no releases.
+    FetchContent_Declare(adrenotools
+        GIT_REPOSITORY https://github.com/bylaws/libadrenotools.git
+        GIT_TAG        8fae8ce254dfc1344527e05301e43f37dea2df80)
+    FetchContent_MakeAvailable(adrenotools)
+    target_link_libraries(wowee PRIVATE adrenotools)
+    # Vendored code: its warnings are not this build's to fix.
+    foreach(lib adrenotools linkernsbypass main_hook file_redirect_hook gsl_alloc_hook)
+        if(TARGET ${lib})
+            target_compile_options(${lib} PRIVATE -w)
+        endif()
+    endforeach()
+    # The hook libraries are opened from the APK's native library directory
+    # at run time, so they are built with the client and packaged beside it
+    # (the build puts every shared library in the directory gradle packages).
+    foreach(hook main_hook file_redirect_hook gsl_alloc_hook)
+        if(TARGET ${hook})
+            add_dependencies(wowee ${hook})
+        endif()
+    endforeach()
 endif()
 if(APPLE)
     target_link_libraries(wowee PRIVATE "-framework Foundation" "-framework Security")
