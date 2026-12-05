@@ -239,39 +239,41 @@ void M2Renderer::refreshGameObjectLights(const FloorQuery& floorAt, const Interi
         auto& inst = instances[idxIt->second];
         inst.interiorPassGeneration = passGeneration;
         inst.interiorPass = inInteriorPass && inInteriorPass(inst.position);
-        const glm::vec3 d = inst.position - inst.floorQueryPos;
+        if (!inst.objectLight) inst.objectLight = std::make_unique<M2GameObjectLight>();
+        M2GameObjectLight& ol = *inst.objectLight;
+        const glm::vec3 d = inst.position - ol.floorQueryPos;
         const bool moved = glm::dot(d, d) >= 0.25f * 0.25f;
         // A mover asked a moment ago keeps that floor until its next turn.
-        const bool movedDue = moved && lightsClock_ - inst.floorQueryAt >= kMovedFloorInterval;
-        const bool buildingsChanged = inst.floorGeneration != floorGeneration;
-        if (!inst.floorQueried || (movedDue && floorBudget > 0) || (!moved && buildingsChanged && changedBudget > 0)) {
-            if (inst.floorQueried) --(moved ? floorBudget : changedBudget);
-            inst.floorQueried = true;
-            inst.floorQueryPos = inst.position;
-            inst.floorQueryAt = lightsClock_;
-            inst.floorGeneration = floorGeneration;
+        const bool movedDue = moved && lightsClock_ - ol.floorQueryAt >= kMovedFloorInterval;
+        const bool buildingsChanged = ol.floorGeneration != floorGeneration;
+        if (!ol.floorQueried || (movedDue && floorBudget > 0) || (!moved && buildingsChanged && changedBudget > 0)) {
+            if (ol.floorQueried) --(moved ? floorBudget : changedBudget);
+            ol.floorQueried = true;
+            ol.floorQueryPos = inst.position;
+            ol.floorQueryAt = lightsClock_;
+            ol.floorGeneration = floorGeneration;
             WOWEE_PROFILE_SCOPE("lighting: game object floor", Cpu);
-            inst.floor = floorAt(inst.position, wl::gameObjectFloorStart(inst.position.z, inst.worldBoundsMax.z));
+            ol.floor = floorAt(inst.position, wl::gameObjectFloorStart(inst.position.z, inst.worldBoundsMax.z));
         }
-        const auto& floorLight = inst.floor.light;
+        const auto& floorLight = ol.floor.light;
         wl::ObjectLight light{zoneAmbient, zoneDirect, 0.0f};
         if (floorLight) light = wl::floorLightInZone(*floorLight, zoneAmbient, zoneDirect);
         // From the zone's ambient into the floor's (0x00781a10, 0x007a1e90),
         // the direct light toward half in the baked shadow (0x007a1bc0).
         if (!inst.worldObjectLit) {
             inst.worldObjectLit = true;
-            inst.easedAmbient = toBytes(zoneAmbient);
-            inst.directScale = 1.0f;
+            ol.easedAmbient = toBytes(zoneAmbient);
+            ol.directScale = 1.0f;
         }
-        inst.easedAmbient = wl::easeAmbient(inst.easedAmbient, toBytes(light.ambient), seconds);
-        inst.directScale = wl::easeDirectScale(
-            inst.directScale,
+        ol.easedAmbient = wl::easeAmbient(ol.easedAmbient, toBytes(light.ambient), seconds);
+        ol.directScale = wl::easeDirectScale(
+            ol.directScale,
             wl::directScaleTarget(floorLight.has_value(), floorLight ? floorLight->towardOutside : 0,
-                                  inst.floor.inBakedShadow),
+                                  ol.floor.inBakedShadow),
             seconds);
         inst.interiorLit = floorLight.has_value();
-        inst.interiorAmbient = glm::vec3(inst.easedAmbient) / 255.0f;
-        inst.interiorDirect = light.direct * inst.directScale;
+        inst.interiorAmbient = glm::vec3(ol.easedAmbient) / 255.0f;
+        inst.interiorDirect = light.direct * ol.directScale;
         inst.interiorTowardSun = light.towardSun;
     }
     gameObjectInstanceIds_.resize(keep);

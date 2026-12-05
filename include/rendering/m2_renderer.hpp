@@ -353,6 +353,25 @@ struct M2InstanceEffects {
 /// What an instance without effects reads (M2Instance::fxView).
 inline const M2InstanceEffects kNoInstanceEffects{};
 
+/// A game object's floor and the light it eases toward it
+/// (M2Renderer::refreshGameObjectLights) - kept apart from the instance
+/// (M2Instance::objectLight) because only game objects have it
+/// (memory_round2 item 11).
+struct M2GameObjectLight {
+    /// Its floor and where it was asked for, so one that stays put is not
+    /// asked again.
+    pipeline::wmo_doodad_light::ObjectFloorState floor;
+    /// Its light as it eases (0x007a1e90): its ambient, 0..255, which
+    /// 0x00781a10 starts at the zone's, and the scale on its direct light,
+    /// which it starts at 1 (M2Instance::worldObjectLit once it has them).
+    glm::ivec3 easedAmbient{0};
+    float directScale = 1.0f;
+    bool floorQueried = false;
+    glm::vec3 floorQueryPos{0.0f};
+    uint64_t floorGeneration = 0;  ///< the buildings' generation it was asked in
+    double floorQueryAt = -1.0;    ///< refreshGameObjectLights' clock when it was asked
+};
+
 /**
  * Instance of an M2 model in the world
  */
@@ -455,23 +474,16 @@ struct M2Instance {
     glm::vec3 interiorAmbient{0.0f};
     glm::vec3 interiorDirect{0.0f};
     float interiorTowardSun = 0.0f;
-    /// A game object's floor and where it was asked for, so one that stays
-    /// put is not asked again.
-    pipeline::wmo_doodad_light::ObjectFloorState floor;
-    /// A game object's light as it eases (0x007a1e90): its ambient, 0..255,
-    /// which 0x00781a10 starts at the zone's, and the scale on its direct
-    /// light, which it starts at 1. worldObjectLit once it has them.
+    /// A game object lit by its floor (refreshGameObjectLights) once it has
+    /// its eased light (M2GameObjectLight).
     bool worldObjectLit = false;
-    glm::ivec3 easedAmbient{0};
-    float directScale = 1.0f;
     /// In a WMO group drawn in the camera's interior pass: the camera's fog
     /// colour (0x007c1730 tests +0xc 0x8000), and the pass it was found for.
     bool interiorPass = false;
     uint64_t interiorPassGeneration = 0;
-    bool floorQueried = false;
-    glm::vec3 floorQueryPos{0.0f};
-    uint64_t floorGeneration = 0;  ///< the buildings' generation it was asked in
-    double floorQueryAt = -1.0;    ///< refreshGameObjectLights' clock when it was asked
+    /// A game object's floor and eased light (M2GameObjectLight), made the
+    /// first time refreshGameObjectLights meets it; none for anything else.
+    std::unique_ptr<M2GameObjectLight> objectLight;
     /// An alpha its owner sets on the whole model - the sky's crossfade
     /// between zones. Below one the instance is drawn in the blended pass
     /// alone, every layer of it, since an opaque layer cannot fade otherwise.
