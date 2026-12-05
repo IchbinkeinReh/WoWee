@@ -150,8 +150,6 @@ void WindowManager::ensureBarberState(game::GameHandler& gameHandler) {
             barberOrigHairStyle_ = static_cast<uint8_t>((wornBytes >> 16) & 0xFF);
             barberOrigHairColor_ = static_cast<uint8_t>((wornBytes >> 24) & 0xFF);
             barberOrigFacialHair_ = wornFacial;
-            // The 'keep the skin' entry stands for the skin worn now.
-            if (!barberSkinStyles_.empty()) barberSkinStyles_.front().appearanceId = barberOrigSkinColor_;
         }
         return;
     }
@@ -181,8 +179,6 @@ void WindowManager::ensureBarberState(game::GameHandler& gameHandler) {
     barberHairStyles_.clear();
     barberFacialStyles_.clear();
     barberSkinStyles_.clear();
-    // Entry zero tells the server to retain the existing skin.
-    barberSkinStyles_.push_back({.entryId = 0, .appearanceId = barberOrigSkinColor_, .name = "Current"});
 
     if (services_.assetManager) {
         auto dbc = services_.assetManager->loadDBC("BarberShopStyle.dbc");
@@ -237,19 +233,16 @@ void WindowManager::ensureBarberState(game::GameHandler& gameHandler) {
     };
     normalizeOptions(barberHairStyles_);
     normalizeOptions(barberFacialStyles_);
-    if (barberSkinStyles_.size() > 1) {
-        std::sort(barberSkinStyles_.begin() + 1, barberSkinStyles_.end(),
-                  [](const auto& a, const auto& b) { return a.appearanceId < b.appearanceId; });
-        barberSkinStyles_.erase(std::unique(barberSkinStyles_.begin() + 1,
-                                            barberSkinStyles_.end(),
-                                            [](const auto& a, const auto& b) {
-                                                return a.appearanceId == b.appearanceId;
-                                            }), barberSkinStyles_.end());
-    }
+    normalizeOptions(barberSkinStyles_);
 
     barberHairStyle_ = barberFindAppearance(barberHairStyles_, barberOrigHairStyle_);
     barberFacialHair_ = barberFindAppearance(barberFacialStyles_, barberOrigFacialHair_);
-    barberSkinColor_ = 0;
+    // The skin selector starts on the shop's row for the skin worn
+    // (0x0052f9b0: 0x00bd19b4 = 0x0052f760(3, race, sex, skin)); without such
+    // a row there is no skin selector at all (CanAlterSkin 0x0052e4f0) and
+    // the buy sends 0 for the skin (0x0052eda0). There is no 'keep' entry.
+    barberSkinColor_ = barberFindAppearance(barberSkinStyles_, barberOrigSkinColor_);
+    if (barberSkinColor_ < 0) barberSkinStyles_.clear();
     rebuildBarberHairColors(barberOrigHairStyle_, barberOrigHairColor_, raceId, sexId);
     barberInitialized_ = true;
 }
@@ -332,7 +325,10 @@ void WindowManager::barberResetSelections(game::GameHandler& gameHandler) {
     const uint32_t sexId = (ch->gender == game::Gender::FEMALE || ch->useFemaleModel) ? 1u : 0u;
     barberHairStyle_ = barberFindAppearance(barberHairStyles_, barberOrigHairStyle_);
     barberFacialHair_ = barberFindAppearance(barberFacialStyles_, barberOrigFacialHair_);
-    barberSkinColor_ = 0;
+    // The model's skin goes back to the worn one (0x0052e630); the skin row
+    // with it, so the selector shows what the model wears.
+    if (const int worn = barberFindAppearance(barberSkinStyles_, barberOrigSkinColor_); worn >= 0)
+        barberSkinColor_ = worn;
     rebuildBarberHairColors(barberOrigHairStyle_, barberOrigHairColor_, raceId, sexId);
     // And put the character back the way they walked in, since the preview has
     // been changing them as the selectors moved.
@@ -349,7 +345,7 @@ void WindowManager::barberApplySelection(game::GameHandler& gameHandler) {
     const BarberSelection sel = barberSelection(gameHandler);
     const bool changed = sel.hairStyle != barberOrigHairStyle_ || sel.hairColor != barberOrigHairColor_ ||
                          sel.facialHair != barberOrigFacialHair_ ||
-                         (barberSkinStyles_.size() > 1 && sel.skin != barberOrigSkinColor_);
+                         (!barberSkinStyles_.empty() && sel.skin != barberOrigSkinColor_);
     if (!changed) return;
     if (gameHandler.getMoneyCopper() < barberTotalCostCopper(gameHandler)) {
         gameHandler.addUIError(game::interfaceString("ERR_NOT_ENOUGH_MONEY", "You don't have enough money."));
@@ -402,9 +398,9 @@ bool WindowManager::barberStyleInfo(game::GameHandler& gameHandler, int selector
 
 bool WindowManager::barberCanAlterSkin(game::GameHandler& gameHandler) {
     ensureBarberState(gameHandler);
-    // The first entry is the colour the player came in with; a style row of
-    // the shop's own is what the client has found.
-    return barberSkinStyles_.size() > 1;
+    // 0x0052e4f0: the skin cursor 0x00bd19b4 is set - the shop has a row for
+    // the skin worn when the chair opened (ensureBarberState).
+    return !barberSkinStyles_.empty();
 }
 
 void WindowManager::barberCycleStyle(game::GameHandler& gameHandler, int selector,
