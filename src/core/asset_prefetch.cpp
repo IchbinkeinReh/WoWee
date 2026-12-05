@@ -3,6 +3,7 @@
 #include "pipeline/asset_manager.hpp"
 #include "pipeline/m2_asset_loader.hpp"
 #include "pipeline/m2_loader.hpp"
+#include "rendering/model_memory.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -107,6 +108,23 @@ void AssetPrefetch::pump() {
 std::shared_ptr<const pipeline::M2Model> AssetPrefetch::model(const std::string& path) const {
     const auto it = models_.find(path);
     return it != models_.end() ? it->second : nullptr;
+}
+
+AssetPrefetch::MemoryUse AssetPrefetch::memoryUse() const {
+    MemoryUse use;
+    for (const auto& [path, model] : models_) {
+        (void)path;
+        if (!model) continue;
+        ++use.models;
+        use.modelBytes += rendering::m2ModelBytes(*model);
+    }
+    for (const auto& [path, image] : textures_) {
+        (void)path;
+        ++use.textures;
+        use.textureBytes += rendering::vectorBytes(image.data) + rendering::vectorBytes(image.mipmaps);
+        for (const auto& mip : image.mipmaps) use.textureBytes += rendering::vectorBytes(mip);
+    }
+    return use;
 }
 
 void AssetPrefetch::workerLoop() {

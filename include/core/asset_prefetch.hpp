@@ -55,6 +55,16 @@ public:
     /// The key a texture is found under: back slashes, lower case.
     [[nodiscard]] static std::string textureKey(const std::string& path);
 
+    /// For /mem: what is held here - the parsed models (kept for good) and
+    /// the decoded textures not yet taken.
+    struct MemoryUse {
+        size_t models = 0;
+        uint64_t modelBytes = 0;
+        size_t textures = 0;
+        uint64_t textureBytes = 0;
+    };
+    [[nodiscard]] MemoryUse memoryUse() const;
+
 private:
     struct Job {
         bool isModel = false;

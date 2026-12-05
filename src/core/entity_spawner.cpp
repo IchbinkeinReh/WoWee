@@ -3436,6 +3436,13 @@ void EntitySpawner::memoryReport(std::vector<rendering::MemoryEntry>& out) const
     out.push_back({name, 0, tex});
     std::snprintf(name, sizeof(name), "Spawner: weapon models kept (%zu)", attachmentModelData_.size());
     out.push_back({name, 0, models});
+    if (assetPrefetch_) {
+        const AssetPrefetch::MemoryUse use = assetPrefetch_->memoryUse();
+        std::snprintf(name, sizeof(name), "Asset prefetch: parsed item models kept (%zu)", use.models);
+        out.push_back({name, 0, use.modelBytes});
+        std::snprintf(name, sizeof(name), "Asset prefetch: decoded textures waiting (%zu)", use.textures);
+        out.push_back({name, 0, use.textureBytes});
+    }
 }
 
 }  // namespace core
