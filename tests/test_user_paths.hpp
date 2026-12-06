@@ -13,7 +13,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <string>
 #include <system_error>
@@ -110,26 +109,22 @@ inline bool pathIsUnder(const fs::path& p, const fs::path& root) {
     return ps == rs || (ps.size() > rs.size() && ps.compare(0, rs.size(), rs) == 0 && ps[rs.size()] == '/');
 }
 
-/// Every file under the roots, with its size and a hash of its bytes.
-inline std::map<std::string, std::pair<std::uintmax_t, std::uint64_t>>
+/// Every file under the roots, with its size and last-write time. Not a hash
+/// of its bytes: a player's folder can hold an extracted game (tens of GB),
+/// which took half an hour a run to read twice; a write moves the time.
+inline std::map<std::string, std::pair<std::uintmax_t, std::int64_t>>
 snapshotUserRoots(const std::vector<fs::path>& roots) {
-    std::map<std::string, std::pair<std::uintmax_t, std::uint64_t>> out;
+    std::map<std::string, std::pair<std::uintmax_t, std::int64_t>> out;
     for (const fs::path& root : roots) {
         std::error_code ec;
         if (!fs::is_directory(root, ec)) continue;
         for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
              !ec && it != end; it.increment(ec)) {
-            if (!it->is_regular_file(ec)) continue;
-            std::uint64_t h = 1469598103934665603ull;  // FNV-1a
-            std::ifstream in(it->path(), std::ios::binary);
-            char buf[8192];
-            while (in.read(buf, sizeof buf) || in.gcount() > 0) {
-                for (std::streamsize i = 0; i < in.gcount(); ++i) {
-                    h ^= static_cast<unsigned char>(buf[i]);
-                    h *= 1099511628211ull;
-                }
-            }
-            out[it->path().string()] = {it->file_size(ec), h};
+            std::error_code fec;
+            if (!it->is_regular_file(fec)) continue;
+            const std::uintmax_t size = it->file_size(fec);
+            const auto mtime = it->last_write_time(fec);
+            out[it->path().string()] = {size, static_cast<std::int64_t>(mtime.time_since_epoch().count())};
         }
     }
     return out;
@@ -201,7 +196,7 @@ private:
     std::vector<fs::path> realRoots_;
     fs::path dir_;
     bool managed_ = false;
-    std::map<std::string, std::pair<std::uintmax_t, std::uint64_t>> before_;
+    std::map<std::string, std::pair<std::uintmax_t, std::int64_t>> before_;
 };
 
 }  // namespace wowee::test

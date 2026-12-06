@@ -59,10 +59,12 @@ string(REPLACE ";" "|" _wowee_roots_bar "${WOWEE_TEST_REAL_USER_ROOTS}")
 if(WOWEE_BUILD_TESTS AND NOT TEST wowee_user_paths_setup)
     add_test(NAME wowee_user_paths_setup
              COMMAND ${CMAKE_COMMAND} -DMODE=setup "-DSANDBOX=${WOWEE_TEST_SANDBOX_ROOT}"
+                     "-DGUARD=$<TARGET_FILE:wowee_user_paths_guard>"
                      "-DROOTS=${_wowee_roots_bar}"
                      -P ${CMAKE_SOURCE_DIR}/cmake/test_user_paths.cmake)
     add_test(NAME wowee_user_paths_untouched
              COMMAND ${CMAKE_COMMAND} -DMODE=check "-DSANDBOX=${WOWEE_TEST_SANDBOX_ROOT}"
+                     "-DGUARD=$<TARGET_FILE:wowee_user_paths_guard>"
                      "-DROOTS=${_wowee_roots_bar}"
                      -P ${CMAKE_SOURCE_DIR}/cmake/test_user_paths.cmake)
     set_tests_properties(wowee_user_paths_setup PROPERTIES FIXTURES_SETUP wowee_user_paths)

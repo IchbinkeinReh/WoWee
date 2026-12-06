@@ -5082,6 +5082,12 @@ wowee_add_test(test_user_paths_sandboxed
     SOURCES test_user_paths_sandboxed.cpp ${CMAKE_SOURCE_DIR}/src/core/config_paths.cpp
             ${TEST_COMMON_SOURCES})
 
+# What the ctest fixture records the player's folders with
+# (cmake/test_user_paths.cmake). Not a test of its own.
+add_executable(wowee_user_paths_guard user_paths_guard.cpp)
+target_include_directories(wowee_user_paths_guard PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
+target_compile_features(wowee_user_paths_guard PRIVATE cxx_std_20)
+
 # Per-user folders of their own for every test, and the guard that the
 # player's real ones stay as they were (cmake/WoweeTestSandbox.cmake).
 wowee_sandbox_directory_tests()
