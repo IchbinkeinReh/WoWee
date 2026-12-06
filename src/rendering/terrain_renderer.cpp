@@ -1066,7 +1066,23 @@ VkTexture* TerrainRenderer::createBlendTexture(const std::vector<uint8_t>* const
     // (adt_alpha.cpp), the shadow is 0 or 255 and the padding 255 - all
     // n x 17, which UNORM4 reads back as n / 15, the same number. A big-alpha
     // map's eight bits keep RGBA8.
-    const bool fourBits = std::all_of(packed.begin(), packed.end(), [](uint8_t v) { return v % 17 == 0; });
+    //
+    // Only where the device samples B4G4R4A4 with linear filtering: Metal has
+    // a 4-bit format on Apple GPUs alone, and MoltenVK on an Intel or AMD Mac
+    // hands it to Metal as an invalid pixel format, which aborts in
+    // vkCreateImage. Those keep RGBA8.
+    static VkPhysicalDevice checkedDevice = VK_NULL_HANDLE;
+    static bool fourBitSupported = false;
+    if (checkedDevice != vkCtx->getPhysicalDevice()) {
+        checkedDevice = vkCtx->getPhysicalDevice();
+        VkFormatProperties props{};
+        vkGetPhysicalDeviceFormatProperties(checkedDevice, VK_FORMAT_B4G4R4A4_UNORM_PACK16, &props);
+        constexpr VkFormatFeatureFlags kNeeded =
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        fourBitSupported = (props.optimalTilingFeatures & kNeeded) == kNeeded;
+    }
+    const bool fourBits = fourBitSupported &&
+        std::all_of(packed.begin(), packed.end(), [](uint8_t v) { return v % 17 == 0; });
     std::vector<uint8_t> narrow;
     if (fourBits) {
         // B4G4R4A4_UNORM_PACK16: B in bits 12-15, G 8-11, R 4-7, A 0-3.
