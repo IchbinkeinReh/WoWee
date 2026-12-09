@@ -10,8 +10,13 @@
 ///
 /// A unit (0x007a1bc0, 0x007c23f0 into the world object's +0x80, which
 /// 0x0077f1e0 answers: its footfalls 0x0071a030, its splash, its thud, its
-/// swimming): in a building's group (the floor search's) that group's
-/// (0x007a1a30 -> 0x007c8360); in none, the same two.
+/// swimming): in a building's interior group (the floor search's) that
+/// group's (0x007a1a30 -> 0x007c8360); in none, the same two. The floor search
+/// counts a face's group as one the unit is in only when that group is not
+/// of the outside (0x007c1dc0 keeps ~(flags >> 3) & 1, which 0x007c28f0 hands
+/// 0x007c2a70 as the +0x7c bit 1 0x007a1bc0 reads): standing on an exterior
+/// group's floor - the Sunsail Anchorage basin's paving - the unit is in the
+/// liquid of the exterior groups and the ground, the sea over that paving.
 ///
 /// 0x007a0b00: the exterior groups of the buildings whose box holds the point
 /// first (0x007a09d0 -> 0x007aeb90), then the ground's (0x007a0820).
@@ -49,6 +54,11 @@ std::optional<Liquid> liquidOf(const std::optional<Ref>& in, OfGroup&& ofGroup, 
     }
     return ofGround();
 }
+
+/// Whether a unit standing on a building group's face is in that group for
+/// its liquid (0x007c1dc0): only if the group is not of the outside (MOGP
+/// flag 0x8 clear).
+inline bool unitInGroupForLiquid(uint32_t groupFlags) { return (groupFlags & 0x8u) == 0; }
 
 /// Whether a group is liquid throughout (0x007c8360): it has a LiquidType
 /// (+0x144) and no MLIQ tiles (+0x11c, +0x120) - the underwater caves and the

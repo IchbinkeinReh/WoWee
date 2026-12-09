@@ -50,6 +50,27 @@ TEST_CASE("a building's group without liquid is dry under a lake", "[liquid]") {
     CHECK_FALSE(s.at(7));
 }
 
+TEST_CASE("standing on an exterior group's floor the unit is in the sea over it", "[liquid]") {
+    // Sunsail Anchorage (SunstriderAnchorage.wmo): the basin's paving is
+    // group 0, exterior (MOGI 0x8008), without liquid; the sea over it is the
+    // ground's (ocean, level 0). 0x007c1dc0 counts the floor's group as the
+    // unit's only for an interior group, so the unit swims there.
+    CHECK_FALSE(liquid_place::unitInGroupForLiquid(0x8008));
+    CHECK_FALSE(liquid_place::unitInGroupForLiquid(0x8809));
+    CHECK(liquid_place::unitInGroupForLiquid(0x2000));
+    CHECK(liquid_place::unitInGroupForLiquid(0x0));
+    Scene s;
+    s.ground = Liquid{0.0f, 14, false};
+    s.exterior = {0};
+    const uint32_t floorFlags = 0x8008;
+    const std::optional<int> in =
+        liquid_place::unitInGroupForLiquid(floorFlags) ? std::optional<int>(0) : std::nullopt;
+    const auto l = s.at(in);
+    REQUIRE(l);
+    CHECK(l->level == 0.0f);
+    CHECK_FALSE(l->building);
+}
+
 TEST_CASE("a building's group has its own liquid and no other", "[liquid]") {
     Scene s;
     s.ground = kLake;

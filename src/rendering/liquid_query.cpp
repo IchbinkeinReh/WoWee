@@ -68,13 +68,15 @@ std::optional<Liquid> atUnit(const World& world, const glm::vec3& feet, float ab
     std::optional<GroupRef> in;
     if (world.buildings) {
         // In a building's group when the world object's floor search finds
-        // one under the feet and the ground is not nearer (0x007c2f80 from a
-        // tenth above them, 0x007c28f0).
+        // one under the feet, the ground is not nearer (0x007c2f80 from a
+        // tenth above them, 0x007c28f0) and the group is an interior one
+        // (0x007c1dc0): on an exterior group's floor the unit is in none.
         const float startZ = feet.z + wl::kUnitFloorAbove;
         const auto links =
             world.buildings->linksAlong(glm::vec3(feet.x, feet.y, startZ), startZ - wl::kFloorReach);
         if (links.collides && !wl::terrainNearer(startZ, groundAt(world, feet), startZ - links.collides->dist)) {
-            in = links.collides->ref;
+            const auto group = world.buildings->groupArea(links.collides->ref);
+            if (group && liquid_place::unitInGroupForLiquid(group->flags)) in = links.collides->ref;
         }
     }
     // The ground's wherever the ground is (0x007c23f0 asks 0x007a0820 without
