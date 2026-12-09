@@ -1813,6 +1813,20 @@ private:
     void holdRiderForMount(uint64_t guid, uint32_t displayId);
     /// Each frame: the riders whose mounts have come, or not in time, shown.
     void syncRiderMountWaits();
+    /// Players not yet shown that wait for their first dress
+    /// (core::player_dress_wait, T661).
+    struct PlayerDressWait {
+        uint32_t instance = 0;
+        std::chrono::steady_clock::time_point since;
+        bool dressApplied = false;
+    };
+    std::unordered_map<uint64_t, PlayerDressWait> playerDressWaits_;
+    /// Each frame: the players whose dress is on, or not in time, shown.
+    void syncPlayerDressWaits();
+    /// Whether an instance stays held back: for its mount or its dress.
+    bool heldForMountOrDress(uint64_t guid) const {
+        return riderMountWaits_.count(guid) > 0 || playerDressWaits_.count(guid) > 0;
+    }
 
     // --- Local player GUID exclusion ---
     uint64_t spawnedPlayerGuid_ = 0;

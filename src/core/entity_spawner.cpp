@@ -2,6 +2,7 @@
 #include "rendering/unit_alpha.hpp"
 #include "core/asset_prefetch.hpp"
 #include "core/character_component.hpp"
+#include "core/player_dress_wait.hpp"
 #include "core/item_attachments.hpp"
 #include "core/weapon_attachment.hpp"
 #include "rendering/model_memory.hpp"
@@ -122,6 +123,7 @@ void EntitySpawner::update() {
     processPendingMount();
     processPendingRemotePlayerMounts();
     syncRiderMountWaits();
+    syncPlayerDressWaits();
     refreshUnitScales();
     syncCreatureParticleTwins();
     syncAttachmentParticleTwins();
@@ -489,8 +491,9 @@ void EntitySpawner::syncRiderMountWaits() {
                                              .drawnMount = mount ? mount->displayId : 0u,
                                              .revealed = false,
                                              .waitedSeconds = waited});
-        // Each frame while it waits: what it holds may be new.
-        const bool hold = d == rmw::Decision::Hold;
+        // Each frame while it waits: what it holds may be new. A rider still
+        // waiting for its clothes stays back with its mount (T661).
+        const bool hold = d == rmw::Decision::Hold || playerDressWaits_.count(guid) > 0;
         cr->setInstanceHeldBack(rider, hold);
         if (mountInstance != 0) cr->setInstanceHeldBack(mountInstance, hold);
         if (hold) {
@@ -506,6 +509,41 @@ void EntitySpawner::syncRiderMountWaits() {
                      static_cast<int>(waited * 1000.0f), " ms");
         }
         it = riderMountWaits_.erase(it);
+    }
+}
+
+void EntitySpawner::syncPlayerDressWaits() {
+    namespace pdw = core::player_dress_wait;
+    if (playerDressWaits_.empty() || !renderer_) return;
+    auto* cr = renderer_->getCharacterRenderer();
+    if (!cr) return;
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = playerDressWaits_.begin(); it != playerDressWaits_.end();) {
+        const uint64_t guid = it->first;
+        // Gone, or rebuilt (its spawn holds the new instance itself).
+        auto inst = playerInstances_.find(guid);
+        if (inst == playerInstances_.end() || inst->second != it->second.instance) {
+            it = playerDressWaits_.erase(it);
+            continue;
+        }
+        pdw::Input in{.waitedSeconds = std::chrono::duration<float>(now - it->second.since).count()};
+        in.dressApplied = it->second.dressApplied;
+        if (gameHandler_) gameHandler_->otherPlayerDressState(guid, in.wearsAnything, in.itemsAsked);
+        const pdw::Decision d = pdw::decide(in);
+        if (d == pdw::Decision::Hold) {
+            ++it;
+            continue;
+        }
+        if (d == pdw::Decision::ShowTimedOut) {
+            LOG_WARNING("Player shown before its dress after ", in.waitedSeconds, " s: guid=0x", std::hex, guid,
+                        std::dec, " dressApplied=", in.dressApplied, " itemsAsked=", in.itemsAsked);
+        } else {
+            LOG_DEBUG("Player shown dressed: guid=0x", std::hex, guid, std::dec, " after ",
+                      static_cast<int>(in.waitedSeconds * 1000.0f), " ms");
+        }
+        const uint32_t instance = it->second.instance;
+        it = playerDressWaits_.erase(it);
+        if (!riderMountWaits_.count(guid)) cr->setInstanceHeldBack(instance, false);
     }
 }
 

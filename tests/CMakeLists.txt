@@ -4003,6 +4003,12 @@ wowee_add_test(test_chat_spam_filter
 wowee_add_test(test_rider_mount_wait
     SOURCES test_rider_mount_wait.cpp)
 
+# ── test_player_dress_wait ───────────────────────────
+# Another player held back until its first dress is on (T661; 0x006de360,
+# 0x004f2880).
+wowee_add_test(test_player_dress_wait
+    SOURCES test_player_dress_wait.cpp)
+
 # ── test_loading_screen_layout ───────────────────────
 # The world loading screen's picture and bar (0x0040a270, 0x004090c0).
 wowee_add_test(test_loading_screen_layout

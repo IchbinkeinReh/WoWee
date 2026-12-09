@@ -3060,6 +3060,12 @@ bool GameHandler::getOtherPlayerEquipment(uint64_t guid,
         : false;
 }
 
+void GameHandler::otherPlayerDressState(uint64_t guid, bool& wearsAnything, bool& itemsAsked) const {
+    wearsAnything = false;
+    itemsAsked = false;
+    if (inventoryHandler_) inventoryHandler_->otherPlayerDressState(guid, wearsAnything, itemsAsked);
+}
+
 void GameHandler::extractContainerFields(uint64_t containerGuid, const FlatFieldMap& fields) {
     if (inventoryHandler_) inventoryHandler_->extractContainerFields(containerGuid, fields);
 }

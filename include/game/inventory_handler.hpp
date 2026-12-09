@@ -1118,6 +1118,8 @@ public:
     bool resolveOtherPlayerEquipment(uint64_t guid,
                                      std::array<uint32_t, 19>& displayIds,
                                      std::array<uint8_t, 19>& invTypes) const;
+    /// GameHandler::otherPlayerDressState.
+    void otherPlayerDressState(uint64_t guid, bool& wearsAnything, bool& itemsAsked) const;
     /// What this character is wearing, in the same nineteen slots and the same
     /// order the visible-item fields use.
     ///

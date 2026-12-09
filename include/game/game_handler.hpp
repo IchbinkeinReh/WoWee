@@ -425,6 +425,11 @@ public:
     bool getOtherPlayerEquipment(uint64_t guid,
                                  std::array<uint32_t, 19>& displayIds,
                                  std::array<uint8_t, 19>& invTypes) const;
+    /// Whether another player's visible-item fields name anything, and
+    /// whether an item of them is still being asked about
+    /// (CMSG_ITEM_QUERY_SINGLE sent, no answer yet): what its first dress
+    /// waits for (core::player_dress_wait, T661).
+    void otherPlayerDressState(uint64_t guid, bool& wearsAnything, bool& itemsAsked) const;
 
     /// How a player in the world looks: race, gender, the packed appearance
     /// bytes and the facial-feature byte. False for anything that is not a

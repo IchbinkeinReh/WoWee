@@ -292,6 +292,16 @@ void EntitySpawner::spawnOnlinePlayer(uint64_t guid,
         charRenderer->playAnimation(instanceId, idleAnim, true);
     }
     playerInstances_[guid] = instanceId;
+    // Not drawn until its first dress is on (T661): the body made here is
+    // bare, and its clothes come through the equipment queue.
+    if (gameHandler_ && guid != gameHandler_->getPlayerGuid()) {
+        bool wears = false, asked = false;
+        gameHandler_->otherPlayerDressState(guid, wears, asked);
+        if (wears) {
+            playerDressWaits_[guid] = {.instance = instanceId, .since = std::chrono::steady_clock::now()};
+            charRenderer->setInstanceHeldBack(instanceId, true);
+        }
+    }
     // 0x00730100: the model come in, UNIT_PORTRAIT_UPDATE then
     // UNIT_MODEL_CHANGED for each token naming the unit (0x00618110 with 3).
     if (gameHandler_) {
@@ -539,6 +549,8 @@ void EntitySpawner::setOnlinePlayerEquipment(uint64_t guid,
     if (newTex) {
         charRenderer->setTextureSlotOverride(st.instanceId, static_cast<uint16_t>(slots.skin), newTex);
     }
+    // Dressed: a player held back for it may be shown (T661).
+    if (auto wait = playerDressWaits_.find(guid); wait != playerDressWaits_.end()) wait->second.dressApplied = true;
 
     // The weapons follow the visible item entries and the sheath state:
     // updateUnitWeapons (0x0072dbc0).
@@ -570,6 +582,7 @@ void EntitySpawner::despawnPlayer(uint64_t guid) {
     if (!renderer_ || !renderer_->getCharacterRenderer()) return;
     pendingRemotePlayerMounts_.erase(guid);
     riderMountWaits_.erase(guid);
+    playerDressWaits_.erase(guid);
     removeRemotePlayerMount(guid);
     auto it = playerInstances_.find(guid);
     if (it == playerInstances_.end()) return;

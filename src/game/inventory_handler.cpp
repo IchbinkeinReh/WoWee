@@ -9661,6 +9661,22 @@ void InventoryHandler::emitOtherPlayerEquipment(uint64_t guid) {
     owner_.otherPlayerVisibleDirtyRef().erase(guid);
 }
 
+void InventoryHandler::otherPlayerDressState(uint64_t guid, bool& wearsAnything, bool& itemsAsked) const {
+    wearsAnything = false;
+    itemsAsked = false;
+    const auto it = owner_.otherPlayerVisibleItemEntriesRef().find(guid);
+    if (it == owner_.otherPlayerVisibleItemEntriesRef().end()) return;
+    for (uint32_t entry : it->second) {
+        if (entry == 0) continue;
+        wearsAnything = true;
+        // Display ids need no answer; an entry does until it is known.
+        if (!usesVisibleItemDisplayIds() && !owner_.itemInfoCacheRef().count(entry) &&
+            owner_.pendingItemQueriesRef().count(entry)) {
+            itemsAsked = true;
+        }
+    }
+}
+
 void InventoryHandler::emitAllOtherPlayerEquipment() {
     if (!owner_.playerEquipmentCallbackRef()) return;
     for (const auto& [guid, _] : owner_.otherPlayerVisibleItemEntriesRef()) {
