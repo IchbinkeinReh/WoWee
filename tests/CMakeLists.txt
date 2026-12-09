@@ -3259,6 +3259,12 @@ wowee_add_test(test_m2_texture_combiner
 wowee_add_test(test_m2_section_visibility
     SOURCES test_m2_section_visibility.cpp)
 
+# -- test_camera_inside_building --
+# The camera keeps the terrain unless its unit stands on a building's floor
+# (T659, the Culling of Stratholme's town-wide collision model).
+wowee_add_test(test_camera_inside_building
+    SOURCES test_camera_inside_building.cpp)
+
 # ── test_m2_blend_mode ───────────────────────────────────────
 # Whether an M2 batch is alpha tested. Additive batches were forced onto
 # the cutout pipeline when their texture had no alpha, which drew every

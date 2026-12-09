@@ -35,6 +35,7 @@
 #include "rendering/water_renderer.hpp"
 #include "rendering/liquid_query.hpp"
 #include "pipeline/wmo_doodad_light.hpp"
+#include "rendering/camera_inside_building.hpp"
 #include "rendering/character_renderer.hpp"
 #include "game/opcodes.hpp"
 #include "core/logger.hpp"
@@ -1007,6 +1008,22 @@ glm::vec3 CameraController::moveFollowedCharacter(float /*deltaTime*/, FrameInpu
             bool prevInside = cachedInsideWMO;
             bool prevInsideInterior = cachedInsideInteriorWMO;
             cachedInsideWMO = wmoRenderer->isInsideWMO(targetPos.x, targetPos.y, targetPos.z + 1.0f, nullptr);
+            // Only on a building's floor: in a box with the ground under the
+            // feet nearer than any of its faces the unit is outside
+            // (camera_inside_building.hpp, T659).
+            if (cachedInsideWMO) {
+                namespace wl = pipeline::wmo_doodad_light;
+                const float startZ = targetPos.z + wl::kUnitFloorAbove;
+                const auto links =
+                    wmoRenderer->linksAlong(glm::vec3(targetPos.x, targetPos.y, startZ), startZ - wl::kFloorReach);
+                std::optional<float> floorZ;
+                if (links.collides) floorZ = startZ - links.collides->dist;
+                std::optional<float> ground;
+                if (terrainManager && !terrainManager->isHoleAt(targetPos.x, targetPos.y)) {
+                    ground = terrainManager->getHeightAt(targetPos.x, targetPos.y);
+                }
+                cachedInsideWMO = camera_inside::insideBuilding(true, startZ, floorZ, ground);
+            }
             cachedInsideInteriorWMO = cachedInsideWMO &&
                 wmoRenderer->isInsideInteriorWMO(targetPos.x, targetPos.y, targetPos.z + 1.0f);
             if (cachedInsideWMO != prevInside || cachedInsideInteriorWMO != prevInsideInterior) {
