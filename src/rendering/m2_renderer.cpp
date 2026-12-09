@@ -1303,6 +1303,19 @@ bool M2Renderer::loadModelFrom(const pipeline::M2Model& model, pipeline::M2Model
     gpuModel.isWaterfall                 = cls.isWaterfall;
     gpuModel.isBrazierOrFire             = cls.isBrazierOrFire;
     gpuModel.isTorch                     = cls.isTorch;
+    // Named a torch, a lantern by what it is made of: Undercity's hanging
+    // Undead_Torch01/02 are glass on a chain with no flame (torchIsLantern).
+    // A lamp, then (detectLamp), not a fire.
+    if (cls.isTorch && model.lights.empty()) {
+        std::vector<std::string> texNames;
+        texNames.reserve(model.textures.size());
+        for (const auto& t : model.textures) texNames.push_back(t.filename);
+        if (torchIsLantern(model.particleEmitters.size(), texNames)) {
+            gpuModel.isTorch = false;
+            gpuModel.isLanternLike = true;
+            gpuModel.torchLantern = true;
+        }
+    }
     // Data-driven flight-path detection: name tokens miss many flying doodads
     // (buzzards, swallows, bird swarms, ...). A small mesh whose bone animation
     // translates it tens of units is a flight-path doodad - it visibly freezes
@@ -2377,7 +2390,8 @@ void M2Renderer::detectLamp(M2ModelGPU& gpuModel, const pipeline::M2Model& model
                              lower.find("lantern") != std::string::npos ||
                              lower.find("sconce") != std::string::npos ||
                              lower.find("candle") != std::string::npos ||
-                             lower.find("chandelier") != std::string::npos;
+                             lower.find("chandelier") != std::string::npos ||
+                             gpuModel.torchLantern;
         const bool dark = !fixture || lower.find("broken") != std::string::npos ||
                           (lower.size() >= 3 && lower.compare(lower.size() - 3, 3, "off") == 0) ||
                           lower.find("off.m2") != std::string::npos;

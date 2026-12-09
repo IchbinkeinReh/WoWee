@@ -4,6 +4,7 @@
 #include <string>
 #include <string_view>
 #include <cstddef>
+#include <vector>
 
 namespace wowee {
 namespace rendering {
@@ -100,6 +101,27 @@ M2ClassificationResult classifyM2Model(
     const glm::vec3&   boundsMax,
     std::size_t        vertexCount,
     std::size_t        emitterCount);
+
+/**
+ * Whether a model the name calls a torch is a lantern: glass on a chain,
+ * nothing burning in it.
+ *
+ * Undercity's hanging lanterns are Undead_Torch01 and Undead_Torch02 (the
+ * barber shop beside Edward Cairn hangs three). They carry no particle
+ * emitter and no flame texture; their light is the glass,
+ * UndercityChandeliers\UndeadLantern01.blp, beside the chain. By name they
+ * were torches, so the ray traced lighting gave them a fire's flickering
+ * light (rt_lights::fireLight) instead of a lamp's (rt_lights::lampLight).
+ *
+ * A torch is a lantern when it has no particle emitter, no texture whose file
+ * name holds a flame word (ember, fire, flame, flamelick: the fire-animation
+ * cards of Northrend's and the vrykul's emitterless torches), and a texture
+ * whose file name holds "lantern" or "lamp".
+ *
+ * @param emitterCount  Number of particle emitters
+ * @param texturePaths  The model's texture file names (any case; empty ones skipped)
+ */
+bool torchIsLantern(std::size_t emitterCount, const std::vector<std::string>& texturePaths);
 
 // ---------------------------------------------------------------------------
 // Batch texture classification

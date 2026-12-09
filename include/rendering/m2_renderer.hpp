@@ -150,6 +150,7 @@ struct M2ModelGPU {
     bool isWaterfall = false;       // Waterfall model
     bool isBrazierOrFire = false;   // Brazier / campfire / bonfire model
     bool isTorch = false;           // Wall-mounted or standing torch
+    bool torchLantern = false;      // Named a torch, but a lantern: glass, no flame (torchIsLantern)
     // A lamp or lantern with no light of its own, and where its glass glows in
     // its own space (rt_lights::lampLight). Set when its ray traced mesh is.
     bool isLamp = false;

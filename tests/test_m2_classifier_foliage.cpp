@@ -394,3 +394,37 @@ TEST_CASE("only a lit fire is drawn as one", "[m2][classifier][fire]") {
         CHECK_FALSE(classify(std::string(name) + ".m2").isBrazierOrFire);
     }
 }
+
+// Undercity's hanging lanterns are named torches (Undead_Torch01/02, three
+// in the barber shop beside Edward Cairn): glass on a chain, no emitter, no
+// flame texture. The ray traced lighting gave them a fire's light; they are
+// lamps. Torches that burn - by particles or by fire-animation cards with no
+// emitter at all - stay torches. Texture lists as the 3.3.5a data has them.
+TEST_CASE("a torch of glass and no flame is a lantern", "[m2][classifier][fire]") {
+    using wowee::rendering::torchIsLantern;
+    using V = std::vector<std::string>;
+    CHECK(classify("undead_torch02.m2").isTorch);  // by name alone, still a torch
+
+    SECTION("Undercity's hanging lanterns") {
+        const V uc{"World\\Generic\\Undead\\Passive Doodads\\Undercity Torches\\jlo_Undercity_torch.blp",
+                   "World\\Generic\\Undead\\Passive Doodads\\UndercityChandeliers\\UndeadLantern01.blp",
+                   "DUNGEONS\\TEXTURES\\DECORATION\\JLO_UNDEADZIGG_CHAIN.BLP"};
+        CHECK(torchIsLantern(0, uc));
+        // The same glass with a flame emitter would burn.
+        CHECK_FALSE(torchIsLantern(1, uc));
+    }
+    SECTION("torches that burn stay torches") {
+        // Particles (Torch.m2, GeneralTorch01).
+        CHECK_FALSE(torchIsLantern(1, V{"TORCH2.BLP", "FLAMELICKSMALL.BLP", "GLOWORANGE32.BLP"}));
+        // Fire-animation cards, no emitter, next to lamp-post wood (VR_Torch_01).
+        CHECK_FALSE(torchIsLantern(0, V{"VR_HANGINGLIGHT_01.BLP", "T_VFX_FIRE_ANIM02_128_FULL_DESAT.BLP",
+                                        "T_VFX_DOOR_BLACK.BLP", "GLOW32.BLP", "VR_TORCH_01.BLP",
+                                        "VRYKULLAMPOST02.BLP"}));
+        CHECK_FALSE(torchIsLantern(0, V{"NR_TORCH.BLP", "T_VFX_FIRE_ANIM02_128_FULL_DESAT.BLP",
+                                        "T_VFX_DOOR_BLACK.BLP"}));
+        // No glass at all (ZulDrak_Torch_01_Low, Torch_Out).
+        CHECK_FALSE(torchIsLantern(0, V{"ZULDRAK_TORCH_01.BLP", "GENERICGLOW64.BLP"}));
+        CHECK_FALSE(torchIsLantern(0, V{"torch2.blp"}));
+        CHECK_FALSE(torchIsLantern(0, V{}));
+    }
+}
