@@ -408,7 +408,8 @@ void main() {
             }
             sunOrigin += shadingN * lift;
         }
-        // Within the shadow map's reach the units' sun shadows are the map's:
+        // Within the shadow map's reach the sun shadows of the units the map
+        // draws (those not posed in the trace, rtInGroup; T655) are the map's:
         // drawn this frame in the pose on screen. Traced, they came a frame
         // late and settled over several more, and a running body trailed a
         // ghost of its staff and legs over the ground and itself.
@@ -417,7 +418,7 @@ void main() {
         // round a character standing in it without the character's shadow
         // (Camp Narache's armorsmith hut at 11:04, user174).
         vec3 fromMap = p - pass.unitMap.xyz;
-        rtSkipUnits = (shareBits & RT_GB_SHARE_ROOM) == 0u &&
+        rtSkipMapUnits = (shareBits & RT_GB_SHARE_ROOM) == 0u &&
                       dot(fromMap, fromMap) < pass.unitMap.w * pass.unitMap.w;
         // As many rays as the settings ask, each to its own point on the
         // sun's disc; the share that gets through.
@@ -433,7 +434,7 @@ void main() {
             unitHit = unitHit || byUnit;
         }
         sun /= float(sunRays);
-        rtSkipUnits = false;
+        rtSkipMapUnits = false;
     }
 
     float ao = 1.0;

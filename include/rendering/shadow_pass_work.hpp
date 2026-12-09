@@ -28,6 +28,20 @@ enum class ShadowPassWork {
 /// player has a position; not ablated or switched off for measuring).
 /// shadowsOn: the Dynamic shadows setting.
 /// slotReadable: the slot's map is already in the layout its readers expect.
+/// What a frame's sun shadow map holds (the user's rule, 2026-12-09; T655).
+/// Under the ray traced lighting the traced sun shadows everything the
+/// traced scene has as it is drawn, and the map holds only the units it does
+/// not - the ones in their Stand pose there or not in it at all - so nothing
+/// casts twice: terrain, buildings and doodads stay out of the map.
+struct SunMapCasters {
+    bool used = false;            ///< the map is drawn and sampled this frame
+    bool world = false;           ///< terrain, buildings and doodads cast into it
+    bool untracedUnitsOnly = false;  ///< of the units, only those the trace does not pose
+};
+constexpr SunMapCasters sunMapCasters(bool shadowsOn, bool traced) {
+    return SunMapCasters{shadowsOn, shadowsOn && !traced, shadowsOn && traced};
+}
+
 constexpr ShadowPassWork shadowPassWork(bool mapReady, bool shadowsOn, bool slotReadable) {
     if (!mapReady) return ShadowPassWork::None;
     if (shadowsOn) return ShadowPassWork::DrawCasters;

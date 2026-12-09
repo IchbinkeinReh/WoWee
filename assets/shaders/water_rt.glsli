@@ -144,10 +144,11 @@ float rtwUnitsLit(vec3 surface, vec3 sunRay, bool filtered) {
 }
 float rtwSunThroughAir(vec3 surface, vec3 sunRay, bool filtered, inout uint rng) {
     bool byMap = shadowParams.x > 0.5 && csmUnitTileHolds(surface);
-    bool skipUnits = rtSkipUnits;
-    rtSkipUnits = skipUnits || byMap;
+    // The units the map draws (T655): those it holds in this tile.
+    bool skipMapUnits = rtSkipMapUnits;
+    rtSkipMapUnits = skipMapUnits || byMap;
     bool blocked = rtOccluded(surface + vec3(0.0, 0.0, 0.1), sunRay, 400.0, rng);
-    rtSkipUnits = skipUnits;
+    rtSkipMapUnits = skipMapUnits;
     if (blocked) return 0.0;
     return byMap ? rtwUnitsLit(surface, sunRay, filtered) : 1.0;
 }

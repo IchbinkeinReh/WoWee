@@ -777,9 +777,9 @@ RtScene::GroupId RtScene::addGroup() {
     return id;
 }
 
-void RtScene::setGroupBounds(GroupId group, const glm::vec3& bmin, const glm::vec3& bmax) {
+void RtScene::setGroupBounds(GroupId group, const glm::vec3& bmin, const glm::vec3& bmax, bool mapCastsSun) {
     if (group == 0 || group >= groups_.size() || !groups_[group].live) return;
-    groups_[group].bmin = glm::vec4(bmin, 0.0f);
+    groups_[group].bmin = glm::vec4(bmin, mapCastsSun ? 1.0f : 0.0f);
     groups_[group].bmax = glm::vec4(bmax, 0.0f);
 }
 

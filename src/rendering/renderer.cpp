@@ -727,7 +727,7 @@ void Renderer::updatePerFrameUBO() {
     if (lightingTune_.mapSunShadow != 1.0f) {
         shadowBias = std::clamp(shadowBias * lightingTune_.mapSunShadow, 0.0f, 1.0f);
     }
-    currentFrameData.shadowParams = glm::vec4(shadowsEnabled ? 1.0f : 0.0f, shadowBias,
+    currentFrameData.shadowParams = glm::vec4(sunShadowMapUsed() ? 1.0f : 0.0f, shadowBias,
                                               1.0f / static_cast<float>(SHADOW_MAP_SIZE), 0.0f);
 
     // Whether this frame builds the fog volume. Decided here, beside the
@@ -1883,6 +1883,7 @@ void Renderer::beginFrame() {
     // this frame (docs/deferred_rt_design.md): the lighting is on and ready,
     // and the scene's own colour and depth views are there to draw into.
     rtDeferredThisFrame_ = false;
+    ++rtUnitFrame_;
     gbufferPhaseOpen_ = false;
     gbufferFramebuffer_ = VK_NULL_HANDLE;
     if (rtLighting_) {
@@ -6930,6 +6931,22 @@ void Renderer::setSecondaryViewportScissor(VkCommandBuffer cmd) {
     vkCmdSetScissor(cmd, 0, 1, &sc);
 }
 
+bool Renderer::sunShadowMapUsed() const {
+    // The user's rule (2026-12-09): under the ray traced lighting the sun's
+    // shadows are the traced ones alone. Drawn as well, the map's shadow lay
+    // over the traced one - a dragonhawk's at Ohura in two shapes, the
+    // map's and the trace's, one or both by the frame (T655). Decided per
+    // frame by whether this frame is traced (rtDeferredThisFrame_, set in
+    // beginFrame before the per-frame block and the shadow plan read this),
+    // so switching the tracing off brings the map straight back.
+    return rendering::sunMapCasters(shadowsEnabled, rtDeferredThisFrame_).used;
+}
+
+void Renderer::syncRtUnits() {
+    if (!rtDeferredThisFrame_ || !characterRenderer || !camera) return;
+    characterRenderer->syncRtScene(camera->getPosition(), sunShadowMapUsed(), rtUnitFrame_);
+}
+
 bool Renderer::shadowMapReadyThisFrame() const {
     // One answer for planShadowPass and for the fog, which samples what it
     // draws: two copies of these conditions could disagree, and a fog
@@ -6993,7 +7010,7 @@ void Renderer::planShadowPass() {
     // asked for (setShadowsEnabled, applied before the next frame's plan) it
     // is only kept readable.
     const ShadowPassWork work = shadowPassWork(
-        true, shadowsEnabled && !shadowAtlasMinimal_,
+        true, sunShadowMapUsed() && !shadowAtlasMinimal_,
         shadowDepthLayout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     if (work == ShadowPassWork::None) return;
     const bool drawCasters = (work == ShadowPassWork::DrawCasters);
@@ -7018,10 +7035,14 @@ void Renderer::planShadowPass() {
         for (int c = 0; c < plan.cascadeCount; ++c) plan.cascades[c] = shadowCascades_[c];
         plan.unitTileActive = shadowUnitTileActive_ && plan.cascadeCount > 0;
         plan.unitTile = shadowUnitTile_;
-        plan.terrain = terrainRenderer.get();
-        plan.wmo = wmoRenderer.get();
-        plan.m2 = m2Renderer.get();
+        // Under the ray traced lighting the units the trace does not pose,
+        // and nothing else (sunMapCasters, T655).
+        const SunMapCasters casters = sunMapCasters(shadowsEnabled, rtDeferredThisFrame_);
+        plan.terrain = casters.world ? terrainRenderer.get() : nullptr;
+        plan.wmo = casters.world ? wmoRenderer.get() : nullptr;
+        plan.m2 = casters.world ? m2Renderer.get() : nullptr;
         plan.characters = characterRenderer.get();
+        if (characterRenderer) characterRenderer->setShadowUntracedOnly(casters.untracedUnitsOnly);
         plan.marks = vkCtx->gpuReserveMarks(kMaxShadowCascades + 2);
     } else {
         // The empty pass: no cascades, no casters, no marks in /perf.
@@ -7063,6 +7084,9 @@ void Renderer::planShadowPass() {
 
 void Renderer::launchShadowWorker() {
     if (!shadowPlan_.pending) return;
+    // Which units the trace poses this frame, before the map is drawn
+    // without them (T655).
+    syncRtUnits();
     const ShadowPlan plan = shadowPlan_;
     shadowPlan_.pending = false;
     // What it shares, and why none of it races:
@@ -7107,6 +7131,7 @@ void Renderer::joinShadowWorker() const {
 
 void Renderer::flushShadowPass() {
     if (!shadowPlan_.pending) return;
+    syncRtUnits();
     const ShadowPlan plan = shadowPlan_;
     shadowPlan_.pending = false;
     WOWEE_PROFILE_SCOPE("record shadows", Cpu);
@@ -7569,7 +7594,7 @@ void Renderer::recordRtLighting() {
     }
     {
         WOWEE_PROFILE_SCOPE("rt: sync characters", Cpu);
-        if (characterRenderer) characterRenderer->syncRtScene(in.cameraPos);
+        if (characterRenderer) characterRenderer->syncRtScene(in.cameraPos, sunShadowMapUsed(), rtUnitFrame_);
     }
     // The Debug Graphics strengths and view, as the per-frame block carries
     // them to the forward shaders (updatePerFrameUBO), for the apply pass.

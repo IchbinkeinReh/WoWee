@@ -205,7 +205,9 @@ public:
     /// Groups for addDynamicInstance, never 0. A group starts with no box,
     /// which nothing is inside.
     GroupId addGroup();
-    void setGroupBounds(GroupId group, const glm::vec3& bmin, const glm::vec3& bmax);
+    /// `mapCastsSun`: the sun's shadow of this unit is the shadow map's this
+    /// frame, and the traced sun rays pass it by (rtInGroup; T655).
+    void setGroupBounds(GroupId group, const glm::vec3& bmin, const glm::vec3& bmax, bool mapCastsSun = false);
     void removeGroup(GroupId group);
 
     /// Build and upload while active; release everything GPU-side when not.

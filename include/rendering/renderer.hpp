@@ -1280,6 +1280,13 @@ private:
     /// the layout its readers expect. The volumetric fog samples that map, so
     /// it runs by this answer. Valid after computeLightSpaceMatrix.
     [[nodiscard]] bool shadowMapReadyThisFrame() const;
+    /// Whether this frame draws and samples the sun's shadow map: the Dynamic
+    /// shadows setting; what it holds is sunMapCasters' (T655).
+    [[nodiscard]] bool sunShadowMapUsed() const;
+    /// The traced scene's units, once a frame, before the shadow pass reads
+    /// which of them the trace poses (CharacterRenderer::syncRtScene).
+    void syncRtUnits();
+    uint64_t rtUnitFrame_ = 0;
     glm::mat4 computeLightSpaceMatrix();
 
     std::vector<pipeline::CustomZoneInfo> customZones_;

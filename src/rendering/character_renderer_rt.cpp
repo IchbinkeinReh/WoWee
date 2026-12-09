@@ -334,8 +334,15 @@ void CharacterRenderer::onRtActive(bool on) {
     rtShapes_.clear();
 }
 
-void CharacterRenderer::syncRtScene(const glm::vec3& cameraPos) {
+void CharacterRenderer::syncRtScene(const glm::vec3& cameraPos, bool mapCastsUnposed, uint64_t frame) {
+    for (auto& [id, inst] : instances) {
+        if (frame == 0 || frame != rtSyncedFrame_) inst.rtSunTraced = false;
+    }
     if (!rtScene_ || !rtScene_->isActive()) return;
+    // Once a frame: the shadow pass asks first (Renderer::syncRtUnits), so
+    // the map and the trace split the units by the same scene.
+    if (frame != 0 && frame == rtSyncedFrame_) return;
+    rtSyncedFrame_ = frame;
     const uint64_t gen = ++rtSyncGeneration_;
     rtStats_ = RtStats{};
 
@@ -454,11 +461,22 @@ void CharacterRenderer::syncRtScene(const glm::vec3& cameraPos) {
             rtStats_.instances += static_cast<uint32_t>(shape.pieces.size());
             ++rtStats_.posed;
         }
+        // Its sun shadow is the trace's when it is posed as it is drawn, or
+        // carried by a body that is; the map's otherwise, where it draws them.
+        if (body) {
+            inst.rtSunTraced = posed;
+        } else if (auto p = parentOf.find(c.id); p != parentOf.end()) {
+            if (auto pc = rtCharacters_.find(p->second); pc != rtCharacters_.end()) {
+                inst.rtSunTraced = pc->second.posed;
+            }
+        } else {
+            inst.rtSunTraced = true;  // carried by nothing the trace has: traced as placed
+        }
         if (body && rc.group != 0 && box.valid()) {
             glm::vec3 lo = box.bmin - glm::vec3(kGroupMargin);
             const glm::vec3 hi = box.bmax + glm::vec3(kGroupMargin);
             lo.z = std::min(box.bmin.z + kGroupFloorLift, hi.z);
-            rtScene_->setGroupBounds(rc.group, lo, hi);
+            rtScene_->setGroupBounds(rc.group, lo, hi, mapCastsUnposed && !posed);
         }
         ++rtStats_.characters;
     };

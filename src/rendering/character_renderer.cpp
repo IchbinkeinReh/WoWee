@@ -5602,6 +5602,10 @@ void CharacterRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& light
         auto& inst = pair.second;
         if (!inst.visible || inst.heldBack) continue;
         if (!inst.posedOnce && !inst.hasOverrideModelMatrix) continue;  // as the main pass
+        // Under the ray traced lighting the map holds only the units the
+        // trace does not shadow as drawn (T655): posed there, it is the
+        // trace's, and drawn here as well it was a second shadow.
+        if (shadowUntracedOnly_ && inst.rtSunTraced) continue;
 
         // Distance cull against shadow frustum
         glm::vec3 diff = inst.position - shadowCenter;

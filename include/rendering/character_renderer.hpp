@@ -636,7 +636,14 @@ public:
     /// Once a frame while the lighting is on: bring the scene's characters in
     /// line with this renderer's, posed as they are drawn this frame
     /// (character_renderer_rt.cpp).
-    void syncRtScene(const glm::vec3& cameraPos);
+    /// `mapCastsUnposed`: this frame's sun shadow map draws the units the
+    /// trace has only in their Stand pose or not at all (T655); their groups
+    /// are marked so the traced sun passes them by, and the posed ones are
+    /// left out of the map (rtSunTraced). Once a frame: a second call in the
+    /// same frame (rtSyncedFrame) does nothing.
+    void syncRtScene(const glm::vec3& cameraPos, bool mapCastsUnposed = false, uint64_t frame = 0);
+    /// The shadow map draws only the units the trace does not shadow (T655).
+    void setShadowUntracedOnly(bool on) { shadowUntracedOnly_ = on; }
     /// The ray tracing switched off: every character's shape and instances
     /// let go of (RtScene keeps none); the sync registers them again once it
     /// is back on.
@@ -769,6 +776,10 @@ private:
         /// in its bind pose, dressed and stock-still, which is how a crowd
         /// still loading looked.
         bool posedOnce = false;
+        /// This frame's traced scene has its sun shadow, posed piece by piece
+        /// (or carried by a body that is): the shadow map leaves it out
+        /// under the ray traced lighting (T655).
+        bool rtSunTraced = false;
         /// setInstanceHeldBack.
         bool heldBack = false;
         float torsoYawOverrideRad = 0.0f;  ///< SpineLow; setInstanceTorsoYaw
@@ -1426,6 +1437,8 @@ private:
     std::unordered_map<uint64_t, RtShape> rtShapes_;
     std::unordered_map<uint32_t, RtCharacter> rtCharacters_;
     uint64_t rtSyncGeneration_ = 0;
+    uint64_t rtSyncedFrame_ = 0;
+    bool shadowUntracedOnly_ = false;
     RtStats rtStats_;
     /// Counted once a frame by prepareRender: which of an instance's bone
     /// buffers is this frame's (boneFrame_ % kBoneRing).

@@ -29,6 +29,9 @@ layout(std430, set = RT_SCENE_SET, binding = 9) readonly buffer RtGroups { vec4 
 // what it carries - by. The sun's ray does near the camera, where the shadow
 // map draws the units truly posed and this frame (rt_trace.comp).
 bool rtSkipUnits = false;
+// Set by the caller for a sun ray within the shadow map's reach: the units
+// whose sun shadow the map draws this frame pass it by (rtInGroup; T655).
+bool rtSkipMapUnits = false;
 // Set by the caller for one point light's ray: where its light is. A unit
 // whose box holds it carries the light - a mount's burning mane and hooves,
 // a staff's glow - and does not shadow it: its rigid traced pieces round the
@@ -101,7 +104,11 @@ bool rtInGroup(uint group, vec3 p) {
         return !(all(greaterThanEqual(oq, olo)) && all(lessThanEqual(oq, ohi)));
     }
     if (group == 0u) return false;
+    // Only the units whose sun shadow the map draws this frame (the group's
+    // box carries the mark, RtScene::setGroupBounds): those the trace has
+    // posed as drawn are left to it, and the map leaves them out (T655).
     if (rtSkipUnits) return true;
+    if (rtSkipMapUnits && rtGroups[group * 2u].w > 0.5) return true;
     if (rtMeetsOwnGroup) return false;
     vec3 lo = rtGroups[group * 2u].xyz;
     vec3 hi = rtGroups[group * 2u + 1u].xyz;

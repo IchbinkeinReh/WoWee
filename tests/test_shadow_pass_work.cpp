@@ -33,3 +33,22 @@ TEST_CASE("a map that cannot be drawn this frame records nothing", "[shadow_pass
         }
     }
 }
+
+TEST_CASE("under the ray traced lighting the sun's map holds only the untraced units", "[shadow_pass]") {
+    using wowee::rendering::sunMapCasters;
+    // T655 (the user's rule, 2026-12-09): traced, the map is drawn for the
+    // units the trace does not pose and for nothing else...
+    constexpr auto traced = sunMapCasters(true, true);
+    CHECK(traced.used);
+    CHECK_FALSE(traced.world);
+    CHECK(traced.untracedUnitsOnly);
+    // ...and holds everything again the frame the tracing stops.
+    constexpr auto plain = sunMapCasters(true, false);
+    CHECK(plain.used);
+    CHECK(plain.world);
+    CHECK_FALSE(plain.untracedUnitsOnly);
+    // Dynamic shadows off: no map either way.
+    CHECK_FALSE(sunMapCasters(false, false).used);
+    CHECK_FALSE(sunMapCasters(false, true).used);
+    CHECK_FALSE(sunMapCasters(false, true).untracedUnitsOnly);
+}

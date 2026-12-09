@@ -110,8 +110,9 @@ TEST_CASE("the water's sun through the air takes the units from the tile", "[sha
     REQUIRE(rt.size() > 1000);
     CHECK(frag.find("layout(set = 0, binding = 1) uniform sampler2DShadow uShadowMap;") != std::string::npos);
     CHECK(frag.find("#include \"shadow_csm.glsli\"") != std::string::npos);
-    // The units passed by where the tile holds the point, its shadow instead.
-    CHECK(rt.find("rtSkipUnits = skipUnits || byMap;") != std::string::npos);
+    // The units the map draws passed by where the tile holds the point, its
+    // shadow instead (under the tracing, only the unposed ones: T655).
+    CHECK(rt.find("rtSkipMapUnits = skipMapUnits || byMap;") != std::string::npos);
     CHECK(rt.find("return byMap ? rtwUnitsLit(surface, sunRay, filtered) : 1.0;") != std::string::npos);
     // The bed's air and the surface's own sun both go that way.
     CHECK(rt.find("float air = rtwSunThroughAir(hit + sunUnder * sunPath, sunRay, true, rng);") != std::string::npos);
