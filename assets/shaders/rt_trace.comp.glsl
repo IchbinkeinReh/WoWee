@@ -495,7 +495,7 @@ void main() {
     // where the vertex normal is good (rtInteriorLampNormal), and the face's
     // where it was smoothed with the walls. Measured by the face, a low light
     // lit a cave floor triangle by triangle (the Pools of Vision).
-    float floorLean = smoothstep(RT_FLOOR_BUMP_COS, RT_FLOOR_LEAN_COS, dot(n, lightN));
+    // (Not the face any more, below: T660.)
     // The ground by its smooth normal outright: a heightfield's vertex
     // normals are the shape of the hill its triangles cut through, not a
     // building floor's smoothed with its walls. Measured by the faces, a lamp
@@ -508,8 +508,20 @@ void main() {
     // low-poly faces turned up - a shoulder, a bent back - took the floors'
     // measures by the face, and with the half of the face elsewhere the lamps
     // lit a Defias miner in the Deadmines facet by facet (user167).
-    vec3 faceRef = (normalResolved || terrain || smoothBody) ? lightN
-                 : n.z >= RT_NORMAL_FLOOR_Z ? normalize(mix(n, lightN, floorLean)) : normalize(n + lightN);
+    //
+    // The user's rule (2026-12-09, T660): the lamps light by the interpolated
+    // normal, never by the face. Every term taken from the face is constant
+    // over its triangle, and on low-poly rock and snow round a brazier in the
+    // Anvilmar pass (AnvilmarPass.wmo group 7: its MONR normals 24 degrees off
+    // their faces at the median, 44 at the 90th percentile) each triangle
+    // came out as its own flat step of light. What the face stood in for on
+    // a floor - "up", for a low light over boards whose normals lean (the
+    // Thunder Bluff lift car, 44e227a58) - is world up itself, which is the
+    // same over every triangle; and what is a floor is told by the smooth
+    // normal, faded in over a few degrees, so no triangle edge switches it.
+    vec3 faceRef = lightN;
+    const vec3 up = vec3(0.0, 0.0, 1.0);
+    float floorW = smoothBody ? 0.0 : smoothstep(RT_NORMAL_FLOOR_Z - 0.05, RT_NORMAL_FLOOR_Z + 0.05, lightN.z);
     vec3 pointSum = vec3(0.0);
     float bakedSum = 0.0;
     float weightSum = 0.0;
@@ -563,10 +575,11 @@ void main() {
         // boards the light still fell on. A cave's facet turned from a lamp its
         // smooth normal faces keeps it the other way round.
         float faceFade = 1.0;
-        float faceRise = d > 1e-4 ? dot(terrain ? faceRef : n, toLight) / d : 1.0;
-        if (d > 1e-4 && !smoothBody && n.z >= RT_NORMAL_FLOOR_Z) {
-            faceFade = smoothstep(RT_FLOOR_FACE_FADE_LOW, RT_FLOOR_FACE_FADE_HIGH,
-                                  max(dot(faceRef, toLight) / d, faceRise));
+        // How high the light stands over a floor: by world up (T660).
+        float faceRise = d > 1e-4 ? dot(up, toLight) / d : 1.0;
+        if (d > 1e-4 && floorW > 0.0) {
+            faceFade = mix(1.0, smoothstep(RT_FLOOR_FACE_FADE_LOW, RT_FLOOR_FACE_FADE_HIGH,
+                                           max(dot(faceRef, toLight) / d, faceRise)), floorW);
             if (faceFade <= 0.0) continue;
         }
         // Wrapped a little past the terminator: a lamp is a flame, a glass, a
@@ -588,9 +601,9 @@ void main() {
         float ndl = d > 1e-4 ? (dot(nl, toLight / d) + pass.tune3.w) / (1.0 + pass.tune3.w) : 1.0;
         // A low light on a floor is lit as the face has it at the least, the
         // ground's falloff on any flat floor, however its normals lean.
-        if (d > 1e-4 && !smoothBody && n.z >= RT_NORMAL_FLOOR_Z) {
+        if (d > 1e-4 && floorW > 0.0) {
             float low = 1.0 - smoothstep(RT_LAMP_DETAIL_LOW, RT_LAMP_DETAIL_HIGH, dot(faceRef, toLight / d));
-            ndl = max(ndl, low * (faceRise + pass.tune3.w) / (1.0 + pass.tune3.w));
+            ndl = max(ndl, floorW * low * (faceRise + pass.tune3.w) / (1.0 + pass.tune3.w));
         }
         if (ndl <= 0.0) continue;
         float falloff = pass.tune5.z > 0.5 ? rtLightFalloffRealistic(d, light.colorStart.w, end)

@@ -14,7 +14,10 @@
 
 namespace wowee::rendering {
 
-inline constexpr int kNormalBlendKeepDefault = 30;
+// 40, not 30 (T660): low-poly rock smoothed 30 to 40 degrees off its faces
+// was lit by its faces in part, a step of light at every triangle; the
+// Undercity barber's floor, 50 to 65 off, is still the face's wholly.
+inline constexpr int kNormalBlendKeepDefault = 40;
 inline constexpr int kNormalBlendFaceDefault = 50;
 inline constexpr int kNormalBlendMaxDegrees = 90;
 
@@ -26,7 +29,7 @@ struct NormalBlendCosines {
 /// The two angles as the cosines the shaders compare with. The face angle is
 /// held to at least the keep angle (whichever slider moved last, the rule
 /// stays one blend), and the cosines are taken to four decimals - which at
-/// the defaults is exactly the 0.8660 and 0.6428 the rule uses.
+/// the defaults is exactly the 0.7660 and 0.6428 the rule uses.
 /// Equal angles become a step at that angle: the far cosine is kept just
 /// under the near one, so the smoothstep has a width.
 [[nodiscard]] inline NormalBlendCosines normalBlendCosines(int keepDegrees, int faceDegrees) {

@@ -179,7 +179,7 @@ public:
         /// setting off and below the horizon, 1 with the drawn sun up.
         float roomSun = 0.0f;
         /// The normal blend's cosines (rt_normal_blend.hpp), near and far.
-        float normalBlendNear = 0.8660f;
+        float normalBlendNear = 0.7660f;
         float normalBlendFar = 0.6428f;
         /// The Debug Graphics split (a WoWee-only view): the share of the
         /// frame's width, from the left, drawn with the tracing; the rest is

@@ -159,7 +159,7 @@ inline glm::vec3 faceBasedNormal(const glm::vec3& face, const glm::vec3& vertexN
 
 /// rtNormalAgreement: how much of a normal's own the lamps light by - all
 /// of it within 15 degrees of its face, none past 35, smoothstep between.
-inline constexpr float kNormalAgreeNear = 0.8660f;  // cos 30 degrees
+inline constexpr float kNormalAgreeNear = 0.7660f;  // cos 40 degrees (T660; was 30)
 inline constexpr float kNormalAgreeFar = 0.6428f;   // cos 50 degrees
 /// Only for a floor (a face turned up past kNormalFloorZ whose normal leans
 /// down from it); every other surface keeps its own.
