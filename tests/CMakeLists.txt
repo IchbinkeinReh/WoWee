@@ -3252,6 +3252,13 @@ wowee_add_test(test_game_clock
 wowee_add_test(test_m2_texture_combiner
     SOURCES test_m2_texture_combiner.cpp)
 
+# -- test_m2_section_visibility --
+# Which skin sections a unit model shows with no geoset filter: every one
+# of a creature model (FUN_00832ea0), all but cloak / eye glow of a model
+# the character component dresses (T652, the Wretched Thug's back).
+wowee_add_test(test_m2_section_visibility
+    SOURCES test_m2_section_visibility.cpp)
+
 # ── test_m2_blend_mode ───────────────────────────────────────
 # Whether an M2 batch is alpha tested. Additive batches were forced onto
 # the cutout pipeline when their texture had no alpha, which drew every

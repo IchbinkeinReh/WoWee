@@ -718,6 +718,10 @@ private:
         bool isKoboldFlame = false;
         bool hasBillboardBones = false;
         bool isSkyBird = false;
+        /// Has a body-skin slot: dressed by the character component, so an
+        /// unfiltered draw leaves out its cloak and eye glow
+        /// (m2_section_visibility.hpp). Any other model draws every section.
+        bool dressedByCharacterComponent = false;
 
         /// The pose the ray tracer's whole-model proxy stands in: Stand at
         /// its start, skinned once (character_renderer_rt.cpp).

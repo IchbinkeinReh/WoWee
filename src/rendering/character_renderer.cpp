@@ -20,6 +20,7 @@
 #include "rendering/character_renderer.hpp"
 #include "rendering/unit_alpha.hpp"
 #include "rendering/m2_billboard.hpp"
+#include "rendering/m2_section_visibility.hpp"
 #include "rendering/rt_glow_pulse.hpp"
 #include "rendering/model_memory.hpp"
 #include "pipeline/bc_encode.hpp"
@@ -2151,6 +2152,12 @@ bool CharacterRenderer::loadModel(std::shared_ptr<const pipeline::M2Model> share
         model.name, model.boundMin, model.boundMax,
         model.vertices.size(), model.particleEmitters.size());
     gpuModel.isSkyBird = classification.isSkyBird;
+    {
+        std::vector<uint32_t> textureTypes;
+        textureTypes.reserve(model.textures.size());
+        for (const auto& t : model.textures) textureTypes.push_back(t.type);
+        gpuModel.dressedByCharacterComponent = m2ModelDressedByCharacterComponent(textureTypes);
+    }
 
     // Every model this renderer takes on, named once.
     //
@@ -4968,20 +4975,14 @@ void CharacterRenderer::renderPass(VkCommandBuffer cmd, VkDescriptorSet perFrame
                     if (instance.activeGeosets.find(batch.submeshId) == instance.activeGeosets.end()) {
                         continue;
                     }
-                } else {
-                    // Even without a geoset filter, skip eye glow (group 17)
-                    // and group 18 unless explicitly opted in. These geosets are
-                    // only for DK/NE eye glow and should be off by default.
-                    //
-                    // Group 15 joins them, for the same reason and a visible
-                    // one: it is the cloak, and its variants above 1501 are
-                    // cloaks that exist. A model drawn with no filter drew one
-                    // whether or not the character wore anything - and with no
-                    // cloak texture to bind, a white sheet. An NPC that owns a
-                    // cape says so by naming the geoset; one that says nothing
-                    // has none.
-                    uint16_t grp = batch.submeshId / 100;
-                    if (grp == 17 || grp == 18 || grp == 15) continue;
+                } else if (m2UnfilteredSectionHidden(gpuModel.dressedByCharacterComponent,
+                                                     batch.submeshId)) {
+                    // Without a geoset filter a character-component model
+                    // leaves out its cloak (15) and eye glow (17, 18): a cape
+                    // nobody wears was a white sheet (Woo Ping). A creature
+                    // model shows every section, as the client builds it
+                    // (FUN_00832ea0) - the Wretched Thug's 1501 is its back.
+                    continue;
                 }
                 // One line per head batch, for the first few instances: which
                 // texture slot it resolved to and what type that slot is. The
@@ -5680,10 +5681,8 @@ void CharacterRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& light
             if (blendMode >= 2) continue; // skip transparent
             if (applyGeosetFilter &&
                 inst.activeGeosets.find(batch.submeshId) == inst.activeGeosets.end()) continue;
-            if (!applyGeosetFilter) {
-                uint16_t grp = batch.submeshId / 100;
-                if (grp == 17 || grp == 18 || grp == 15) continue;
-            }
+            if (!applyGeosetFilter &&
+                m2UnfilteredSectionHidden(gpuModel.dressedByCharacterComponent, batch.submeshId)) continue;
             const float batchAlpha =
                 evalBatchColorAlpha(gpuModel.data(), batch, inst.currentSequenceIndex,
                                     sampledTime(gpuModel.data(), inst.currentSequenceIndex, inst.animationTime,

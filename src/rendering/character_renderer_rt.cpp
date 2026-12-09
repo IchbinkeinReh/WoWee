@@ -29,6 +29,7 @@
 #include "rendering/rt_unit_cast.hpp"
 
 #include "core/logger.hpp"
+#include "rendering/m2_section_visibility.hpp"
 #include "rendering/m2_texture_combiner.hpp"
 #include "rendering/rt_bvh.hpp"
 #include "rendering/rt_lighting.hpp"
@@ -135,9 +136,8 @@ uint64_t CharacterRenderer::rtShapeKey(const CharacterInstance& inst, const M2Mo
             batch.materialIndex < data.materials.size() ? data.materials[batch.materialIndex].blendMode : 0;
         if (blendMode >= 2) continue;
         if (applyGeosetFilter && inst.activeGeosets.find(batch.submeshId) == inst.activeGeosets.end()) continue;
-        if (!applyGeosetFilter) {
-            const uint16_t grp = batch.submeshId / 100;
-            if (grp == 17 || grp == 18 || grp == 15) continue;
+        if (!applyGeosetFilter && m2UnfilteredSectionHidden(gm.dressedByCharacterComponent, batch.submeshId)) {
+            continue;
         }
         const uint16_t shaderId = m2ShaderIdOf(data, batch);
         const uint16_t firstCoord =
