@@ -934,6 +934,8 @@ void M2Renderer::shutdown() {
     destroyPipeline(shadowInstancedPipeline_);
     destroyPipeline(shadowInstancedDepthOnlyPipeline_);
     destroy(device, shadowInstancedLayout_);
+    destroyPipeline(shadowSkinnedPipeline_);
+    destroy(device, shadowSkinnedLayout_);
     for (int i = 0; i < 2; i++) {
         destroy(alloc, shadowInstanceBuffer_[i], shadowInstanceAlloc_[i]);
         shadowInstanceMapped_[i] = nullptr;

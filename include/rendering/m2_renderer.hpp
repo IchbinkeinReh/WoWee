@@ -535,6 +535,11 @@ struct M2Instance {
     void recomputeCachedCullFactors();
 
     bool bonesDirty[2] = {false, false};  // Per-frame-index: set when bones recomputed, cleared after upload
+    /// M2Renderer::boneStepCount_ when update last stepped this instance's
+    /// bones. The shadow pass casts an animated instance only in a pose of
+    /// this frame: one whose bones were left where an earlier frame put them
+    /// casts a shape that is no longer there (T657).
+    uint32_t posedStep = 0;
     // Mega-bone slot this instance's bones were last uploaded to, per frame
     // index (0 = never uploaded; valid slots start at 1). Lets prepareRender
     // skip the memcpy when the bones are unchanged and still at the same slot.
@@ -1302,6 +1307,21 @@ private:
     /// GPU testing depth after the shader for every one of their fragments.
     VkPipeline shadowInstancedDepthOnlyPipeline_ = VK_NULL_HANDLE;
     VkPipelineLayout shadowInstancedLayout_ = VK_NULL_HANDLE;
+    /// The animated casters (m2_shadow_skinned.vert): skinned by this frame's
+    /// bones, set 1 of the layout being the main pass's bone buffer
+    /// (boneSetLayout_, megaBoneSet_). Without it an animated model cast its
+    /// bind pose where it stands, which for a flying bird is a still bird on
+    /// the ground under its doodad's origin (T657).
+    VkPipeline shadowSkinnedPipeline_ = VK_NULL_HANDLE;
+    VkPipelineLayout shadowSkinnedLayout_ = VK_NULL_HANDLE;
+    /// How many times update has stepped the bones; M2Instance::posedStep.
+    uint32_t boneStepCount_ = 0;
+    /// One caster group's instances, skinned and in the bind pose (renderShadow).
+    std::vector<uint32_t> shadowSkinned_;
+    std::vector<uint32_t> shadowPlain_;
+    /// Yards from the camera within which an animated instance out of view
+    /// still has its bones stepped, so it casts in its pose of this frame.
+    static constexpr float kShadowPoseRadius = 100.0f;
     // Shared by every cascade of a frame, which can draw the same tree into
     // two or three of them.
     static constexpr uint32_t kMaxShadowInstances = 65536;  // 4 MB a frame

@@ -481,6 +481,7 @@ void M2Renderer::update(float deltaTime, const glm::vec3& cameraPos, const glm::
     }
 
     float dtMs = deltaTime * 1000.0f;
+    ++boneStepCount_;
 
     // Cache camera state for frustum-culling bone computation
     cachedCamPos_ = cameraPos;
@@ -724,7 +725,15 @@ void M2Renderer::update(float deltaTime, const glm::vec3& cameraPos, const glm::
         float distSq = glm::dot(toCam, toCam);
         if (distSq > instanceMaxDistSq(instance)) continue;
         float paddedRadius = instance.cachedPaddedRadius;
-        if (paddedRadius > 0.0f && !updateFrustum.intersectsSphere(instance.cachedCullCenter, paddedRadius)) continue;
+        // Out of view, still stepped near enough to cast a shadow into view:
+        // the shadow pass casts it in this frame's pose (posedStep). A bird
+        // above the camera, its bones held where it left the view, cast a
+        // still bird on the grass (T657).
+        if (paddedRadius > 0.0f && !updateFrustum.intersectsSphere(instance.cachedCullCenter, paddedRadius) &&
+            distSq > kShadowPoseRadius * kShadowPoseRadius) {
+            continue;
+        }
+        instance.posedStep = boneStepCount_;
 
         // Every frame, at every distance it is drawn: the client steps a
         // visible model's bones each frame, and updating every second or
@@ -2334,6 +2343,26 @@ bool M2Renderer::initializeShadow(VkRenderPass shadowRenderPass) {
         vertBind, vertAttrs, shadowPipelineLayout_, shadowRenderPass,
         vkCtx_->useDynamicRendering());
 
+    // The animated casters, in this frame's pose. Same set 0 and push range
+    // as the plain layout; set 1 the main pass's bone buffer.
+    if (shadowPipeline_ && boneSetLayout_) {
+        shadowSkinnedLayout_ = createPipelineLayout(device, {shadowParams_.layout, boneSetLayout_}, {pc});
+        VkShaderModule skinnedVert;
+        if (shadowSkinnedLayout_ && skinnedVert.loadFromFile(device, "assets/shaders/m2_shadow_skinned.vert.spv")) {
+            shadowSkinnedPipeline_ = buildShadowPipeline(
+                device, vkCtx_->getPipelineCache(),
+                skinnedVert.stageInfo(VK_SHADER_STAGE_VERTEX_BIT),
+                fragShader.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT),
+                vertBind, vertAttrs, shadowSkinnedLayout_, shadowRenderPass,
+                vkCtx_->useDynamicRendering());
+            skinnedVert.destroy();
+        }
+        if (!shadowSkinnedPipeline_) {
+            LOG_WARNING("M2Renderer: skinned shadow pipeline unavailable; animated doodads "
+                        "cast no shadow in the map");
+        }
+    }
+
     if (shadowPipeline_ &&
         !initializeInstancedShadow(shadowRenderPass,
                                    fragShader.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT),
@@ -2656,17 +2685,22 @@ void M2Renderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceMa
         // instance buffer the instanced pipeline reads there.
         VkPipeline boundPipeline = VK_NULL_HANDLE;
         VkPipelineLayout boundLayout = shadowPipelineLayout_;
-        auto usePipeline = [&](bool instanced) {
+        auto usePipeline = [&](bool instanced, bool skinned = false) {
             VkPipeline want = instanced ? shadowInstancedPipeline_ : shadowPipeline_;
             if (instanced && !foliagePass && shadowInstancedDepthOnlyPipeline_) {
                 want = shadowInstancedDepthOnlyPipeline_;
             }
+            if (skinned) want = shadowSkinnedPipeline_;
             if (want == boundPipeline) return;
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, want);
-            boundLayout = instanced ? shadowInstancedLayout_ : shadowPipelineLayout_;
+            boundLayout = skinned ? shadowSkinnedLayout_ : instanced ? shadowInstancedLayout_ : shadowPipelineLayout_;
             if (instanced) {
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                     shadowInstancedLayout_, 1, 1, &shadowInstanceSet_[frameIdx], 0, nullptr);
+            }
+            if (skinned) {
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    shadowSkinnedLayout_, 1, 1, &megaBoneSet_[frameIdx], 0, nullptr);
             }
             boundPipeline = want;
         };
@@ -2689,14 +2723,74 @@ void M2Renderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceMa
             vkCmdBindVertexBuffers(cmd, 0, 1, &model.vertexBuffer, &offset);
             vkCmdBindIndexBuffer(cmd, model.indexBuffer, 0, VK_INDEX_TYPE_UINT16);
 
+            // An animated model near the camera casts in the pose its bones
+            // hold this frame, each instance skinned by its own
+            // (m2_shadow_skinned.vert), as the main pass draws it (T657).
+            // Farther out, where its bones are left as they were when it left
+            // the view, the bind pose as before - a tree's is near enough its
+            // sway - but for a flight-path model (isSkyBird): its bind pose
+            // is a bird standing still under its doodad's origin while the
+            // bird flies its circle, so it casts only in a pose of this frame.
+            shadowPlain_.clear();
+            shadowSkinned_.clear();
+            const bool animatedModel = model.hasAnimation && !model.disableAnimation;
+            const bool canSkin = animatedModel && shadowSkinnedPipeline_ && frameIdx < 2 && megaBoneSet_[frameIdx];
+            for (std::size_t k = g; k < groupEnd; ++k) {
+                const auto& instance = instances[casters[k].second];
+                if (canSkin) {
+                    const bool posed = !instance.boneMatrices.empty() && instance.megaBoneOffset != 0 &&
+                                       instance.posedStep == boneStepCount_;
+                    const glm::vec3 d = instance.position - cachedCamPos_;
+                    if (posed && (model.isSkyBird || glm::dot(d, d) < kShadowPoseRadius * kShadowPoseRadius)) {
+                        shadowSkinned_.push_back(casters[k].second);
+                        continue;
+                    }
+                }
+                if (animatedModel && model.isSkyBird) continue;
+                shadowPlain_.push_back(casters[k].second);
+            }
+            if (!shadowSkinned_.empty()) {
+                usePipeline(false, true);
+                for (const auto& batch : model.batches) {
+                    if (batch.blendMode >= 2) continue;
+                    if (foliagePass && !batch.texture) continue;
+                    if (foliagePass && batch.hasAlpha && batch.texture) {
+                        VkDescriptorSet texSet = getTexDescSet(batch.texture);
+                        if (texSet == VK_NULL_HANDLE) continue;
+                        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            boundLayout, 0, 1, &texSet, 0, nullptr);
+                    } else if (foliagePass) {
+                        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            boundLayout, 0, 1, &shadowParams_.set, 0, nullptr);
+                    }
+                    for (const uint32_t idx : shadowSkinned_) {
+                        const auto& instance = instances[idx];
+                        ShadowPush push{
+                            .lightSpaceModel = lightSpaceMatrix * instance.drawMatrix(),
+                            .flags = glm::ivec4(passFlags.x, passFlags.y,
+                                                static_cast<int>(instance.megaBoneOffset),
+                                                static_cast<int>(instance.boneMatrices.size()))};
+                        vkCmdPushConstants(cmd, shadowSkinnedLayout_,
+                                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                           0, sizeof(ShadowPush), &push);
+                        vkCmdDrawIndexed(cmd, batch.indexCount, 1, batch.indexStart, 0, 0);
+                    }
+                }
+            }
+            castersDrawn[foliagePass ? 1 : 0] += static_cast<uint32_t>(shadowSkinned_.size());
+            if (shadowPlain_.empty()) {
+                g = groupEnd;
+                continue;
+            }
+
             // This model's instances into the buffer once, for all its batches.
-            const auto groupSize = static_cast<uint32_t>(groupEnd - g);
+            const auto groupSize = static_cast<uint32_t>(shadowPlain_.size());
             const bool instanced = shadowModels &&
                                    shadowInstanceCount + groupSize <= kMaxShadowInstances;
             const uint32_t firstShadowSlot = shadowInstanceCount;
             if (instanced) {
-                for (std::size_t k = g; k < groupEnd; ++k) {
-                    shadowModels[shadowInstanceCount++] = instances[casters[k].second].drawMatrix();
+                for (const uint32_t idx : shadowPlain_) {
+                    shadowModels[shadowInstanceCount++] = instances[idx].drawMatrix();
                 }
             }
             usePipeline(instanced);
@@ -2749,8 +2843,8 @@ void M2Renderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceMa
                     vkCmdDrawIndexed(cmd, batch.indexCount, groupSize, batch.indexStart, 0, 0);
                     continue;
                 }
-                for (std::size_t k = g; k < groupEnd; ++k) {
-                    const auto& instance = instances[casters[k].second];
+                for (const uint32_t idx : shadowPlain_) {
+                    const auto& instance = instances[idx];
                     ShadowPush push{
                         .lightSpaceModel = lightSpaceMatrix * instance.drawMatrix(),
                         .flags = passFlags};
@@ -2760,7 +2854,7 @@ void M2Renderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceMa
                     vkCmdDrawIndexed(cmd, batch.indexCount, 1, batch.indexStart, 0, 0);
                 }
             }
-            castersDrawn[foliagePass ? 1 : 0] += static_cast<uint32_t>(groupEnd - g);
+            castersDrawn[foliagePass ? 1 : 0] += groupSize;
             g = groupEnd;
         }
     };
