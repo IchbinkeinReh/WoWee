@@ -359,6 +359,9 @@ void main() {
     // A character's or a creature's body: a smooth surface over low-poly
     // faces, lit by its smooth normal alone (RT_GB_SHARE_SMOOTH).
     bool smoothBody = (shareBits & RT_GB_SHARE_SMOOTH) != 0u;
+    // Only a unit's body is passed by the unit whose box holds it (rtInGroup,
+    // T662): the ground under a unit takes all of its shadow.
+    rtBoxIsSelf = smoothBody;
     // A room's baked colour: its normal already blended toward its face in
     // the G-buffer (rtInteriorLampNormal), so not again here.
     bool normalResolved = normalIn.w > 0.5;

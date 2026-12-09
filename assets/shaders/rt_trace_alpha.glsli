@@ -81,6 +81,16 @@ uint rtHitInstance = 0u;
 // unit is its own (the water's surface, through a wader's waist).
 bool rtMeetsOwnGroup = false;
 
+// Whether the surface the rays start from may be a unit's own: a unit's body
+// (rt_trace: RT_GB_SHARE_SMOOTH) or a point whose kind is not known (the
+// probes, the water). The ground, a wall or a doodad never is, and a unit's
+// box over it - a wolf's on a slope, its legs and tail spread - is not the
+// unit there: a ray from the ground inside that box passed the unit by, and
+// the shadow went missing wherever it fell under the box (T662, a
+// Struppiger junger Wolf in Eisklammtal kept only the front of its shadow
+// once the trace, not the map, cast the posed units' sun shadows: T655).
+bool rtBoxIsSelf = true;
+
 // Set by the caller for one ray that starts somewhere else than on the
 // surface it is for - lifted off it (rt_trace's terminator lift): the
 // surface's own point, which the units' boxes are asked about instead
@@ -118,7 +128,7 @@ bool rtInGroup(uint group, vec3 p) {
     // its shadow began a hand or two from its feet (Orgrimmar's Valley of
     // Strength by the brazier at 19:30).
     vec3 q = rtGroupFromSet ? rtGroupFrom : p;
-    if (all(greaterThanEqual(q, lo)) && all(lessThanEqual(q, hi))) return true;
+    if (rtBoxIsSelf && all(greaterThanEqual(q, lo)) && all(lessThanEqual(q, hi))) return true;
     // Nor the light it carries (rtLampEnd).
     return all(greaterThanEqual(rtLampEnd, lo - RT_CARRIED_LIGHT_SLACK)) &&
            all(lessThanEqual(rtLampEnd, hi + RT_CARRIED_LIGHT_SLACK));

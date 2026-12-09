@@ -120,3 +120,21 @@ TEST_CASE("the water's sun through the air takes the units from the tile", "[sha
     // Not the one hard ray at the units any more.
     CHECK(rt.find("bool airBlocked = rtOccluded(") == std::string::npos);
 }
+
+TEST_CASE("the ground under a traced unit takes all of its shadow", "[shadow][unit_tile][t662]") {
+    // T662: a unit's box passed rays by only for the unit's own body; the
+    // ground under a wolf's box kept only part of the wolf's sun shadow.
+    const std::string alpha = wowee::test::slurp("assets/shaders/rt_trace_alpha.glsli");
+    const std::string trace = wowee::test::slurp("assets/shaders/rt_trace.comp.glsl");
+    REQUIRE(alpha.size() > 1000);
+    REQUIRE(trace.size() > 1000);
+    CHECK(alpha.find("bool rtBoxIsSelf = true;") != std::string::npos);
+    CHECK(alpha.find("if (rtBoxIsSelf && all(greaterThanEqual(q, lo)) && all(lessThanEqual(q, hi))) return true;") !=
+          std::string::npos);
+    // No box test left that takes any surface for the unit.
+    CHECK(alpha.find("    if (all(greaterThanEqual(q, lo)) && all(lessThanEqual(q, hi))) return true;") == std::string::npos);
+    // The trace sets it from the G-buffer's body bit, before its rays.
+    const size_t set = trace.find("rtBoxIsSelf = smoothBody;");
+    REQUIRE(set != std::string::npos);
+    CHECK(set < trace.find("rtSkipMapUnits = (shareBits & RT_GB_SHARE_ROOM) == 0u"));
+}
