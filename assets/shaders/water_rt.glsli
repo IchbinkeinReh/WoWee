@@ -248,23 +248,29 @@ bool rtwBehindSurface(vec3 p, float bedDepth, out vec3 color) {
 }
 
 // What the frame shows at the surface point `p`'s own pixel when that lies
-// behind the surface: the scene under the water as drawn, unbent. A refracted
-// ray that meets a unit takes this: the client draws its liquid as a blended
-// layer over the frame, so a swimmer under the surface is seen as
-// drawn and nowhere else. Traced, its body came up a second time, bent away
+// behind the surface: the scene under the water as drawn, unbent. A unit
+// under the surface takes this (rtwRefraction): the client draws its liquid
+// as a blended layer over the frame, so a swimmer under the surface is seen
+// as drawn and nowhere else. Traced, its body came up a second time, bent away
 // from the drawn one and in the proxy's own dark colour where the frame did
 // not show that side of it - a dark copy of the swimmer on the surface (T653,
 // Sunsail Anchorage).
-bool rtwFrameUnderSurface(vec3 p, out vec3 color) {
+// `behind`: how far past the surface the frame's depth must lie; a unit's
+// from the surface on (RTW_UNIT_AT_SURFACE), as a swimmer's arms float right
+// under it.
+const float RTW_UNIT_AT_SURFACE = -0.05;
+bool rtwFrameUnderSurface(vec3 p, float behind, out vec3 color, out float frameDist) {
     color = vec3(0.0);
+    frameDist = 0.0;
     if (push.sceneValid < 0.5) return false;
     vec4 clip = projection * view * vec4(p, 1.0);
     if (clip.w < 0.1) return false;
     vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return false;
     float scene = linearizeDepth(texture(SceneDepth, uv).r, push.depthRange.x, push.depthRange.y);
-    if (scene < clip.w + 0.1) return false;
+    if (scene < clip.w + behind) return false;
     color = texture(SceneColor, uv).rgb;
+    frameDist = length(rtwFramePoint(p, clip.w, uv) - p);
     return true;
 }
 
@@ -356,10 +362,38 @@ vec4 rtwRefraction(vec3 origin, vec3 dir, vec3 toSun, vec3 sigma, vec3 scatterCo
     rtwBedDepth = -1.0;
     // Seen from above, every ray under a wader leaves the surface inside the
     // wader's box, and a ray from inside a unit's box passes the unit by: the
-    // body under the water was not there to meet.
-    rtMeetsOwnGroup = true;
+    // straight ray below meets its own (rtMeetsOwnGroup).
+    // A unit under the surface is seen where the frame has it drawn, and
+    // nowhere else: the client draws its liquid as a blended layer over the
+    // frame. Asked by the straight ray along the view, as far as the frame's
+    // own depth there: where it meets a unit, this pixel shows the frame.
+    // The bent ray passes every unit by. Met by the bent ray, a swimmer came
+    // up a second time, bent off the drawn body - the frame's bed in the
+    // proxy's outline, a pale copy of the swimmer unattenuated by the water
+    // over it, or the proxy's own colour, a dark one (T653, Sunsail
+    // Anchorage).
+    {
+        vec3 drawn;
+        float frameDist;
+        if (rtwFrameUnderSurface(origin, RTW_UNIT_AT_SURFACE, drawn, frameDist)) {
+            float tu;
+            vec3 hnu;
+            vec4 hsu;
+            rtMeetsOwnGroup = true;
+            bool metUnit = rtClosest(origin, normalize(origin - viewPos.xyz), min(frameDist + 0.3, reach),
+                                     rng, tu, hnu, hsu) &&
+                           rtInstances[rtHitInstance].group != 0u;
+            rtMeetsOwnGroup = false;
+            if (metUnit) {
+                bedFromScreen = true;
+                vec3 through = exp(-sigma * frameDist);
+                return vec4(drawn * through + scatterColor * (1.0 - through), frameDist);
+            }
+        }
+    }
+    rtSkipUnits = true;
     bool met = rtClosest(origin, dir, reach, rng, t, hn, hs);
-    rtMeetsOwnGroup = false;
+    rtSkipUnits = false;
     if (met) {
         d = t;
         vec3 hit = origin + dir * t;
@@ -380,17 +414,7 @@ vec4 rtwRefraction(vec3 origin, vec3 dir, vec3 toSun, vec3 sigma, vec3 scatterCo
         // facet by facet, bands of light and shade with straight edges between.
         bool ground = (rtInstances[rtHitInstance].flags & RT_MESH_TERRAIN) != 0u;
         float depth = max(origin.z - hit.z, 0.0);
-        // A unit: the frame under this pixel, as the client's blended liquid
-        // shows it (rtwFrameUnderSurface).
-        if (rtInstances[rtHitInstance].group != 0u) {
-            vec3 drawn;
-            if (rtwFrameUnderSurface(origin, drawn)) {
-                bedFromScreen = true;
-                vec3 through = exp(-sigma * d);
-                return vec4(drawn * through + scatterColor * (1.0 - through), d);
-            }
-        }
-        if (rtInstances[rtHitInstance].group == 0u) rtwBedDepth = depth;
+        rtwBedDepth = depth;
         float tracedShare = ground ? smoothstep(0.0, RTW_BED_SHORE, depth) : 0.0;
         vec3 traced = vec3(0.0);
         if (onScreen < 1.0 || tracedShare > 0.0) {

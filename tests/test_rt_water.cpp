@@ -188,8 +188,24 @@ TEST_CASE("RT water: the frame is reused for the bed only where it shows the bed
     CHECK(has(rt, "if (p.z - rtwFramePoint(p, clip.w, uv).z < RTW_BEHIND_BED_SHARE * bedDepth) return false;"));
     CHECK(has(rt, "rtwBehindSurface(origin, depth, under)"));
     CHECK_FALSE(has(rt, "rtwBehindSurface(origin, under)"));
-    // The bed's depth for the colours: any hit but a unit's (120dd2e5e).
-    CHECK(has(rt, "if (rtInstances[rtHitInstance].group == 0u) rtwBedDepth = depth;"));
+    // The bed's depth for the colours: any hit but a unit's (120dd2e5e) -
+    // the bent ray passes every unit by (T653).
+    CHECK(has(rt, "rtSkipUnits = true;\n    bool met = rtClosest(origin, dir, reach, rng, t, hn, hs);\n    rtSkipUnits = false;"));
+    CHECK(has(rt, "rtwBedDepth = depth;"));
+    // T653: a unit under the surface is shown only where the frame has it
+    // drawn - asked by the straight ray along the view, out to the frame's
+    // own depth there - never where the bent ray meets its proxy: that drew
+    // a pale and a dark copy of the swimmer beside the drawn one.
+    const size_t refr = rt.find("vec4 rtwRefraction(");
+    REQUIRE(refr != std::string::npos);
+    const size_t straight = rt.find("rtwFrameUnderSurface(origin, RTW_UNIT_AT_SURFACE, drawn, frameDist)", refr);
+    const size_t bent = rt.find("bool met = rtClosest(origin, dir, reach", refr);
+    REQUIRE(straight != std::string::npos);
+    REQUIRE(bent != std::string::npos);
+    CHECK(straight < bent);
+    CHECK(rt.find("normalize(origin - viewPos.xyz), min(frameDist + 0.3, reach)", straight) < bent);
+    CHECK(rt.find("rtInstances[rtHitInstance].group != 0u", straight) < bent);
+    CHECK(rt.find("rtInstances[rtHitInstance].group != 0u", bent) == std::string::npos);
     // The shore's depth straight down: the ground and the buildings only.
     const size_t below = rt.find("float rtwDepthBelow(");
     REQUIRE(below != std::string::npos);
