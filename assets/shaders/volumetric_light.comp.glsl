@@ -290,6 +290,14 @@ bool depthOccluded(vec3 p, vec3 l) {
     return false;
 }
 
+// What the air's light image keeps: nothing below 0, no NaN or infinity
+// (an empty step's 0/0, a slider at 1000 %), and no more than a half float
+// holds with room to blend (65504).
+vec3 vlFinite(vec3 c) {
+    if (any(isnan(c)) || any(isinf(c))) return vec3(0.0);
+    return clamp(c, vec3(0.0), vec3(32768.0));
+}
+
 void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = ivec2(vl.screen.xy);
@@ -475,5 +483,7 @@ void main() {
         light += unshadowed * (inSight / asked);
     }
 
-    imageStore(uMarch, pixel, vec4(max(light, vec3(0.0)), 1.0));
+    // Up to ten times the scatter (the Debug Glow sliders at 1000 %): kept
+    // finite and inside the half-float image's range (vlFinite).
+    imageStore(uMarch, pixel, vec4(vlFinite(light), 1.0));
 }

@@ -301,17 +301,17 @@ constexpr SettingGerman kGerman[] = {
     {"dbgvlsun",
      "VL Sonne %",
      "Wie viel Licht die Sonne der Luft gibt, wenn das volumetrische Licht an ist (Details). "
-     "100 die Grundstärke, 0 keines, 400 das Vierfache. Standard 200.",
+     "100 die Grundstärke, 0 keines, 1000 das Zehnfache. Standard 200.",
      nullptr, nullptr, nullptr},
     {"dbgvlmoon",
      "VL Mond %",
      "Wie viel Licht der Mond der Luft gibt, wenn das volumetrische Licht an ist (Details). "
-     "100 die Grundstärke, 0 keines, 400 das Vierfache. Standard 200.",
+     "100 die Grundstärke, 0 keines, 1000 das Zehnfache. Standard 200.",
      nullptr, nullptr, nullptr},
     {"dbgvllights",
      "VL Lichter %",
      "Wie viel Licht Lampen, Feuer und Lava der Luft um sich geben, wenn das volumetrische "
-     "Licht an ist (Details). 100 die Grundstärke, 0 keines, 400 das Vierfache. Standard 200.",
+     "Licht an ist (Details). 100 die Grundstärke, 0 keines, 1000 das Zehnfache. Standard 200.",
      nullptr, nullptr, nullptr},
     {"dbgvlhistory",
      "VL Glättung (Bilder)",

@@ -69,6 +69,14 @@ bool depthAgrees(float expected, float kept) {
     return abs(expected - kept) <= 0.05 * max(expected, kept) + 0.1;
 }
 
+// What the air's light image keeps: nothing below 0, no NaN or infinity
+// (an empty step's 0/0, a slider at 1000 %), and no more than a half float
+// holds with room to blend (65504).
+vec3 vlFinite(vec3 c) {
+    if (any(isnan(c)) || any(isinf(c))) return vec3(0.0);
+    return clamp(c, vec3(0.0), vec3(32768.0));
+}
+
 void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = imageSize(uHistoryOut);
@@ -135,5 +143,5 @@ void main() {
             }
         }
     }
-    imageStore(uHistoryOut, pixel, vec4(max(result, vec3(0.0)), keep));
+    imageStore(uHistoryOut, pixel, vec4(vlFinite(result), keep));
 }

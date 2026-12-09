@@ -7,6 +7,7 @@
 // get today's picture, and no preset of the client's own levels may choose
 // it for them.
 #include <catch_amalgamated.hpp>
+#include <limits>
 
 #include <cmath>
 #include <string>
@@ -766,7 +767,7 @@ TEST_CASE("volumetric light: three Debug Glow sliders, 200 % by default", "[volu
         REQUIRE(r != nullptr);
         CHECK(r->kind == wowee::ui::SettingKind::Int);
         CHECK(r->minValue == 0.0f);
-        CHECK(r->maxValue == 400.0f);
+        CHECK(r->maxValue == 1000.0f);  // user 2026-12-09 (400 before)
         CHECK(r->step == 5.0f);
         CHECK(r->defaultValue == 200.0f);
         CHECK(std::string(r->category) == "Debug Glow");
@@ -793,7 +794,7 @@ TEST_CASE("volumetric light: three Debug Glow sliders, 200 % by default", "[volu
         // Saved, loaded clamped to the row's range, bound, applied live.
         CHECK(io.find(std::string("out << \"") + s.fileKey + "=\" << settingsPanel_." + s.field) != std::string::npos);
         CHECK(io.find(std::string("key == \"") + s.fileKey + "\") settingsPanel_." + s.field +
-                      " = std::clamp(std::stoi(val), 0, 400)") != std::string::npos);
+                      " = std::clamp(std::stoi(val), 0, 1000)") != std::string::npos);
         CHECK(panel.find(std::string("{.key = \"") + s.key + "\", .asInt = &SettingsPanel::" + s.field + "}") !=
               std::string::npos);
         CHECK(panel.find(std::string("key == \"") + s.key + "\"") != std::string::npos);
@@ -870,6 +871,25 @@ TEST_CASE("volumetric light: 100 % leaves each term as it is, others scale it", 
         CHECK(vl::tunedScatter(s.lamp, 4.0f) == Catch::Approx(4.0f * s.lamp));
         CHECK(vl::tunedScatter(s.body, 0.5f) == Catch::Approx(0.5f * s.body));
         CHECK(vl::tunedScatter(s.body, -1.0f) == 0.0f);
+        // Up to 1000 % (user 2026-12-09), no further, and never NaN.
+        CHECK(vl::tunedScatter(s.lamp, 10.0f) == Catch::Approx(10.0f * s.lamp));
+        CHECK(vl::tunedScatter(s.lamp, 50.0f) == Catch::Approx(vl::kTunedShareMax * s.lamp));
+        CHECK(vl::tunedScatter(s.body, std::numeric_limits<float>::quiet_NaN()) == 0.0f);
+        CHECK(std::isfinite(vl::tunedScatter(s.body, std::numeric_limits<float>::infinity())));
+    }
+    CHECK(vl::kTunedShareMax == 10.0f);
+    // The schema's maximum is the same 1000 %.
+    for (const char* key : {"dbgvlsun", "dbgvlmoon", "dbgvllights"}) {
+        const auto* r = row(key);
+        REQUIRE(r != nullptr);
+        CHECK(r->maxValue == vl::kTunedShareMax * 100.0f);
+    }
+    // The march and its history keep the image finite at any slider.
+    for (const char* path : {"assets/shaders/volumetric_light.comp.glsl",
+                             "assets/shaders/volumetric_light_temporal.comp.glsl"}) {
+        const std::string src = wowee::test::slurp(path);
+        CHECK(src.find("if (any(isnan(c)) || any(isinf(c))) return vec3(0.0);") != std::string::npos);
+        CHECK(src.find("vec4(vlFinite(") != std::string::npos);
     }
     // The renderer scales each term by its own slider only.
     const std::string r = wowee::test::slurp("src/rendering/renderer.cpp");

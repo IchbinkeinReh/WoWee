@@ -123,10 +123,17 @@ inline Scatter scatterFor(Quality q) {
     return {};
 }
 
+/// The most a Debug Glow slider gives a term: 1000 % (user 2026-12-09; 400
+/// before), the sliders' maximum (settings_schema).
+inline constexpr float kTunedShareMax = 10.0f;
+
 /// A term's scatter under its Debug Glow slider (dbgvlsun, dbgvlmoon,
 /// dbgvllights): `share` is the slider's percent over 100. 1 leaves it
-/// exactly as it is; below 0 is taken as 0.
-inline float tunedScatter(float scatter, float share) { return scatter * (share > 0.0f ? share : 0.0f); }
+/// exactly as it is; below 0 (or not a number) is taken as 0, above
+/// kTunedShareMax as that.
+inline float tunedScatter(float scatter, float share) {
+    return scatter * (share > 0.0f ? std::min(share, kTunedShareMax) : 0.0f);
+}
 
 /// The moon's light in the air beside the sun's for the same colour. Her
 /// light colour (the night's directional light) is already a fraction of the

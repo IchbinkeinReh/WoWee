@@ -635,17 +635,17 @@ constexpr SettingDesc kSchema[] = {
     // The volumetric light's three terms (Details, "Volumetric light"), each
     // a percent of its scatter as volumetric_light::scatterFor has it
     // (volumetric_light::tunedScatter): 100 is the base. 200 by default
-    // (user 2026-11-27).
-    {"dbgvlsun", "Volumetric light: sun (%)", SettingKind::Int, 0, 400, 5, "Debug Glow", "Volumetric light",
+    // (user 2026-11-27), up to 1000 (user 2026-12-09; 400 before).
+    {"dbgvlsun", "Volumetric light: sun (%)", SettingKind::Int, 0, 1000, 5, "Debug Glow", "Volumetric light",
      "How much light the sun gives the air with the volumetric light\n"
-     "on (Details). 100 the base, 0 none, 400 four times. Default 200.", "", 200, "volumetriclight"},
-    {"dbgvlmoon", "Volumetric light: moon (%)", SettingKind::Int, 0, 400, 5, "Debug Glow", "",
+     "on (Details). 100 the base, 0 none, 1000 ten times. Default 200.", "", 200, "volumetriclight"},
+    {"dbgvlmoon", "Volumetric light: moon (%)", SettingKind::Int, 0, 1000, 5, "Debug Glow", "",
      "How much light the moon gives the air with the volumetric light\n"
-     "on (Details). 100 the base, 0 none, 400 four times. Default 200.", "", 200, "volumetriclight"},
-    {"dbgvllights", "Volumetric light: lights (%)", SettingKind::Int, 0, 400, 5, "Debug Glow", "",
+     "on (Details). 100 the base, 0 none, 1000 ten times. Default 200.", "", 200, "volumetriclight"},
+    {"dbgvllights", "Volumetric light: lights (%)", SettingKind::Int, 0, 1000, 5, "Debug Glow", "",
      "How much light lamps, fires and lava give the air around them\n"
      "with the volumetric light on (Details). 100 the base, 0 none,\n"
-     "400 four times. Default 200.", "", 200, "volumetriclight"},
+     "1000 ten times. Default 200.", "", 200, "volumetriclight"},
     // How many frames the volumetric light's history averages over
     // (volumetric_light::historyWeight; user 2026-11-27: five were too few).
     {"dbgvlhistory", "Volumetric light: smoothing (frames)", SettingKind::Int, 1, 60, 1, "Debug Glow", "",
