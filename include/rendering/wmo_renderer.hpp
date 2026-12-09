@@ -836,6 +836,7 @@ private:
             bool transition = false;        // Batch::transition
             bool unfogged = false;          // F_UNFOGGED (0x2), read only on a transition batch
             bool averaged = false;          // material flag 0x20 where 0x007a9380 reads it: light mode 2
+            bool culled = true;             // back faces culled: MOMT flag 0x4 clear (0x007a9380, 0x007ac6a0)
             VkTexture* envTexture = nullptr;  // MOMT texture_2 for MapObjEnv/EnvMetal, NOT owned
             uint32_t surfaceKey = 0;        // the lights, fogs, shadows and program packed (WMOMaterialUBO)
             uint32_t sidn = 0;              // MOMT sidnColor where flag 0x10 (WMOMaterialUBO)
@@ -1244,6 +1245,12 @@ private:
     // The opaque and wireframe pipelines for the G-buffer pass.
     VkPipeline gbufferOpaquePipeline_ = VK_NULL_HANDLE;
     VkPipeline gbufferWireframePipeline_ = VK_NULL_HANDLE;
+    // The same with back faces culled, for every material without MOMT's
+    // two-sided flag 0x4: the client sets its cull state from it for each
+    // batch (0x007a9380, 0x007ac6a0: ~(flags >> 2) & 1).
+    VkPipeline opaqueCulledPipeline_ = VK_NULL_HANDLE;
+    VkPipeline transparentCulledPipeline_ = VK_NULL_HANDLE;
+    VkPipeline gbufferOpaqueCulledPipeline_ = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
 
     // Shadow rendering (Phase 7)

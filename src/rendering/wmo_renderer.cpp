@@ -181,6 +181,31 @@ bool WMORenderer::buildMainPassPipelines(VkDevice device,
         core::Logger::getInstance().warning("WMORenderer: wireframe pipeline not available");
     }
 
+    // The opaque and the blended pipeline with back faces culled: a batch
+    // whose material lacks MOMT's two-sided flag 0x4 is drawn so (0x007a9380,
+    // 0x007ac6a0 set the cull state to ~(flags >> 2) & 1). Front is counter-
+    // clockwise in the model's right-handed space, as for the M2s: a window's
+    // outside and inside pane lie back to back in one plane (Stratholme's two
+    // storey house), and drawn both ways they fought over every pixel.
+    const auto buildCulled = [&](VkRenderPass pass, bool blended, bool gbufferOut) {
+        PipelineBuilder b;
+        b.setShaders(vertShader.stageInfo(VK_SHADER_STAGE_VERTEX_BIT),
+                     fragShader.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT))
+            .setVertexInput({ vertexBinding }, vertexAttribs)
+            .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
+            .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_BACK_BIT, VK_FRONT_FACE_COUNTER_CLOCKWISE)
+            .setDepthTest(true, !blended, depth::kNearerOrEqual)
+            .setColorBlendAttachment(blended ? PipelineBuilder::blendAlpha() : PipelineBuilder::blendDisabled())
+            .setMultisample(vkCtx_->getMsaaSamples())
+            .setLayout(pipelineLayout_)
+            .setRenderPass(pass)
+            .setDynamicStates(viewportAndScissorDynamic());
+        if (gbufferOut) b.setGbufferOutputs();
+        return b.build(device, vkCtx_->getPipelineCache());
+    };
+    opaqueCulledPipeline_ = buildCulled(mainPass, false, false);
+    transparentCulledPipeline_ = buildCulled(mainPass, true, false);
+
     // The opaque and the wireframe pipeline once more for the ray traced
     // lighting's G-buffer pass. The blended batches draw after its trace, in
     // the scene pass, with the transparent pipeline above.
@@ -203,6 +228,7 @@ bool WMORenderer::buildMainPassPipelines(VkDevice device,
         };
         gbufferOpaquePipeline_ = buildGbuffer(VK_POLYGON_MODE_FILL);
         gbufferWireframePipeline_ = buildGbuffer(VK_POLYGON_MODE_LINE);
+        gbufferOpaqueCulledPipeline_ = buildCulled(gbufferPass, false, true);
     }
 
     return opaquePipeline_ != VK_NULL_HANDLE;
@@ -429,6 +455,9 @@ void WMORenderer::shutdown() {
     destroy(device, wireframePipeline_);
     destroy(device, gbufferOpaquePipeline_);
     destroy(device, gbufferWireframePipeline_);
+    destroy(device, opaqueCulledPipeline_);
+    destroy(device, transparentCulledPipeline_);
+    destroy(device, gbufferOpaqueCulledPipeline_);
     destroy(device, pipelineLayout_);
     destroy(device, materialDescPool_);
     destroy(device, materialSetLayout_);
@@ -684,10 +713,11 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
             bool transition;
             uint32_t surface;
             uint32_t sidn;
+            bool culled;
             bool operator==(const BatchKey& o) const {
                 return texPtr == o.texPtr && envPtr == o.envPtr && alphaTest == o.alphaTest &&
                        transparent == o.transparent && transition == o.transition &&
-                       surface == o.surface && sidn == o.sidn;
+                       surface == o.surface && sidn == o.sidn && culled == o.culled;
             }
         };
         struct BatchKeyHash {
@@ -698,7 +728,8 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
                        (std::hash<bool>()(k.transparent) << 3) ^
                        (std::hash<bool>()(k.transition) << 4) ^
                        (std::hash<uint32_t>()(k.surface) << 5) ^
-                       (std::hash<uint32_t>()(k.sidn) << 7);
+                       (std::hash<uint32_t>()(k.sidn) << 7) ^
+                       (std::hash<bool>()(k.culled) << 9);
             }
         };
         std::unordered_map<BatchKey, GroupResources::MergedBatch, BatchKeyHash> batchMap;
@@ -786,7 +817,8 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
                           .alphaTest = alphaTest, .transparent = blendMode >= 2,
                           .transition = batch.transition, .surface = surfaceKey,
                           .sidn = batch.materialId < modelData.materialSidn.size()
-                                ? modelData.materialSidn[batch.materialId] : 0u };
+                                ? modelData.materialSidn[batch.materialId] : 0u,
+                          .culled = (materialFlags & 0x04) == 0 };
             auto& mb = batchMap[key];
             if (mb.draws.empty()) {
                 mb.texture = tex;
@@ -799,6 +831,7 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
                 mb.transition = batch.transition;
                 mb.unfogged = (materialFlags & 0x02) != 0;
                 mb.averaged = averaged;
+                mb.culled = key.culled;
                 mb.isTransparent = (blendMode >= 2);
                 // Look up the normal map from texture cache
                 if (hasTexture && tex != whiteTexture_.get()) {
@@ -1951,7 +1984,13 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
                              0, 1, &perFrameSet, 0, nullptr);
 
-    // Track which pipeline is currently bound: 0=opaque, 1=transparent, 2=glass
+    // The opaque pipeline with back faces culled, for this pass (none in
+    // wireframe, which shows every face).
+    VkPipeline culledPipeline = VK_NULL_HANDLE;
+    if (!wireframeMode) culledPipeline = gbuffer ? gbufferOpaqueCulledPipeline_ : opaqueCulledPipeline_;
+
+    // Track which pipeline is currently bound: 0=opaque, 1=transparent, +2
+    // with back faces culled.
     int currentPipelineKind = 0;
 
     for (const auto& dl : drawLists_) {
@@ -2010,11 +2049,19 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
                     }
                 }
 
+                // Culled unless the material is two-sided (MOMT 0x4).
+                if (mb.culled && !wireframeMode &&
+                    (neededPipeline == 1 ? transparentCulledPipeline_ : culledPipeline) != VK_NULL_HANDLE) {
+                    neededPipeline += 2;
+                }
+
                 // Switch pipeline if needed (descriptor sets and push constants
                 // are preserved across compatible pipeline layout switches)
                 if (neededPipeline != currentPipelineKind) {
                     VkPipeline targetPipeline = activePipeline;
                     if (neededPipeline == 1) targetPipeline = transparentPipeline_;
+                    if (neededPipeline == 2) targetPipeline = culledPipeline;
+                    if (neededPipeline == 3) targetPipeline = transparentCulledPipeline_;
                     if (targetPipeline == VK_NULL_HANDLE) continue;
 
                     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, targetPipeline);
@@ -2043,6 +2090,7 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
 void WMORenderer::renderBlended(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
     if (deferredBlends_.empty() || !transparentPipeline_) return;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, transparentPipeline_);
+    bool boundCulled = false;
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
                             0, 1, &perFrameSet, 0, nullptr);
     size_t boundInstance = SIZE_MAX;
@@ -2064,6 +2112,13 @@ void WMORenderer::renderBlended(VkCommandBuffer cmd, VkDescriptorSet perFrameSet
             vkCmdBindVertexBuffers(cmd, 0, 1, &d.group->vertexBuffer, &offset);
             vkCmdBindIndexBuffer(cmd, d.group->indexBuffer, 0, VK_INDEX_TYPE_UINT16);
             boundGroup = d.group;
+        }
+        // Culled unless the material is two-sided (MOMT 0x4).
+        const bool culled = d.batch->culled && transparentCulledPipeline_ != VK_NULL_HANDLE;
+        if (culled != boundCulled) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              culled ? transparentCulledPipeline_ : transparentPipeline_);
+            boundCulled = culled;
         }
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
                                 1, 1, &d.batch->materialSet, 0, nullptr);
@@ -5494,6 +5549,9 @@ void WMORenderer::recreatePipelines() {
     destroy(device, wireframePipeline_);
     destroy(device, gbufferOpaquePipeline_);
     destroy(device, gbufferWireframePipeline_);
+    destroy(device, opaqueCulledPipeline_);
+    destroy(device, transparentCulledPipeline_);
+    destroy(device, gbufferOpaqueCulledPipeline_);
 
     // --- Load shaders ---
     VkShaderModule vertShader, fragShader;
