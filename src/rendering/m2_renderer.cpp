@@ -2175,6 +2175,23 @@ void M2Renderer::logRtLightDiag(const glm::vec3& eye, float radius) const {
             LOG_WARNING("RT doodad emits: ", e.any() ? "yes" : "NO", " (emitting ", e.emitting, ", live ", e.live,
                         ", glow ", e.glowing, " of ", glowBatches, " glow batches", e.hasSource ? "" : ", no source at all", ")");
         }
+        if (model->lights.empty() && model->isLamp) {
+            // A lamp with no light of its own (T658): the light collectRtLights
+            // makes of it - where, how far, what colour, whether its emission
+            // gate lets it shine and whether a WMO interior's bake holds it -
+            // and the glass it is tinted by.
+            rt_lights::PointLight l = rt_lights::lampLight(model->lampLocal,
+                                                           rtSteadyCarried(*model, inst, model->lampBone));
+            const float fade = std::clamp(inst.fade, 0.0f, 1.0f);
+            l.color *= lampTint(*model) * fade;
+            const glm::vec3 glass = model->lampGlass;
+            LOG_WARNING("RT doodad lamp light at (", l.position.x, ", ", l.position.y, ", ", l.position.z, ") reach ",
+                        l.attenuationEnd, " start ", l.attenuationStart, " colour (", l.color.r, ", ", l.color.g, ", ",
+                        l.color.b, ") fade ", fade, " glass (", glass.r, ", ", glass.g, ", ", glass.b, ")",
+                        " tint (", lampTint(*model).r, ", ", lampTint(*model).g, ", ", lampTint(*model).b, ") gate ", emission(*model, inst).any() ? "SHINES" : "OFF",
+                        inst.interiorLit && !inst.isGameObject ? " baked (shadows only)" : " adds light",
+                        listed ? "" : " NOT in the lit list");
+        }
         if (model->lights.empty() && (model->isBrazierOrFire || model->isTorch)) {
             const glm::vec3 bmin = model->hasVertexBox ? model->vertexBoxMin : model->boundMin;
             const glm::vec3 bmax = model->hasVertexBox ? model->vertexBoxMax : model->boundMax;
