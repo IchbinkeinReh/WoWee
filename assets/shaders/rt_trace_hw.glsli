@@ -63,6 +63,8 @@ bool rtAcceptCandidate(uint inst, uint prim, vec2 bary, vec3 origin, float t, in
 // (rtFixtureFacesOnly): its winding normal, in the world, along the ray.
 bool rtFacesAlongRay(uint inst, uint prim, vec3 dir) {
     RtTri tri = rtTris[rtTriIndex(inst, prim)];
+    // A lamp's glass lets the lamp's light through (kRtFaceLampGlass, T658).
+    if (rtFaceLampGlass(tri.v1.w)) return false;
     RtInstance ri = rtInstances[inst];
     vec3 n = cross(tri.v1.xyz - tri.v0.xyz, tri.v2.xyz - tri.v0.xyz);
     n = ri.worldToObject[0].xyz * n.x + ri.worldToObject[1].xyz * n.y + ri.worldToObject[2].xyz * n.z;

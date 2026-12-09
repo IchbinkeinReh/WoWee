@@ -418,6 +418,10 @@ void RtScene::buildMesh(Mesh& m) {
         }
         tri.v2 = glm::vec4(src.positions[i2], std::bit_cast<float>(extra));
         if (unpackRtSurface(surface).a < 1.0f) m.hasTranslucent = true;
+        // A lamp's glass is asked about in the shader's loop, which lets the
+        // lamp's own light through it (kRtFaceLampGlass): an opaque geometry
+        // would be taken by the hardware without a turn through it.
+        if (!src.roomLight.empty() && (src.roomLight[t] & kRtFaceLampGlass) != 0u) m.hasTranslucent = true;
     }
     m.extraCount = static_cast<uint32_t>(m.extras.size());
     // The hardware builds its own hierarchy from the triangles (the BLAS);

@@ -2510,6 +2510,13 @@ void M2Renderer::registerRtModel(M2ModelGPU& gpuModel, const pipeline::M2Model& 
         const float surface = packRtSurface(albedo, opacity);
         // Material flag 0x04: two-sided, no front to be behind.
         const uint8_t oneSided = (batch.materialFlags & 0x04u) ? 0 : 1;
+        // A lamp's glowing glass - what its light (lampLight) comes out of:
+        // the lamp's own light passes it (kRtFaceLampGlass). Cast by its
+        // faces turned toward the light (rtFixtureFacesOnly), the glass round
+        // the light's point stopped every ray of it with the lights shadowing
+        // themselves (the default), and a lantern lit nothing round it - not
+        // the wall beside a Stratholme street lamp nor Undercity's walls (T658).
+        const uint32_t face = gpuModel.isLamp && glowBatch(batch) ? kRtFaceLampGlass : 0u;
         const size_t end = std::min<size_t>(size_t(batch.indexStart) + batch.indexCount,
                                             model.indices.size());
         for (size_t i = batch.indexStart; i + 2 < end; i += 3) {
@@ -2520,6 +2527,7 @@ void M2Renderer::registerRtModel(M2ModelGPU& gpuModel, const pipeline::M2Model& 
             src.oneSided.push_back(oneSided);
             src.masks.push_back(mask);
             src.details.push_back(detail);
+            src.roomLight.push_back(face);
         }
     }
     if (gpuModel.rtFixture) src.flags |= RtScene::kMeshFixture;

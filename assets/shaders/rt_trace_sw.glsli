@@ -92,6 +92,8 @@ bool rtTraceMesh(RtMesh mesh, vec3 o, vec3 d, inout float tMax, inout uint hitTr
                 float t = rtTriHit(tri, o, d, bary);
                 // Only faces turned along the ray (rtFixtureFacesOnly).
                 if (rtFacesAlong && dot(cross(tri.v1.xyz - tri.v0.xyz, tri.v2.xyz - tri.v0.xyz), d) <= 0.0) continue;
+                // A lamp's glass lets the lamp's light through (kRtFaceLampGlass, T658).
+                if (rtFacesAlong && rtFaceLampGlass(tri.v1.w)) continue;
                 if (t > 0.0 && t < tMax && rtSolidAt(tri, bary, rng)) {
                     tMax = t;
                     hitTri = mesh.triOffset + i;

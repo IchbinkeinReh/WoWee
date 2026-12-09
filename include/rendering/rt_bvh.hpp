@@ -90,6 +90,11 @@ inline constexpr uint32_t kRtFaceFront = 0x01000000u;
 inline constexpr uint32_t kRtFaceRoomLight = 0x02000000u;
 /// Or that the room is lit as the open air (wmo_open_air_room.hpp).
 inline constexpr uint32_t kRtFaceOpenAir = 0x04000000u;
+/// Or that the triangle is a lamp's glowing glass (T658): the surface its
+/// light comes out of. Its fixed lights pass it by where they take a fixture
+/// by its faces turned toward the light (rtFixtureFacesOnly); every other ray
+/// meets it as any triangle.
+inline constexpr uint32_t kRtFaceLampGlass = 0x08000000u;
 /// `roomLight`: kRtFaceRoomLight and the colour, kRtFaceOpenAir, or 0 for none.
 [[nodiscard]] constexpr uint32_t packRtRoomLight(uint32_t r, uint32_t g, uint32_t b) {
     return kRtFaceRoomLight | r | (g << 8) | (b << 16);
