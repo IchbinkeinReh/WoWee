@@ -189,23 +189,37 @@ TEST_CASE("RT water: the frame is reused for the bed only where it shows the bed
     CHECK(has(rt, "rtwBehindSurface(origin, depth, under)"));
     CHECK_FALSE(has(rt, "rtwBehindSurface(origin, under)"));
     // The bed's depth for the colours: any hit but a unit's (120dd2e5e) -
-    // the bent ray passes every unit by (T653).
-    CHECK(has(rt, "rtSkipUnits = true;\n    bool met = rtClosest(origin, dir, reach, rng, t, hn, hs);\n    rtSkipUnits = false;"));
+    // the bent ray passes every unit by looking down (T653).
+    CHECK(has(rt, "rtSkipUnits = dir.z < 0.0;\n    bool met = rtClosest(origin, dir, reach, rng, t, hn, hs);\n    rtSkipUnits = false;"));
     CHECK(has(rt, "rtwBedDepth = depth;"));
-    // T653: a unit under the surface is shown only where the frame has it
-    // drawn - asked by the straight ray along the view, out to the frame's
-    // own depth there - never where the bent ray meets its proxy: that drew
-    // a pale and a dark copy of the swimmer beside the drawn one.
+    // T653 + T665: a unit under the surface is the frame's, refracted on the
+    // screen - the bent ray walked over the frame's depth - never its traced
+    // stand-in (a pale and a dark copy) nor the straight view's (unbent, full
+    // length at a grazing angle).
     const size_t refr = rt.find("vec4 rtwRefraction(");
     REQUIRE(refr != std::string::npos);
-    const size_t straight = rt.find("rtwFrameUnderSurface(origin, RTW_UNIT_AT_SURFACE, drawn, frameDist)", refr);
     const size_t bent = rt.find("bool met = rtClosest(origin, dir, reach", refr);
-    REQUIRE(straight != std::string::npos);
+    const size_t screen = rt.find("rtwScreenRefraction(origin, dir, met ? t : reach, drawn, rng)", refr);
     REQUIRE(bent != std::string::npos);
-    CHECK(straight < bent);
-    CHECK(rt.find("normalize(origin - viewPos.xyz), min(frameDist + 0.3, reach)", straight) < bent);
-    CHECK(rt.find("rtInstances[rtHitInstance].group != 0u", straight) < bent);
-    CHECK(rt.find("rtInstances[rtHitInstance].group != 0u", bent) == std::string::npos);
+    REQUIRE(screen != std::string::npos);
+    CHECK(bent < screen);
+    CHECK_FALSE(has(rt, "rtwFrameUnderSurface"));
+    CHECK(rt.find("rtInstances[rtHitInstance].group != 0u", refr) == std::string::npos);
+    const size_t walk = rt.find("float rtwScreenRefraction(");
+    REQUIRE(walk != std::string::npos);
+    // Looking down only; short of the traced bed; under the surface only;
+    // and never what the traced scene holds itself.
+    CHECK(rt.find("dir.z >= 0.0) return -1.0;", walk) < rt.find("for (int i = 1; i <= RTW_SCREEN_STEPS; ++i)", walk));
+    CHECK(rt.find("float reach = min(traced - 0.25, RTW_SCREEN_REACH);", walk) != std::string::npos);
+    CHECK(rt.find("if (gap > 0.0 && gap < thick && under) {", walk) != std::string::npos);
+    CHECK(rt.find("if (structure) return -1.0;", walk) != std::string::npos);
+    // The bed hidden behind the drawn body: the frame's bed about the hit
+    // before the frame straight under the pixel (the pale ragged copy).
+    const size_t around = rt.find("rtwBedAround(hit, hn, around)", refr);
+    const size_t straightDown = rt.find("rtwBehindSurface(origin, depth, under)", refr);
+    REQUIRE(around != std::string::npos);
+    REQUIRE(straightDown != std::string::npos);
+    CHECK(around < straightDown);
     // The shore's depth straight down: the ground and the buildings only.
     const size_t below = rt.find("float rtwDepthBelow(");
     REQUIRE(below != std::string::npos);
