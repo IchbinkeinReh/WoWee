@@ -6,6 +6,7 @@
 #include <cmath>
 
 #include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
 
 namespace wowee::rendering {
 
@@ -76,6 +77,38 @@ inline constexpr unsigned kM2BoneAnyBillboard = 0x78;
             return axes;
     }
     return glm::mat3(x, y, z);
+}
+
+/// A billboard bone's matrix (0x0082f0f0): the bone posed as any other,
+/// through its parents (`posed`, pivot to model space), then its turn
+/// replaced so it faces `camera` from where its pivot now stands, its scale
+/// kept. Billboarded in the bone's own frame before its parent's matrix, a
+/// card under a billboard or a swaying parent was turned a second time by the
+/// parent: the blood elf street lamp's glow cards (BE_LampPost_Eversong01,
+/// bones 2 and 3, 0x208 under the billboard bone 1) stood edge-on to the
+/// camera as thin lines (T667). A spherical one keeps its authored rotation
+/// within the facing (a flare's spin); a cylindrical one keeps its posed axis.
+[[nodiscard]] inline glm::mat4 billboardBoneMatrix(unsigned flags, const glm::mat4& posed, const glm::quat& rot,
+                                                   const glm::vec3& pivot, const glm::vec3& camera) {
+    const glm::vec3 at = glm::vec3(posed * glm::vec4(pivot, 1.0f));
+    const glm::mat3 axes(posed);
+    const glm::vec3 scale(glm::length(axes[0]), glm::length(axes[1]), glm::length(axes[2]));
+    glm::mat3 turn;
+    if ((flags & kM2BoneSphericalBillboard) != 0) {
+        turn = glm::mat3(billboardFacing(camera, at)) * glm::mat3_cast(rot);
+    } else if ((flags & kM2BoneAnyBillboard) != 0) {
+        glm::mat3 unit = axes;
+        for (int k = 0; k < 3; ++k) {
+            if (scale[k] > 1e-8f) unit[k] /= scale[k];
+        }
+        turn = billboardCylinder(flags & kM2BoneAnyBillboard, unit, camera, at);
+    } else {
+        return posed;
+    }
+    glm::mat4 out(1.0f);
+    for (int k = 0; k < 3; ++k) out[k] = glm::vec4(turn[k] * scale[k], 0.0f);
+    out[3] = glm::vec4(at - glm::mat3(out) * pivot, 1.0f);
+    return out;
 }
 
 }  // namespace wowee::rendering

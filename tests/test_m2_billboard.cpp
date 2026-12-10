@@ -4,7 +4,12 @@
 // to the camera.
 #include <catch_amalgamated.hpp>
 
+#include <string>
+
+#include <glm/gtc/matrix_transform.hpp>
+
 #include "rendering/m2_billboard.hpp"
+#include "test_support.hpp"
 
 using namespace wowee::rendering;
 
@@ -46,4 +51,53 @@ TEST_CASE("a camera along the axis, or no cylinder flag, keeps the authored axes
     const glm::mat3 authored(1.0f);
     CHECK(billboardCylinder(kM2BoneCylindricalZ, authored, glm::vec3(0, 0, 9), glm::vec3(0.0f)) == authored);
     CHECK(billboardCylinder(kM2BoneSphericalBillboard, authored, glm::vec3(5, 0, 0), glm::vec3(0.0f)) == authored);
+}
+
+// T667: BE_LampPost_Eversong01's glow cards are bones 2 and 3 (0x208, spherical)
+// under bone 1 (0x8, spherical itself), the lantern on its post. Billboarded in
+// their own frame and then turned again by the parent's matrix, they stood
+// edge-on to the camera as thin lines. 12340 poses the bone through its parents
+// and then replaces its turn (billboardBoneMatrix).
+namespace {
+// The card's face (+X) and where its pivot went, for a bone posed `m`.
+bool facesCamera(const glm::mat4& m, const glm::vec3& pivot, const glm::vec3& cam) {
+    const glm::vec3 at = glm::vec3(m * glm::vec4(pivot, 1.0f));
+    const glm::vec3 face = glm::normalize(glm::mat3(m) * glm::vec3(1.0f, 0.0f, 0.0f));
+    return glm::dot(face, glm::normalize(cam - at)) > 0.999f;
+}
+glm::mat4 aboutPivot(const glm::vec3& pivot, const glm::mat4& turn) {
+    return glm::translate(glm::mat4(1.0f), pivot) * turn * glm::translate(glm::mat4(1.0f), -pivot);
+}
+}  // namespace
+
+TEST_CASE("a billboard bone under a billboard or a swaying parent faces the camera", "[m2_billboard]") {
+    const glm::vec3 lantern(0.77f, -0.09f, 1.97f);  // bone 1
+    const glm::vec3 card(0.64f, -0.10f, 2.01f);     // bone 2
+    const glm::quat still(1.0f, 0.0f, 0.0f, 0.0f);
+    for (float a = 0.0f; a < 6.28f; a += 0.5f) {
+        const glm::vec3 cam(std::cos(a) * 3.0f, std::sin(a) * 3.0f, 3.2f);
+        // The parent a billboard too.
+        const glm::mat4 parent = billboardBoneMatrix(kM2BoneSphericalBillboard, glm::mat4(1.0f), still, lantern, cam);
+        CHECK(facesCamera(parent, lantern, cam));
+        const glm::mat4 child = billboardBoneMatrix(0x208u, parent * glm::mat4(1.0f), still, card, cam);
+        CHECK(facesCamera(child, card, cam));
+        // Its pivot goes where the parent put it.
+        CHECK(near(glm::vec3(child * glm::vec4(card, 1.0f)), glm::vec3(parent * glm::vec4(card, 1.0f))));
+        // A parent swaying on a chain, 35 degrees about Y, scaled by 1.5.
+        const glm::mat4 sway = aboutPivot(lantern, glm::rotate(glm::mat4(1.0f), 0.61f, glm::vec3(0, 1, 0)) *
+                                                       glm::scale(glm::mat4(1.0f), glm::vec3(1.5f)));
+        const glm::mat4 swung = billboardBoneMatrix(kM2BoneSphericalBillboard, sway, still, card, cam);
+        CHECK(facesCamera(swung, card, cam));
+        CHECK(glm::length(glm::mat3(swung)[1]) == Catch::Approx(1.5f));
+    }
+    // No billboard flag: the posed matrix as it is.
+    const glm::mat4 posed = glm::translate(glm::mat4(1.0f), glm::vec3(1, 2, 3));
+    CHECK(billboardBoneMatrix(0x200u, posed, still, card, glm::vec3(5.0f)) == posed);
+    // The bone update poses through the parent first, then billboards.
+    const std::string internal = wowee::test::slurp("src/rendering/m2_renderer_internal.h");
+    const size_t parentFirst = internal.find("m = instance.boneMatrices[bone.parentBone] * local;");
+    const size_t then = internal.find("m = billboardBoneMatrix(bone.flags, m, rot, bone.pivot, camModel);");
+    REQUIRE(parentFirst != std::string::npos);
+    REQUIRE(then != std::string::npos);
+    CHECK(parentFirst < then);
 }

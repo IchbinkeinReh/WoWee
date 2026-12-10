@@ -256,37 +256,20 @@ inline void computeBoneMatrices(const M2ModelGPU& model, M2Instance& instance,
 
         glm::mat4 local = glm::translate(glm::mat4(1.0f), bone.pivot);
         local = glm::translate(local, trans);
-        if (cameraPosWorld && (bone.flags & kM2BoneSphericalBillboard) != 0) {
-            // Turn the bone to face the camera instead of using its authored
-            // rotation. Everything is done in model space, so the instance's
-            // own rotation and scale still apply on top.
-            //
-            // The authored rotation does not go: it turns the card in its own
-            // frame, about the axis that faces the viewer, which is how a
-            // spinning flare spins. Dropping it left the power orb's swirl
-            // standing still.
-            const glm::vec3 camModel =
-                glm::vec3(instance.invModelMatrix * glm::vec4(*cameraPosWorld, 1.0f));
-            local *= billboardFacing(camModel, bone.pivot) * glm::toMat4(rot);
-        } else if (cameraPosWorld && (bone.flags & kM2BoneAnyBillboard) != 0) {
-            // A cylindrical one (0x10/0x20/0x40) keeps its own axis and
-            // turns about it to the camera: the mage portals' starry plane
-            // (U15, MagePortal_Ogrimmar.m2 bone 0, 0x40).
-            const glm::vec3 camModel =
-                glm::vec3(instance.invModelMatrix * glm::vec4(*cameraPosWorld, 1.0f));
-            local *= glm::mat4(billboardCylinder(bone.flags & kM2BoneAnyBillboard, glm::mat3(glm::toMat4(rot)),
-                                                 camModel, bone.pivot));
-        } else {
-            local *= glm::toMat4(rot);
-        }
+        local *= glm::toMat4(rot);
         local = glm::scale(local, scl);
         local = glm::translate(local, -bone.pivot);
 
+        glm::mat4 m = local;
         if (bone.parentBone >= 0 && static_cast<size_t>(bone.parentBone) < numBones) {
-            instance.boneMatrices[i] = instance.boneMatrices[bone.parentBone] * local;
-        } else {
-            instance.boneMatrices[i] = local;
+            m = instance.boneMatrices[bone.parentBone] * local;
         }
+        if (cameraPosWorld && (bone.flags & kM2BoneAnyBillboard) != 0) {
+            const glm::vec3 camModel =
+                glm::vec3(instance.invModelMatrix * glm::vec4(*cameraPosWorld, 1.0f));
+            m = billboardBoneMatrix(bone.flags, m, rot, bone.pivot, camModel);
+        }
+        instance.boneMatrices[i] = m;
     }
     instance.bonesDirty[0] = instance.bonesDirty[1] = true;
 }
