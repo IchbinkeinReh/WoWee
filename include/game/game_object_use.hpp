@@ -150,13 +150,15 @@ constexpr uint32_t kFlagNotSelectable = 0x10;
 /// type's handler, slot +0xc; CGWorldFrame drops what it refuses,
 /// 0x004f8190): never, always, only with the template's highlight set
 /// (0x0070ff80: data1 for a generic object, data19 for a capture point), the
-/// player's own bobber while usable (0x00712030), or whenever usable
-/// (0x007112a0).
-enum class Mouseover : uint8_t { Never, Always, Highlight, Bobber, Usable };
+/// player's own bobber while usable (0x00712030), whenever usable
+/// (0x007112a0), or - a destructible building - by its DestructibleModelData
+/// row (0x0070df30, destructibleTracked).
+enum class Mouseover : uint8_t { Never, Always, Highlight, Bobber, Usable, Destructible };
 [[nodiscard]] constexpr Mouseover mouseoverBy(uint32_t goType) {
     switch (goType) {
-        case 11: case 14: case 15: case 20: case 21: case 28: case 31: case 33: case 35:
+        case 11: case 14: case 15: case 20: case 21: case 28: case 31: case 35:
             return Mouseover::Never;
+        case 33: return Mouseover::Destructible;
         case 8: case 16: case 25: case 30:
             return Mouseover::Always;
         case 5: case 29: return Mouseover::Highlight;
@@ -164,6 +166,19 @@ enum class Mouseover : uint8_t { Never, Always, Highlight, Bobber, Usable };
         default: return Mouseover::Usable;
     }
 }
+/// A destructible building's handler (type 33, vtable 0x00a344d0, slot
+/// +0xc = 0x0070df30): not the object the player's own model stands on
+/// (player +0xb8 -> 0x007819c0); else only with the DestructibleModelData
+/// row its template's data18 names (property 0x7c, taken by 0x00710be0 into
+/// the handler's +0xa8), and that row's DoNotHighlight (column 16, +0x40)
+/// clear. Its tooltip then carries the building's health (0x00626720).
+inline constexpr int kDestructibleDataIndex = 18;
+inline constexpr uint32_t kDestructibleDoNotHighlightColumn = 16;
+[[nodiscard]] constexpr bool destructibleTracked(bool standingOnIt, bool hasModelDataRow, uint32_t doNotHighlight) {
+    if (standingOnIt) return false;
+    return hasModelDataRow && doNotHighlight == 0;
+}
+
 /// The data field holding a type's highlight: data1, or data19 for a
 /// capture point.
 [[nodiscard]] constexpr int highlightIndex(uint32_t goType) { return goType == 29 ? 19 : 1; }

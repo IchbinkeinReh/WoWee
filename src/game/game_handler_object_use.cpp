@@ -656,6 +656,21 @@ GameHandler::GameObjectPointer GameHandler::gameObjectPointer(uint64_t guid) {
         case gu::Mouseover::Highlight: p.tracked = data(gu::highlightIndex(f.type)) != 0; break;
         case gu::Mouseover::Bobber: p.tracked = isPlayersBobber(go) && gameObjectUsableNow(go, f); break;
         case gu::Mouseover::Usable: p.tracked = gameObjectUsableNow(go, f); break;
+        case gu::Mouseover::Destructible: {
+            // 0x0070df30. The object the player's model stands on is, for
+            // WoWee, the transport the player rides.
+            const bool standingOn = movementInfo.transportGuid != 0 && movementInfo.transportGuid == guid;
+            const uint32_t rowId = data(gu::kDestructibleDataIndex);
+            auto* am = services_.assetManager;
+            auto dbc = rowId != 0 && am ? am->loadDBCOptional("DestructibleModelData.dbc") : nullptr;
+            const int32_t row = dbc && dbc->getFieldCount() > gu::kDestructibleDoNotHighlightColumn
+                                    ? dbc->findRecordById(rowId)
+                                    : -1;
+            const uint32_t doNotHighlight =
+                row >= 0 ? dbc->getUInt32(static_cast<uint32_t>(row), gu::kDestructibleDoNotHighlightColumn) : 0;
+            p.tracked = gu::destructibleTracked(standingOn, row >= 0, doNotHighlight);
+            break;
+        }
     }
     if (p.tracked) {
         if (const uint32_t quest = data(gu::requiredQuestIndex(f.type)); quest != 0) {

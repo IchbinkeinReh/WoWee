@@ -160,6 +160,14 @@ TEST_CASE("go_use: what the pointer may rest on", "[go_use]") {
     CHECK(mouseoverBy(29) == Mouseover::Highlight);
     CHECK(highlightIndex(29) == 19);
     for (uint32_t t : {11u, 14u, 15u, 31u, 35u}) CHECK(mouseoverBy(t) == Mouseover::Never);
+    // A destructible building asks its DestructibleModelData row (0x0070df30).
+    CHECK(mouseoverBy(33) == Mouseover::Destructible);
+    CHECK(destructibleTracked(false, true, 0));
+    CHECK_FALSE(destructibleTracked(false, true, 1));
+    CHECK_FALSE(destructibleTracked(false, false, 0));
+    CHECK_FALSE(destructibleTracked(true, true, 0));
+    CHECK(kDestructibleDataIndex == 18);
+    CHECK(kDestructibleDoNotHighlightColumn == 16u);
     // An anvil is named though nothing uses it.
     for (uint32_t t : {8u, 16u, 25u, 30u}) {
         CHECK(mouseoverBy(t) == Mouseover::Always);
