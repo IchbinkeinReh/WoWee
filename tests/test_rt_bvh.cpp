@@ -237,3 +237,37 @@ TEST_CASE("RT: a lamp's glass lets the lamp's light through", "[rt_bvh][lamp]") 
     const std::string m2 = wowee::test::slurp("src/rendering/m2_renderer.cpp");
     CHECK(m2.find("gpuModel.isLamp && glowBatch(batch) ? kRtFaceLampGlass : 0u") != std::string::npos);
 }
+
+// T664: a lamp's own faces but its glass stop its light whichever way they
+// face - the cap over Undercity's lanterns shades the wall and the ceiling
+// above - in both tracers and in the volumetric light; a lamp whose point its
+// own faces close in keeps the faces-only rule (storey y -1), as fires do.
+TEST_CASE("RT: a lamp's light leaves its lantern through the glass alone", "[rt_bvh][lamp]") {
+    const std::string alpha = wowee::test::slurp("assets/shaders/rt_trace_alpha.glsli");
+    CHECK(alpha.find("bool rtFixtureAllFaces = false;") != std::string::npos);
+    const std::string hw = wowee::test::slurp("assets/shaders/rt_trace_hw.glsli");
+    const size_t along = hw.find("bool rtFacesAlongRay(");
+    REQUIRE(along != std::string::npos);
+    const size_t glass = hw.find("if (rtFaceLampGlass(tri.v1.w)) return false;", along);
+    const size_t all = hw.find("if (rtFixtureAllFaces) return true;", along);
+    REQUIRE(glass != std::string::npos);
+    REQUIRE(all != std::string::npos);
+    CHECK(glass < all);
+    CHECK(hw.find("(rtFixtureAllFaces ? 0u : gl_RayFlagsCullBackFacingTrianglesEXT)") != std::string::npos);
+    const std::string sw = wowee::test::slurp("assets/shaders/rt_trace_sw.glsli");
+    CHECK(sw.find("if (rtFacesAlong && !rtFixtureAllFaces &&") != std::string::npos);
+    for (const char* file : {"assets/shaders/rt_trace.comp.glsl", "assets/shaders/volumetric_light.comp.glsl"}) {
+        CAPTURE(file);
+        const std::string src = wowee::test::slurp(file);
+        CHECK(src.find("const int RT_LIGHT_KIND_LAMP = 2;") != std::string::npos);
+        // A lamp in a building too, whose storey takes y (T664: Undercity).
+        CHECK(src.find("rtFixtureAllFaces = rtLampMeetsAllFaces(") != std::string::npos);
+        CHECK(src.find("rtFixtureAllFaces = false;") != std::string::npos);
+    }
+    const std::string alphaSrc = wowee::test::slurp("assets/shaders/rt_trace_alpha.glsli");
+    CHECK(alphaSrc.find("return storey.z > 0.5 ? storey.z < 1.5 : storey.y > -0.5;") != std::string::npos);
+    const std::string m2 = wowee::test::slurp("src/rendering/m2_renderer.cpp");
+    CHECK(m2.find("l.fixtureFacesOnly = model->lampEnclosed;") != std::string::npos);
+    // A swaying lantern, cut into pieces by bone, keeps its glass.
+    CHECK(m2.find("if (!src.roomLight.empty()) piece.roomLight.push_back(src.roomLight[t]);") != std::string::npos);
+}

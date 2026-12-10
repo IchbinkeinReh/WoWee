@@ -113,6 +113,7 @@ layout(set = 1, binding = 4, rgba16f) uniform writeonly image2D uMarch;
 #endif
 
 const int RT_LIGHT_KIND_UNIT = 4;  // rt_lights::Source::Unit
+const int RT_LIGHT_KIND_LAMP = 2;  // rt_lights::Source::Lamp
 const int kMaxLampSteps = 16;       // volumetric_light::kMaxLampSteps
 // volumetric_light::kLampNegligible: a lamp's glow on a texel this faint
 // (its brightest channel, unshadowed) asks no ray.
@@ -465,7 +466,9 @@ void main() {
                     rtSkipFixtures = int(vl.lights[i].storey.w + 0.5) != RT_LIGHT_KIND_UNIT &&
                                      vl.lights[i].storey.z > -0.5;
                     rtFixtureFacesOnly = true;
+                    rtFixtureAllFaces = rtLampMeetsAllFaces(vl.lights[i].storey, RT_LIGHT_KIND_LAMP);
                     hidden = rtOccluded(p, toTarget / dT, dT - 0.35, rng);
+                    rtFixtureAllFaces = false;
                     rtFixtureFacesOnly = false;
                     rtSkipFixtures = false;
                 }

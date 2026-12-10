@@ -55,6 +55,21 @@ bool rtSkipFixtures = false;
 // the light - so a light inside a lantern shines out through its outer
 // faces and its bars and frame still cast shadows.
 bool rtFixtureFacesOnly = false;
+// Set with both for a lamp's light (T664): every face of a fixture stops it,
+// whichever way it faces, but a lamp's glass (kRtFaceLampGlass) - its light
+// leaves its lantern through the glass alone, and the cap over it shades
+// the wall and the ceiling above. Not for a lamp whose point its own faces
+// close in (PointLight::fixtureFacesOnly: storey y -1 without a storey,
+// storey z 2 with one - rtLampMeetsAllFaces).
+bool rtFixtureAllFaces = false;
+// Whether a point light of this kind and storey (RtPointLight.storey) is a
+// lamp's light its own fixture's faces stop whichever way they face. A lamp
+// in a building carries the building's storey (rt_point_lights toGpu), so
+// the storey's z says it there; without one, y does.
+bool rtLampMeetsAllFaces(vec4 storey, int lampKind) {
+    if (int(storey.w + 0.5) != lampKind || storey.z < -0.5) return false;
+    return storey.z > 0.5 ? storey.z < 1.5 : storey.y > -0.5;
+}
 // Set by the caller for one ray: a cutout or a translucent triangle - a leaf
 // card, a fence, a banner - lets it through. The occlusion's rays
 // (rt_trace.comp): a canopy is cards standing in for a loose volume of

@@ -958,8 +958,55 @@ TEST_CASE("The trace takes a flame's light from its flame while lights shadow th
     const std::string block = trace.substr(sel, toLight - sel);
     // Only without a storey, for a fixed light's parts, from the part up.
     CHECK(block.find("light.storey.z < 0.5") != std::string::npos);
-    CHECK(block.find("rtRandom(rng) * light.storey.y") != std::string::npos);
+    CHECK(block.find("rtRandom(rng) * max(light.storey.y, 0.0)") != std::string::npos);
     CHECK(block.find("* light.storey.x") != std::string::npos);
     // The fixture is never passed by: its faces still stop the ray.
     CHECK(trace.find("rtFixtureFacesOnly = true;", toLight) != std::string::npos);
+}
+
+// T664: how much of the sphere round a lamp's point its own opaque faces
+// close off. A closed box: all of it, so the lamp keeps the faces-only rule.
+// A lantern of cap and base with glass sides: well under that. And the
+// flag goes to the shader as a storey y of -1, which a flame's rise never is.
+TEST_CASE("RT lamp: how closed in a lamp's point is", "[rt][lamp]") {
+    using namespace wowee::rendering::rt_lights;
+    std::vector<glm::vec3> p;
+    std::vector<uint16_t> idx;
+    auto quad = [&](glm::vec3 a, glm::vec3 b, glm::vec3 c, glm::vec3 d) {
+        const uint16_t o = static_cast<uint16_t>(p.size());
+        p.insert(p.end(), {a, b, c, d});
+        idx.insert(idx.end(), {o, uint16_t(o + 1), uint16_t(o + 2), o, uint16_t(o + 2), uint16_t(o + 3)});
+    };
+    // Cap and base, 1 x 1, 0.5 over and under the point.
+    quad({-1, -1, 0.5f}, {1, -1, 0.5f}, {1, 1, 0.5f}, {-1, 1, 0.5f});
+    quad({-1, -1, -0.5f}, {-1, 1, -0.5f}, {1, 1, -0.5f}, {1, -1, -0.5f});
+    const size_t capAndBase = idx.size();
+    // Four glass sides.
+    quad({-1, -1, -0.5f}, {1, -1, -0.5f}, {1, -1, 0.5f}, {-1, -1, 0.5f});
+    quad({1, -1, -0.5f}, {1, 1, -0.5f}, {1, 1, 0.5f}, {1, -1, 0.5f});
+    quad({1, 1, -0.5f}, {-1, 1, -0.5f}, {-1, 1, 0.5f}, {1, 1, 0.5f});
+    quad({-1, 1, -0.5f}, {-1, -1, -0.5f}, {-1, -1, 0.5f}, {-1, 1, 0.5f});
+    const glm::vec3 at(0.0f);
+    const float lantern = enclosedShare(p, idx, [&](size_t i) { return i < capAndBase; }, at);
+    const float box = enclosedShare(p, idx, [](size_t) { return true; }, at);
+    CHECK(box == Catch::Approx(1.0f));
+    CHECK(lantern > 0.2f);
+    CHECK(lantern < kLampEnclosedShare);
+    CHECK(enclosedShare(p, idx, [](size_t) { return false; }, at) == 0.0f);
+    PointLight l;
+    l.attenuationEnd = 10.0f;
+    l.source = Source::Lamp;
+    l.fixtureFacesOnly = true;
+    CHECK(toGpu(l).storey.y == -1.0f);
+    l.fixtureFacesOnly = false;
+    l.flameRise = 0.4f;
+    CHECK(toGpu(l).storey.y == Catch::Approx(0.4f));
+    // In a building the storey takes x and y: z says it, 2 for faces only.
+    l.hasStorey = true;
+    l.storeyFloor = -45.0f;
+    l.storeyCeiling = -36.0f;
+    CHECK(toGpu(l).storey.z == 1.0f);
+    CHECK(toGpu(l).storey.y == Catch::Approx(-36.0f));
+    l.fixtureFacesOnly = true;
+    CHECK(toGpu(l).storey.z == 2.0f);
 }

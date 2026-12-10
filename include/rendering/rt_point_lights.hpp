@@ -83,10 +83,16 @@ struct PointLight {
     /// point. Not sent for a light with a storey (the same place carries it).
     float flameRadius = 0.0f;
     float flameRise = 0.0f;
+    /// A lamp whose light's point sits closed in by its own opaque faces
+    /// (lampEnclosed): its own fixture stops it only by the faces turned
+    /// toward the light, as a fire's, or it would light nothing. Sent as a
+    /// storey y of -1, or with a storey as a storey z of 2 (toGpu).
+    bool fixtureFacesOnly = false;
 };
 
 /// What the shader reads per light (std430): position and end, colour and
-/// start, and the storey (floor, ceiling, 1 when it has one) with in w what
+/// start, and the storey (floor, ceiling, 1 when it has one - 2 for a lamp
+/// whose own faces close it in, fixtureFacesOnly) with in w what
 /// gave the light (Source, for the view of the lights' kinds). Must match
 /// RtPointLight in rt_trace.comp.glsl. A baked light's end goes negative; an
 /// end is never zero (selectLights drops those). An open ceiling goes up as
@@ -105,9 +111,11 @@ inline constexpr float kOpenCeiling = 1e30f;
 inline PointLightGPU toGpu(const PointLight& l) {
     return {glm::vec4(l.position, l.baked ? -l.attenuationEnd : l.attenuationEnd),
             glm::vec4(l.color, l.attenuationStart),
-            l.hasStorey ? glm::vec4(l.storeyFloor, std::min(l.storeyCeiling, kOpenCeiling), 1.0f,
+            l.hasStorey ? glm::vec4(l.storeyFloor, std::min(l.storeyCeiling, kOpenCeiling),
+                                    l.fixtureFacesOnly ? 2.0f : 1.0f,
                                     static_cast<float>(l.source))
-                        : glm::vec4(std::max(l.flameRadius, 0.0f), std::max(l.flameRise, 0.0f),
+                        : glm::vec4(std::max(l.flameRadius, 0.0f),
+                                    l.fixtureFacesOnly ? -1.0f : std::max(l.flameRise, 0.0f),
                                     l.carried ? -1.0f : 0.0f, static_cast<float>(l.source))};
 }
 
@@ -225,6 +233,8 @@ inline PointLight mergedLight(const std::vector<const PointLight*>& parts) {
         flameTop = std::max(flameTop, p->position.z + p->flameRise);
     }
     out.flameRise = anyFlame ? std::max(flameTop - out.position.z, 0.0f) : 0.0f;
+    out.fixtureFacesOnly = false;
+    for (const PointLight* p : parts) out.fixtureFacesOnly = out.fixtureFacesOnly || p->fixtureFacesOnly;
     return out;
 }
 
@@ -750,6 +760,52 @@ glm::vec3 lampGlowCentre(const std::vector<glm::vec3>& positions, const std::vec
     const glm::vec3 size = boxMax - boxMin;
     return {0.5f * (boxMin.x + boxMax.x), 0.5f * (boxMin.y + boxMax.y), boxMax.z - 0.2f * size.z};
 }
+
+/// How much of the sphere round a lamp's light `point` its own opaque faces
+/// close off: the share of `directions` evenly spread rays from it that meet
+/// a triangle `opaque(i)` names (i its first index in `indices`), whichever
+/// way the triangle faces. A lamp's own faces but its glass stop its light
+/// (T664); one whose point sits inside its opaque body - this near 1 - would
+/// light nothing by that rule (lampEnclosed).
+template <class Opaque>
+float enclosedShare(const std::vector<glm::vec3>& positions, const std::vector<uint16_t>& indices,
+                    Opaque&& opaque, const glm::vec3& point, int directions = 64) {
+    if (directions <= 0) return 0.0f;
+    int blocked = 0;
+    const float golden = 2.39996323f;
+    for (int k = 0; k < directions; ++k) {
+        const float z = 1.0f - (2.0f * float(k) + 1.0f) / float(directions);
+        const float r = std::sqrt(std::max(0.0f, 1.0f - z * z));
+        const glm::vec3 dir(r * std::cos(golden * float(k)), r * std::sin(golden * float(k)), z);
+        for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+            if (indices[i] >= positions.size() || indices[i + 1] >= positions.size() ||
+                indices[i + 2] >= positions.size() || !opaque(i)) {
+                continue;
+            }
+            const glm::vec3 a = positions[indices[i]], b = positions[indices[i + 1]], c = positions[indices[i + 2]];
+            const glm::vec3 e1 = b - a, e2 = c - a;
+            const glm::vec3 pv = glm::cross(dir, e2);
+            const float det = glm::dot(e1, pv);
+            if (std::abs(det) < 1e-9f) continue;
+            const float inv = 1.0f / det;
+            const glm::vec3 tv = point - a;
+            const float u = glm::dot(tv, pv) * inv;
+            if (u < 0.0f || u > 1.0f) continue;
+            const glm::vec3 qv = glm::cross(tv, e1);
+            const float v = glm::dot(dir, qv) * inv;
+            if (v < 0.0f || u + v > 1.0f) continue;
+            if (glm::dot(e2, qv) * inv > 1e-4f) {
+                ++blocked;
+                break;
+            }
+        }
+    }
+    return float(blocked) / float(directions);
+}
+
+/// Over this share closed off, a lamp is enclosed (enclosedShare): its own
+/// fixture stops its light only by the faces turned toward it.
+inline constexpr float kLampEnclosedShare = 0.85f;
 
 /// The bone that carries most of what glows - each glowing vertex's
 /// heaviest bone, counted once per index - for a lamp on a chain, a lantern

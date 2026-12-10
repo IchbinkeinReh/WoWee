@@ -609,6 +609,7 @@ void M2Renderer::setModelParticlesOnly(uint32_t modelId) {
     it->second.lights.clear();
     it->second.glowPatches.clear();
     it->second.isLamp = false;
+    it->second.lampEnclosed = false;
     it->second.isTorch = false;
     it->second.isBrazierOrFire = false;
 }

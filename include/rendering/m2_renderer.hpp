@@ -151,6 +151,7 @@ struct M2ModelGPU {
     bool isBrazierOrFire = false;   // Brazier / campfire / bonfire model
     bool isTorch = false;           // Wall-mounted or standing torch
     bool torchLantern = false;      // Named a torch, but a lantern: glass, no flame (torchIsLantern)
+    bool lampEnclosed = false;      // A lamp whose light's point its own opaque faces close in (rt_lights::enclosedShare)
     // A lamp or lantern with no light of its own, and where its glass glows in
     // its own space (rt_lights::lampLight). Set when its ray traced mesh is.
     bool isLamp = false;

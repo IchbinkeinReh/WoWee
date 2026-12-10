@@ -150,6 +150,7 @@ const float RT_TERMINATOR_LIFT = 1.0;
 // Unit 4, Emissive 5, Particle 6), and how far over its centre a glow is
 // taken to shine from (rtLightAim).
 const int RT_LIGHT_KIND_UNIT = 4;
+const int RT_LIGHT_KIND_LAMP = 2;  // rt_lights::Source::Lamp
 const int RT_LIGHT_KIND_EMISSIVE = 5;
 const int RT_LIGHT_KIND_PARTICLE = 6;
 const float RT_GLOW_LIFT = 1.0;
@@ -669,7 +670,7 @@ void main() {
         if (selfShadow && int(light.storey.w + 0.5) != RT_LIGHT_KIND_PARTICLE && light.storey.z < 0.5 &&
             (light.storey.x > 0.0 || light.storey.y > 0.0)) {
             jitter = vec3((rtRandom(rng) * 2.0 - 1.0) * light.storey.x, (rtRandom(rng) * 2.0 - 1.0) * light.storey.x,
-                          rtRandom(rng) * light.storey.y);
+                          rtRandom(rng) * max(light.storey.y, 0.0));
             radius = 0.0;
         }
         // Lifted off its triangle toward the smooth surface as the sun's ray
@@ -715,6 +716,8 @@ void main() {
             // fixed light (storey.z -1: PointLight::carried meets them whole).
             rtSkipFixtures = int(light.storey.w + 0.5) != RT_LIGHT_KIND_UNIT && light.storey.z > -0.5;
             rtFixtureFacesOnly = true;
+            // A lamp's: every face of its lantern but the glass (T664).
+            rtFixtureAllFaces = rtLampMeetsAllFaces(light.storey, RT_LIGHT_KIND_LAMP);
             // The units' boxes asked about the surface's point, not the
             // lifted one (rtGroupFrom).
             rtGroupFrom = origin;
@@ -725,6 +728,7 @@ void main() {
             if (pointVis > 0.0) pointVis *= rtSelfVis(origin, shadingN, toLight / d, reach, rng);
             rtGroupFromSet = false;
             rtFixtureFacesOnly = false;
+            rtFixtureAllFaces = false;
             rtSkipFixtures = false;
             unitHit = unitHit || byUnit;
             // Stopped by the ground or a building - a floor, a wall: the

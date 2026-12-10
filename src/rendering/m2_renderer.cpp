@@ -2418,6 +2418,29 @@ void M2Renderer::detectLamp(M2ModelGPU& gpuModel, const pipeline::M2Model& model
             gpuModel.lampBone = rt_lights::dominantBone(model.vertices, model.indices,
                                                         [&](size_t i) { return !any || glows[i] != 0; });
             gpuModel.isLamp = true;
+            // Its own faces but its glass stop its light, whichever way they
+            // face (T664: the cap over Undercity's lanterns let it through
+            // onto the wall and ceiling above). Where those faces close the
+            // light's point in, the lamp would light nothing: then, as a
+            // fire, only its faces turned toward the light stop it. What the
+            // ray traced scene holds of it (registerRtModel): not blended,
+            // not hidden, and a cutout's holes as open.
+            std::vector<uint8_t> solid(model.indices.size(), 0);
+            for (const auto& batch : gpuModel.batches) {
+                if (batch.blendMode >= 2 || batch.batchOpacity < 0.01f || batch.starLayer) continue;
+                if (batch.glowCardLike || (batch.materialFlags & 0x01u) != 0) continue;
+                if (m2BatchNeedsAlphaTest(static_cast<uint8_t>(batch.blendMode), batch.hasAlpha)) continue;
+                const size_t end = std::min<size_t>(size_t(batch.indexStart) + batch.indexCount, solid.size());
+                for (size_t i = batch.indexStart; i < end; ++i) solid[i] = 1;
+            }
+            const float closed = rt_lights::enclosedShare(positions, model.indices,
+                                                          [&](size_t i) { return solid[i] != 0; },
+                                                          gpuModel.lampLocal);
+            gpuModel.lampEnclosed = closed >= rt_lights::kLampEnclosedShare;
+            if (gpuModel.lampEnclosed) {
+                LOG_INFO("RT lamp enclosed by its own faces (", static_cast<int>(closed * 100.0f + 0.5f),
+                         "% closed): ", gpuModel.name, " - its own fixture stops it only by the faces turned toward it");
+            }
         }
     }
 }
@@ -2616,6 +2639,8 @@ void M2Renderer::registerRtModel(M2ModelGPU& gpuModel, const pipeline::M2Model& 
             piece.oneSided.push_back(src.oneSided[t]);
             piece.masks.push_back(src.masks[t]);
             piece.details.push_back(src.details[t]);
+            // A lamp's glass, on a lantern that sways on its chain too (T664).
+            if (!src.roomLight.empty()) piece.roomLight.push_back(src.roomLight[t]);
         }
         if (partSteady) continue;
         for (uint32_t t : part.triangles) {
@@ -3281,6 +3306,7 @@ void M2Renderer::collectRtLights(const glm::vec3& eye, float range,
             // In the colour of its glass and flames (rt_lights::lampColor).
             l.color *= lampTint(*model) * fade * cardPulse;
             l.cardPulse = cardPulse;
+            l.fixtureFacesOnly = model->lampEnclosed;
             // A lamp of a WMO interior is in the interior's baked colours
             // already: there it only casts its shadows (PointLight::baked).
             // Not a game object's: a server's object (Hallow's End's lit
