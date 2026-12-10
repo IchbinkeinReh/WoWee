@@ -220,6 +220,12 @@ TEST_CASE("RT water: the frame is reused for the bed only where it shows the bed
     REQUIRE(around != std::string::npos);
     REQUIRE(straightDown != std::string::npos);
     CHECK(around < straightDown);
+    // Filled in from the outline, read texel by texel: the bed round a
+    // body showed a faint second silhouette (T653, camera 2.55 / 34.65 / 43.83).
+    CHECK(has(rt, "float w = 1.0 / (r * r + 1e-6);"));
+    CHECK(has(rt, "return texelFetch(SceneColor, px, 0).rgb;"));
+    CHECK(has(rt, "sum += rtwFrameColorAt(tap) * w;"));
+    CHECK_FALSE(has(rt, "sum += texture(SceneColor, tap)"));
     // The shore's depth straight down: the ground and the buildings only.
     const size_t below = rt.find("float rtwDepthBelow(");
     REQUIRE(below != std::string::npos);

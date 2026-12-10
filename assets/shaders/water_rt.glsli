@@ -155,6 +155,16 @@ float rtwSunThroughAir(vec3 surface, vec3 sunRay, bool filtered, inout uint rng)
 // (Interior water's mirror reads the capture by its own rules: rtwMirrorSeen.)
 const float RTW_MIRROR_EDGE = 0.12;   // of the screen, the fade at its edge
 const float RTW_MIRROR_REACH = 0.02;  // of its height, how far round a point the depth is asked
+// The frame's colour at the texel whose depth was asked at `uv` (SceneDepth
+// is read nearest, the colour and depth captures are the same size): read
+// filtered, a point on the bed at a body's outline took a share of the body's
+// texel beside it, and the bed round a swimmer showed a faint, streaky copy of
+// its outline (T653, camera 2.55 / pitch 34.65).
+vec3 rtwFrameColorAt(vec2 uv) {
+    ivec2 size = textureSize(SceneDepth, 0);
+    ivec2 px = clamp(ivec2(uv * vec2(size)), ivec2(0), size - 1);
+    return texelFetch(SceneColor, px, 0).rgb;
+}
 // What the frame shows at `uv`, as a point of the world: along the camera's
 // ray through `p` (which projects there, `pw` its view depth), at the frame's
 // own depth there.
@@ -187,7 +197,7 @@ float rtwOnScreen(vec3 hit, vec3 hitNormal, out vec3 color) {
     if (abs(scene - clip.w) >= max(0.5, 0.03 * clip.w)) return 0.0;
     vec3 shown = rtwFramePoint(hit, clip.w, uv);
     if (dot(shown - hit, hitNormal) > max(RTW_FRAME_IN_FRONT, 0.01 * clip.w)) return 0.0;
-    color = texture(SceneColor, uv).rgb;
+    color = rtwFrameColorAt(uv);
     return w;
 }
 
@@ -243,7 +253,7 @@ bool rtwBehindSurface(vec3 p, float bedDepth, out vec3 color) {
     float scene = linearizeDepth(texture(SceneDepth, uv).r, push.depthRange.x, push.depthRange.y);
     if (scene < clip.w + 0.1) return false;
     if (p.z - rtwFramePoint(p, clip.w, uv).z < RTW_BEHIND_BED_SHARE * bedDepth) return false;
-    color = texture(SceneColor, uv).rgb;
+    color = rtwFrameColorAt(uv);
     return true;
 }
 
@@ -329,7 +339,7 @@ float rtwScreenRefraction(vec3 origin, vec3 dir, float traced, out vec3 color, i
             bool structure = rtClosest(shown + back * 0.3, -back, 0.6, rng, tt, hn, hs);
             rtSkipUnits = false;
             if (structure) return -1.0;
-            color = texture(SceneColor, uv).rgb;
+            color = rtwFrameColorAt(uv);
             return hi;
         }
         prev = s;
@@ -339,12 +349,14 @@ float rtwScreenRefraction(vec3 origin, vec3 dir, float traced, out vec3 color, i
 
 // The bed where the frame has something in front of it - most often the
 // swimmer, whose drawn body covers where the bed beyond its outline projects:
-// the frame's own bed round that point, at the points about it on the screen
-// that show the bed's own face (`hit`, `hitNormal`), nearest ring first. The
-// traced colour there, lit apart from the frame, read as a pale cut-out of the
-// swimmer on the bed (T653). False where no point about it shows the bed, and
-// for a hit off the screen.
-const float RTW_BED_AROUND[4] = float[4](0.02, 0.05, 0.1, 0.16);  // of the screen's height
+// the frame's own bed filled in from that outline, the first point along each
+// direction round the hit that shows the bed's own face, nearest weighted
+// most. The traced colour there, lit apart from the frame, read as a pale
+// cut-out of the swimmer on the bed (T653). False where no point about it
+// shows the bed, and for a hit off the screen.
+const int RTW_BED_DIRECTIONS = 16;
+const int RTW_BED_STEPS = 12;
+const float RTW_BED_REACH = 0.3;  // of the screen's height
 bool rtwBedAround(vec3 hit, vec3 hitNormal, out vec3 color) {
     color = vec3(0.0);
     if (!rtwScreenReuse || push.sceneValid < 0.5) return false;
@@ -367,31 +379,36 @@ bool rtwBedAround(vec3 hit, vec3 hitNormal, out vec3 color) {
     float i1 = 1.0 / c1.w - 1.0 / c0.w, i2 = 1.0 / c2.w - 1.0 / c0.w;
     vec2 slope = vec2(i1 * d2.y - i2 * d1.y, d1.x * i2 - d2.x * i1) / det;
     float aspect = push.screenSize.y / push.screenSize.x;
-    // Weighted toward the taps whose bed lies nearest the hit in the world, by
-    // where each falls on the bed's face (P / depth and 1 / depth go linearly
-    // over a plane's projection): round a swimmer the taps also reach far
-    // past it, where the bed may lie in the sun while the hit is in a
-    // shadow's band, and an even mix of them came up as a pale patch.
-    vec3 p0 = hit / c0.w, p1 = (hit + t1 * 0.5) / c1.w - p0, p2 = (hit + t2 * 0.5) / c2.w - p0;
+    // Filled in from the outline the bed hides behind: along each of the
+    // directions round the hit, the first point that shows the bed's own
+    // face, weighted by how near it lies on the screen. The bed points just
+    // past the outline are what the pixels beside the hidden patch show
+    // (their hits lie that much further on), so the patch meets them without
+    // an edge. Taps at a few fixed rings, weighted by the world's distance,
+    // took the sunlit bed far past the head where the arms hid the shaded bed
+    // beside it, and the patch stood out in the body's shifted outline - a
+    // faint second silhouette over the swimmer's head (T653, camera 2.55 /
+    // pitch 34.65 / yaw 43.83).
     vec3 sum = vec3(0.0);
     float weights = 0.0;
-    for (int r = 0; r < 4; ++r) {
-        for (int i = 0; i < 12; ++i) {
-            float a = float(i) * 0.5235988 + 0.2617994 * float(r);
-            vec2 off = vec2(cos(a) * aspect, sin(a)) * RTW_BED_AROUND[r];
+    for (int i = 0; i < RTW_BED_DIRECTIONS; ++i) {
+        float a = 6.28318530718 * (float(i) + 0.5) / float(RTW_BED_DIRECTIONS);
+        vec2 way = vec2(cos(a) * aspect, sin(a));
+        for (int k = 1; k <= RTW_BED_STEPS; ++k) {
+            float f = float(k) / float(RTW_BED_STEPS);
+            float r = RTW_BED_REACH * f * f;
+            vec2 off = way * r;
             vec2 tap = uv + off;
-            if (any(lessThan(tap, vec2(0.0))) || any(greaterThan(tap, vec2(1.0)))) continue;
+            if (any(lessThan(tap, vec2(0.0))) || any(greaterThan(tap, vec2(1.0)))) break;
             float inv = 1.0 / c0.w + dot(slope, off);
-            if (inv <= 0.0) continue;
+            if (inv <= 0.0) break;
             float expected = 1.0 / inv;
             // The frame shows the bed's own face there, not what stands on it.
             if (abs(rtwScreenDepthAt(tap) - expected) > max(0.2, 0.015 * expected)) continue;
-            vec2 ab = vec2(off.x * d2.y - off.y * d2.x, d1.x * off.y - d1.y * off.x) / det;
-            vec3 at = (p0 + p1 * ab.x + p2 * ab.y) * expected;
-            float d = distance(at, hit);
-            float w = 1.0 / (0.01 + d * d * d * d);
-            sum += texture(SceneColor, tap).rgb * w;
+            float w = 1.0 / (r * r + 1e-6);
+            sum += rtwFrameColorAt(tap) * w;
             weights += w;
+            break;
         }
     }
     if (weights > 0.0) {
