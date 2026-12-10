@@ -410,6 +410,14 @@ inline glm::vec3 historyBlend(const glm::vec3& history, const glm::vec3& current
     return history + (current - history) * weight;
 }
 
+/// How far the history may lie from this frame's march round a texel before
+/// it is held back: the mean of the raw samples in the 5x5 the blur gathers,
+/// this many deviations of them either way (volumetric_light_temporal.comp,
+/// T666). Held to the blurred light's own 3x3, whose neighbours share nearly
+/// all their samples, the range was one frame's noise and the history never
+/// gathered: with 60 frames the sun shafts flickered as with one.
+inline constexpr float kHistoryRangeSigmas = 2.0f;
+
 /// The distance the history keeps beside its light for the sky, which has no
 /// surface: any two such agree, and none agrees with a surface (a half float
 /// holds it).

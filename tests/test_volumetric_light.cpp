@@ -509,6 +509,14 @@ TEST_CASE("volumetric light: the shaders say what the arithmetic says", "[volume
     CHECK(temporal.find("const float kSkyDistance = 60000.0;") != std::string::npos);
     CHECK(temporal.find("return abs(expected - kept) <= 0.05 * max(expected, kept) + 0.1;") != std::string::npos);
     CHECK(temporal.find("history = clamp(history, lo, hi);") != std::string::npos);
+    // T666: held to the raw march's mean and deviation in the 5x5, not to the
+    // blurred light's own 3x3 (whose range was one frame's noise: no history).
+    CHECK(vl::kHistoryRangeSigmas == 2.0f);
+    CHECK(temporal.find("const float RANGE = 2.0;") != std::string::npos);
+    CHECK(temporal.find("layout(set = 1, binding = 4, rgba16f) uniform readonly image2D uMarch;") != std::string::npos);
+    CHECK(temporal.find("vec3 lo = min(current, m1 - RANGE * sigma);") != std::string::npos);
+    CHECK(temporal.find("vec3 hi = max(current, m1 + RANGE * sigma);") != std::string::npos);
+    CHECK(temporal.find("c = imageLoad(uBlurred, q).rgb;") == std::string::npos);
     CHECK(vl::kHistorySkyDistance == 60000.0f);
 
     const std::string composite = wowee::test::slurp("assets/shaders/volumetric_light_composite.frag.glsl");
