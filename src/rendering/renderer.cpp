@@ -88,6 +88,7 @@
 #include "rendering/quest_giver_markers.hpp"
 #include "rendering/footprint_renderer.hpp"
 #include "rendering/fishing_line.hpp"
+#include "rendering/vehicle_aim_arc_renderer.hpp"
 #include "rendering/world_text_renderer.hpp"
 #include "rendering/blob_shadow_renderer.hpp"
 #include "rendering/selection_circle.hpp"
@@ -1352,6 +1353,13 @@ void Renderer::shutdown() {
         fishingLines_->shutdown();
         fishingLines_.reset();
     }
+    if (aimArc_) {
+        aimArc_->shutdown();
+        aimArc_.reset();
+    }
+    aimImpactInstances_ = {};
+    aimImpactInstancePaths_ = {};
+    aimPreview_.reset();
     if (worldText_) {
         worldText_->shutdown();
         worldText_.reset();
@@ -1584,6 +1592,7 @@ void Renderer::applyMsaaChange() {
     }
     if (mountDust) mountDust->recreatePipelines();
     if (fishingLines_) fishingLines_->recreatePipelines();
+    if (aimArc_) aimArc_->recreatePipelines();
     if (worldText_) worldText_->recreatePipelines();
     if (horizon_) horizon_->recreatePipelines();
 
@@ -3964,6 +3973,17 @@ void Renderer::update(float deltaTime) {
                                                camera ? camera->getViewProjectionMatrix() : glm::mat4(1.0f),
                                                terrainManager.get(), wmoRenderer.get(), m2Renderer.get(),
                                                waterRenderer.get());
+        // A vehicle's aim preview's ground texture where its shot lands
+        // (0x006fdfb0 -> 0x007e4370).
+        std::optional<blob_shadow::Projection> aimImpact;
+        if (aimPreview_) {
+            aimImpact = spell_target_circle::projectTurned(aimPreview_->impact, aimPreview_->impactTexRadius,
+                                                           aimPreview_->facing);
+        }
+        blobShadowRenderer->prepareAimImpact(aimImpact, aimPreview_ ? aimPreview_->impactTexture : std::string(),
+                                             aimPreview_ ? aimPreview_->shown : 0.0f,
+                                             camera ? camera->getViewProjectionMatrix() : glm::mat4(1.0f),
+                                             terrainManager.get(), wmoRenderer.get(), m2Renderer.get());
     }
     { WOWEE_PROFILE_SCOPE("footsteps", Cpu); WOWEE_STEP_TIMER("footsteps"); if (animationController_) animationController_->updateFootsteps(deltaTime); }
 
@@ -4142,6 +4162,72 @@ void Renderer::setSpellTargetCircle(const glm::vec3& pos, float radius, bool una
 
 void Renderer::clearSpellTargetCircle() {
     spellTargetCircle_.reset();
+}
+
+bool Renderer::cameraMouseSteering() const {
+    return cameraController && cameraController->isFreeLooking();
+}
+
+void Renderer::setVehicleAimPreview(std::optional<game::vehicle_aim_arc::Preview> preview) {
+    aimPreview_ = std::move(preview);
+    if (aimPreview_ && !aimArc_ && vkCtx && cachedAssetManager) {
+        aimArc_ = std::make_unique<VehicleAimArcRenderer>();
+        if (!aimArc_->initialize(vkCtx, perFrameSetLayout, cachedAssetManager)) {
+            LOG_WARNING("Vehicle aim preview initialization failed (non-fatal)");
+            aimArc_.reset();
+        }
+    }
+    if (aimArc_) {
+        if (aimPreview_) aimArc_->setStrip(aimPreview_->strip, aimPreview_->arcTexture);
+        else aimArc_->clear();
+    }
+    updateAimImpactModels();
+}
+
+void Renderer::updateAimImpactModels() {
+    // 0x006fda20: each of the row's two impact models (0x006fe9b0 loaded
+    // them, 0x0081f8f0) stood where the shot lands, turned to the mover's
+    // facing, its radius the row's (+0x6c, +0x70) over the model's own
+    // (0x004f5e80, the header's +0xb8), at the preview's alpha (+0x178).
+    M2Renderer* m2 = m2Renderer.get();
+    SpellVisualSystem* svs = spellVisualSystem_.get();
+    for (int i = 0; i < 2; ++i) {
+        std::string path = aimPreview_ ? aimPreview_->impactModels[i] : std::string();
+        while (!path.empty() && (path.back() == ' ' || path.back() == '\t')) path.pop_back();
+        // An .mdx is the M2 of the same name.
+        if (path.size() > 4) {
+            std::string ext = path.substr(path.size() - 4);
+            for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (ext == ".mdx" || ext == ".mdl") path = path.substr(0, path.size() - 4) + ".m2";
+        }
+        if (aimImpactInstances_[i] != 0 && (path.empty() || path != aimImpactInstancePaths_[i] || !m2)) {
+            if (m2) m2->removeInstance(aimImpactInstances_[i]);
+            aimImpactInstances_[i] = 0;
+            aimImpactInstancePaths_[i].clear();
+        }
+        if (path.empty() || !m2 || !svs || !aimPreview_) continue;
+        // This install has neither of the rows' models (Vehicle_Target_01 and
+        // _02 in Interface/Vehicles): the client's load fails and stands nothing.
+        auto known = aimImpactModelExists_.find(path);
+        if (known == aimImpactModelExists_.end())
+            known = aimImpactModelExists_.emplace(path, cachedAssetManager && cachedAssetManager->fileExists(path)).first;
+        if (!known->second) continue;
+        const uint32_t modelId = svs->effectModelId(path);
+        if (modelId == 0) continue;
+        const float own = m2->getModelVertexRadius(modelId);
+        const float radius = aimPreview_->impactRadius[i];
+        const float scale = own > 0.0f ? radius / own : radius;
+        glm::mat4 transform = glm::translate(glm::mat4(1.0f), aimPreview_->impact);
+        transform = glm::rotate(transform, aimPreview_->facing, glm::vec3(0.0f, 0.0f, 1.0f));
+        transform = glm::scale(transform, glm::vec3(scale));
+        if (aimImpactInstances_[i] == 0) {
+            aimImpactInstances_[i] = m2->createInstanceWithMatrix(modelId, transform, aimPreview_->impact);
+            aimImpactInstancePaths_[i] = path;
+        } else {
+            m2->setInstanceTransform(aimImpactInstances_[i], transform);
+        }
+        if (aimImpactInstances_[i] != 0) m2->setInstanceFade(aimImpactInstances_[i], aimPreview_->shown);
+    }
 }
 
 std::optional<float> Renderer::intersectSegment(const glm::vec3& from, const glm::vec3& to) const {
@@ -4978,6 +5064,9 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
     // The client's stars go with the procedural sky: drawn while it is, at
     // the star clock's alpha, and not under a sharp-stars point field that
     // stands in for them (0x007f09b0, 0x009abd50).
+    // Whether the sky shows its own sun and moons this frame: the
+    // volumetric light's sun and moon follow it (T670).
+    skyBodiesShown_ = !useOriginalSkybox;
     const bool drawStarsModel = starsModelRenderer_ && starsAlpha_ > 0.0f &&
         !useOriginalSkybox && !sharpStars_;
     const auto drawStars = [&](VkCommandBuffer starCmd) {
@@ -5201,6 +5290,10 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
             setSecondaryViewportScissor(cmd);
             // On the finished world, depth tested (0x004f6f90 late in
             // CGWorldFrame::Render); queued after the world's passes below.
+            // A vehicle's aim preview just before (0x006fdfb0 ahead of
+            // 0x004f6f90).
+            if (aimArc_ && camera) aimArc_->render(cmd, perFrameSet);
+            if (blobShadowRenderer && camera) blobShadowRenderer->renderAimImpact(cmd, perFrameSet);
             if (blobShadowRenderer && camera) blobShadowRenderer->renderSelection(cmd, perFrameSet);
             if (blobShadowRenderer && camera) blobShadowRenderer->renderSpellTarget(cmd, perFrameSet);
             // The names over heads, a world string batch: in the scene,
@@ -5450,6 +5543,8 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
         if (footprintRenderer && camera) footprintRenderer->render(currentCmd, perFrameSet, *camera);
         sceneMark(currentCmd, kMarkWorldEffects, "weather, dust, footprints");
         // The circle under the target, on the finished world (0x004f6f90).
+        if (aimArc_ && camera) aimArc_->render(currentCmd, perFrameSet);
+        if (blobShadowRenderer && camera) blobShadowRenderer->renderAimImpact(currentCmd, perFrameSet);
         if (blobShadowRenderer && camera) blobShadowRenderer->renderSelection(currentCmd, perFrameSet);
         if (blobShadowRenderer && camera) blobShadowRenderer->renderSpellTarget(currentCmd, perFrameSet);
         if (worldText_ && camera && !volumetricLightDebugViewShown()) worldText_->render(currentCmd, perFrameSet);
@@ -8594,6 +8689,8 @@ void Renderer::renderVolumetricFog() {
     // travels no longer says whether the sun is up.
     in.sunHeight = lightingManager ? glm::normalize(lightingManager->getLightingParams().sunDir).z : -in.sunTravel.z;
     in.sunSeen = 1.0f - glm::clamp(sunOcclusion_, 0.0f, 1.0f);
+    // No sun's shafts in the mist where the sky draws no sun (T670).
+    if (!skyBodiesShown_) in.sunSeen = 0.0f;
     in.view = currentFrameData.view;
     in.projection = currentFrameData.projection;
     in.cameraPos = glm::vec3(currentFrameData.viewPos);
@@ -8965,7 +9062,9 @@ void Renderer::recordVolumetricLight() {
         // mist, when it is built, already has the sun's shafts in it.
         const glm::vec3 sunDir = glm::normalize(lp.sunDir);
         const glm::vec3 moonDir = glm::normalize(lp.moonDir);
-        const volumetric_light::BodyShares shares = volumetric_light::bodyShares(sunDir.z, moonDir.z);
+        // None where the sky draws no sun or moon (skyBodiesShown_, T670).
+        const volumetric_light::BodyShares shares =
+            volumetric_light::bodyShares(sunDir.z, moonDir.z, skyBodiesShown_);
         float bodyScatter = scatter.body;
         if (shares.sun > 0.0f && !volumetricThisFrame_) {
             in.bodyDir = sunDir;

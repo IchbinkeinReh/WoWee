@@ -353,7 +353,16 @@ struct BodyShares {
     float moon = 0.0f;
 };
 
-inline BodyShares bodyShares(float sunHeight, float moonHeight) {
+///
+/// Only where the sky shows its sun and moons at all (T670, user rule: no
+/// sun or moon light in the air unless a real one is in the sky): under a
+/// sky model up past 0.99 without LightSkybox flag 0x2, or the death model,
+/// the client draws none of its own sky - no sun, no moons (0x007f09b0;
+/// LightingManager::skyboxHidesProceduralSky) - as in Ulduar
+/// (StormPeaks_SkyC_Ulduar, flags 0x1) and the Oculus (ColdarraSky, 0x1).
+/// `skyShowsBodies` is that same answer, and without it there is no body.
+inline BodyShares bodyShares(float sunHeight, float moonHeight, bool skyShowsBodies = true) {
+    if (!skyShowsBodies) return {};
     const auto up = [](float h) {
         const float t = std::clamp(h / 0.08f, 0.0f, 1.0f);
         return t * t * (3.0f - 2.0f * t);

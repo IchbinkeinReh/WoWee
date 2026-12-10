@@ -74,6 +74,32 @@ void EntitySpawner::loadVehicleTables() {
     const uint32_t vCamPitch = column(*vehicleLayout, *vehicleDbc, "CameraPitchOffset");
     const uint32_t vCamYaw = column(*vehicleLayout, *vehicleDbc, "CameraYawOffset");
     const uint32_t vLocomotion = column(*vehicleLayout, *vehicleDbc, "UiLocomotionType");
+    auto str = [](const pipeline::DBCFile& dbc, uint32_t row, uint32_t f) {
+        return f != 0xFFFFFFFFu ? dbc.getString(row, f) : std::string();
+    };
+    struct {
+        uint32_t turn, pitch, mouse, endOpacity, arcSpeed, arcRepeat, arcWidth, texRadius;
+        uint32_t arcTexture, impactTexture;
+        uint32_t impactRadius[2], impactModel[2];
+    } aimCols{};
+    {
+        const auto& vl = *vehicleLayout;
+        const auto& vd = *vehicleDbc;
+        aimCols.turn = column(vl, vd, "MsslTrgtTurnLingering");
+        aimCols.pitch = column(vl, vd, "MsslTrgtPitchLingering");
+        aimCols.mouse = column(vl, vd, "MsslTrgtMouseLingering");
+        aimCols.endOpacity = column(vl, vd, "MsslTrgtEndOpacity");
+        aimCols.arcSpeed = column(vl, vd, "MsslTrgtArcSpeed");
+        aimCols.arcRepeat = column(vl, vd, "MsslTrgtArcRepeat");
+        aimCols.arcWidth = column(vl, vd, "MsslTrgtArcWidth");
+        aimCols.texRadius = column(vl, vd, "MsslTrgtImpactTexRadius");
+        aimCols.arcTexture = column(vl, vd, "MsslTrgtArcTexture");
+        aimCols.impactTexture = column(vl, vd, "MsslTrgtImpactTexture");
+        aimCols.impactRadius[0] = column(vl, vd, "MsslTrgtImpactRadius0");
+        aimCols.impactRadius[1] = column(vl, vd, "MsslTrgtImpactRadius1");
+        aimCols.impactModel[0] = column(vl, vd, "MsslTrgtImpactModel0");
+        aimCols.impactModel[1] = column(vl, vd, "MsslTrgtImpactModel1");
+    }
     for (uint32_t row = 0; row < vehicleDbc->getRecordCount(); ++row) {
         game::vehicle::VehicleRecord rec;
         rec.id = u32(*vehicleDbc, row, vId, 0);
@@ -88,6 +114,21 @@ void EntitySpawner::loadVehicleTables() {
         rec.uiIndicatorId = u32(*vehicleDbc, row, column(*vehicleLayout, *vehicleDbc, "VehicleUIIndicatorID"), 0);
         for (uint32_t i = 0; i < game::vehicle::kSeatCount; ++i) {
             rec.seatIds[i] = u32(*vehicleDbc, row, seatColumns[i], 0);
+        }
+        // The aim preview's columns (0x006fe9b0, 0x006fda20, 0x006fdfb0).
+        rec.aimTurnLingering = f32(*vehicleDbc, row, aimCols.turn);
+        rec.aimPitchLingering = f32(*vehicleDbc, row, aimCols.pitch);
+        rec.aimMouseLingering = f32(*vehicleDbc, row, aimCols.mouse);
+        rec.aimEndOpacity = f32(*vehicleDbc, row, aimCols.endOpacity);
+        rec.aimArcSpeed = f32(*vehicleDbc, row, aimCols.arcSpeed);
+        rec.aimArcRepeat = f32(*vehicleDbc, row, aimCols.arcRepeat);
+        rec.aimArcWidth = f32(*vehicleDbc, row, aimCols.arcWidth);
+        rec.aimImpactTexRadius = f32(*vehicleDbc, row, aimCols.texRadius);
+        rec.aimArcTexture = str(*vehicleDbc, row, aimCols.arcTexture);
+        rec.aimImpactTexture = str(*vehicleDbc, row, aimCols.impactTexture);
+        for (int i = 0; i < 2; ++i) {
+            rec.aimImpactRadius[i] = f32(*vehicleDbc, row, aimCols.impactRadius[i]);
+            rec.aimImpactModel[i] = str(*vehicleDbc, row, aimCols.impactModel[i]);
         }
         if (rec.id != 0) vehicleTables_.addVehicle(rec);
     }

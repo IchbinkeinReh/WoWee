@@ -10,6 +10,14 @@
 
 layout(set = 1, binding = 0) uniform sampler2D uCircle;
 
+layout(push_constant) uniform Push {
+    vec4 uRow;
+    vec4 vRow;
+    vec4 hRow;
+    vec4 params;  // x: the alpha it is laid with (1 for the spell's circle;
+                  // a vehicle's aim preview fading, 0x006fdfb0)
+} push;
+
 layout(location = 0) in vec2 vCircleUV;
 layout(location = 1) in float vHeight;
 layout(location = 0) out vec4 outColor;
@@ -32,7 +40,7 @@ float fadeAt(float u) {
 
 void main() {
     vec4 texel = texture(uCircle, vCircleUV);
-    float alpha = texel.a * fadeAt(vHeight);
+    float alpha = texel.a * fadeAt(vHeight) * push.params.x;
     if (alpha < 1.0 / 255.0) discard;
     outColor = vec4(texel.rgb, alpha);
 }

@@ -47,6 +47,10 @@ struct SpellKitPlayExtra {
 
 class SpellVisualSystem {
 public:
+    /// The model at `modelPath` as an effect model's id, loading it on a
+    /// worker the first time (0 until it is there, or where it cannot be).
+    /// A vehicle's aim preview stands its impact models with it.
+    uint32_t effectModelId(const std::string& modelPath) { return acquireEffectModel(modelPath); }
     SpellVisualSystem() = default;
     ~SpellVisualSystem() = default;
 

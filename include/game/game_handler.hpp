@@ -5366,6 +5366,13 @@ public:
     float unitPitch(uint64_t guid) const;
     const vehicle::VehicleRecord* vehicleRowOf(uint64_t guid) const;
     void requestVehicleAim(uint64_t unit, float pitch);
+    /// Whether a pitch was asked for (0x005fb3a0 -> 0x006fbf80, DAT_00ca0ab4)
+    /// since the aim preview last looked; looking clears it (0x006fda20).
+    bool takeVehicleAimAsked() {
+        const bool asked = vehicleAimAsked_;
+        vehicleAimAsked_ = false;
+        return asked;
+    }
     void announceVehicleAim();
     /// 0x00747fa0, before the driver asks for a seat change: the seat
     /// change is marked asked for the seated player.
@@ -8112,6 +8119,7 @@ private:
     cast_visual::Roster castVisuals_;
     mutable std::unordered_map<uint32_t, bool> precastKitAnimates_;
     float vehicleAimPower_ = 0.0f;  ///< DAT_00c24958
+    bool vehicleAimAsked_ = false;  ///< DAT_00ca0ab4
     std::array<int, 12> inventoryAlerts_{};  ///< DAT_00c24238
     VehicleMoveHoldCallback vehicleMoveHoldCallback_;
     std::function<void(uint64_t)> vehicleSeatMovedCallback_;

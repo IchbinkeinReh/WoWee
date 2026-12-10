@@ -109,6 +109,20 @@ struct VehicleRecord {
     float cameraYawOffset = 0.0f;                ///< +0x84
     uint32_t uiLocomotionType = 0;               ///< +0x88, the minimap's icon (0x00581e80)
     uint32_t uiIndicatorId = 0;                  ///< +0x90
+    /// The aim preview's columns (MsslTrgt*, +0x50 .. +0x8c), read by
+    /// 0x006fe9b0, 0x006fda20 and 0x006fdfb0 (game/vehicle_aim_arc.hpp).
+    float aimTurnLingering = 0.0f;               ///< +0x50, seconds
+    float aimPitchLingering = 0.0f;              ///< +0x54
+    float aimMouseLingering = 0.0f;              ///< +0x58
+    float aimEndOpacity = 0.0f;                  ///< +0x5c
+    float aimArcSpeed = 0.0f;                    ///< +0x60
+    float aimArcRepeat = 0.0f;                   ///< +0x64
+    float aimArcWidth = 0.0f;                    ///< +0x68
+    std::array<float, 2> aimImpactRadius{};      ///< +0x6c, +0x70
+    std::string aimArcTexture;                   ///< +0x74
+    std::string aimImpactTexture;                ///< +0x78
+    std::array<std::string, 2> aimImpactModel;   ///< +0x7c, +0x80
+    float aimImpactTexRadius = 0.0f;             ///< +0x8c
 };
 
 /// VehicleSeat Flags and FlagsB the vehicle interface reads.

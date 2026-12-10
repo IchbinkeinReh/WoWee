@@ -1436,6 +1436,8 @@ void GameHandler::requestVehicleAim(uint64_t unit, float pitch) {
     const vehicle::VehicleRecord* row = vehicleRowOf(unit);
     pitch = vehicle::clampAim(row, pitch);
     if (unit == 0 || unit != activeMover() || !movementHandler_) return;
+    // Each path through it ends with 0x006fbf80: the aim preview shows.
+    vehicleAimAsked_ = true;
     const bool overTime = (movementInfo.flags2 & 0x0010) != 0;
     movementHandler_->requestMoverPitch(pitch);
     if (!overTime && row && (row->flags & vehicle::kVehicleFlagAimAngle)) fireVehicleAngleUpdate(pitch);

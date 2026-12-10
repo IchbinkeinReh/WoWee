@@ -2352,6 +2352,12 @@ wowee_add_test(test_spell_rank SOURCES test_spell_rank.cpp)
 wowee_add_test(test_missile_trajectory SOURCES test_missile_trajectory.cpp
                ${CMAKE_SOURCE_DIR}/src/game/chat_language.cpp)
 
+# ── test_vehicle_aim_arc ─────────────────────────────────────
+# A vehicle's aim preview (0x006fda20, 0x006fdfb0): when it shows, which
+# spell's path, the path's points, the strip and the ground texture's turn.
+wowee_add_test(test_vehicle_aim_arc SOURCES test_vehicle_aim_arc.cpp
+               ${CMAKE_SOURCE_DIR}/src/game/chat_language.cpp)
+
 # ── test_missile_collision ───────────────────────────────────
 # A siege missile meeting a unit on its way: the path from above
 # (0x006fcb60), each unit's sphere (0x006fbff0), which units a row meets and

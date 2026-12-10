@@ -16,8 +16,10 @@ struct ImDrawList;
 #include "rendering/day_night.hpp"
 #include "rendering/lightning_flash.hpp"
 #include "rendering/blob_shadow.hpp"
+#include "game/vehicle_aim_arc.hpp"
 #include "rendering/shadow_unit_tile.hpp"
 #include "rendering/animation/body_yaw.hpp"
+#include <array>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -79,6 +81,7 @@ class LightingManager;
 class SwimEffects;
 class MountDust;
 class FishingLineRenderer;
+class VehicleAimArcRenderer;
 class WorldTextRenderer;
 class LevelUpEffect;
 class CharacterRenderer;
@@ -458,6 +461,13 @@ public:
     /// radius, and whether the place is out of the spell's reach.
     void setSpellTargetCircle(const glm::vec3& pos, float radius, bool unacceptable);
     void clearSpellTargetCircle();
+    /// The active mover's aim preview this frame (0x006fda20), or none:
+    /// its strip (0x006fdfb0), the ground's texture and the two impact
+    /// models where the shot lands.
+    void setVehicleAimPreview(std::optional<game::vehicle_aim_arc::Preview> preview);
+    /// The camera turned by a held mouse button (the input control's
+    /// 0x2000001, which 0x005fa110 reads).
+    [[nodiscard]] bool cameraMouseSteering() const;
     /// How far along a ray from the camera (renderer coordinates, `dir` of
     /// length 1) the first thing of the world that is seen there is: the
     /// terrain, a building's opaque face, a doodad's opaque triangle, with
@@ -660,6 +670,17 @@ private:
         bool unacceptable = false;
     };
     std::optional<SpellTargetCircle> spellTargetCircle_;
+    std::optional<game::vehicle_aim_arc::Preview> aimPreview_;
+    /// The sky draws its own sun and moons this frame (not under a sky model
+    /// that hides them, 0x007f09b0); the volumetric light's sun and moon
+    /// only then (T670).
+    bool skyBodiesShown_ = true;
+    std::unique_ptr<VehicleAimArcRenderer> aimArc_;
+    std::array<uint32_t, 2> aimImpactInstances_{};
+    std::array<std::string, 2> aimImpactInstancePaths_;
+    std::unordered_map<std::string, bool> aimImpactModelExists_;
+    /// The impact models stood, moved or taken away for aimPreview_.
+    void updateAimImpactModels();
     audio::AudioCoordinator* audioCoordinator_ = nullptr;  // Owned by Application
     std::unique_ptr<AnimationController> animationController_;  // §4.2
     std::unique_ptr<game::ZoneManager> zoneManager;

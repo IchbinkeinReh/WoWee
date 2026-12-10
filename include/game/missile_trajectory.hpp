@@ -15,6 +15,7 @@
 #include <functional>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 #include <glm/glm.hpp>
 
@@ -132,11 +133,18 @@ struct Flight {
 /// a tenth of a second carries it, falling by Gravity - until a step meets
 /// the world, which is where it lands, or the steps run out, where it is
 /// then.
+///
+/// With `path`, the points the aim preview draws through are kept there
+/// (0x006fcd60's param_8 and its count): the end of each step that met
+/// nothing, then where the shot lands - only that where the launch point is
+/// behind a wall. The launch point itself is not among them.
 [[nodiscard]] inline Flight fly(const MissileRow& row, const Aim& aim, const glm::vec3& origin,
-                                const SegmentQuery& segment) {
+                                const SegmentQuery& segment, std::vector<glm::vec3>* path = nullptr) {
     Flight flight;
+    if (path) path->clear();
     if (segment && segment(origin, aim.launch)) {
         flight.impact = aim.launch;
+        if (path) path->push_back(flight.impact);
         return flight;
     }
     const float perStep = aim.speed * 0.1f;
@@ -153,8 +161,10 @@ struct Flight {
         if (--left < 1) {
             flight.impact = to;
             flight.seconds = static_cast<float>(steps) * 0.1f;
+            if (path) path->push_back(flight.impact);
             return flight;
         }
+        if (path) path->push_back(to);
         step.z -= fall;
         from = to;
         to = to + step;
@@ -162,6 +172,7 @@ struct Flight {
     }
     flight.impact = from + (to - from) * *hit;
     flight.seconds = (static_cast<float>(steps - left) + *hit) * 0.1f;
+    if (path) path->push_back(flight.impact);
     return flight;
 }
 

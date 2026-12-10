@@ -678,6 +678,21 @@ TEST_CASE("volumetric light: the stretch of a ray inside a lamp's reach", "[volu
     CHECK_FALSE(vl::segmentThroughSphere(eye, forward, 100.0f, glm::vec3(10.0f, 6.0f, 0.0f), 5.0f).has_value());
 }
 
+TEST_CASE("volumetric light: no sun or moon in the air where the sky draws none", "[volumetric_light]") {
+    // Under a sky model that hides the client's own sky (Ulduar's
+    // StormPeaks_SkyC_Ulduar, the Oculus' ColdarraSky: LightSkybox flags 0x1,
+    // 0x007f09b0), noon or night alike (T670).
+    vl::BodyShares s = vl::bodyShares(0.8f, 0.5f, false);
+    CHECK(s.sun == 0.0f);
+    CHECK(s.moon == 0.0f);
+    s = vl::bodyShares(-0.3f, 0.4f, false);
+    CHECK(s.sun == 0.0f);
+    CHECK(s.moon == 0.0f);
+    // Where it draws them, as before.
+    s = vl::bodyShares(0.8f, 0.5f, true);
+    CHECK(s.sun == Catch::Approx(1.0f));
+}
+
 TEST_CASE("volumetric light: the sky body's light only from a body that is up", "[volumetric_light]") {
     // Noon: the sun's, no moon.
     vl::BodyShares s = vl::bodyShares(0.8f, 0.5f);

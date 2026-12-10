@@ -38,6 +38,28 @@ inline std::optional<blob_shadow::Projection> project(const glm::vec3& place, fl
     return p;
 }
 
+/// A vehicle's aim preview lays MsslTrgtImpactTexture where its shot lands
+/// the same way (0x006fdfb0 -> 0x007e4370), over a box +-r every way, and
+/// passes a turn: the texture is turned back by the mover's facing as well
+/// as the quarter. Every turn here is about z and the box is square, so the
+/// two add.
+inline std::optional<blob_shadow::Projection> projectTurned(const glm::vec3& place, float r, float facing) {
+    if (!(r > 0.0f)) return std::nullopt;
+    blob_shadow::Projection p;
+    p.boxMin = place - glm::vec3(r);
+    p.boxMax = place + glm::vec3(r);
+    const float k = 1.0f / (2.0f * r);
+    const float a = -1.5707964f - facing;
+    const float c = std::cos(a) * k;
+    const float s = std::sin(a) * k;
+    // (dx, dy) about the centre turned by a: (c dx - s dy, s dx + c dy).
+    p.uRow = glm::vec4(c, -s, 0.0f, 0.5f - c * place.x + s * place.y);
+    p.vRow = glm::vec4(s, c, 0.0f, 0.5f - s * place.x - c * place.y);
+    const float kh = 1.0f / (2.0f * r);
+    p.hRow = glm::vec4(0.0f, 0.0f, kh, 0.5f - place.z * kh);
+    return p;
+}
+
 /// 0x004f8a40 draws the circle twice: after the world (the gather's flags
 /// 0x200122 - doodads, buildings, terrain, units) and again after the
 /// liquids with 0x20000, the liquids' own surfaces in the box. Those cells

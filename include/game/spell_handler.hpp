@@ -10,6 +10,7 @@
 #include "game/spell_mods.hpp"
 #include "game/ground_target.hpp"
 #include "game/missile_trajectory.hpp"
+#include "game/vehicle_aim_arc.hpp"
 #include "game/spell_history.hpp"
 #include "game/spell_missiles_in_flight.hpp"
 #include "game/cast_checks.hpp"
@@ -1270,6 +1271,21 @@ private:
     };
     enum class AimSolve { NotAimed, NoMover, Solved };
     AimSolve solveAimedShot(uint32_t spellId, uint64_t caster, AimedShot& out);
+    /// 0x006fcd60 with a SpellMissile row in hand: `exact` takes the middle
+    /// of each spread with no jitter (the aim preview's param_10), and
+    /// `path` keeps the points the preview draws through.
+    AimSolve solveShot(uint32_t spellId, const missile_trajectory::MissileRow& row, uint64_t caster,
+                       AimedShot& out, bool exact, std::vector<glm::vec3>* path);
+    /// The active mover's aim preview (0x006fe9b0, 0x006fda20): how strongly
+    /// it shows, which spell's path, that path solved; handed to the
+    /// renderer, which draws it (0x006fdfb0).
+    void tickAimPreview();
+    vehicle_aim_arc::Visibility aimPreviewShown_;
+    uint32_t aimPreviewRow_ = 0;        ///< the mover's Vehicle.dbc row taken (0x006fe9b0)
+    uint64_t aimPreviewMover_ = 0;      ///< DAT_00ca0aa8
+    uint32_t aimPreviewSinceMs_ = 0;    ///< DAT_00ca0abc, when the row was taken
+    uint32_t aimPreviewLast_ = 0;       ///< DAT_00ca0ab0, the spell whose path was shown last
+    bool aimPreviewDrawn_ = false;
     /// The mover's missiles waiting to be let go (Unit_C +0x9ec, queued by
     /// 0x00800dd0) for an aimed cast: let go when the cast kit's animation
     /// is over or two seconds after they were queued (0x00734390), when the

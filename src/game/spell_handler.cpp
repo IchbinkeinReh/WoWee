@@ -1905,7 +1905,16 @@ SpellHandler::AimSolve SpellHandler::solveAimedShot(uint32_t spellId, uint64_t c
     if (it == owner_.spellNameCacheRef().end()) return AimSolve::NotAimed;
     const auto row = missileRow(it->second.spellMissileId);
     if (!row || (row->flags & mt::kFlagAimed) == 0) return AimSolve::NotAimed;
-    out.row = *row;
+    return solveShot(spellId, *row, caster, out, false, nullptr);
+}
+
+SpellHandler::AimSolve SpellHandler::solveShot(uint32_t spellId, const missile_trajectory::MissileRow& row,
+                                               uint64_t caster, AimedShot& out, bool exact,
+                                               std::vector<glm::vec3>* path) {
+    namespace mt = missile_trajectory;
+    const auto it = owner_.spellNameCacheRef().find(spellId);
+    if (it == owner_.spellNameCacheRef().end()) return AimSolve::NotAimed;
+    out.row = row;
     out.spellMissileId = it->second.spellMissileId;
     // 0x0080ac90: only the active mover casts one.
     const uint64_t mover = owner_.activeMover();
@@ -1936,10 +1945,13 @@ SpellHandler::AimSolve SpellHandler::solveAimedShot(uint32_t spellId, uint64_t c
     // The client's generator (0x00464580 on 0x00b2fa30): a float in [0, 1).
     static std::mt19937 rng{std::random_device{}()};
     std::uniform_real_distribution<float> unit(0.0f, 1.0f);
-    out.aim = mt::chooseAim(out.row, in, [&] { return unit(rng); });
-    out.flight = mt::fly(out.row, out.aim, origin.middle, [renderer](const glm::vec3& a, const glm::vec3& b) {
-        return renderer ? renderer->intersectSegment(a, b) : std::nullopt;
-    });
+    out.aim = mt::chooseAim(out.row, in, [&] { return unit(rng); }, exact);
+    out.flight = mt::fly(
+        out.row, out.aim, origin.middle,
+        [renderer](const glm::vec3& a, const glm::vec3& b) {
+            return renderer ? renderer->intersectSegment(a, b) : std::nullopt;
+        },
+        path);
     return AimSolve::Solved;
 }
 
@@ -2019,6 +2031,8 @@ SpellHandler::TrajectoryCast SpellHandler::buildTrajectoryCast(uint32_t spellId,
     // 0x0080ac90 once it is sent: the mover's aimed cast is this spell, sent
     // now (0x006fbe30).
     aimState_.sent(spellId, clientMs());
+    // 0x006fbf90: the aim preview shows this spell's path from now on.
+    aimPreviewLast_ = spellId;
     LOG_INFO("Aimed cast ", spellId, ": pitch ", shot.aim.pitch, " speed ", shot.aim.speed, " lands in ",
              shot.flight.seconds, " s");
     if (releasing) {
@@ -2147,6 +2161,101 @@ void SpellHandler::tickAimedRelease() {
                      static_cast<int32_t>(playing) == r.anim && !(d > 0.0f && t >= d);
     const bool event = std::exchange(r.releaseEvent, false);
     if (missile_trajectory::releaseDue(clientMs(), r.queuedMs, kit, r.animSeen, event)) releaseAimedMissiles();
+}
+
+void SpellHandler::tickAimPreview() {
+    namespace va = vehicle_aim_arc;
+    auto* renderer = owner_.services().renderer;
+    const bool askedPitch = owner_.takeVehicleAimAsked();
+    const auto hide = [&] {
+        if (aimPreviewDrawn_ && renderer) renderer->setVehicleAimPreview(std::nullopt);
+        aimPreviewDrawn_ = false;
+    };
+    // 0x00747f40 -> 0x006fe9b0: the active mover's own row, where it has
+    // one with any of the preview's flags; a new row starts it afresh.
+    const uint64_t mover = owner_.activeMover();
+    const vehicle::VehicleRecord* row = owner_.vehicleRowOf(mover);
+    if (!row || (row->flags & va::kShowAny) == 0) {
+        aimPreviewRow_ = 0;
+        aimPreviewMover_ = 0;
+        aimPreviewShown_.reset();
+        hide();
+        return;
+    }
+    const uint32_t now = clientMs();
+    if (row->id != aimPreviewRow_ || mover != aimPreviewMover_) {
+        aimPreviewRow_ = row->id;
+        aimPreviewMover_ = mover;
+        aimPreviewSinceMs_ = now;
+        aimPreviewLast_ = 0;
+        aimPreviewShown_.reset();
+    }
+    MovementHandler* movement = owner_.getMovementHandler();
+    if (!movement) {
+        hide();
+        return;
+    }
+    const MovementInfo wire = movement->moverWireInfo();
+    // The spell cast, else the one waiting for a place, where it has a
+    // missile (+0xa60, DAT_00d3f4e8 +0x20; 0x0065c290).
+    const auto& cache = owner_.spellNameCacheRef();
+    const auto missileIdOf = [&](uint32_t spell) -> uint32_t {
+        const auto it = cache.find(spell);
+        return it != cache.end() ? it->second.spellMissileId : 0;
+    };
+    const auto hasMissileRow = [&](uint32_t spell) {
+        const uint32_t id = missileIdOf(spell);
+        return id != 0 && missileRow(id).has_value();
+    };
+    loadSpellNameCache();
+    uint32_t cast = getCurrentCastSpellId();
+    if (cast == 0) cast = groundTargetSpellId();
+    const uint32_t castWithMissile = cast != 0 && hasMissileRow(cast) ? cast : 0;
+
+    va::Inputs in;
+    constexpr uint32_t kTurning =
+        static_cast<uint32_t>(MovementFlags::TURN_LEFT) | static_cast<uint32_t>(MovementFlags::TURN_RIGHT);
+    constexpr uint32_t kPitching =
+        static_cast<uint32_t>(MovementFlags::PITCH_UP) | static_cast<uint32_t>(MovementFlags::PITCH_DOWN);
+    const bool mouse = renderer && renderer->cameraMouseSteering();
+    in.mouseSteering = mouse;
+    in.turning = (wire.flags & kTurning) != 0 && !mouse;
+    in.pitchAsked = askedPitch;
+    in.pitchKeys = (wire.flags & kPitching) != 0;
+    in.spellWithMissile = castWithMissile != 0;
+    in.shownBefore = aimPreviewLast_ != 0;
+    const va::Lingering linger{row->aimTurnLingering, row->aimPitchLingering, row->aimMouseLingering};
+    const float shown = aimPreviewShown_.update(row->flags, linger, in, now);
+    if (!(shown > 0.0f)) {
+        hide();
+        return;
+    }
+    std::array<uint32_t, 10> bar{};
+    for (int i = 0; i < 10; ++i) bar[i] = owner_.getPetActionSlot(i);
+    const uint32_t spell = va::pickSpell(
+        castWithMissile, aimPreviewLast_, bar, [&](uint32_t id) { return cache.count(id) != 0; }, missileIdOf);
+    const auto missile = spell != 0 ? missileRow(missileIdOf(spell)) : std::nullopt;
+    AimedShot shot;
+    std::vector<glm::vec3> path;
+    if (!missile || solveShot(spell, *missile, mover, shot, true, &path) != AimSolve::Solved || path.empty()) {
+        hide();
+        return;
+    }
+    aimPreviewLast_ = spell;
+    if (!renderer) return;
+    va::Preview preview;
+    const va::StripStyle style{row->aimEndOpacity, row->aimArcSpeed, row->aimArcRepeat, row->aimArcWidth};
+    preview.strip = va::strip(shot.aim.launch, path, wire.orientation, style, shown, now - aimPreviewSinceMs_);
+    preview.arcTexture = row->aimArcTexture;
+    preview.impactTexture = row->aimImpactTexture;
+    preview.impactTexRadius = row->aimImpactTexRadius;
+    preview.impactModels = row->aimImpactModel;
+    preview.impactRadius = row->aimImpactRadius;
+    preview.impact = path.back();
+    preview.facing = wire.orientation;
+    preview.shown = shown;
+    renderer->setVehicleAimPreview(std::move(preview));
+    aimPreviewDrawn_ = true;
 }
 
 void SpellHandler::releaseAimedMissiles() {
@@ -5386,6 +5495,8 @@ void SpellHandler::updateTimers(float dt) {
     // (0x00734390).
     tickAimedCast();
     tickAimedRelease();
+    // 0x006fda20, each frame after the world's update.
+    tickAimPreview();
     // Tick down cast bar
     if (casting_ && castTimeRemaining_ > 0.0f) {
         castTimeRemaining_ -= dt;

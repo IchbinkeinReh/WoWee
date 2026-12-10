@@ -2,7 +2,10 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <glm/glm.hpp>
@@ -77,6 +80,15 @@ public:
     /// liquid pass set, only the ground's part: its liquids' part goes after
     /// the water (renderSpellTargetLiquid).
     void renderSpellTarget(VkCommandBuffer cmd, VkDescriptorSet perFrameSet);
+    /// A vehicle's aim preview's MsslTrgtImpactTexture where its shot lands
+    /// (0x006fdfb0 -> 0x007e4370, the gather's flags 0x200122): laid as the
+    /// spell's circle is, white at `alpha`, with the texture at `texture`
+    /// (loaded the first time). Nothing when `projection` is empty.
+    void prepareAimImpact(const std::optional<blob_shadow::Projection>& projection, const std::string& texture,
+                          float alpha, const glm::mat4& viewProj, const TerrainManager* terrain,
+                          const WMORenderer* wmo, const M2Renderer* m2);
+    /// Draw it, with the spell's circle's pipeline.
+    void renderAimImpact(VkCommandBuffer cmd, VkDescriptorSet perFrameSet);
     /// The circle's part on the liquids' surfaces, drawn after the water in
     /// the pass set by setLiquidTargetPass (0x004f8a40's second 0x007e4370,
     /// after the liquids): drawn before it, the water sheet covered it (V808).
@@ -149,6 +161,17 @@ private:
     VkRenderPass liquidBuiltFor_ = VK_NULL_HANDLE;
     VkPipeline spellTargetLiquidPipeline_ = VK_NULL_HANDLE;
     std::optional<Draw> spellTargetLiquidDraw_;
+    // A vehicle's aim preview's ground texture: those loaded so far by
+    // their names, and this frame's draw.
+    pipeline::AssetManager* assets_ = nullptr;
+    struct AimImpactTexture {
+        VkTexture texture;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+    };
+    std::unordered_map<std::string, std::unique_ptr<AimImpactTexture>> aimImpactTextures_;
+    VkDescriptorSet aimImpactSet_ = VK_NULL_HANDLE;
+    std::optional<Draw> aimImpactDraw_;
+    static constexpr uint32_t kMaxAimImpactTextures = 4;
 
     static constexpr uint32_t kMaxVertices = 0xC000 * 4;
     std::array<VkBuffer, MAX_FRAMES_IN_FLIGHT> vertexBuffer_{};

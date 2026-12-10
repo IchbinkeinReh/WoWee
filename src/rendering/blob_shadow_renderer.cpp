@@ -29,6 +29,7 @@ bool BlobShadowRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFra
     if (!ctx || !assets) return false;
     if (vkCtx_) return true;
     vkCtx_ = ctx;
+    assets_ = assets;
     perFrameLayout_ = perFrameLayout;
     VkDevice device = vkCtx_->getDevice();
 
@@ -56,9 +57,9 @@ bool BlobShadowRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFra
     textureLayout_ = createDescriptorSetLayout(device, {sampler});
     VkDescriptorPoolSize size{};
     size.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    size.descriptorCount = 4;
+    size.descriptorCount = 4 + kMaxAimImpactTextures;
     VkDescriptorPoolCreateInfo pool{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pool.maxSets = 4;
+    pool.maxSets = 4 + kMaxAimImpactTextures;
     pool.poolSizeCount = 1;
     pool.pPoolSizes = &size;
     if (!textureLayout_ || vkCreateDescriptorPool(device, &pool, nullptr, &descriptorPool_) != VK_SUCCESS) {
@@ -178,6 +179,12 @@ void BlobShadowRenderer::shutdown() {
     }
     destroy(device, spellTargetPipeline_);
     spellTargetDraw_.reset();
+    for (auto& [path, t] : aimImpactTextures_) {
+        if (t) t->texture.destroy(device, allocator);
+    }
+    aimImpactTextures_.clear();
+    aimImpactSet_ = VK_NULL_HANDLE;
+    aimImpactDraw_.reset();
     destroy(device, spellTargetLiquidPipeline_);
     liquidBuiltFor_ = VK_NULL_HANDLE;
     spellTargetLiquidDraw_.reset();
@@ -383,6 +390,7 @@ void BlobShadowRenderer::prepare(uint32_t frameIndex, const std::vector<blob_sha
     moveMarkerDraw_.reset();
     spellTargetDraw_.reset();
     spellTargetLiquidDraw_.reset();
+    aimImpactDraw_.reset();
     written_ = 0;
     frame_ = frameIndex % MAX_FRAMES_IN_FLIGHT;
     if (!vkCtx_ || !pipeline_) return;
@@ -479,6 +487,74 @@ void BlobShadowRenderer::prepareSpellTarget(const std::optional<blob_shadow::Pro
     spellTargetLiquidDraw_ = liquid;
     spellTargetDraw_->vertexCount = liquidFrom;
     if (liquidFrom == 0) spellTargetDraw_.reset();
+}
+
+void BlobShadowRenderer::prepareAimImpact(const std::optional<blob_shadow::Projection>& projection,
+                                          const std::string& rawTexture, float alpha, const glm::mat4& viewProj,
+                                          const TerrainManager* terrain, const WMORenderer* wmo,
+                                          const M2Renderer* m2) {
+    aimImpactDraw_.reset();
+    aimImpactSet_ = VK_NULL_HANDLE;
+    if (!projection || !vkCtx_ || !spellTargetPipeline_ || !assets_ || !(alpha > 0.0f)) return;
+    // Some rows' names end in a space.
+    std::string texture = rawTexture;
+    while (!texture.empty() && (texture.back() == ' ' || texture.back() == '\t')) texture.pop_back();
+    if (texture.empty()) return;
+    auto it = aimImpactTextures_.find(texture);
+    if (it == aimImpactTextures_.end()) {
+        auto loaded = std::make_unique<AimImpactTexture>();
+        if (aimImpactTextures_.size() < kMaxAimImpactTextures) {
+            VkDevice device = vkCtx_->getDevice();
+            pipeline::BLPImage art = assets_->loadTexture(texture);
+            if (art.isValid() && loaded->texture.upload(*vkCtx_, art.data.data(), art.width, art.height,
+                                                        VK_FORMAT_R8G8B8A8_UNORM, true)) {
+                loaded->texture.createSampler(device, VK_FILTER_LINEAR, VK_FILTER_LINEAR,
+                                              VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+                VkDescriptorSetAllocateInfo alloc{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+                alloc.descriptorPool = descriptorPool_;
+                alloc.descriptorSetCount = 1;
+                alloc.pSetLayouts = &textureLayout_;
+                if (loaded->texture.isValid() &&
+                    vkAllocateDescriptorSets(device, &alloc, &loaded->set) == VK_SUCCESS) {
+                    VkDescriptorImageInfo imageInfo = loaded->texture.descriptorInfo();
+                    VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                    write.dstSet = loaded->set;
+                    write.dstBinding = 0;
+                    write.descriptorCount = 1;
+                    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                    write.pImageInfo = &imageInfo;
+                    vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+                } else {
+                    loaded->set = VK_NULL_HANDLE;
+                }
+            }
+            if (loaded->set == VK_NULL_HANDLE) LOG_WARNING("BlobShadowRenderer: ", texture, " unavailable");
+        }
+        it = aimImpactTextures_.emplace(texture, std::move(loaded)).first;
+    }
+    if (!it->second || it->second->set == VK_NULL_HANDLE) return;
+    auto* dst = static_cast<glm::vec3*>(vertexMapped_[frame_]);
+    if (!dst) return;
+    Frustum frustum;
+    frustum.extractFromMatrix(viewProj);
+    if (!frustum.intersectsAABB(projection->boxMin, projection->boxMax)) return;
+    aimImpactDraw_ = gather(*projection, terrain, wmo, m2, dst);
+    if (!aimImpactDraw_) return;
+    aimImpactDraw_->push.params = glm::vec4(alpha, 0.0f, 0.0f, 0.0f);
+    aimImpactSet_ = it->second->set;
+}
+
+void BlobShadowRenderer::renderAimImpact(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
+    if (!aimImpactDraw_ || aimImpactSet_ == VK_NULL_HANDLE || !spellTargetPipeline_ || !vertexBuffer_[frame_])
+        return;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, spellTargetPipeline_);
+    const VkDescriptorSet sets[2] = {perFrameSet, aimImpactSet_};
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 0, 2, sets, 0, nullptr);
+    VkDeviceSize offset = 0;
+    vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer_[frame_], &offset);
+    vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                       sizeof(Push), &aimImpactDraw_->push);
+    vkCmdDraw(cmd, aimImpactDraw_->vertexCount, 1, aimImpactDraw_->firstVertex, 0);
 }
 
 void BlobShadowRenderer::drawSpellTarget(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, VkPipeline pipeline,
