@@ -193,3 +193,11 @@ TEST_CASE("Twinkle: under a percent below 1 a particle shows only while its valu
     REQUIRE(twinkleIndex(127, 5.0f, 0.21f) == 0u);
     REQUIRE(twinkleMeanArea(0.5f, 1.0f, 1.0f) == Approx(0.5f));
 }
+
+TEST_CASE("Particle sphere: straight up only under the file's flag 0x100 (0x00832ea0)") {
+    // Hellfire's ring, HellFire_Impact_Caster_Base: file flags 0x28009 -
+    // 0x8000 set, 0x100 not - flies out across the ground (T671).
+    REQUIRE_FALSE(sphereStraightUp(0x28009u));
+    REQUIRE(sphereStraightUp(0x100u));
+    REQUIRE(sphereStraightUp(0x8109u));
+}

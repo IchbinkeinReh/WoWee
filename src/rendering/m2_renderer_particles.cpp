@@ -180,7 +180,8 @@ void M2Renderer::emitParticles(M2Instance& inst, const M2ModelGPU& gpu, float dt
                 // Sphere (0x00981950): on a shell between the area's length
                 // and width, at an elevation of -1..1 times the vertical
                 // range and an azimuth of -1..1 times the horizontal range;
-                // out from the centre, straight up under flag 0x8000, or away
+                // out from the centre, straight up under the file's flag 0x100
+                // (m2_particle::sphereStraightUp), or away
                 // from zSource.
                 const float areaLength = track(em.emissionAreaLength);
                 const float areaWidth = track(em.emissionAreaWidth);
@@ -193,7 +194,7 @@ void M2Renderer::emitParticles(M2Instance& inst, const M2ModelGPU& gpu, float dt
                 offset = out * radius;
                 if (zSource != 0.0f) {
                     dir = m2_particle::sphereZSourceDirection(offset, zSource);
-                } else if (em.flags & 0x8000) {
+                } else if (m2_particle::sphereStraightUp(em.flags)) {
                     dir = glm::vec3(0.0f, 0.0f, 1.0f);
                 } else {
                     dir = out;
@@ -326,7 +327,7 @@ std::optional<M2Renderer::ParticleMeanPath> M2Renderer::particleMeanPath(const M
     const rt_lights::MeanLaunch launch = rt_lights::meanLaunch(
         em.emitterType, track(em.emissionSpeed), track(em.verticalRange), track(em.horizontalRange),
         track(em.emissionAreaLength), track(em.emissionAreaWidth), m2_particle::zSourceValue(track(em.zSource)),
-        (em.flags & 0x8000) != 0);
+        em.emitterType == 2 && m2_particle::sphereStraightUp(em.flags));
     glm::mat4 toWorld = inst.modelMatrix;
     if (em.bone < inst.boneMatrices.size()) toWorld = toWorld * inst.boneMatrices[em.bone];
     path.toWorld = toWorld;

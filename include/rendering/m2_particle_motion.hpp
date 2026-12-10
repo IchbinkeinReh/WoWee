@@ -59,6 +59,17 @@ inline glm::vec3 emitterToBone(const glm::vec3& v) {
     return glm::vec3(-v.y, v.x, v.z);
 }
 
+/// Whether a sphere emitter sends its particles straight up instead of out
+/// from the centre: the emitter's own flag 0x8000 (+0x134, 0x00981950),
+/// which the model loader 0x00832ea0 sets from the file's flag 0x100 - for
+/// sphere emitters only. The file's own 0x8000 is another flag (it clears
+/// the emitter's bit 0x1). Read as the file's 0x8000, Hellfire's ring
+/// (HellFire_Impact_Caster_Base, file flags 0x28009) flew up in a column
+/// round the caster (T671).
+inline bool sphereStraightUp(uint32_t fileFlags) {
+    return (fileFlags & 0x100u) != 0;
+}
+
 /// zSource (+0xbc, file track 0xF0), as its setter 0x00978da0 stores it:
 /// anything under a thousandth is zero, and zero means "not used".
 inline float zSourceValue(float v) {
