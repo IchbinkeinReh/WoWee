@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <optional>
 #include <cstring>
 #include <limits>
@@ -2734,6 +2735,20 @@ void M2Renderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceMa
             shadowPlain_.clear();
             shadowSkinned_.clear();
             const bool animatedModel = model.hasAnimation && !model.disableAnimation;
+            // What the main pass does not draw casts nothing: a batch it skips
+            // (batchOpacity), and one whose colour or texture weight has its
+            // alpha at zero in the instance's frame. A destroyed Ulduar
+            // beacon's collapse (ULDUAR_BUILDING01DFX) ends on Stand, whose
+            // alpha is 0 for every piece, in its bind pose - the whole
+            // tower, unseen, that cast the intact tower's shadow (T672).
+            const bool fadesBatches = std::any_of(model.batches.begin(), model.batches.end(),
+                                                  [](const auto& b) { return b.colorAnimated && b.blendMode < 2; });
+            const auto unseen = [&model](const auto& batch, const M2Instance& inst) {
+                if (batch.batchOpacity < 0.01f) return true;
+                if (!batch.colorAnimated) return false;
+                return batchColorMul(model, batch, inst.currentSequenceIndex, inst.animTime,
+                                     inst.globalSequenceTime).a < 0.004f;
+            };
             const bool canSkin = animatedModel && shadowSkinnedPipeline_ && frameIdx < 2 && megaBoneSet_[frameIdx];
             for (std::size_t k = g; k < groupEnd; ++k) {
                 const auto& instance = instances[casters[k].second];
@@ -2765,6 +2780,7 @@ void M2Renderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceMa
                     }
                     for (const uint32_t idx : shadowSkinned_) {
                         const auto& instance = instances[idx];
+                        if (unseen(batch, instance)) continue;
                         ShadowPush push{
                             .lightSpaceModel = lightSpaceMatrix * instance.drawMatrix(),
                             .flags = glm::ivec4(passFlags.x, passFlags.y,
@@ -2785,7 +2801,9 @@ void M2Renderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceMa
 
             // This model's instances into the buffer once, for all its batches.
             const auto groupSize = static_cast<uint32_t>(shadowPlain_.size());
-            const bool instanced = shadowModels &&
+            // Instances drawn one by one where a batch may be unseen in
+            // some of them (unseen above).
+            const bool instanced = shadowModels && !fadesBatches &&
                                    shadowInstanceCount + groupSize <= kMaxShadowInstances;
             const uint32_t firstShadowSlot = shadowInstanceCount;
             if (instanced) {
@@ -2830,6 +2848,7 @@ void M2Renderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceMa
                         boundLayout, 0, 1, &shadowParams_.set, 0, nullptr);
                 }
 
+                if (batch.batchOpacity < 0.01f) continue;
                 if (instanced) {
                     // The light's matrix alone: the model is the instance's.
                     // flags.w is where this model's instances start.
@@ -2845,6 +2864,7 @@ void M2Renderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceMa
                 }
                 for (const uint32_t idx : shadowPlain_) {
                     const auto& instance = instances[idx];
+                    if (unseen(batch, instance)) continue;
                     ShadowPush push{
                         .lightSpaceModel = lightSpaceMatrix * instance.drawMatrix(),
                         .flags = passFlags};
