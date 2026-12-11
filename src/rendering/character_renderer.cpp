@@ -2777,6 +2777,19 @@ int32_t CharacterRenderer::unitPlaying(uint32_t instanceId) const {
     return instance.currentSequenceIndex >= 0 ? static_cast<int32_t>(instance.currentAnimationId) : -1;
 }
 
+float CharacterRenderer::unitPlayingTime(uint32_t instanceId) const {
+    auto it = instances.find(instanceId);
+    if (it == instances.end()) return -1.0f;
+    const auto& instance = it->second;
+    const int32_t bone = instance.upperBodyBone;
+    if (bone >= 0) {
+        for (const auto& k : instance.keyBoneAnimations) {
+            if (k.keyBoneId == bone && k.sequence >= 0 && !k.returning) return k.time;
+        }
+    }
+    return instance.currentSequenceIndex >= 0 ? instance.animationTime : -1.0f;
+}
+
 int32_t CharacterRenderer::upperBodyBone(CharacterInstance& instance) {
     if (instance.upperBodyBone == -2) {
         const auto& bones = models[instance.modelId].data().bones;
@@ -3231,8 +3244,7 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos, cons
     // Animate everything that can be drawn. The animation radius used to be
     // 120 yards against a 130-yard draw radius, so anything between the two
     // stood frozen in its last pose; the client animates what it shows.
-    const float animUpdateRadius = static_cast<float>(envSizeOrDefault("WOWEE_CHAR_RENDER_RADIUS", 130));
-    const float animUpdateRadiusSq = animUpdateRadius * animUpdateRadius;
+    const float animUpdateRadiusSq = drawRadiusSq();
     // What it shows, and no more: a unit behind the camera keeps its clock
     // running below, but its bones are not posed until it comes into view -
     // in a city of four hundred that was most of the cost of this pass. The
@@ -4559,16 +4571,13 @@ constexpr float kSelfShadowMaxExtent = 15.0f;
 // 4.0 covers Tauren, mounted characters, and most creature models.
 constexpr float kDefaultCharacterCullRadius = 4.0f;
 
-float characterRenderRadiusSq() {
-    // Read once. render() asks on every call, and the doodads' worker calls
-    // it once per blended character - a few hundred times a frame in a city,
-    // where looking the variable up in the environment each time came to
-    // three of the worker's eight milliseconds.
-    static const float renderRadiusSq = [] {
-        const float renderRadius = static_cast<float>(envSizeOrDefault("WOWEE_CHAR_RENDER_RADIUS", 130));
-        return renderRadius * renderRadius;
-    }();
-    return renderRadiusSq;
+/// WOWEE_CHAR_RENDER_RADIUS, or 0 when unset. Read once: render() asks on
+/// every call, and the doodads' worker once per blended character - a few
+/// hundred times a frame in a city, where looking the variable up each time
+/// came to three of the worker's eight milliseconds.
+float characterRenderRadiusOverride() {
+    static const float radius = static_cast<float>(envSizeOrDefault("WOWEE_CHAR_RENDER_RADIUS", 0));
+    return radius;
 }
 
 /// Whether any batch of the model is blended (blend mode 2 and up).
@@ -4582,6 +4591,12 @@ bool modelHasBlendedBatch(const Model& gpuModel) {
 }
 
 } // namespace
+
+float CharacterRenderer::drawRadiusSq() const {
+    const float o = characterRenderRadiusOverride();
+    const float r = o > 0.0f ? o : viewDistance_;
+    return r * r;
+}
 
 bool CharacterRenderer::isDrawCandidate(const CharacterInstance& instance, const glm::vec3& camPos,
                                         const Frustum& frustum, float renderRadiusSq) const {
@@ -4619,7 +4634,7 @@ std::vector<CharacterRenderer::BlendedDraw> CharacterRenderer::planBlended(const
     const glm::vec3 camPos = camera.getPosition();
     Frustum frustum;
     frustum.extractFromMatrix(camera.getViewProjectionMatrix());
-    const float renderRadiusSq = characterRenderRadiusSq();
+    const float renderRadiusSq = drawRadiusSq();
     for (const auto& [id, instance] : instances) {
         if (!isDrawCandidate(instance, camPos, frustum, renderRadiusSq)) continue;
         if (!modelHasBlendedBatch(*instance.cachedModel) &&
@@ -4693,7 +4708,7 @@ void CharacterRenderer::renderPass(VkCommandBuffer cmd, VkDescriptorSet perFrame
     // shadow cascades before it could draw a blended batch.
     const bool zfillDraw = blendedDepth == BlendedDepth::Zfill;
     const bool overZfill = blendedDepth == BlendedDepth::OverZfill;
-    const float renderRadiusSq = characterRenderRadiusSq();
+    const float renderRadiusSq = drawRadiusSq();
     const glm::vec3 camPos = camera.getPosition();
 
     // Extract frustum planes for per-instance visibility testing

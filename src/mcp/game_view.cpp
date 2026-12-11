@@ -440,7 +440,10 @@ json entityJson(ToolContext& context, const game::Entity& entity, bool detail) {
                 if (instance == 0) instance = spawner->getPlayerInstanceId(entity.getGuid());
             }
             if (cr && instance != 0) {
-                if (const int32_t playing = cr->unitPlaying(instance); playing >= 0) out["animation"] = playing;
+                if (const int32_t playing = cr->unitPlaying(instance); playing >= 0) {
+                    out["animation"] = playing;
+                    out["animation_ms"] = static_cast<int>(cr->unitPlayingTime(instance));
+                }
             }
         }
         if (detail) {

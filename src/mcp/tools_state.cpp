@@ -340,7 +340,10 @@ json stateOf(ToolContext& context, const json& args) {
         out["player"]["stand"] = standStateName(gh->getStandState());
         if (auto* cr = renderer ? renderer->getCharacterRenderer() : nullptr) {
             if (const uint32_t instance = renderer->getCharacterInstanceId(); instance != 0) {
-                if (const int32_t playing = cr->unitPlaying(instance); playing >= 0) out["player"]["animation"] = playing;
+                if (const int32_t playing = cr->unitPlaying(instance); playing >= 0) {
+                    out["player"]["animation"] = playing;
+                    out["player"]["animation_ms"] = static_cast<int>(cr->unitPlayingTime(instance));
+                }
             }
         }
     }

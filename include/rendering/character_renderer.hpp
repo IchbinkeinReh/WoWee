@@ -88,6 +88,13 @@ public:
                     VkRenderPass renderPassOverride = VK_NULL_HANDLE,
                     VkSampleCountFlagBits msaaSamples = VK_SAMPLE_COUNT_1_BIT);
     void shutdown();
+    /// How far units are drawn and posed: the world's far clip (T673 - a
+    /// unit whose name shows and that can be targeted is drawn; it was cut
+    /// at 130 yards, its name standing on the floor past that).
+    /// WOWEE_CHAR_RENDER_RADIUS still overrides it.
+    void setViewDistance(float yards) {
+        if (yards > 0.0f) viewDistance_ = yards;
+    }
     void clear();  // Remove all models/instances/textures but keep pipelines/pools
 
     void setAssetManager(pipeline::AssetManager* am) { assetManager = am; }
@@ -151,6 +158,9 @@ public:
     /// 0x00717260: what the unit plays - its upper body's own animation,
     /// else its body's; -1 for nothing.
     [[nodiscard]] int32_t unitPlaying(uint32_t instanceId) const;
+    /// How far into what unitPlaying() names it is, in milliseconds; -1 for
+    /// nothing (for the MCP state: whether an animation is moving or held).
+    [[nodiscard]] float unitPlayingTime(uint32_t instanceId) const;
     /// A spell visual kit played on the unit: its animation, as 0x0073b140
     /// plays it (kit_animation::onKitPlayed).
     void playKitAnimation(uint32_t instanceId, const kit_animation::KitPlay& kit);
@@ -681,6 +691,8 @@ public:
     [[nodiscard]] RtStats rtStats() const { return rtStats_; }
 
 private:
+    float viewDistance_ = 1200.0f;
+    [[nodiscard]] float drawRadiusSq() const;
     std::unordered_map<std::string, pipeline::BLPImage>* predecodedBLPCache_ = nullptr;
     /// What a model id with no model reads (models[] made one up).
     static const pipeline::M2Model& emptyM2Model();

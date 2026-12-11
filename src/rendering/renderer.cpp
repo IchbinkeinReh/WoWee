@@ -6582,6 +6582,7 @@ void Renderer::applyFarClip(uint32_t mapId) {
     if (terrainRenderer) terrainRenderer->setViewDistance(farClip_);
     if (wmoRenderer) wmoRenderer->setViewDistance(farClip_);
     if (m2Renderer) m2Renderer->setViewDistance(farClip_);
+    if (characterRenderer) characterRenderer->setViewDistance(farClip_);
     if (terrainManager) {
         terrainManager->setLoadReach(getTerrainLoadReach());
         terrainManager->setUnloadReach(getTerrainUnloadReach());
