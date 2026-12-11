@@ -4808,6 +4808,21 @@ void MovementHandler::endFallForServerMove(uint64_t guid, bool hasPath) {
             endFall(movementInfo, endFallTimer());
         }
         if (owner_.fallEndsCallbackRef()) owner_.fallEndsCallbackRef()();
+        // The rest of 0x006e9980: the pending bits, ASCENDING / DESCENDING
+        // and SPLINE_ELEVATION off (& 0xfb303fff), its turn, pitch and strafe
+        // stopped, then 0x0098bd10(0) - forward, backward and PENDING_STOP -
+        // and both falls. The server's move takes it from where it was
+        // going: a player that boards a vehicle as it runs to it sits in its
+        // seat, not running there (T679).
+        constexpr uint32_t kStopped =
+            static_cast<uint32_t>(MovementFlags::FORWARD) | static_cast<uint32_t>(MovementFlags::BACKWARD) |
+            static_cast<uint32_t>(MovementFlags::STRAFE_LEFT) | static_cast<uint32_t>(MovementFlags::STRAFE_RIGHT) |
+            static_cast<uint32_t>(MovementFlags::TURN_LEFT) | static_cast<uint32_t>(MovementFlags::TURN_RIGHT) |
+            static_cast<uint32_t>(MovementFlags::PITCH_UP) | static_cast<uint32_t>(MovementFlags::PITCH_DOWN) |
+            0x4000u | static_cast<uint32_t>(MovementFlags::FALLING) |
+            static_cast<uint32_t>(MovementFlags::FALLINGFAR);
+        movementInfo.flags &= 0xfb303fffu & ~kStopped;
+        pitchingToTarget_ = false;
     }
 }
 

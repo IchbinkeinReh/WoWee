@@ -6138,10 +6138,10 @@ rendering::upper_body::Unit Application::playerAnimationState(const game::Unit& 
     // Its own movement flags, the ones it sends (+0x7cc). In the air as
     // 0x00723350 has it: falling with a jump's vertical speed, or falling
     // far - which a drop off a ledge is here once it has lasted as long as a
-    // fall the landing is told of. Its own while a unit it possesses moves
-    // in its stead: the keys move that one, not the player.
-    const auto& movement =
-        gameHandler->moverPossessed() ? gameHandler->playerMovementInfo() : gameHandler->getMovementInfo();
+    // fall the landing is told of. Its own while another unit is the mover
+    // - one it possesses, or the vehicle it drives from its seat: the keys
+    // move that one, not the player, whose own say it stands (T679).
+    const auto& movement = gameHandler->playerMovementInfo();
     u.moveFlags = movement.flags;
     const bool launched = (u.moveFlags & ub::kMoveFalling) != 0 && movement.jumpVelocity != 0.0f;
     if (playerFallsFar()) u.moveFlags |= ub::kMoveFalling | kMoveFallingFar;
@@ -6376,8 +6376,7 @@ void Application::animatePlayerMovement(game::Opcode op, uint32_t flagsBefore, b
     if (mounted && ac->isTaxiFlight()) return;
     // The state the event leaves it in, and the speed its flags move it at
     // (CMovement::GetCurrentSpeed).
-    const uint32_t flags = (gameHandler->moverPossessed() ? gameHandler->playerMovementInfo()
-                                                          : gameHandler->getMovementInfo()).flags;
+    const uint32_t flags = gameHandler->playerMovementInfo().flags;
     game::MovementSpeeds speeds;
     speeds.walk = gameHandler->getServerWalkSpeed();
     speeds.run = gameHandler->getServerRunSpeed();
