@@ -2174,6 +2174,25 @@ namespace {
 // A destroyed Ulduar storm beacon's collapse (ULDUAR_BUILDING01DFX) ends on
 // Stand, every piece's alpha 0, its bones in the bind pose - the whole intact
 // tower, unseen, that went on shadowing the ground as the tower (T672).
+// One batch unseen in the instance's frame: colour-animated and at alpha
+// zero (the main pass draws it so).
+bool rtBatchUnseen(const M2ModelGPU& model, const M2Instance& inst, uint16_t index) {
+    if (index >= model.batches.size()) return false;
+    const auto& batch = model.batches[index];
+    if (!batch.colorAnimated) return false;
+    return m2_internal::batchColorMul(model, batch, inst.currentSequenceIndex, inst.animTime, inst.globalSequenceTime)
+               .a < 0.004f;
+}
+
+// Whether any traced batch can fade out by its colour alpha.
+bool rtFades(const M2ModelGPU& model) {
+    for (const auto& batch : model.batches) {
+        if (batch.blendMode >= 2 || batch.batchOpacity < 0.01f || batch.starLayer) continue;
+        if (batch.colorAnimated) return true;
+    }
+    return false;
+}
+
 bool rtUnseenWhole(const M2ModelGPU& model, const M2Instance& inst) {
     bool any = false;
     for (const auto& batch : model.batches) {
@@ -2508,7 +2527,10 @@ void M2Renderer::registerRtModel(M2ModelGPU& gpuModel, const pipeline::M2Model& 
     }
     src.uvs.assign(model.vertices.size(), glm::vec2(0.0f));
     for (size_t i = 0; i < model.vertices.size(); ++i) src.uvs[i] = model.vertices[i].texCoords[0];
+    // Each traced triangle's batch, for the pieces' (RtPiece::batches).
+    std::vector<uint16_t> triBatch;
     for (const auto& batch : gpuModel.batches) {
+        const auto batchIndex = static_cast<uint16_t>(&batch - gpuModel.batches.data());
         // See-through: blended, or not shown at all.
         if (batch.blendMode >= 2 || batch.batchOpacity < 0.01f || batch.starLayer) {
             continue;
@@ -2573,6 +2595,7 @@ void M2Renderer::registerRtModel(M2ModelGPU& gpuModel, const pipeline::M2Model& 
             src.indices.push_back(model.indices[i + 1]);
             src.indices.push_back(model.indices[i + 2]);
             src.surfaces.push_back(surface);
+            triBatch.push_back(batchIndex);
             src.oneSided.push_back(oneSided);
             src.masks.push_back(mask);
             src.details.push_back(detail);
@@ -2672,8 +2695,13 @@ void M2Renderer::registerRtModel(M2ModelGPU& gpuModel, const pipeline::M2Model& 
         for (uint32_t t : part.triangles) {
             for (int c = 0; c < 3; ++c) remap[src.indices[t * 3 + c]] = RtScene::kInvalid;
         }
+        std::vector<uint16_t> batches;
+        for (uint32_t t : part.triangles) {
+            if (t < triBatch.size() && std::find(batches.begin(), batches.end(), triBatch[t]) == batches.end())
+                batches.push_back(triBatch[t]);
+        }
         const uint32_t mesh = rtScene_->addMesh(std::move(piece));
-        if (mesh != RtScene::kInvalid) gpuModel.rtPieces.push_back({part.bone, mesh});
+        if (mesh != RtScene::kInvalid) gpuModel.rtPieces.push_back({part.bone, mesh, std::move(batches)});
     }
     if (!still.indices.empty()) {
         gpuModel.rtMesh = rtScene_->addMesh(std::move(still));
@@ -3018,6 +3046,7 @@ void M2Renderer::syncRtScene() {
     // farther are not kept up to date anyway unless they are in view.
     WOWEE_PROFILE_SCOPE("rt: animated doodads", Cpu);
     constexpr float kAnimatedCastRadius = 60.0f;
+    constexpr float kFadingCastRadius = 250.0f;
     constexpr uint32_t kMaxAnimatedPieces = 3000;
     // A fixture farther out - a brazier, a lamp post: a model carrying its own
     // light - still stands in the scene, its pieces where its pose last put
@@ -3040,8 +3069,12 @@ void M2Renderer::syncRtScene() {
         if (unseen && inst.rtInstance != RtScene::kInvalid) markRtUnsettled(inst);
         const bool placeable =
             model && !model->rtPieces.empty() && inst.fade >= 1.0f && !inst.rtMoved && !unseen;
+        // A model whose pieces fade - a destroyed building's collapse - is
+        // traced as it falls from farther: its own shadow is the event, and
+        // a siege engine watches it from catapult range (T672).
+        const float castRadius = model && rtFades(*model) ? kFadingCastRadius : kAnimatedCastRadius;
         const bool wanted = placeable && !inst.boneMatrices.empty() &&
-                            glm::dot(d, d) < kAnimatedCastRadius * kAnimatedCastRadius &&
+                            glm::dot(d, d) < castRadius * castRadius &&
                             rtAnimatedPieces_ + model->rtPieces.size() <= kMaxAnimatedPieces;
         if (!wanted && placeable && model->rtFixture &&
             farFixturePieces + model->rtPieces.size() <= kMaxFarFixturePieces) {
@@ -3064,10 +3097,21 @@ void M2Renderer::syncRtScene() {
             continue;
         }
         inst.rtPieceInstances.resize(model->rtPieces.size(), RtScene::kInvalid);
+        const bool fades = rtFades(*model);
         for (size_t i = 0; i < model->rtPieces.size(); ++i) {
             const auto& piece = model->rtPieces[i];
-            const glm::mat4 m = rtSteadyCarried(*model, inst, piece.bone);
             uint32_t& id = inst.rtPieceInstances[i];
+            // A piece whose every batch is at alpha zero this frame is not
+            // drawn, and casts nothing (T672: the collapse's pieces fading
+            // as they fall).
+            if (fades && !piece.batches.empty() &&
+                std::all_of(piece.batches.begin(), piece.batches.end(),
+                            [&](uint16_t b) { return rtBatchUnseen(*model, inst, b); })) {
+                if (id != RtScene::kInvalid && ownsRtSlot(id, piece.mesh, inst.id)) dropRtSlot(id);
+                id = RtScene::kInvalid;
+                continue;
+            }
+            const glm::mat4 m = rtSteadyCarried(*model, inst, piece.bone);
             if (id != RtScene::kInvalid && ownsRtSlot(id, piece.mesh, inst.id)) {
                 rtScene_->setInstanceTransform(id, m);
             } else {

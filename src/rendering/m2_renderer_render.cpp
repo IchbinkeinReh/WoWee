@@ -2756,7 +2756,12 @@ void M2Renderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceMa
                     const bool posed = !instance.boneMatrices.empty() && instance.megaBoneOffset != 0 &&
                                        instance.posedStep == boneStepCount_;
                     const glm::vec3 d = instance.position - cachedCamPos_;
-                    if (posed && (model.isSkyBird || glm::dot(d, d) < kShadowPoseRadius * kShadowPoseRadius)) {
+                    // A model whose pieces fade (a destroyed building's
+                    // collapse) casts as it falls at any distance it is
+                    // posed: past the radius the bind pose - the whole
+                    // building - cast while its pieces dropped (T672).
+                    if (posed && (model.isSkyBird || fadesBatches ||
+                                  glm::dot(d, d) < kShadowPoseRadius * kShadowPoseRadius)) {
                         shadowSkinned_.push_back(casters[k].second);
                         continue;
                     }

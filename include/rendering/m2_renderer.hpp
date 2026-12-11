@@ -249,6 +249,10 @@ struct M2ModelGPU {
     struct RtPiece {
         uint32_t bone = 0;
         uint32_t mesh = ~0u;
+        /// The batches its triangles come from (indices into batches): the
+        /// piece is out of the traced scene while all of them are unseen
+        /// by their colour alpha (a collapse's falling pieces fading, T672).
+        std::vector<uint16_t> batches;
     };
     std::vector<RtPiece> rtPieces;
     /// A skinned model - cloth, a banner, whose vertices hang on more than
