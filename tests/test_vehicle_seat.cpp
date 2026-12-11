@@ -169,3 +169,22 @@ TEST_CASE("a seated passenger's upper body is SpineLow, else the head (0x0073e84
     CHECK(vs::upperKeyBone(false, true) == 6);
     CHECK(vs::upperKeyBone(false, false) == vs::kNoUpperBody);
 }
+
+TEST_CASE("a passenger of a vehicle with no model hangs through that vehicle's seat (T677)", "[vehicle]") {
+    // The Salvaged Demolisher's mechanic seat: an InvisibleStalker in the
+    // demolisher's seat, its passenger in its own seat - both hung on the
+    // demolisher's attachment, one after the other.
+    auto carrier = std::make_shared<vs::PassengerPose>();
+    carrier->seatOffset = glm::vec3(0.0f, 0.0f, 1.0f);
+    vs::PassengerPose pose;
+    pose.seatOffset = glm::vec3(1.0f, 0.0f, 0.0f);
+    pose.carrier = carrier;
+    // The demolisher's attachment at (5, 0, 3), its model at 0.75.
+    glm::mat4 frame = glm::translate(glm::mat4(1.0f), glm::vec3(5.0f, 0.0f, 3.0f));
+    frame = glm::scale(frame, glm::vec3(0.75f));
+    const glm::mat4 world = vs::passengerWorld(frame, pose);
+    // The carrier's offset by the vehicle's size, then the passenger's at the
+    // carrier's own (1).
+    CHECK(near(glm::vec3(world[3]), glm::vec3(6.0f, 0.0f, 3.75f)));
+    CHECK(glm::length(glm::vec3(world[0])) == Catch::Approx(1.0f));
+}

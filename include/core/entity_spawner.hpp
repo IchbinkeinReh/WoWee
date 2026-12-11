@@ -18,6 +18,7 @@
 #include "game/vehicle.hpp"
 #include "game/vehicle_camera.hpp"
 #include "game/vehicle_transition.hpp"
+#include "rendering/vehicle_seat.hpp"
 #include <memory>
 #include <string>
 #include <utility>
@@ -543,6 +544,11 @@ public:
     /// The size a unit's model is drawn at (0x0071c0e0 while it rides
     /// nothing): what its instance was given, 1 for one drawn at 1.
     float unitModelScale(uint64_t guid) const;
+    /// Where a unit with no model drawn here (a helper's, InvisibleStalker)
+    /// sits, in render space, while it rides a seat of a vehicle that is
+    /// drawn: hung on that seat as 12340 hangs its unseen model (T677,
+    /// T678 - a Salvaged Demolisher's mechanic seat). None otherwise.
+    [[nodiscard]] std::optional<glm::vec3> modellessSeatPosition(uint64_t guid) const;
     /// A unit mounted on a display now, or put down for 0 - a mount
     /// transition handing it over (0x007412b0, 0x00740450).
     void mountUnitNow(uint64_t guid, uint32_t displayId, bool localPlayer);
@@ -911,6 +917,15 @@ private:
     void planSeatState(uint64_t guid, SeatedPassenger& p, uint32_t nowMs);
     /// The model a vehicle is drawn by: its mount's while it rides one.
     uint32_t vehicleInstanceFor(uint64_t guid) const;
+    /// A vehicle with no model drawn here riding in a drawn vehicle's
+    /// seat: that vehicle's model, the attachment of the seat, and the
+    /// rider's pose in it - the frame its own passengers hang through.
+    struct CarrierHang {
+        uint32_t outerInstance = 0;
+        int32_t attachment = -1;
+        std::shared_ptr<rendering::vehicle_seat::PassengerPose> pose;
+    };
+    std::optional<CarrierHang> carrierHang(uint64_t vehicleGuid) const;
     /// A unit's place and facing as drawn by its own movement.
     glm::vec3 unitRenderPosition(uint64_t guid) const;
 

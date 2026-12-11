@@ -274,6 +274,39 @@ std::optional<rendering::vehicle_seat::RideAnimation> toRide(const std::optional
 
 }  // namespace
 
+std::optional<EntitySpawner::CarrierHang> EntitySpawner::carrierHang(uint64_t vehicleGuid) const {
+    if (!gameHandler_ || vehicleGuid == 0 || vehicleInstanceFor(vehicleGuid) != 0) return std::nullopt;
+    const auto& roster = gameHandler_->vehicleRoster();
+    const auto ride = roster.passenger(vehicleGuid);
+    const uint32_t outerId = ride ? roster.vehicleId(ride->vehicleGuid) : 0;
+    const game::vehicle::SeatRecord* outerSeat = outerId ? vehicleTables_.seat(outerId, ride->seat) : nullptr;
+    const uint32_t outerInstance = outerSeat ? vehicleInstanceFor(ride->vehicleGuid) : 0;
+    if (outerInstance == 0) return std::nullopt;
+    CarrierHang hang;
+    hang.outerInstance = outerInstance;
+    hang.attachment = rendering::vehicle_seat::seatModelAttachment(outerSeat->attachmentId);
+    hang.pose = std::make_shared<rendering::vehicle_seat::PassengerPose>();
+    hang.pose->facing = ride->facing;
+    hang.pose->seatYaw = outerSeat->passengerYaw;
+    hang.pose->seatPitch = outerSeat->passengerPitch;
+    hang.pose->seatRoll = outerSeat->passengerRoll;
+    hang.pose->seatOffset = outerSeat->attachmentOffset;
+    hang.pose->passengerScale = unitModelScale(vehicleGuid);
+    return hang;
+}
+
+std::optional<glm::vec3> EntitySpawner::modellessSeatPosition(uint64_t guid) const {
+    auto* cr = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+    const auto hang = cr ? carrierHang(guid) : std::nullopt;
+    if (!hang) return std::nullopt;
+    glm::mat4 frame(1.0f);
+    if (hang->attachment < 0 || !cr->getAttachmentTransform(hang->outerInstance,
+                                                            static_cast<uint32_t>(hang->attachment), frame)) {
+        if (!cr->getInstanceFrame(hang->outerInstance, frame)) return std::nullopt;
+    }
+    return glm::vec3(rendering::vehicle_seat::passengerWorld(frame, *hang->pose)[3]);
+}
+
 uint32_t EntitySpawner::vehicleInstanceFor(uint64_t guid) const {
     if (gameHandler_ && guid == gameHandler_->getPlayerGuid() && mountInstanceId_ != 0) return mountInstanceId_;
     if (const uint32_t mount = remotePlayerMountInstance(guid)) return mount;
@@ -1105,9 +1138,23 @@ void EntitySpawner::updateVehiclePassengers() {
     auto seatOn = [&](uint64_t guid, uint32_t instanceId, uint64_t vehicleGuid, uint8_t seatIndex, float facing) {
         const uint32_t vehicleId = roster.vehicleId(vehicleGuid);
         const game::vehicle::SeatRecord* seat = vehicleId ? vehicleTables_.seat(vehicleId, seatIndex) : nullptr;
-        const uint32_t vehicleInstanceId = seat ? vehicleInstanceFor(vehicleGuid) : 0;
+        uint32_t vehicleInstanceId = seat ? vehicleInstanceFor(vehicleGuid) : 0;
+        // A vehicle with no model drawn here (a helper's, skipped at spawn)
+        // riding in another's seat: the passenger hangs through it, on the
+        // seat it rides in (T677 - the Salvaged Demolisher's mechanic seat,
+        // an InvisibleStalker in the demolisher's seat 1).
+        std::shared_ptr<rendering::vehicle_seat::PassengerPose> carrier;
+        int32_t frameAttachment = seat ? rendering::vehicle_seat::seatModelAttachment(seat->attachmentId) : -1;
+        if (seat && vehicleInstanceId == 0) {
+            if (const auto hang = carrierHang(vehicleGuid); hang && hang->outerInstance != instanceId) {
+                carrier = hang->pose;
+                vehicleInstanceId = hang->outerInstance;
+                frameAttachment = hang->attachment;
+            }
+        }
         if (vehicleInstanceId == 0 || vehicleInstanceId == instanceId) return false;
         rendering::vehicle_seat::PassengerPose pose;
+        pose.carrier = carrier;
         pose.facing = facing;
         pose.seatYaw = seat->passengerYaw;
         pose.seatPitch = seat->passengerPitch;
@@ -1118,8 +1165,7 @@ void EntitySpawner::updateVehiclePassengers() {
             pose.passengerAttachment =
                 cr->modelAttachmentPosition(instanceId, static_cast<uint32_t>(seat->passengerAttachmentId));
         }
-        cr->setInstanceSeat(instanceId, vehicleInstanceId,
-                            rendering::vehicle_seat::seatModelAttachment(seat->attachmentId), pose);
+        cr->setInstanceSeat(instanceId, vehicleInstanceId, frameAttachment, pose);
         return true;
     };
 

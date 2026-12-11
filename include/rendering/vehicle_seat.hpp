@@ -7,6 +7,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <optional>
 
 #include <glm/glm.hpp>
@@ -34,6 +35,12 @@ struct PassengerPose {
     /// The passenger model's PassengerAttachmentID (+0x80) attachment, where
     /// the model has it (0x00748400: its position, negated into +0xcc).
     std::optional<glm::vec3> passengerAttachment;
+    /// The vehicle the passenger rides when that vehicle has no model of
+    /// its own drawn here (a helper's, InvisibleStalker - a Salvaged
+    /// Demolisher's mechanic seat): its own pose in the seat of the vehicle
+    /// it rides, through which the passenger hangs. 12340 draws the helper's
+    /// model, unseen, and hangs the passenger on it (0x007490f0 twice).
+    std::shared_ptr<const PassengerPose> carrier;
 };
 
 /// The passenger's matrix in its frame (0x007490f0): turned by its facing
@@ -61,6 +68,13 @@ struct PassengerPose {
 /// vehicle model's own matrix (0x007490f0's other path, which comes to the
 /// same: the seat offset by the vehicle's size, the passenger at its own).
 [[nodiscard]] inline glm::mat4 passengerWorld(const glm::mat4& frame, const PassengerPose& pose) {
+    if (pose.carrier) {
+        // The carrier's matrix is the frame its passenger hangs in - its
+        // seat attachment, which a model with none to give (the helper's
+        // origin, attachment 19 at it) leaves at the model's own.
+        const glm::mat4 carried = passengerWorld(frame, *pose.carrier);
+        return carried * passengerLocal(pose, glm::length(glm::vec3(carried[0])));
+    }
     return frame * passengerLocal(pose, glm::length(glm::vec3(frame[0])));
 }
 
