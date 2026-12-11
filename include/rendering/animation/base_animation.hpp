@@ -57,6 +57,11 @@ struct Pick {
     /// with (0x00714ce0): 0x4 -> 0x2, 0x8 -> 0x4 (neither puts the unit in
     /// it by its tier), 0x10 -> 0x8, 0x100 -> 0x20.
     uint32_t flags = 0;
+    /// kKeep for the cast loop that already plays (0x00724330): it goes on
+    /// from its start where it has ended, not held on its last frame - a
+    /// channel's ChannelKit loop over the CastKit's one play of the same
+    /// animation (Hellfire's ChannelCastOmni, T671).
+    bool repeats = false;
 };
 
 /// What 0x00714dd0 reads of an item in a hand (vtable +300): its class and

@@ -3514,7 +3514,11 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos, cons
                                                                                   .flags = 0x10,
                                                                                   .queuedAttack = inst.queuedAttack});
                             if (!own) inst.standStateSeen = inst.unit.standState;
-                            if (p.anim == base_animation::kKeep) {
+                            if (p.anim == base_animation::kKeep && p.repeats) {
+                                // The cast loop it is: on from its start.
+                                playUnitAnimation(pair.first, inst.currentAnimationId, true, 0,
+                                                  upper_body::Pass::BodyEnded);
+                            } else if (p.anim == base_animation::kKeep) {
                                 inst.animationTime = static_cast<float>(seq.duration);
                             } else {
                                 // Kit Flags 0x4 and 0x8 leave the tier be.

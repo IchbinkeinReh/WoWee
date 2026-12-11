@@ -102,7 +102,7 @@ Pick pick(const anim::AnimationDataTable& data, const ub::Unit& unit, const Play
                                ((k & 0x100) ? 0x20u : 0u);
         const auto anim = static_cast<int32_t>(*unit.castLoopAnim);
         if (anim == playing.shown && playing.shown == playing.body && ((ask.flags & 0x10) == 0 || (k & 0x40) == 0))
-            return Pick{kKeep, true, flags};
+            return Pick{kKeep, true, flags, true};
         return Pick{*unit.castLoopAnim, true, flags};
     };
     if (unit.vehicleCastOnly && casting) return castLoop().value_or(keep());

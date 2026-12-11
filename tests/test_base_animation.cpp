@@ -208,6 +208,10 @@ TEST_CASE("casting: the kit's loop (0x00724330)", "[base_animation]") {
     const ba::Playing body{static_cast<int32_t>(kReadySpellDirected), static_cast<int32_t>(kReadySpellDirected)};
     CHECK(pick(u, body).anim == ba::kKeep);
     CHECK(pick(u, body, {.free = ba::kBodyFree, .flags = 0x10}).anim == ba::kKeep);
+    // Kept, it goes on from its start where it ended - not held on its last
+    // frame (Hellfire's channel after its CastKit's one play, T671).
+    CHECK(pick(u, body, {.free = ba::kBodyFree, .flags = 0x10}).repeats);
+    CHECK_FALSE(pick(ub::Unit{}, body).repeats);
     u.castLoopKitFlags = 0x40;
     CHECK(pick(u, body, {.free = ba::kBodyFree, .flags = 0x10}).anim == kReadySpellDirected);
     // On the upper body: kept there.
