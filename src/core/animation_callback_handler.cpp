@@ -43,6 +43,7 @@ void AnimationCallbackHandler::setupCallbacks() {
         if (instanceId == 0) instanceId = entitySpawner_.getPlayerInstanceId(guid);
         return instanceId;
     });
+    gameHandler_.setModellessSeatResolver([this](uint64_t guid) { return entitySpawner_.modellessSeatPosition(guid); });
     // An animation's length on a unit's model (0x0082ced0): its first
     // variation's sequence, for the NPC dialog emotes' spacing.
     gameHandler_.setUnitAnimationLengthResolver([this](uint64_t guid, uint32_t animId) -> uint32_t {

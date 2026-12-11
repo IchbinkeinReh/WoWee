@@ -2278,6 +2278,14 @@ public:
     uint32_t resolveUnitRenderInstance(uint64_t guid) const {
         return unitRenderInstanceResolver_ ? unitRenderInstanceResolver_(guid) : 0;
     }
+    /// Where a unit with no model drawn here sits while it rides a drawn
+    /// vehicle's seat (a helper's - a Salvaged Demolisher's mechanic seat),
+    /// in the render frame; none otherwise. Wired by AnimationCallbackHandler.
+    using ModellessSeatResolver = std::function<std::optional<glm::vec3>(uint64_t guid)>;
+    void setModellessSeatResolver(ModellessSeatResolver cb) { modellessSeatResolver_ = std::move(cb); }
+    std::optional<glm::vec3> resolveModellessSeat(uint64_t guid) const {
+        return modellessSeatResolver_ ? modellessSeatResolver_(guid) : std::nullopt;
+    }
     /// The length in ms of an animation on a unit's model (0x0082ced0's
     /// sequence), 0 where it has none. Wired by AnimationCallbackHandler.
     using UnitAnimationLengthResolver = std::function<uint32_t(uint64_t guid, uint32_t animId)>;
@@ -8489,6 +8497,7 @@ private:
     NpcDeathCallback npcDeathCallback_;
     NpcDeathCallback unitDiedCallback_;
     UnitRenderInstanceResolver unitRenderInstanceResolver_;
+    ModellessSeatResolver modellessSeatResolver_;
     UnitAnimationLengthResolver unitAnimationLengthResolver_;
     /// Each unit's dialog emotes waiting to play (+0x9fc).
     std::unordered_map<uint64_t, DialogEmoteQueue> dialogEmotes_;

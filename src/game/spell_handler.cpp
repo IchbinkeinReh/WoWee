@@ -1962,6 +1962,14 @@ SpellHandler::AimSolve SpellHandler::solveShot(uint32_t spellId, const missile_t
     rendering::SpellVisualSystem::MissileEnd from;
     from.position = glm::vec3(wire.x, wire.y, wire.z);
     from.renderInstanceId = owner_.resolveUnitRenderInstance(caster);
+    // A caster with no model drawn here riding a seat - the Salvaged
+    // Demolisher's mechanic seat, an InvisibleStalker - is where 12340 draws
+    // its unseen model: on the seat's attachment up on the vehicle, not at
+    // the vehicle's foot it moves with, whence the shot started inside the
+    // hull and the arc's sphere sat in it (T678). Wire and render frames
+    // are the same here.
+    if (from.renderInstanceId == 0)
+        if (const auto seated = owner_.resolveModellessSeat(caster)) from.position = *seated;
     auto* renderer = owner_.services().renderer;
     auto* svs = renderer ? renderer->getSpellVisualSystem() : nullptr;
     const auto origin = svs ? svs->trajectoryOrigin(owner_.getSpellVisualId(spellId), from)
