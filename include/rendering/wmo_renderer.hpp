@@ -200,6 +200,9 @@ public:
     /// continent. Hidden instances are skipped by drawing and by every spatial
     /// query, which is where collision comes from.
     void setInstanceHidden(uint32_t instanceId, bool hidden);
+    /// An instance's world box as it stands (its look's groups, its
+    /// placement); false for none.
+    bool getInstanceWorldBounds(uint32_t instanceId, glm::vec3& outMin, glm::vec3& outMax) const;
     /// The instance's placement, null where there is no such instance.
     [[nodiscard]] std::optional<glm::mat4> getInstanceModelMatrix(uint32_t instanceId) const;
     /// Whether a face of this owner (gatherCollisionFacets) at this place

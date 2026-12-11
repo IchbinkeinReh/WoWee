@@ -117,7 +117,9 @@ ScenePick pickScene(game::GameHandler& gameHandler,
         glm::vec3 hitCenter;
         float hitRadius = 0.0f;
         const bool hasBounds =
-            core::Application::getInstance().getRenderBoundsForGuid(guid, hitCenter, hitRadius);
+            type == game::ObjectType::GAMEOBJECT
+                ? core::Application::getInstance().getGameObjectPickBounds(guid, hitCenter, hitRadius)
+                : core::Application::getInstance().getRenderBoundsForGuid(guid, hitCenter, hitRadius);
         if (!hasBounds) {
             // Match the hover-cursor sizes, so the reticle agrees with the
             // cursor affordance - otherwise NPCs feel hard to click.

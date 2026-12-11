@@ -1991,6 +1991,22 @@ bool EntitySpawner::getRenderBoundsForGuid(uint64_t guid, glm::vec3& outCenter, 
     return characters->getInstanceBounds(instanceId, outCenter, outRadius);
 }
 
+bool EntitySpawner::getGameObjectPickBounds(uint64_t guid, glm::vec3& outCenter, float& outRadius) const {
+    const auto goIt = gameObjectInstances_.find(guid);
+    if (goIt == gameObjectInstances_.end() || !renderer_) return false;
+    if (!goIt->second.isWmo) return getRenderBoundsForGuid(guid, outCenter, outRadius);
+    // A building: the box round its look as it stands. The 2.5-yard sphere at
+    // its foot this used to fall back on let the pointer find a destructible
+    // tower only near the ground (T669); 0x004f9550 asks every object's
+    // model's triangles, and the sphere here only narrows which are asked.
+    const auto* wmo = renderer_->queryWMORenderer();
+    glm::vec3 lo, hi;
+    if (!wmo || !wmo->getInstanceWorldBounds(goIt->second.instanceId, lo, hi)) return false;
+    outCenter = (lo + hi) * 0.5f;
+    outRadius = glm::length(hi - lo) * 0.5f;
+    return true;
+}
+
 bool EntitySpawner::gameObjectDrawsNothing(uint64_t guid) const {
     auto goIt = gameObjectInstances_.find(guid);
     if (goIt == gameObjectInstances_.end() || goIt->second.isWmo || !renderer_) return false;

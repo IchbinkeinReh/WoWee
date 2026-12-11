@@ -213,6 +213,10 @@ public:
 
     // Render bounds/position queries (used by click targeting, etc.)
     bool getRenderBoundsForGuid(uint64_t guid, glm::vec3& outCenter, float& outRadius) const;
+    /// The sphere the pointer's ray is first tried against for a game
+    /// object: its model's whole, a building's included (T669) - the
+    /// triangles decide after (rayHitGameObject).
+    bool getGameObjectPickBounds(uint64_t guid, glm::vec3& outCenter, float& outRadius) const;
     /// A game object whose model is loaded and draws nothing (M2Renderer::
     /// instanceDrawsNothing). False while there is no model yet.
     [[nodiscard]] bool gameObjectDrawsNothing(uint64_t guid) const;

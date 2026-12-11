@@ -194,6 +194,7 @@ public:
 
     // Render bounds lookup (for click targeting / selection) - delegates to EntitySpawner
     bool getRenderBoundsForGuid(uint64_t guid, glm::vec3& outCenter, float& outRadius) const;
+    bool getGameObjectPickBounds(uint64_t guid, glm::vec3& outCenter, float& outRadius) const;
     [[nodiscard]] bool gameObjectDrawsNothing(uint64_t guid) const;
     /// The game object a collision face belongs to, by the face's owner
     /// (collision::Facet::owner) and a place on it; 0 for the world's own.

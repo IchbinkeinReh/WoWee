@@ -1247,6 +1247,14 @@ std::optional<glm::mat4> WMORenderer::getInstanceModelMatrix(uint32_t instanceId
     return instances[idxIt->second].modelMatrix;
 }
 
+bool WMORenderer::getInstanceWorldBounds(uint32_t instanceId, glm::vec3& outMin, glm::vec3& outMax) const {
+    const auto idxIt = instanceIndexById.find(instanceId);
+    if (idxIt == instanceIndexById.end() || idxIt->second >= instances.size()) return false;
+    outMin = instances[idxIt->second].worldBoundsMin;
+    outMax = instances[idxIt->second].worldBoundsMax;
+    return true;
+}
+
 void WMORenderer::setInstanceHidden(uint32_t instanceId, bool hidden) {
     auto idxIt = instanceIndexById.find(instanceId);
     if (idxIt == instanceIndexById.end()) return;
@@ -2281,6 +2289,8 @@ void WMORenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceM
     const float wmoCullRadiusSq = wmoCullRadius * wmoCullRadius;
 
     for (const auto& instance : instances) {
+        // A hidden one (a transport off this map) is not drawn, nor shadowed.
+        if (instance.hidden) continue;
         // Distance cull using world bounding box - WMO origins can be far from
         // their geometry, so point-based culling misses large buildings.
         glm::vec3 closest = glm::clamp(shadowCenter, instance.worldBoundsMin, instance.worldBoundsMax);

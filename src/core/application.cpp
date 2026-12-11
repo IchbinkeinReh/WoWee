@@ -8942,6 +8942,10 @@ bool Application::getRenderBoundsForGuid(uint64_t guid, glm::vec3& outCenter, fl
     return false;
 }
 
+bool Application::getGameObjectPickBounds(uint64_t guid, glm::vec3& outCenter, float& outRadius) const {
+    return entitySpawner_ && entitySpawner_->getGameObjectPickBounds(guid, outCenter, outRadius);
+}
+
 bool Application::gameObjectDrawsNothing(uint64_t guid) const {
     return entitySpawner_ && entitySpawner_->gameObjectDrawsNothing(guid);
 }
