@@ -454,6 +454,23 @@ public:
     /// turns it (0x00604490) - steering, the facing is the camera's own
     /// (0x006023d0 -> 0x005fb260).
     [[nodiscard]] bool isFreeLooking() const { return leftMouseDown || rightMouseDown || steering_; }
+    /// The steered vehicle's aim takes the mouse's up and down instead of the
+    /// camera (game::vehicle::MouseAim::Direct, 0x00756f00 -> 0x006020b0).
+    void setMousePitchesVehicle(bool on) { mousePitchesVehicle_ = on; }
+    /// What the mouse did while steering since the last ask (0x005fba60):
+    /// whether it moved the view, and - pitching a vehicle directly - the
+    /// pitch's step it held back from the camera, down positive, radians.
+    struct SteerLook {
+        bool moved = false;
+        float downStep = 0.0f;
+    };
+    SteerLook takeSteerLook() {
+        const SteerLook s = steerLook_;
+        steerLook_ = {};
+        return s;
+    }
+    /// The camera's pitch in the client's sense (down positive, radians).
+    [[nodiscard]] float clientPitch() const { return -glm::radians(pitch); }
     void setMovementRooted(bool rooted) { movementRooted_ = rooted; }
     [[nodiscard]] bool isMovementRooted() const { return movementRooted_; }
     /// The mover's movement flags2 0x1 and 0x2: no strafing - nor rising or
@@ -848,6 +865,8 @@ private:
     bool mouseButtonDown = false;
     bool leftMouseDown = false;
     bool rightMouseDown = false;
+    bool mousePitchesVehicle_ = false;
+    SteerLook steerLook_;
     /// Takes or gives back the cursor as the buttons' controls are held.
     void updateMouseCapture();
     // Camera rotation only begins once the mouse moves past a small dead-zone while a

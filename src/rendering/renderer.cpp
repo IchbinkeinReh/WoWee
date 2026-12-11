@@ -4165,7 +4165,8 @@ void Renderer::clearSpellTargetCircle() {
 }
 
 bool Renderer::cameraMouseSteering() const {
-    return cameraController && cameraController->isFreeLooking();
+    // 0x005fa110: the input's 0x2000001 - the right button or mouselook.
+    return cameraController && cameraController->isMouseSteering();
 }
 
 void Renderer::setVehicleAimPreview(std::optional<game::vehicle_aim_arc::Preview> preview) {

@@ -1280,6 +1280,9 @@ private:
     /// it shows, which spell's path, that path solved; handed to the
     /// renderer, which draws it (0x006fdfb0).
     void tickAimPreview();
+    /// The steering mouse aims the vehicle moved (T668; 0x005fba60,
+    /// 0x006023d0 -> 0x005fbe70, 0x00756f00).
+    void tickVehicleMouseAim();
     vehicle_aim_arc::Visibility aimPreviewShown_;
     uint32_t aimPreviewRow_ = 0;        ///< the mover's Vehicle.dbc row taken (0x006fe9b0)
     uint64_t aimPreviewMover_ = 0;      ///< DAT_00ca0aa8

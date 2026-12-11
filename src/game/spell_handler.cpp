@@ -2163,6 +2163,33 @@ void SpellHandler::tickAimedRelease() {
     if (missile_trajectory::releaseDue(clientMs(), r.queuedMs, kit, r.animSeen, event)) releaseAimedMissiles();
 }
 
+void SpellHandler::tickVehicleMouseAim() {
+    auto* renderer = owner_.services().renderer;
+    rendering::CameraController* camera = renderer ? renderer->getCameraController() : nullptr;
+    if (!camera) return;
+    const uint64_t mover = owner_.activeMover();
+    const vehicle::VehicleRecord* row = owner_.vehicleRowOf(mover);
+    MovementHandler* movement = owner_.getMovementHandler();
+    // 0x005fa790: the player's own vehicle, alive, not held by its seat.
+    // (Only vehicles here: the player's own pitch keeps its own ways.)
+    vehicle::MouseAim how = vehicle::MouseAim::None;
+    if (row && movement && mover != owner_.getPlayerGuid() && !owner_.heldBySeat(mover)) {
+        const MovementInfo wire = movement->moverWireInfo();
+        how = vehicle::mouseAim(row, wire.flags, wire.flags2);
+    }
+    camera->setMousePitchesVehicle(how == vehicle::MouseAim::Direct);
+    const auto look = camera->takeSteerLook();
+    if (!look.moved || how == vehicle::MouseAim::None) return;
+    const float from = owner_.vehicleAimBasePitch();
+    const float aim = how == vehicle::MouseAim::Direct
+                          ? vehicle::aimAfterMouseStep(row, from, look.downStep)
+                          : vehicle::aimFromCameraPitch(row, camera->clientPitch());
+    // The client sends it on every move of the mouse; here once a frame, and
+    // not where it stays as it is (a turn of the yaw alone).
+    if (std::fabs(aim - from) < 1e-5f) return;
+    owner_.requestVehicleAim(mover, aim);
+}
+
 void SpellHandler::tickAimPreview() {
     namespace va = vehicle_aim_arc;
     auto* renderer = owner_.services().renderer;
@@ -5496,6 +5523,7 @@ void SpellHandler::updateTimers(float dt) {
     tickAimedCast();
     tickAimedRelease();
     // 0x006fda20, each frame after the world's update.
+    tickVehicleMouseAim();
     tickAimPreview();
     // Tick down cast bar
     if (casting_ && castTimeRemaining_ > 0.0f) {

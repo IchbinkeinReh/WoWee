@@ -721,6 +721,7 @@
     "CameraYawOffset": 33,
     "Flags": 1,
     "ID": 0,
+    "MouseLookOffsetPitch": 14,
     "MsslTrgtArcRepeat": 25,
     "MsslTrgtArcSpeed": 24,
     "MsslTrgtArcTexture": 29,

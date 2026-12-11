@@ -69,6 +69,7 @@ void EntitySpawner::loadVehicleTables() {
     const uint32_t vFlags = column(*vehicleLayout, *vehicleDbc, "Flags");
     const uint32_t vPitchMin = column(*vehicleLayout, *vehicleDbc, "PitchMin");
     const uint32_t vPitchMax = column(*vehicleLayout, *vehicleDbc, "PitchMax");
+    const uint32_t vMouseLookPitch = column(*vehicleLayout, *vehicleDbc, "MouseLookOffsetPitch");
     const uint32_t vFadeMin = column(*vehicleLayout, *vehicleDbc, "CameraFadeDistScalarMin");
     const uint32_t vFadeMax = column(*vehicleLayout, *vehicleDbc, "CameraFadeDistScalarMax");
     const uint32_t vCamPitch = column(*vehicleLayout, *vehicleDbc, "CameraPitchOffset");
@@ -106,6 +107,7 @@ void EntitySpawner::loadVehicleTables() {
         rec.flags = u32(*vehicleDbc, row, vFlags, 0);
         rec.pitchMin = f32(*vehicleDbc, row, vPitchMin);
         rec.pitchMax = f32(*vehicleDbc, row, vPitchMax);
+        rec.mouseLookOffsetPitch = f32(*vehicleDbc, row, vMouseLookPitch);
         rec.cameraFadeDistScalarMin = f32(*vehicleDbc, row, vFadeMin);
         rec.cameraFadeDistScalarMax = f32(*vehicleDbc, row, vFadeMax);
         rec.cameraPitchOffset = f32(*vehicleDbc, row, vCamPitch);

@@ -103,6 +103,8 @@ struct VehicleRecord {
     float pitchMin = 0.0f;                       ///< +0x10
     float pitchMax = 0.0f;                       ///< +0x14
     std::array<uint32_t, kSeatCount> seatIds{};  ///< +0x18
+    /// What the camera's pitch is turned by into the aim (0x005fbe70).
+    float mouseLookOffsetPitch = 0.0f;           ///< +0x38
     float cameraFadeDistScalarMin = 0.0f;        ///< +0x3c
     float cameraFadeDistScalarMax = 0.0f;        ///< +0x40
     float cameraPitchOffset = 0.0f;              ///< +0x44
@@ -316,6 +318,57 @@ struct AimLimits {
     if (l.max <= pitch) return l.max;
     return pitch;
 }
+/// Vehicle.dbc Flags that say how the mouse aims a steered vehicle (0x00756f00,
+/// 0x005fa790).
+inline constexpr uint32_t kVehicleFlagMouseAims = 0x40000;
+inline constexpr uint32_t kVehicleFlagAimByCamera = 0x40000000;
+/// Movement flags swimming (0x200000) and flying (0x2000000), and flags2 0x20,
+/// pitching allowed whatever the state.
+inline constexpr uint32_t kMoveSwimmingOrFlying = 0x2200000;
+inline constexpr uint32_t kMove2AlwaysPitch = 0x20;
+
+/// How the mouse, steering (right button or mouselook, 0x005fa110), aims the
+/// vehicle the player moves (T668).
+enum class MouseAim {
+    None,    ///< not at all (0x005fa790 says no)
+    Direct,  ///< the mouse's up and down turn the aim, the camera's pitch kept
+             ///< (0x00756f00: Flags 0x40000 without 0x40000000, neither
+             ///< swimming nor flying; 0x006020b0 hands the pitch's step back
+             ///< and 0x005fba60 takes it off the aim)
+    Camera,  ///< the camera turns as ever and the aim follows its pitch
+             ///< (0x006023d0 -> 0x005fbe70)
+};
+[[nodiscard]] inline MouseAim mouseAim(const VehicleRecord* row, uint32_t moveFlags, uint32_t moveFlags2) {
+    if (!row) return MouseAim::None;
+    const bool swimOrFly = (moveFlags & kMoveSwimmingOrFlying) != 0;
+    // 0x005fa790: a mover that may always pitch, on the ground, aims by the
+    // mouse only where its row has 0x40000.
+    if ((moveFlags2 & kMove2AlwaysPitch) && !swimOrFly && (row->flags & kVehicleFlagMouseAims) == 0) {
+        return MouseAim::None;
+    }
+    if (!swimOrFly && (row->flags & (kVehicleFlagMouseAims | kVehicleFlagAimByCamera)) == kVehicleFlagMouseAims) {
+        return MouseAim::Direct;
+    }
+    return MouseAim::Camera;
+}
+/// The aim the camera's pitch asks for (0x005fbe70): the camera's pitch the
+/// other way, plus the row's MouseLookOffsetPitch - held in the row's limits
+/// after (0x005fb3a0). `cameraPitch` in the client's sense, down positive
+/// (the camera's +0x130 + +0x120 within +-1.5533, 0x006023d0): a Salvaged
+/// Demolisher (offset 0.785, limits 0..1.047) throws at 45 degrees, its
+/// farthest, with the camera level, shorter as it looks down.
+[[nodiscard]] inline float aimFromCameraPitch(const VehicleRecord* row, float cameraPitch) {
+    constexpr float kLimit = 1.5533431f;  // 0x00ad1b4c / 0x00ad1b50
+    if (cameraPitch < -kLimit) cameraPitch = -kLimit;
+    if (cameraPitch > kLimit) cameraPitch = kLimit;
+    return clampAim(row, -cameraPitch + (row ? row->mouseLookOffsetPitch : 0.0f));
+}
+/// The aim after the mouse turned it by `downStep` (the pitch step 0x006020b0
+/// hands back, down positive) from `from` (0x005fba60).
+[[nodiscard]] inline float aimAfterMouseStep(const VehicleRecord* row, float from, float downStep) {
+    return clampAim(row, from - downStep);
+}
+
 /// A pitch as a share of the limits, 0 where they are one (0x005fa910,
 /// 0x005f9e60).
 [[nodiscard]] inline float normalizedAim(const VehicleRecord* row, float pitch) {

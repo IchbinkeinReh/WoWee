@@ -3212,7 +3212,18 @@ void CameraController::processMouseMotion(const SDL_MouseMotionEvent& event) {
     // those names its own axes before asking for the turn.
     const float invertY = invertYaw ? 1.0f : -1.0f;
     // Each axis on its own gain, the picture's ratio inside both.
-    mouseLook(event.xrel * getMouseSensitivity() * invertY, event.yrel * getMousePitchSensitivity(), -invert);
+    float pitchDown = event.yrel * getMousePitchSensitivity();
+    if (isMouseSteering()) {
+        // 0x005fba60: steering, the view's move also aims the vehicle moved
+        // (0x006023d0 -> 0x005fbe70), or - 0x00756f00 - the pitch's step goes
+        // to the aim alone and the camera keeps its pitch (0x006020b0).
+        steerLook_.moved = true;
+        if (mousePitchesVehicle_) {
+            steerLook_.downStep += glm::radians(pitchDown * -invert);
+            pitchDown = 0.0f;
+        }
+    }
+    mouseLook(event.xrel * getMouseSensitivity() * invertY, pitchDown, -invert);
 }
 
 void CameraController::mouseLook(float yawDegrees, float pitchDownDegrees, float sign) {

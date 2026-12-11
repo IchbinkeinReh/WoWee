@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "game/missile_trajectory.hpp"
+#include "game/vehicle.hpp"
 #include "game/vehicle_aim_arc.hpp"
 #include "rendering/spell_target_circle.hpp"
 
@@ -235,4 +236,43 @@ TEST_CASE("the ground texture where the shot lands is turned with the mover", "[
     CHECK(ahead.y == Approx(east.y).margin(1e-5));
     CHECK(uvAt(*turned, place).x == Approx(0.5f));
     CHECK(!stc::projectTurned(place, 0.0f, 0.0f));
+}
+
+TEST_CASE("vehicle aim: the Demolisher's aim follows the camera's pitch (0x005fbe70)", "[vehicle_aim_arc]") {
+    namespace vh = wowee::game::vehicle;
+    vh::VehicleRecord row;
+    row.flags = kDemolisherFlags;  // 0x40000 and 0x40000000, 0x40 limits
+    row.pitchMin = 0.0f;
+    row.pitchMax = 1.047f;
+    row.mouseLookOffsetPitch = 0.785398f;
+    // Flags 0x40000 with 0x40000000: the camera turns, the aim follows.
+    CHECK(vh::mouseAim(&row, 0, 0x20) == vh::MouseAim::Camera);
+    // Camera level: 45 degrees, the farthest throw.
+    CHECK(vh::aimFromCameraPitch(&row, 0.0f) == Approx(0.785398f));
+    // Looking down 30 degrees (client pitch down positive): lower, shorter.
+    CHECK(vh::aimFromCameraPitch(&row, 0.523599f) == Approx(0.261799f));
+    // Looking far down: held at PitchMin; up past the limit: at PitchMax.
+    CHECK(vh::aimFromCameraPitch(&row, 1.2f) == Approx(0.0f));
+    CHECK(vh::aimFromCameraPitch(&row, -0.6f) == Approx(1.047f));
+}
+
+TEST_CASE("vehicle aim: which way the steering mouse aims (0x00756f00, 0x005fa790)", "[vehicle_aim_arc]") {
+    namespace vh = wowee::game::vehicle;
+    vh::VehicleRecord row;
+    // 0x40000 alone: the mouse's up and down go to the aim, not the camera.
+    row.flags = 0x40040u;
+    CHECK(vh::mouseAim(&row, 0, 0) == vh::MouseAim::Direct);
+    // Swimming or flying, the camera's pitch again.
+    CHECK(vh::mouseAim(&row, 0x200000u, 0) == vh::MouseAim::Camera);
+    CHECK(vh::mouseAim(&row, 0x2000000u, 0) == vh::MouseAim::Camera);
+    // Always-pitching on the ground without 0x40000: not by the mouse.
+    row.flags = 0x40u;
+    CHECK(vh::mouseAim(&row, 0, 0x20) == vh::MouseAim::None);
+    CHECK(vh::mouseAim(&row, 0, 0) == vh::MouseAim::Camera);
+    CHECK(vh::mouseAim(nullptr, 0, 0) == vh::MouseAim::None);
+    // A step down of the mouse lowers the aim, held in the limits.
+    row.pitchMin = 0.0f;
+    row.pitchMax = 1.0f;
+    CHECK(vh::aimAfterMouseStep(&row, 0.5f, 0.1f) == Approx(0.4f));
+    CHECK(vh::aimAfterMouseStep(&row, 0.05f, 0.1f) == Approx(0.0f));
 }
