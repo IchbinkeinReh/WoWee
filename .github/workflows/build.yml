@@ -340,9 +340,16 @@ jobs:
     # The longer timeout only while the cache is cold; its kegs are saved
     # either way, so each run goes on from where the last one stopped.
     - name: Install dependencies
+      id: brewinstall
       timeout-minutes: ${{ steps.brewrestore.outputs.cache-matched-key == '' && 150 || 60 }}
       run: |
         set -euo pipefail
+        # The job's build environment is for the game's build, not brew's:
+        # CMAKE_*_COMPILER_LAUNCHER=ccache reached fmt's cmake configure,
+        # where brew's sanitized PATH has no ccache, and it failed (run
+        # 48865234739).
+        unset CMAKE_C_COMPILER_LAUNCHER CMAKE_CXX_COMPILER_LAUNCHER
+        for V in $(env | sed -n 's/^\(CCACHE_[A-Z_]*\)=.*/\1/p'); do unset "$V"; done
         has() { [ -n "$(ls -A "$(brew --cellar "$1")" 2>/dev/null)" ]; }
         NEED=()
         SEEN=" "
@@ -374,6 +381,17 @@ jobs:
           brew install --ignore-dependencies --overwrite "$F"
           echo "::endgroup::"
         done
+
+    - name: Homebrew build logs
+      if: ${{ failure() && steps.brewinstall.outcome == 'failure' }}
+      run: |
+        # The last 60 lines of each build log, for the formula that failed.
+        find "$HOME/Library/Logs/Homebrew" -type f -name '*.log' 2>/dev/null | sort |
+          while IFS= read -r LOG; do
+            echo "::group::${LOG#"$HOME"/Library/Logs/Homebrew/}"
+            tail -n 60 "$LOG"
+            echo "::endgroup::"
+          done
 
     - name: Pack the Homebrew kegs
       if: ${{ !cancelled() && steps.brewkey.outcome == 'success' }}
