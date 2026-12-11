@@ -2167,6 +2167,32 @@ Emission emission(const M2ModelGPU& model, const M2Instance& inst) {
 }
 }  // namespace
 
+namespace {
+// Every batch the traced mesh holds (registerRtModel's: not blended, not
+// hidden, no star layer) has its colour alpha at zero in the instance's frame:
+// the model is not drawn at all, and casts nothing in the traced scene either.
+// A destroyed Ulduar storm beacon's collapse (ULDUAR_BUILDING01DFX) ends on
+// Stand, every piece's alpha 0, its bones in the bind pose - the whole intact
+// tower, unseen, that went on shadowing the ground as the tower (T672).
+bool rtUnseenWhole(const M2ModelGPU& model, const M2Instance& inst) {
+    bool any = false;
+    for (const auto& batch : model.batches) {
+        if (batch.blendMode >= 2 || batch.batchOpacity < 0.01f || batch.starLayer) continue;
+        if (!batch.colorAnimated) return false;
+        any = true;
+    }
+    if (!any) return false;
+    for (const auto& batch : model.batches) {
+        if (batch.blendMode >= 2 || batch.batchOpacity < 0.01f || batch.starLayer) continue;
+        if (m2_internal::batchColorMul(model, batch, inst.currentSequenceIndex, inst.animTime,
+                                       inst.globalSequenceTime)
+                .a >= 0.004f)
+            return false;
+    }
+    return true;
+}
+}  // namespace
+
 void M2Renderer::logRtLightDiag(const glm::vec3& eye, float radius) const {
     for (const M2Instance& inst : instances) {
         const M2ModelGPU* model = inst.cachedModel;
@@ -2922,11 +2948,15 @@ void M2Renderer::syncRtScene() {
             inst.rtSeenAt = inst.position;
         }
         const uint32_t mesh = model ? model->rtMesh : RtScene::kInvalid;
-        const bool wanted = mesh != RtScene::kInvalid && inst.fade >= 1.0f && !inst.rtMoved;
+        // Unseen by its own colour alpha: out, and looked at again each frame
+        // until it shows (rtUnseenWhole).
+        const bool unseen = mesh != RtScene::kInvalid && model->hasAnimation && rtUnseenWhole(*model, inst);
+        const bool wanted = mesh != RtScene::kInvalid && inst.fade >= 1.0f && !inst.rtMoved && !unseen;
         const bool valid = inst.rtInstance != RtScene::kInvalid && ownsRtSlot(inst.rtInstance, mesh, inst.id);
         if (!wanted) {
             if (valid) dropRtSlot(inst.rtInstance);
             inst.rtInstance = RtScene::kInvalid;
+            if (unseen) return false;
             // Fading in: looked at again next frame. No mesh, or a moved
             // fixture: nothing to wait for.
             return !(mesh != RtScene::kInvalid && inst.fade < 1.0f && !inst.rtMoved);
@@ -3003,7 +3033,13 @@ void M2Renderer::syncRtScene() {
         M2Instance& inst = instances[idx];
         const M2ModelGPU* model = modelOf(inst);
         const glm::vec3 d = inst.position - cachedCamPos_;
-        const bool placeable = model && !model->rtPieces.empty() && inst.fade >= 1.0f && !inst.rtMoved;
+        // Unseen by its own colour alpha (rtUnseenWhole): no pieces, and its
+        // still mesh out by syncOne.
+        const bool unseen = model && (!model->rtPieces.empty() || model->rtMesh != RtScene::kInvalid) &&
+                            rtUnseenWhole(*model, inst);
+        if (unseen && inst.rtInstance != RtScene::kInvalid) markRtUnsettled(inst);
+        const bool placeable =
+            model && !model->rtPieces.empty() && inst.fade >= 1.0f && !inst.rtMoved && !unseen;
         const bool wanted = placeable && !inst.boneMatrices.empty() &&
                             glm::dot(d, d) < kAnimatedCastRadius * kAnimatedCastRadius &&
                             rtAnimatedPieces_ + model->rtPieces.size() <= kMaxAnimatedPieces;
@@ -3071,7 +3107,8 @@ void M2Renderer::syncRtSkinned() {
         const glm::vec3 d = inst.position - cachedCamPos_;
         const size_t tris = skin.bind.indices.size() / 3;
         if (inst.fade < 1.0f || inst.rtMoved || inst.boneMatrices.empty() ||
-            glm::dot(d, d) >= kSkinCastRadius * kSkinCastRadius || triangles + tris > kSkinTrianglesPerFrame) {
+            glm::dot(d, d) >= kSkinCastRadius * kSkinCastRadius || triangles + tris > kSkinTrianglesPerFrame ||
+            rtUnseenWhole(*model, inst)) {
             continue;  // let go below
         }
         RtScene::MeshSource src = skin.bind;
