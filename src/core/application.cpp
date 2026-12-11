@@ -3965,11 +3965,11 @@ std::vector<rendering::SpellVisualSystem::CollisionUnit> missileCollisionUnits(
         c.kind.moverMayAttack = hasMover && gameHandler->unitMayAttack(mover, guid);
         const auto& speeds = e.getMovementSpeeds();
         c.maxSpeed = std::max(std::max(speeds.run, speeds.swim), speeds.flight);
-        // 0x00748040 for a passenger, else 0x0074c650(0).
-        if (const auto seat = gameHandler->vehicleRoster().passenger(guid))
-            c.vehicle = seat->vehicleGuid;
-        else
-            c.vehicle = gameHandler->vehicleRoster().rootVehicle(guid, 0, known);
+        // 0x00748040 for a passenger: the root of its vehicle chain, which
+        // 0x0074b160 hands down to every passenger's +0x58 - the player in
+        // a seat accessory rides the vehicle that carries the accessory;
+        // else 0x0074c650(0), the unit where it is a vehicle.
+        c.vehicle = gameHandler->vehicleRoster().rootVehicle(guid, 0, known);
         units.push_back(c);
     };
     if (only) {

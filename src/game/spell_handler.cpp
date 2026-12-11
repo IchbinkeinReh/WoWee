@@ -108,6 +108,19 @@ std::string formatSkillRankUp(const std::string& format, const std::string& skil
 namespace {
 constexpr uint8_t kSpellFailedNotReady = 67;
 
+/// 0x00700880: the unit a caster's missile collision passes over - for a
+/// passenger 0x00748040, the root of its vehicle chain that 0x0074b160
+/// hands down to each passenger's +0x58; else the caster. 0x006fcaa0 then
+/// passes over that unit and whatever's chain has the same root, the player
+/// sitting on a seat accessory too (T678).
+uint64_t missileCollisionCaster(GameHandler& owner, uint64_t caster) {
+    if (!owner.vehicleRoster().passenger(caster)) return caster;
+    const auto& entities = owner.getEntityManager();
+    const uint64_t root = owner.vehicleRoster().rootVehicle(
+        caster, 0, [&entities](uint64_t g) { return entities.getEntity(g) != nullptr; });
+    return root != 0 ? root : caster;
+}
+
 /// 0x006db1c0: the talent master a unit in sight (type mask 8), no further
 /// from the player than its combat reach (+0xf0) plus 4 yards, in 3D.
 bool talentMasterBeside(const EntityManager& em, uint64_t masterGuid, uint64_t playerGuid) {
@@ -413,6 +426,12 @@ bool SpellHandler::resolveUnitPosition(uint64_t guid, glm::vec3& outPos) {
     if (!entity) return false;
     glm::vec3 canonical(entity->getX(), entity->getY(), entity->getZ());
     outPos = core::coords::canonicalToRender(canonical);
+    // A unit with no model drawn here riding a seat - the Salvaged
+    // Demolisher's mechanic seat, an InvisibleStalker - is where 12340 draws
+    // its unseen model, on the seat up on the vehicle: its cast kits and its
+    // missiles start there, not at the vehicle's foot (T678).
+    if (owner_.resolveUnitRenderInstance(guid) == 0)
+        if (const auto seated = owner_.resolveModellessSeat(guid)) outPos = *seated;
     return true;
 }
 
@@ -541,15 +560,13 @@ std::vector<uint64_t> SpellHandler::launchSpellMissiles(const SpellGoData& data,
         trajectoryData.spellMissileId = spellIt->second.spellMissileId;
         // 0x00732ff0's flag 0x200000: a caster the client controls (+0xa30
         // 0x400), or the active mover on no transport. The unit its
-        // collision passes over is the caster or the vehicle it sits in
-        // (0x00700880).
+        // collision passes over is the caster or the root of the vehicle
+        // chain it sits in (0x00700880).
         const MovementHandler* movement = owner_.getMovementHandler();
         trajectoryData.clientControlled =
             (movement && movement->unitHasClientControl(data.casterUnit)) ||
             (data.casterUnit == owner_.activeMover() && owner_.movementInfoRef().transportGuid == 0);
-        trajectoryData.collisionCaster = data.casterUnit;
-        if (const auto seat = owner_.vehicleRoster().passenger(data.casterUnit))
-            trajectoryData.collisionCaster = seat->vehicleGuid;
+        trajectoryData.collisionCaster = missileCollisionCaster(owner_, data.casterUnit);
         trajectory = &trajectoryData;
     }
 
@@ -2134,8 +2151,7 @@ void SpellHandler::launchAimedMissile(uint32_t spellId, uint64_t mover, uint8_t 
     const MovementHandler* movement = owner_.getMovementHandler();
     trajectory.clientControlled = (movement && movement->unitHasClientControl(mover)) ||
                                   owner_.movementInfoRef().transportGuid == 0;
-    trajectory.collisionCaster = mover;
-    if (const auto seat = owner_.vehicleRoster().passenger(mover)) trajectory.collisionCaster = seat->vehicleGuid;
+    trajectory.collisionCaster = missileCollisionCaster(owner_, mover);
     // The cast's own speed where Spell.dbc gives none: the arc times it.
     svs->launchSpellMissile(visualId, speed > 0.0f ? speed : sent.speed, from, to, {to}, &trajectory, spellId, mover,
                             castCount);
