@@ -70,6 +70,33 @@ inline bool sphereStraightUp(uint32_t fileFlags) {
     return (fileFlags & 0x100u) != 0;
 }
 
+/// An emitter with the file's flag 0x8000 does not emit by the second: its
+/// model's update 0x008309c0 leaves the emitter's bit 0x1 off (the loader
+/// 0x00832ea0 clears it) and instead sets 0x40 each time the emitter turns
+/// on - its enabled track on and its emission rate above zero, where it was
+/// not the frame before (+0x86). 0x0097d8c0 then makes, at once, the rate
+/// (plus a roll of its spread, times the density) rounded, and clears 0x40.
+/// Hellfire's HellFire_Impact_Caster_Base (0x28009, rate 0 then 200 from
+/// 67 ms) gives one ring of two hundred per model - a wave each tick - where
+/// a steady 200 a second filled the disc (T671).
+inline bool burstEmitter(uint32_t fileFlags) {
+    return (fileFlags & 0x8000u) != 0;
+}
+
+/// One frame of a burst emitter: `on` whether it is enabled with a rate above
+/// zero, `fired` its +0x86 (kept between frames), `rolledRate` the rate with
+/// its spread and density. Returns how many particles it makes now.
+inline int burstStep(uint8_t& fired, bool on, float rolledRate) {
+    if (!on) {
+        fired = 0;
+        return 0;
+    }
+    if (fired) return 0;
+    fired = 1;
+    const float n = std::nearbyint(rolledRate);  // x87 ROUND, to nearest even
+    return n > 0.0f ? static_cast<int>(n) : 0;
+}
+
 /// zSource (+0xbc, file track 0xF0), as its setter 0x00978da0 stores it:
 /// anything under a thousandth is zero, and zero means "not used".
 inline float zSourceValue(float v) {

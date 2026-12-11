@@ -201,3 +201,20 @@ TEST_CASE("Particle sphere: straight up only under the file's flag 0x100 (0x0083
     REQUIRE(sphereStraightUp(0x100u));
     REQUIRE(sphereStraightUp(0x8109u));
 }
+
+TEST_CASE("an emitter with the file's 0x8000 makes its rate at once as it turns on (0x008309c0)") {
+    using wowee::rendering::m2_particle::burstEmitter;
+    using wowee::rendering::m2_particle::burstStep;
+    REQUIRE(burstEmitter(0x28009u));  // HellFire_Impact_Caster_Base
+    REQUIRE_FALSE(burstEmitter(0x9u));
+    uint8_t fired = 0;
+    // Rate 0 for its first 67 ms: nothing, and still armed.
+    REQUIRE(burstStep(fired, false, 0.0f) == 0);
+    // Then 200: two hundred at once, and nothing in the frames after.
+    REQUIRE(burstStep(fired, true, 200.0f) == 200);
+    REQUIRE(burstStep(fired, true, 200.0f) == 0);
+    REQUIRE(burstStep(fired, true, 200.0f) == 0);
+    // Off again (the next round of its sequence), then on: another ring.
+    REQUIRE(burstStep(fired, false, 0.0f) == 0);
+    REQUIRE(burstStep(fired, true, 2.5f) == 2);  // ROUND to nearest even
+}

@@ -67,6 +67,9 @@ void M2Renderer::emitParticles(M2Instance& inst, const M2ModelGPU& gpu, float dt
     if (fx.emitterAccumulators.size() != gpu.particleEmitters.size()) {
         fx.emitterAccumulators.resize(gpu.particleEmitters.size(), 0.0f);
     }
+    if (fx.emitterBurstFired.size() != gpu.particleEmitters.size()) {
+        fx.emitterBurstFired.assign(gpu.particleEmitters.size(), 0);
+    }
     if (fx.emitterSplineEnd.size() != gpu.particleEmitters.size()) {
         fx.emitterSplineEnd.assign(gpu.particleEmitters.size(), 0.0f);
         fx.emitterSplinePin.assign(gpu.particleEmitters.size(), 0);
@@ -80,16 +83,19 @@ void M2Renderer::emitParticles(M2Instance& inst, const M2ModelGPU& gpu, float dt
     for (size_t ei = 0; ei < gpu.particleEmitters.size(); ei++) {
         const auto& em = gpu.particleEmitters[ei];
         if (!em.enabled) continue;
+        const bool burst = m2_particle::burstEmitter(em.flags);
         // The emitter's own on/off track (client FUN_0082d2f0): while it is
         // off nothing new is emitted, and what is already alive plays out.
         if (m2_track::sampleFloat(em.enabledTrack, inst.currentSequenceIndex, inst.animTime,
                                   inst.globalSequenceTime, gpu.globalSequenceDurations,
                                   1.0f) < 0.5f) {
+            fx.emitterBurstFired[ei] = 0;
             continue;
         }
 
         float rate = interpFloat(em.emissionRate, inst.animTime, inst.globalSequenceTime,
                                  inst.currentSequenceIndex, gpu.globalSequenceDurations);
+        const bool rateOn = rate > 0.0f;
         float life = interpFloat(em.lifespan, inst.animTime, inst.globalSequenceTime,
                                  inst.currentSequenceIndex, gpu.globalSequenceDurations);
         // The emission rate as the client takes it: the track's value plus a
@@ -111,7 +117,13 @@ void M2Renderer::emitParticles(M2Instance& inst, const M2ModelGPU& gpu, float dt
             rate *= m2_particle::emissionDistanceFactor(glm::length(emitterPos - cachedCamPos_));
         }
 
-        if (rate <= 0.0f || life <= 0.0f) {
+        if (burst) {
+            // A burst emitter (0x008309c0): all of it at once as it turns
+            // on, nothing more until it has been off.
+            const int n = m2_particle::burstStep(fx.emitterBurstFired[ei], rateOn, rate);
+            if (n == 0 || life <= 0.0f) continue;
+            fx.emitterAccumulators[ei] = static_cast<float>(n);
+        } else if (rate <= 0.0f || life <= 0.0f) {
             // Diagnostic: a lamp or flame whose emitter never fires produces a
             // fixture that glows but shows no flame. Report each model once so a
             // default-level log says whether emission is the cause.
@@ -131,7 +143,7 @@ void M2Renderer::emitParticles(M2Instance& inst, const M2ModelGPU& gpu, float dt
             continue;
         }
 
-        fx.emitterAccumulators[ei] += rate * dt;
+        if (!burst) fx.emitterAccumulators[ei] += rate * dt;
 
         while (fx.emitterAccumulators[ei] >= 1.0f && fx.particles.size() < MAX_M2_PARTICLES) {
             fx.emitterAccumulators[ei] -= 1.0f;
@@ -305,7 +317,7 @@ void M2Renderer::emitParticles(M2Instance& inst, const M2ModelGPU& gpu, float dt
             }
         }
         // Cap accumulator to avoid bursts after lag
-        if (fx.emitterAccumulators[ei] > 2.0f) {
+        if (burst || fx.emitterAccumulators[ei] > 2.0f) {
             fx.emitterAccumulators[ei] = 0.0f;
         }
     }

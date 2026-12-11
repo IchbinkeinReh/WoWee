@@ -341,6 +341,9 @@ struct M2InstanceEffects {
 
     // Particle emitter state
     std::vector<float> emitterAccumulators;  // fractional particle counter per emitter
+    /// A burst emitter's +0x86: it has made its burst since it turned on
+    /// (m2_particle::burstStep).
+    std::vector<uint8_t> emitterBurstFired;
     /// A spline emitter's end of the curve as last set (+0x23c, 0 at
     /// construction) and whether the next particle is born exactly there
     /// (+0x248): its setter 0x00981cd0 pins one whenever the end moves.
