@@ -5961,11 +5961,13 @@ void Application::applyServerMovementState(float deltaTime) {
         // In a vehicle's seat the player is its place there (0x004f4460), and
         // stands there when it is let go: what the camera's character and the
         // keys had was the place it got on at.
-        if (gameHandler->activeMover() == 0 || gameHandler->activeMover() == gameHandler->getPlayerGuid()) {
-            if (auto* movement = gameHandler->getMovementHandler()) {
-                if (const auto seat = movement->seatPlace(gameHandler->getPlayerGuid()))
-                    renderer->getCharacterPosition() = core::coords::canonicalToRender(*seat);
-            }
+        // So is a driven unit that rides a vehicle itself - the mechanic seat
+        // on the demolisher - wherever its vehicle takes it (T682).
+        if (auto* movement = gameHandler->getMovementHandler()) {
+            const uint64_t mover = gameHandler->activeMover();
+            const uint64_t seated = mover == 0 ? gameHandler->getPlayerGuid() : mover;
+            if (const auto seat = movement->seatPlace(seated))
+                renderer->getCharacterPosition() = core::coords::canonicalToRender(*seat);
         }
         glm::vec3 renderPos = renderer->getCharacterPosition();
 

@@ -1366,6 +1366,22 @@ void MovementHandler::forceClearTaxiAndMovementState() {
 // ============================================================
 
 void MovementHandler::setPosition(float x, float y, float z) {
+    // A mover that is itself a vehicle's passenger - the Salvaged
+    // Demolisher's mechanic seat, which the player controls in the
+    // demolisher's seat 1 - is its place on that vehicle, wherever the keys
+    // or the camera would have it (0x004f4460: a passenger's world place is
+    // its transport's frame and its offset there). Taken from the camera, it
+    // stayed where control was given while the demolisher drove on: its
+    // movement told the server that place, and the player in it got off
+    // there (T682).
+    if (const uint64_t mover = activeMover(); mover != 0 && mover != owner_.getPlayerGuid() &&
+                                              !taxiClientActive_ && !onTaxiFlight_) {
+        if (const auto seat = seatPlace(mover)) {
+            x = seat->x;
+            y = seat->y;
+            z = seat->z;
+        }
+    }
     movementInfo.x = x;
     movementInfo.y = y;
     movementInfo.z = z;
@@ -4555,7 +4571,9 @@ void MovementHandler::carryVehiclePassengers() {
         if (!entity || entity->isActivelyMoving()) continue;
         const auto place = seatPlace(guid);
         if (!place) continue;
-        if (guid == player && moverInfoOwner_ == 0) {
+        // The movement the client keeps goes with it: the player's while it
+        // moves itself, the seat's while that is the mover (T682).
+        if ((guid == player && moverInfoOwner_ == 0) || (guid != player && guid == moverInfoOwner_)) {
             movementInfo.x = place->x;
             movementInfo.y = place->y;
             movementInfo.z = place->z;

@@ -7529,3 +7529,68 @@ TEST_CASE("a passenger's movement says its vehicle (T680)", "[replay][playtest]"
     REQUIRE(after.size() == 2);
     CHECK((read(after[1]).flags & 0x200u) == 0);
 }
+
+// T682: the mover a player controls in a vehicle's seat - the mechanic seat
+// in the Salvaged Demolisher's seat 1 - is where its vehicle has it
+// (0x004f4460), not where control was given; its movement says so, and the
+// player in it is there when it gets off.
+TEST_CASE("a seat the player controls goes with its vehicle (T682)", "[replay][playtest]") {
+    constexpr uint64_t kDemolisher = 0xD1ull, kSeat = 0xD2ull;
+    Session s;
+    s.setConnected(true);
+    spawnPlayer(s);
+    for (uint64_t g : {kDemolisher, kSeat})
+        s.receive(replay::UpdateObject().create(g, wowee::game::ObjectType::UNIT, {{UF::UNIT_FIELD_HEALTH, 100}}));
+    auto& gh = s.handler();
+    const auto demolisher = gh.getEntityManager().getEntity(kDemolisher);
+    const auto seatUnit = gh.getEntityManager().getEntity(kSeat);
+    REQUIRE(demolisher);
+    REQUIRE(seatUnit);
+    demolisher->setPosition(-603.0f, -35.0f, 409.8f, 1.0f);
+    seatUnit->setPosition(-603.0f, -35.0f, 409.8f, 1.0f);
+    auto& roster = gh.vehicleRoster();
+    roster.setTransport(kSeat, kDemolisher, 1, 0.0f);
+    roster.setTransport(Session::kPlayerGuid, kSeat, 0, 0.0f);
+    auto* mh = gh.getMovementHandler();
+    REQUIRE(mh);
+    mh->noteSeatOffset(Session::kPlayerGuid, kSeat, glm::vec3(0.0f));
+    s.receive(replay::UpdateObject().values(Session::kPlayerGuid,
+                                            {{UF::PLAYER_FARSIGHT, static_cast<uint32_t>(kSeat)}}));
+    wowee::network::Packet control(wowee::game::wireOpcode(Opcode::SMSG_CLIENT_CONTROL_UPDATE));
+    control.writePackedGuid(kSeat);
+    control.writeUInt8(1);
+    s.receive(control);
+    REQUIRE(gh.activeMover() == kSeat);
+    // The other player drives the demolisher 60 yards on.
+    demolisher->setPosition(-543.0f, -35.0f, 409.8f, 1.0f);
+    mh->updateAttachedTransportChildren(0.016f);
+    // The camera still has the seat where control was given.
+    gh.setPosition(-603.0f, -35.0f, 409.8f);
+    CHECK(seatUnit->getX() == Catch::Approx(-543.0f));
+    CHECK(gh.getMovementInfo().x == Catch::Approx(-543.0f));
+    // Its movement says where it is.
+    gh.sendMovement(Opcode::MSG_MOVE_SET_FACING);
+    const auto facing = s.sent().of(Opcode::MSG_MOVE_SET_FACING);
+    REQUIRE(facing.size() == 1);
+    auto p = facing[0];
+    p.readPackedGuid();
+    p.readUInt32();
+    p.readUInt16();
+    p.readUInt32();
+    glm::vec3 wire;
+    wire.x = p.readFloat();
+    wire.y = p.readFloat();
+    wire.z = p.readFloat();
+    const glm::vec3 there = wowee::core::coords::canonicalToServer(glm::vec3(-543.0f, -35.0f, 409.8f));
+    CHECK(wire.x == Catch::Approx(there.x));
+    CHECK(wire.y == Catch::Approx(there.y));
+    // The player rides there, and is there as it gets its own control back.
+    mh->updateAttachedTransportChildren(0.016f);
+    s.receive(replay::UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_FARSIGHT, 0u}}));
+    wowee::network::Packet back(wowee::game::wireOpcode(Opcode::SMSG_CLIENT_CONTROL_UPDATE));
+    back.writePackedGuid(Session::kPlayerGuid);
+    back.writeUInt8(1);
+    s.receive(back);
+    REQUIRE(gh.activeMover() == Session::kPlayerGuid);
+    CHECK(gh.getMovementInfo().x == Catch::Approx(-543.0f));
+}
