@@ -2532,7 +2532,17 @@ void SpellHandler::castPetSpell(uint64_t caster, uint32_t spellId, uint64_t targ
             }
         }
         // 0x0080cce0 asks 0x00739650 of the caster (EDI, the vehicle or
-        // pet) before any cast object, held missile or cast kit: the cost
+        // pet) before any cast object, held missile or cast kit: first the
+        // spell's history (0x00809000) - the pet's, where SMSG_SPELL_COOLDOWN
+        // for the vehicle or pet and its global cooldown go - else
+        // SPELL_FAILED_NOT_READY and nothing sent or played: a vehicle's
+        // ability pressed again and again during its cooldown fires no
+        // missile each time (T681).
+        if (historyCooldown(spellId, 0, true).running) {
+            owner_.addUIError(castFailureMessage(owner_, spellId, kSpellFailedNotReady, -1, 0, 0));
+            return;
+        }
+        // Then the cost
         // against its own power (0x008017e0), else SPELL_FAILED_NO_POWER
         // (0x55) and nothing sent or played (T676).
         if (casterEntity->isUnit() && !enoughPower(spellId, static_cast<const Unit&>(*casterEntity))) {
@@ -2827,11 +2837,18 @@ void SpellHandler::castSent(uint32_t spellId, uint64_t caster, uint64_t target) 
         begin.spell = owner_.castVisualSpell(spellId);
         owner_.castVisuals().sent(caster, begin);
     }
-    // Then the global cooldown begins (0x00805d70) - the player's here, the
-    // pet's where its bar sends it (notePetActionCast).
+    // Then the global cooldown begins (0x00805d70) in the cast's history -
+    // the player's for the player, the pet's for the pet or vehicle that
+    // casts it (0x005d3090 redraws the pet bar where the caster is the
+    // pet). A pet action sent by CMSG_PET_ACTION notes its own
+    // (notePetActionCast).
     if (caster == owner_.getPlayerGuid()) {
         noteGlobalCooldown(spellId, caster, playerHistory_);
         playerCooldownsChanged();
+    } else {
+        noteGlobalCooldown(spellId, caster, petHistory_);
+        playerCooldownsChanged();
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("PET_BAR_UPDATE_COOLDOWN", {});
     }
 }
 

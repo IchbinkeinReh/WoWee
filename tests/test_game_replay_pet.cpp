@@ -314,3 +314,48 @@ TEST_CASE("a pet spell's autocast is sent as the state asked (0x005d5e10)", "[re
     s.handler().togglePetSpellAutocast(7799, 1);   // not one the pet may cast by itself
     CHECK(states().size() == 4);
 }
+
+// T681: 0x0080cce0 asks 0x00739650 of the vehicle before anything is sent or
+// played - the spell's history first (0x00809000), the pet's: its cooldown
+// from SMSG_SPELL_COOLDOWN and the global cooldown its own cast began
+// (0x00805d70). A press during either is SPELL_FAILED_NOT_READY, no cast.
+TEST_CASE("a vehicle's ability is not cast again during its cooldown (T681)", "[replay][pet]") {
+    constexpr uint32_t kFeast = 61784;
+    Session s;
+    s.setConnected(true);
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    const uint32_t me = static_cast<uint32_t>(Session::kPlayerGuid);
+    s.receive(UpdateObject().create(kVehicle, ObjectType::UNIT,
+                                    {{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_FLAGS, 0x1008008}}));
+    auto& spell = s.handler().spellNameCacheRef()[kFeast];
+    spell.name = "Feast";
+    spell.implicitTargetsA[0] = 1;
+    spell.startRecoveryCategory = 133;
+    spell.startRecoveryMs = 1500;
+    s.receive(petSpells(kVehicle));
+    s.receive(UpdateObject().values(kVehicle, {{UF::UNIT_FIELD_CHARMEDBY, me}}));
+    s.receive(UpdateObject().values(Session::kPlayerGuid, {{UF::PLAYER_FARSIGHT, static_cast<uint32_t>(kVehicle)}}));
+    auto* spells = s.handler().getSpellHandler();
+    const auto casts = [&] { return s.sent().of(Opcode::CMSG_PET_CAST_SPELL).size(); };
+    spells->castPetSpell(kVehicle, kFeast, 0);
+    REQUIRE(casts() == 1);
+    // Its global cooldown, begun as it went.
+    spells->castPetSpell(kVehicle, kFeast, 0);
+    CHECK(casts() == 1);
+    wowee::core::advanceTestClock(2.0);
+    spells->castPetSpell(kVehicle, kFeast, 0);
+    CHECK(casts() == 2);
+    // The server's cooldown for the vehicle.
+    wowee::core::advanceTestClock(2.0);
+    wowee::network::Packet cd(wowee::game::wireOpcode(Opcode::SMSG_SPELL_COOLDOWN));
+    cd.writeUInt64(kVehicle);
+    cd.writeUInt8(0);
+    cd.writeUInt32(kFeast);
+    cd.writeUInt32(10000);
+    s.receive(cd);
+    for (int press = 0; press < 5; ++press) spells->castPetSpell(kVehicle, kFeast, 0);
+    CHECK(casts() == 2);
+    wowee::core::advanceTestClock(10.5);
+    spells->castPetSpell(kVehicle, kFeast, 0);
+    CHECK(casts() == 3);
+}
