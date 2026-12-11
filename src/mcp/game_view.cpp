@@ -440,6 +440,9 @@ json entityJson(ToolContext& context, const game::Entity& entity, bool detail) {
                 if (instance == 0) instance = spawner->getPlayerInstanceId(entity.getGuid());
             }
             if (cr && instance != 0) {
+                // Where its model is drawn (a seat's or a mount's place).
+                if (glm::vec3 at; detail && cr->getInstancePosition(instance, at))
+                    out["drawn_at"] = vec3Json(core::coords::canonicalToServer(core::coords::renderToCanonical(at)));
                 if (const int32_t playing = cr->unitPlaying(instance); playing >= 0) {
                     out["animation"] = playing;
                     out["animation_ms"] = static_cast<int>(cr->unitPlayingTime(instance));
@@ -481,6 +484,13 @@ json entityJson(ToolContext& context, const game::Entity& entity, bool detail) {
                 }
             }
             out["auras"] = std::move(auras);
+        }
+        // Its Vehicle.dbc row and the seat it rides in.
+        if (detail) {
+            const auto& roster = gh->vehicleRoster();
+            if (const uint32_t id = roster.vehicleId(entity.getGuid())) out["vehicle_id"] = id;
+            if (const auto p = roster.passenger(entity.getGuid()))
+                out["seat"] = {{"vehicle", guidText(p->vehicleGuid)}, {"index", p->seat}};
         }
     } else if (entity.getType() == game::ObjectType::GAMEOBJECT) {
         const auto& g = static_cast<const game::GameObject&>(entity);
