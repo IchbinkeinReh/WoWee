@@ -321,10 +321,10 @@ struct AimLimits {
 /// Vehicle.dbc Flags that say how the mouse aims a steered vehicle (0x00756f00,
 /// 0x005fa790).
 inline constexpr uint32_t kVehicleFlagMouseAims = 0x40000;
-inline constexpr uint32_t kVehicleFlagAimByCamera = 0x40000000;
+inline constexpr uint32_t kVehicleFlagAimByCamera = 1u << 30;  // 0x40000000
 /// Movement flags swimming (0x200000) and flying (0x2000000), and flags2 0x20,
 /// pitching allowed whatever the state.
-inline constexpr uint32_t kMoveSwimmingOrFlying = 0x2200000;
+inline constexpr uint32_t kMoveSwimmingOrFlying = (1u << 21) | (1u << 25);
 inline constexpr uint32_t kMove2AlwaysPitch = 0x20;
 
 /// How the mouse, steering (right button or mouselook, 0x005fa110), aims the
