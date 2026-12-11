@@ -491,6 +491,15 @@ private:
     /// A passenger's offset on `transportGuid` as the wire carries it - the
     /// inverse of how it came in (TransportManager::serverToTransportLocal).
     [[nodiscard]] glm::vec3 transportOffsetToWire(uint64_t transportGuid, const glm::vec3& localOffset) const;
+    /// A vehicle passenger's movement as the wire has it carries its vehicle
+    /// as its transport (0x00987140 writes the block whenever the unit's
+    /// CMovement has one): ONTRANSPORT, the vehicle, its seat, its place in
+    /// the vehicle and its facing there. For the seat a player controls that
+    /// itself rides a vehicle, and for the player sitting in it (T680).
+    void passengerTransportToWire(MovementInfo& wire, uint64_t guid) const;
+    /// Where a passenger sits in its vehicle, as the wire has it: the
+    /// server's move into the seat, else its create block's; none known, 0.
+    [[nodiscard]] glm::vec3 seatWireOffset(uint64_t guid, uint64_t vehicleGuid) const;
     /// A passenger's facing on `transportGuid` as the wire carries it, for a
     /// canonical world yaw (transport_local::localFacing); `kept` where the
     /// transport is not one the manager runs, such as a vehicle.

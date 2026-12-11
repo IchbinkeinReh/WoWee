@@ -1234,6 +1234,9 @@ void MovementHandler::sendMovement(Opcode opcode, std::optional<uint32_t> traile
         wireInfo.transportY = serverTransportPos.y;
         wireInfo.transportZ = serverTransportPos.z;
     }
+    // A vehicle passenger - the seat it controls riding a vehicle, or the
+    // player in a seat - says its vehicle (T680).
+    if (!includeTransportInWire) passengerTransportToWire(wireInfo, mover);
 
     // Build and send movement packet (expansion-specific format)
     auto packet = owner_.getPacketParsers()
@@ -1521,6 +1524,7 @@ network::Packet MovementHandler::buildForceAck(Opcode ackOpcode, uint32_t counte
         wire.transportY = serverTransport.y;
         wire.transportZ = serverTransport.z;
     }
+    passengerTransportToWire(wire, guid);
     if (owner_.getPacketParsers()) {
         owner_.getPacketParsers()->writeMovementPayload(ack, wire);
     } else {
@@ -4533,21 +4537,10 @@ std::optional<glm::vec3> MovementHandler::seatPlace(uint64_t guid) const {
         at = glm::vec3(movementInfo.x, movementInfo.y, movementInfo.z);
         yaw = movementInfo.orientation;
     }
-    glm::vec3 offset(0.0f);
-    if (const auto seat = seatOffsets_.find(guid); seat != seatOffsets_.end() &&
-                                                   seat->second.vehicle == passenger->vehicleGuid) {
-        offset = seat->second.offset;
-    } else if (guid == player) {
-        return std::nullopt;
-    } else if (const auto held = owner_.transportAttachmentsRef().find(guid);
-               held != owner_.transportAttachmentsRef().end() &&
-               held->second.transportGuid == passenger->vehicleGuid) {
-        // The create block's, as it came.
-        offset = held->second.offsetNeedsTransportResolution
-                     ? held->second.localOffset
-                     : transport_local::toWire(false, held->second.localOffset);
-    }
-    return passengerPlace(at, yaw, offset);
+    const auto seat = seatOffsets_.find(guid);
+    const bool moved = seat != seatOffsets_.end() && seat->second.vehicle == passenger->vehicleGuid;
+    if (!moved && guid == player) return std::nullopt;
+    return passengerPlace(at, yaw, seatWireOffset(guid, passenger->vehicleGuid));
 }
 
 void MovementHandler::carryVehiclePassengers() {
@@ -5407,6 +5400,41 @@ float MovementHandler::transportFacingToWire(uint64_t transportGuid, float canon
     return facing ? transport_local::localFacing(*facing, canonicalYaw) : kept;
 }
 
+glm::vec3 MovementHandler::seatWireOffset(uint64_t guid, uint64_t vehicleGuid) const {
+    if (const auto seat = seatOffsets_.find(guid); seat != seatOffsets_.end() && seat->second.vehicle == vehicleGuid)
+        return seat->second.offset;
+    if (const auto held = owner_.transportAttachmentsRef().find(guid);
+        held != owner_.transportAttachmentsRef().end() && held->second.transportGuid == vehicleGuid) {
+        // The create block's, as it came.
+        return held->second.offsetNeedsTransportResolution
+                   ? held->second.localOffset
+                   : transport_local::toWire(false, held->second.localOffset);
+    }
+    return glm::vec3(0.0f);
+}
+
+void MovementHandler::passengerTransportToWire(MovementInfo& wire, uint64_t guid) const {
+    if (wire.hasFlag(MovementFlags::ONTRANSPORT)) return;
+    const auto passenger = owner_.vehicleRoster().passenger(guid);
+    if (!passenger || passenger->vehicleGuid == 0) return;
+    // A transport the manager runs - a ship, a lift - is the player's own
+    // transport state's, written already.
+    if (TransportManager* transports = owner_.getTransportManager();
+        transports && transports->getTransport(passenger->vehicleGuid))
+        return;
+    wire.flags |= static_cast<uint32_t>(MovementFlags::ONTRANSPORT);
+    wire.transportGuid = passenger->vehicleGuid;
+    wire.transportSeat = static_cast<int8_t>(passenger->seat);
+    const glm::vec3 offset = seatWireOffset(guid, passenger->vehicleGuid);
+    wire.transportX = offset.x;
+    wire.transportY = offset.y;
+    wire.transportZ = offset.z;
+    // Its facing in the seat, as the server last put it there.
+    wire.transportO = passenger->facing;
+    wire.transportTime = wire.time;
+    wire.transportTime2 = wire.time;
+}
+
 void MovementHandler::splineFlagToWire(MovementInfo& wire, uint64_t guid) const {
     if (isPreWotlk()) return;
     // 0x006e90e0 masks the stored flags with 0x77fffdff; 0x00987140 then
@@ -5439,6 +5467,7 @@ MovementInfo MovementHandler::moverWireInfo() {
         wire.transportY = t.y;
         wire.transportZ = t.z;
     }
+    passengerTransportToWire(wire, owner);
     return wire;
 }
 

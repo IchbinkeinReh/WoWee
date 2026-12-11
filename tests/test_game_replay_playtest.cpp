@@ -7452,3 +7452,80 @@ TEST_CASE("the gossip text outlives its window, and a missing one shows none", "
     CHECK(s.handler().gossipText() == "Seid gegruesst.");
     s.handler().setAddonEventCallback({});
 }
+
+// T680: a vehicle passenger's movement carries its vehicle (0x00987140 writes
+// the transport block whenever the unit's CMovement has one) - the seat a
+// player controls that itself rides the Salvaged Demolisher, and the player
+// sitting in that seat, however the player came to it.
+TEST_CASE("a passenger's movement says its vehicle (T680)", "[replay][playtest]") {
+    constexpr uint64_t kDemolisher = 0xD1ull, kSeat = 0xD2ull;
+    Session s;
+    s.setConnected(true);
+    spawnPlayer(s);
+    for (uint64_t g : {kDemolisher, kSeat})
+        s.receive(replay::UpdateObject().create(g, wowee::game::ObjectType::UNIT, {{UF::UNIT_FIELD_HEALTH, 100}}));
+    auto& gh = s.handler();
+    for (uint64_t g : {kDemolisher, kSeat}) {
+        const auto unit = gh.getEntityManager().getEntity(g);
+        REQUIRE(unit);
+        unit->setPosition(-603.0f, -35.0f, 409.8f, 1.0f);
+    }
+    auto& roster = gh.vehicleRoster();
+    roster.setTransport(kSeat, kDemolisher, 1, 0.25f);
+    roster.setTransport(Session::kPlayerGuid, kSeat, 0, 0.0f);
+    struct Block {
+        uint64_t mover = 0;
+        uint32_t flags = 0;
+        uint64_t transport = 0;
+        float o = 0.0f;
+        int seat = -1;
+    };
+    const auto read = [](wowee::network::Packet p) {
+        Block b;
+        b.mover = p.readPackedGuid();
+        b.flags = p.readUInt32();
+        p.readUInt16();
+        p.readUInt32();
+        for (int i = 0; i < 4; ++i) p.readFloat();
+        if (b.flags & 0x200u) {
+            b.transport = p.readPackedGuid();
+            for (int i = 0; i < 3; ++i) p.readFloat();
+            b.o = p.readFloat();
+            p.readUInt32();
+            b.seat = p.readUInt8();
+        }
+        return b;
+    };
+    // The seat is what the player sees from and controls (0x0072cca0).
+    s.receive(replay::UpdateObject().values(Session::kPlayerGuid,
+                                            {{UF::PLAYER_FARSIGHT, static_cast<uint32_t>(kSeat)}}));
+    wowee::network::Packet control(wowee::game::wireOpcode(Opcode::SMSG_CLIENT_CONTROL_UPDATE));
+    control.writePackedGuid(kSeat);
+    control.writeUInt8(1);
+    s.receive(control);
+    REQUIRE(gh.activeMover() == kSeat);
+    // The player lets go of moving itself, in its seat.
+    const auto notActive = s.sent().of(Opcode::CMSG_MOVE_NOT_ACTIVE_MOVER);
+    REQUIRE(notActive.size() == 1);
+    const Block player = read(notActive[0]);
+    CHECK(player.mover == Session::kPlayerGuid);
+    CHECK((player.flags & 0x200u) != 0);
+    CHECK(player.transport == kSeat);
+    CHECK(player.seat == 0);
+    // The seat turns: its vehicle is the demolisher, its seat 1.
+    gh.sendMovement(Opcode::MSG_MOVE_SET_FACING);
+    const auto facing = s.sent().of(Opcode::MSG_MOVE_SET_FACING);
+    REQUIRE(facing.size() == 1);
+    const Block seat = read(facing[0]);
+    CHECK(seat.mover == kSeat);
+    CHECK((seat.flags & 0x200u) != 0);
+    CHECK(seat.transport == kDemolisher);
+    CHECK(seat.seat == 1);
+    CHECK(seat.o == Catch::Approx(0.25f));
+    // Off the vehicle, no block.
+    roster.leave(kSeat);
+    gh.sendMovement(Opcode::MSG_MOVE_SET_FACING);
+    const auto after = s.sent().of(Opcode::MSG_MOVE_SET_FACING);
+    REQUIRE(after.size() == 2);
+    CHECK((read(after[1]).flags & 0x200u) == 0);
+}
