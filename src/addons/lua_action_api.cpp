@@ -1505,6 +1505,20 @@ static bool actionHasRange(lua_State* L, int slot) {
     return data.minRange != 0.0f || data.maxRange > 0.0f;
 }
 
+/// 0x005a94c0 -> 0x00809610 (not said), from the caster the slot casts
+/// with, at the target: 1 in reach, 0 out, nil where the spell takes no unit
+/// it could be cast at - a destination, a spell on the caster alone - or the
+/// target is none it may take. A vehicle's catapult (TARGET_DEST_TRAJ, a
+/// minimum range of 10) with the driver or the vehicle targeted is no
+/// answer, not out of range (T674).
+static int pushActionReach(lua_State* L, game::GameHandler* gh, uint32_t spell, uint64_t caster) {
+    auto* sh = gh->getSpellHandler();
+    const auto in = sh ? sh->reachAnswer(spell, caster, 0) : std::nullopt;
+    if (!in) return luaReturnNil(L);
+    lua_pushnumber(L, *in ? 1 : 0);
+    return 1;
+}
+
 static int lua_IsActionInRange(lua_State* L) {
     auto* gh = getGameHandler(L);
     // A slot that is not a number answers nil (0x005a9d50).
@@ -1515,7 +1529,7 @@ static int lua_IsActionInRange(lua_State* L) {
     if (const auto ref = petActionRef(gh, slot)) {
         const uint32_t spell = petSlotSpell(ref->packed);
         if (spell == 0 || gh->getPetGuid() == 0) return luaReturnNil(L);
-        return pushSpellRangeAnswer(L, gh, spell, gh->getTargetGuid(), gh->getPetGuid());
+        return pushActionReach(L, gh, spell, gh->getPetGuid());
     }
     const auto& bar = gh->getActionBar();
     if (slot < 0 || slot >= static_cast<int>(bar.size()) || bar[slot].isEmpty()) {
@@ -1527,7 +1541,7 @@ static int lua_IsActionInRange(lua_State* L) {
     // left without an answer - a macro's button stayed grey at any range.
     const uint32_t spellId = actionSpell(L, gh, slot);
     if (spellId == 0) return luaReturnNil(L);
-    return pushSpellRangeAnswer(L, gh, spellId, gh->getTargetGuid());
+    return pushActionReach(L, gh, spellId, gh->getPlayerGuid());
 }
 
 /// A spell by its place, as GetCursorInfo and GetActionInfo say it. `pet`: the
