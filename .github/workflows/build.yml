@@ -209,15 +209,15 @@ jobs:
       # prefix filled was stale entries piling up to the cap. 0.5G keeps
       # about two builds' worth inside the shared budget (top of file).
       CCACHE_MAXSIZE: 500M
-      # The formulae the build needs. Homebrew has few Intel bottles, so on
-      # macos-15-intel about 38 of them and their dependencies build from
-      # source (many as upgrades of the image's own), and their source fetches
-      # from ftp.gnu.org time out. The kegs this install adds are cached below.
+      # The formulae the build needs (ccache comes from its own release).
+      # Homebrew has few Intel bottles, so on macos-15-intel most of these
+      # and their dependencies build from source. The kegs the install adds
+      # are cached below.
       BREW_FORMULAE: >-
         cmake pkg-config sdl3 glm openssl@3 zlib ffmpeg unicorn stormlib
-        vulkan-loader vulkan-headers molten-vk shaderc ccache
-      # Install only what is missing: no tap update, no upgrade of installed
-      # formulae or their dependents, no cleanup pass.
+        vulkan-loader vulkan-headers molten-vk shaderc
+      # No tap update, no upgrade of installed formulae or their dependents,
+      # no cleanup pass.
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_UPGRADE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
@@ -249,16 +249,21 @@ jobs:
 
     # The Homebrew cache: the kegs (Cellar/<name>/<version>) the install
     # below adds to the runner image, as one archive, and the source archives
-    # it fetched. Keyed on the runner OS and arch, the image version and the
-    # formula list, and the ISO week, so the image's own Homebrew moving on
-    # starts a new one within a week.
+    # it fetched. Keyed on the runner OS and arch, a hash of the formula list
+    # and the image version, and the ISO week. Every run that adds kegs saves
+    # them under a key of its own - a run that fails or times out as well -
+    # and the next run restores the newest by prefix and goes on from there,
+    # so a cold Intel cache fills over a few runs instead of never.
     - name: Homebrew cache key
       id: brewkey
       run: |
         set -euo pipefail
         LIST_HASH=$(printf '%s\n' "$BREW_FORMULAE" "${ImageOS:-}" "${ImageVersion:-}" | shasum -a 256 | cut -c1-16)
         WEEK=$(date -u +%G-W%V)
-        echo "key=brew-v1-${RUNNER_OS}-${RUNNER_ARCH}-${LIST_HASH}-${WEEK}" >> "$GITHUB_OUTPUT"
+        BASE="brew-v2-${RUNNER_OS}-${RUNNER_ARCH}-${LIST_HASH}"
+        echo "base=${BASE}" >> "$GITHUB_OUTPUT"
+        echo "week=${BASE}-${WEEK}" >> "$GITHUB_OUTPUT"
+        echo "key=${BASE}-${WEEK}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
         echo "dir=${RUNNER_TEMP}/brew-kegs" >> "$GITHUB_OUTPUT"
         echo "downloads=$(brew --cache)/downloads" >> "$GITHUB_OUTPUT"
         # What the image has, before the cache or the install adds to it.
@@ -272,51 +277,134 @@ jobs:
           ${{ steps.brewkey.outputs.dir }}
           ${{ steps.brewkey.outputs.downloads }}
         key: ${{ steps.brewkey.outputs.key }}
+        restore-keys: |
+          ${{ steps.brewkey.outputs.week }}-
+          ${{ steps.brewkey.outputs.base }}-
 
     - name: Put the cached Homebrew kegs in place
-      if: steps.brewrestore.outputs.cache-hit == 'true'
+      if: steps.brewrestore.outputs.cache-matched-key != ''
       run: |
         set -euo pipefail
         DIR='${{ steps.brewkey.outputs.dir }}'
         PREFIX=$(brew --prefix)
-        if [ ! -f "$DIR/kegs.tar.gz" ] || [ ! -f "$DIR/kegs.txt" ]; then
+        if [ ! -f "$DIR/kegs.tar.gz" ] || [ ! -s "$DIR/kegs.txt" ]; then
           echo "No kegs in the restored cache; the install builds them."
           exit 0
         fi
         tar -xzf "$DIR/kegs.tar.gz" -C "$PREFIX/Cellar"
         # Each keg as brew install leaves it: its opt link, and linked into
         # the prefix unless it is keg-only (brew link refuses those).
+        # --overwrite as in the install below: the image's python.org
+        # framework owns /usr/local/bin/idle3.15 and the like.
+        mkdir -p "$PREFIX/opt"
         while IFS= read -r KEG; do
           [ -n "$KEG" ] || continue
           NAME=${KEG%%/*}
-          mkdir -p "$PREFIX/opt"
           ln -sfn "../Cellar/$KEG" "$PREFIX/opt/$NAME"
           brew unlink "$NAME" >/dev/null 2>&1 || true
           brew link --overwrite "$NAME" >/dev/null 2>&1 || echo "not linked (keg-only): $NAME"
         done < "$DIR/kegs.txt"
-        echo "Restored $(wc -l < "$DIR/kegs.txt" | tr -d ' ') kegs."
+        echo "Restored $(wc -l < "$DIR/kegs.txt" | tr -d ' ') kegs from ${{ steps.brewrestore.outputs.cache-matched-key }}."
 
-    - name: Install dependencies
-      timeout-minutes: 60
+    # ccache from its own release, not Homebrew: on Intel its formula alone
+    # pulled 15 dependencies to build from source. A universal binary,
+    # checked against the release's sha256.
+    - name: Install ccache
+      env:
+        CCACHE_VERSION: 4.14.4
+        CCACHE_SHA256: de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72
       run: |
-        # Word splitting of the list is wanted here.
-        # shellcheck disable=SC2086
-        brew install $BREW_FORMULAE
+        set -euo pipefail
+        D="${RUNNER_TEMP}/ccache-bin"
+        mkdir -p "$D"
+        TGZ="${RUNNER_TEMP}/ccache.tar.gz"
+        curl -fsSL --retry 5 -o "$TGZ" \
+          "https://github.com/ccache/ccache/releases/download/v${CCACHE_VERSION}/ccache-${CCACHE_VERSION}-darwin.tar.gz"
+        echo "${CCACHE_SHA256}  ${TGZ}" | shasum -a 256 -c -
+        tar -xzf "$TGZ" -C "$D" --strip-components=1
+        test -x "$D/ccache"
+        echo "$D" >> "$GITHUB_PATH"
+        "$D/ccache" --version | head -1
+
+    # Only what is missing, and none of what the image has already upgraded:
+    # HOMEBREW_NO_INSTALL_UPGRADE keeps brew off the named formulae only, and
+    # brew still upgraded every installed dependency it met (cmake 4.4.3 ->
+    # 4.5.1 alone built for 27 minutes). The formulae with no version at all
+    # in the Cellar, found through the dependencies (build ones too, as a
+    # formula with no bottle builds), are installed one at a time,
+    # dependencies first, with --ignore-dependencies so an installed
+    # dependency is taken as it is. --overwrite: python@3.15's link met the
+    # image's python.org framework links (/usr/local/bin/idle3.15 and more),
+    # and that failed the whole install.
+    #
+    # The longer timeout only while the cache is cold; its kegs are saved
+    # either way, so each run goes on from where the last one stopped.
+    - name: Install dependencies
+      timeout-minutes: ${{ steps.brewrestore.outputs.cache-matched-key == '' && 150 || 60 }}
+      run: |
+        set -euo pipefail
+        has() { [ -n "$(ls -A "$(brew --cellar "$1")" 2>/dev/null)" ]; }
+        NEED=()
+        SEEN=" "
+        QUEUE=($BREW_FORMULAE)
+        while [ ${#QUEUE[@]} -gt 0 ]; do
+          F=${QUEUE[0]}
+          QUEUE=("${QUEUE[@]:1}")
+          case "$SEEN" in *" $F "*) continue ;; esac
+          SEEN="$SEEN$F "
+          has "$F" && continue
+          NEED+=("$F")
+          for D in $(brew deps -1 --include-build "$F"); do QUEUE+=("$D"); done
+        done
+        if [ ${#NEED[@]} -eq 0 ]; then
+          echo "Everything is installed."
+          exit 0
+        fi
+        # Dependencies first: brew's topological order, then the rest.
+        ORDER=()
+        for F in $(brew deps -n --union --include-build "${NEED[@]}") "${NEED[@]}"; do
+          case " ${NEED[*]} " in *" $F "*) ;; *) continue ;; esac
+          case " ${ORDER[*]-} " in *" $F "*) continue ;; esac
+          ORDER+=("$F")
+        done
+        echo "To install (${#ORDER[@]}): ${ORDER[*]}"
+        for F in "${ORDER[@]}"; do
+          has "$F" && continue
+          echo "::group::brew install $F"
+          brew install --ignore-dependencies --overwrite "$F"
+          echo "::endgroup::"
+        done
 
     - name: Pack the Homebrew kegs
-      if: steps.brewrestore.outputs.cache-hit != 'true'
+      if: ${{ !cancelled() && steps.brewkey.outcome == 'success' }}
+      id: brewpack
       run: |
         set -euo pipefail
         DIR='${{ steps.brewkey.outputs.dir }}'
         PREFIX=$(brew --prefix)
         mkdir -p "$DIR"
+        touch "$DIR/kegs.txt"
         (cd "$PREFIX/Cellar" && ls -d */*/ 2>/dev/null | sed 's#/$##' | sort) > "${RUNNER_TEMP}/brew-kegs-after.txt"
-        # Only the kegs the install added; the image's own stay out.
-        comm -13 "${RUNNER_TEMP}/brew-kegs-before.txt" "${RUNNER_TEMP}/brew-kegs-after.txt" > "$DIR/kegs.txt"
+        # Only the kegs added to the image, and only finished ones: a keg
+        # gets its receipt last, so one cut off by the timeout stays out.
+        comm -13 "${RUNNER_TEMP}/brew-kegs-before.txt" "${RUNNER_TEMP}/brew-kegs-after.txt" |
+          while IFS= read -r KEG; do
+            [ -f "$PREFIX/Cellar/$KEG/INSTALL_RECEIPT.json" ] && echo "$KEG"
+          done > "${RUNNER_TEMP}/brew-kegs-now.txt" || true
+        echo "Kegs added to the image: $(wc -l < "${RUNNER_TEMP}/brew-kegs-now.txt" | tr -d ' ')"
+        # Saved again only with kegs it did not have, or in a new week.
+        MATCHED='${{ steps.brewrestore.outputs.cache-matched-key }}'
+        if cmp -s "$DIR/kegs.txt" "${RUNNER_TEMP}/brew-kegs-now.txt" &&
+           [ -n "$MATCHED" ] && [ "${MATCHED#${{ steps.brewkey.outputs.week }}-}" != "$MATCHED" ]; then
+          echo "Nothing new for the cache."
+          echo "save=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        cp "${RUNNER_TEMP}/brew-kegs-now.txt" "$DIR/kegs.txt"
+        rm -f "$DIR/kegs.tar.gz"
         if [ -s "$DIR/kegs.txt" ]; then
           tar -czf "$DIR/kegs.tar.gz" -C "$PREFIX/Cellar" -T "$DIR/kegs.txt"
         fi
-        echo "Kegs added: $(wc -l < "$DIR/kegs.txt" | tr -d ' ')"
         du -sh "$DIR" || true
         # Bottles come back quickly from ghcr.io; only source archives are
         # worth keeping, and none past 300 MB in all.
@@ -326,9 +414,10 @@ jobs:
         KB=$(du -sk "$DL" | cut -f1)
         echo "Homebrew downloads: $((KB / 1024)) MB"
         if [ "$KB" -gt 307200 ]; then find "$DL" -type f -delete; fi
+        echo "save=true" >> "$GITHUB_OUTPUT"
 
     - name: Save Homebrew cache
-      if: steps.brewrestore.outputs.cache-hit != 'true'
+      if: ${{ !cancelled() && steps.brewpack.outputs.save == 'true' }}
       uses: actions/cache/save@v6
       with:
         path: |
