@@ -1531,6 +1531,32 @@ SpellHandler::UnitTake SpellHandler::takeUnit(uint32_t spellId, uint64_t casterG
     return {true, t.required, unitGuid, false};
 }
 
+bool SpellHandler::casterAurasLet(uint32_t spellId, uint64_t casterGuid) const {
+    loadSpellNameCache();
+    const auto it = owner_.spellNameCacheRef().find(spellId);
+    const auto caster = casterGuid != 0 ? owner_.getEntityManager().getEntity(casterGuid) : nullptr;
+    if (it == owner_.spellNameCacheRef().end() || !caster) return true;
+    const auto& e = it->second;
+    if (e.casterAuraState == 0 && e.casterAuraStateNot == 0 && e.casterAuraSpell == 0 &&
+        e.excludeCasterAuraSpell == 0)
+        return true;
+    if (auraLetsSpell(casterGuid, spellId)) return true;
+    const uint32_t states = entityField(*caster, UF::UNIT_FIELD_AURASTATE);
+    const auto hasState = [&](uint32_t st) { return (states & (1u << ((st - 1) & 31))) != 0; };
+    const auto* auras = getUnitAuras(casterGuid);
+    const auto carries = [&](uint32_t id) {
+        if (id == 0 || !auras) return false;
+        for (const auto& a : *auras)
+            if (a.spellId == id) return true;
+        return false;
+    };
+    if (e.casterAuraState != 0 && !hasState(e.casterAuraState)) return false;
+    if (e.casterAuraStateNot != 0 && hasState(e.casterAuraStateNot)) return false;
+    if (e.casterAuraSpell != 0 && !carries(difficultySpell(e.casterAuraSpell))) return false;
+    if (e.excludeCasterAuraSpell != 0 && carries(difficultySpell(e.excludeCasterAuraSpell))) return false;
+    return true;
+}
+
 bool SpellHandler::auraLetsSpell(uint64_t unit, uint32_t spellId) const {
     const auto it = owner_.spellNameCacheRef().find(spellId);
     if (it == owner_.spellNameCacheRef().end()) return false;

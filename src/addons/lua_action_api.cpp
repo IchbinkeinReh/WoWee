@@ -1259,7 +1259,13 @@ static UsableState actionUsable(lua_State* L, game::GameHandler* gh, int slot) {
                 usable = false;
             } else {
                 auto* sh = gh->getSpellHandler();
-                if (sh && !sh->enoughPower(spell, *pet)) {
+                // 0x0080b5d0 of the pet first: a spell whose caster aura is
+                // not on it (a demolisher's 'Hurl Passenger', CasterAuraSpell
+                // 62340, with no one in the seat) is (nil, nil), shaded as
+                // unusable (T675).
+                if (sh && !sh->casterAurasLet(spell, gh->getPetGuid())) {
+                    usable = false;
+                } else if (sh && !sh->enoughPower(spell, *pet)) {
                     // The same test, one answer: the pet affords the spell of
                     // its own power, and enoughPower() is what spells 0x008017e0
                     // in both directions (the pet's runic energy, a vehicle's
@@ -5524,7 +5530,7 @@ void registerActionLuaAPI(lua_State* L) {
             if (packed == 0)              usable = true;   // nothing in the slot to grey
             else if (pet == nullptr)      usable = false;
             else if (const uint32_t spell = petSlotSpell(packed); spell != 0)
-                usable = !sh || sh->enoughPower(spell, *pet);
+                usable = !sh || (sh->casterAurasLet(spell, gh->getPetGuid()) && sh->enoughPower(spell, *pet));
             else                          usable = true;   // a command or a stance
             if (usable) lua_pushnumber(L, 1); else lua_pushnil(L);
             return 1;

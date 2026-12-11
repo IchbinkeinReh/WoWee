@@ -613,6 +613,12 @@ public:
     /// or the power as it is predicted (0x0071c2e0). A spell not known to
     /// the cache has nothing to be short of.
     [[nodiscard]] bool enoughPower(uint32_t spellId, const Unit& unit) const;
+    /// 0x0080b5d0's caster aura tests for `caster` (the pet or vehicle a
+    /// pet slot casts with): CasterAuraState and its Not on its
+    /// UNIT_FIELD_AURASTATE, CasterAuraSpell carried and
+    /// ExcludeCasterAuraSpell not - all let go where an aura 262 on it lets
+    /// the spell (0x0072aaf0).
+    [[nodiscard]] bool casterAurasLet(uint32_t spellId, uint64_t caster) const;
     /// 0x0080b5d0 for the player: whether the spell could be cast now -
     /// `item` the template it is used from, none for a spell's own.
     bool spellUsable(uint32_t spellId, const ItemQueryResponseData* item);
