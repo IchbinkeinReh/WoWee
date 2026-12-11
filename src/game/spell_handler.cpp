@@ -2481,6 +2481,16 @@ void SpellHandler::castPetSpell(uint64_t caster, uint32_t spellId, uint64_t targ
                 return;
             }
         }
+        // 0x0080cce0 asks 0x00739650 of the caster (EDI, the vehicle or
+        // pet) before any cast object, held missile or cast kit: the cost
+        // against its own power (0x008017e0), else SPELL_FAILED_NO_POWER
+        // (0x55) and nothing sent or played (T676).
+        if (casterEntity->isUnit() && !enoughPower(spellId, static_cast<const Unit&>(*casterEntity))) {
+            constexpr uint8_t kSpellFailedNoPower = 0x55;
+            owner_.addUIError(castFailureMessage(owner_, spellId, kSpellFailedNoPower,
+                                                 static_cast<int32_t>(spell.powerType), 0, 0));
+            return;
+        }
     }
     cancelGroundTargeting();  // 0x00809a60
     playCastActivateSound(spellId, 0);
