@@ -29,7 +29,9 @@ env:
   # The repository's Actions cache holds 10 GB, LRU-evicted past that, so the
   # per-job sizes below add up to about 9 GB with apt / gradle / ffmpeg:
   # Linux 2 x 1.5G, Windows x86-64 / arm64 1.5G each (full builds fill
-  # them), drop-in 0.75G, macOS 2 x 0.5G, iOS 0.5G, ThinLTO 2 x 0.3 GB.
+  # them), drop-in 0.75G, macOS 2 x 0.5G, iOS 0.5G, ThinLTO 2 x 0.3 GB,
+  # and the macOS Homebrew kegs (only those the install adds to the image:
+  # next to nothing on arm64, the from-source builds on Intel).
   # ccache 4 compresses with zstd anyway; level 5 packs a little tighter for
   # little time, as only the misses (~100 a run) are compressed.
   CCACHE_COMPRESS: "true"
@@ -207,6 +209,20 @@ jobs:
       # prefix filled was stale entries piling up to the cap. 0.5G keeps
       # about two builds' worth inside the shared budget (top of file).
       CCACHE_MAXSIZE: 500M
+      # The formulae the build needs. Homebrew has few Intel bottles, so on
+      # macos-15-intel about 38 of them and their dependencies build from
+      # source (many as upgrades of the image's own), and their source fetches
+      # from ftp.gnu.org time out. The kegs this install adds are cached below.
+      BREW_FORMULAE: >-
+        cmake pkg-config sdl3 glm openssl@3 zlib ffmpeg unicorn stormlib
+        vulkan-loader vulkan-headers molten-vk shaderc ccache
+      # Install only what is missing: no tap update, no upgrade of installed
+      # formulae or their dependents, no cleanup pass.
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_UPGRADE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -231,10 +247,94 @@ jobs:
       with:
         submodules: true
 
-    - name: Install dependencies
+    # The Homebrew cache: the kegs (Cellar/<name>/<version>) the install
+    # below adds to the runner image, as one archive, and the source archives
+    # it fetched. Keyed on the runner OS and arch, the image version and the
+    # formula list, and the ISO week, so the image's own Homebrew moving on
+    # starts a new one within a week.
+    - name: Homebrew cache key
+      id: brewkey
       run: |
-        brew install cmake pkg-config sdl3 glm openssl@3 zlib ffmpeg unicorn \
-          stormlib vulkan-loader vulkan-headers molten-vk shaderc ccache
+        set -euo pipefail
+        LIST_HASH=$(printf '%s\n' "$BREW_FORMULAE" "${ImageOS:-}" "${ImageVersion:-}" | shasum -a 256 | cut -c1-16)
+        WEEK=$(date -u +%G-W%V)
+        echo "key=brew-v1-${RUNNER_OS}-${RUNNER_ARCH}-${LIST_HASH}-${WEEK}" >> "$GITHUB_OUTPUT"
+        echo "dir=${RUNNER_TEMP}/brew-kegs" >> "$GITHUB_OUTPUT"
+        echo "downloads=$(brew --cache)/downloads" >> "$GITHUB_OUTPUT"
+        # What the image has, before the cache or the install adds to it.
+        (cd "$(brew --prefix)/Cellar" && ls -d */*/ 2>/dev/null | sed 's#/$##' | sort) > "${RUNNER_TEMP}/brew-kegs-before.txt"
+
+    - name: Restore Homebrew cache
+      id: brewrestore
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ${{ steps.brewkey.outputs.dir }}
+          ${{ steps.brewkey.outputs.downloads }}
+        key: ${{ steps.brewkey.outputs.key }}
+
+    - name: Put the cached Homebrew kegs in place
+      if: steps.brewrestore.outputs.cache-hit == 'true'
+      run: |
+        set -euo pipefail
+        DIR='${{ steps.brewkey.outputs.dir }}'
+        PREFIX=$(brew --prefix)
+        if [ ! -f "$DIR/kegs.tar.gz" ] || [ ! -f "$DIR/kegs.txt" ]; then
+          echo "No kegs in the restored cache; the install builds them."
+          exit 0
+        fi
+        tar -xzf "$DIR/kegs.tar.gz" -C "$PREFIX/Cellar"
+        # Each keg as brew install leaves it: its opt link, and linked into
+        # the prefix unless it is keg-only (brew link refuses those).
+        while IFS= read -r KEG; do
+          [ -n "$KEG" ] || continue
+          NAME=${KEG%%/*}
+          mkdir -p "$PREFIX/opt"
+          ln -sfn "../Cellar/$KEG" "$PREFIX/opt/$NAME"
+          brew unlink "$NAME" >/dev/null 2>&1 || true
+          brew link --overwrite "$NAME" >/dev/null 2>&1 || echo "not linked (keg-only): $NAME"
+        done < "$DIR/kegs.txt"
+        echo "Restored $(wc -l < "$DIR/kegs.txt" | tr -d ' ') kegs."
+
+    - name: Install dependencies
+      timeout-minutes: 60
+      run: |
+        # Word splitting of the list is wanted here.
+        # shellcheck disable=SC2086
+        brew install $BREW_FORMULAE
+
+    - name: Pack the Homebrew kegs
+      if: steps.brewrestore.outputs.cache-hit != 'true'
+      run: |
+        set -euo pipefail
+        DIR='${{ steps.brewkey.outputs.dir }}'
+        PREFIX=$(brew --prefix)
+        mkdir -p "$DIR"
+        (cd "$PREFIX/Cellar" && ls -d */*/ 2>/dev/null | sed 's#/$##' | sort) > "${RUNNER_TEMP}/brew-kegs-after.txt"
+        # Only the kegs the install added; the image's own stay out.
+        comm -13 "${RUNNER_TEMP}/brew-kegs-before.txt" "${RUNNER_TEMP}/brew-kegs-after.txt" > "$DIR/kegs.txt"
+        if [ -s "$DIR/kegs.txt" ]; then
+          tar -czf "$DIR/kegs.tar.gz" -C "$PREFIX/Cellar" -T "$DIR/kegs.txt"
+        fi
+        echo "Kegs added: $(wc -l < "$DIR/kegs.txt" | tr -d ' ')"
+        du -sh "$DIR" || true
+        # Bottles come back quickly from ghcr.io; only source archives are
+        # worth keeping, and none past 300 MB in all.
+        DL='${{ steps.brewkey.outputs.downloads }}'
+        mkdir -p "$DL"
+        find "$DL" -type f -name '*bottle*' -delete
+        KB=$(du -sk "$DL" | cut -f1)
+        echo "Homebrew downloads: $((KB / 1024)) MB"
+        if [ "$KB" -gt 307200 ]; then find "$DL" -type f -delete; fi
+
+    - name: Save Homebrew cache
+      if: steps.brewrestore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          ${{ steps.brewkey.outputs.dir }}
+          ${{ steps.brewkey.outputs.downloads }}
+        key: ${{ steps.brewkey.outputs.key }}
 
     - name: Restore compiler cache
       uses: actions/cache/restore@v6
