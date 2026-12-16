@@ -4,18 +4,19 @@
 
 <p>On top of the original Wowee client is added:</p>
 <ul>
-<li>realistic lights and shadows via raytracing</li>
-<li>volumetric lights</li>
-<li>raytraced and interactive water</li>
-<li>normal mapping</li>
+
+<p>Everything in game that glows or lights up now illuminates its environment and casts shadows</p>
+<li>Realistic lights and shadows via raytracing</li>
+<li>Volumetric lights</li>
+<li>Raytraced and interactive water</li>
+<li>Normal mapping</li>
 <li>iOS client</li>
-<li>VR windows client</li>
+<li>Windows OpenVR client</li>
 </ul>
 <p>All of the features above give the game a much more satisfying look and feel (even with the untouched original client data).</p>
 
 <p>You can download the client here: <a href="https://github.com/IchbinkeinReh/WoWee/releases">download</a></p>
-<p>There is even a drop in replacement wowee.exe that you can download and throw into your Wow 3.3.5a folder and play without installing anything further!</p> 
-
+<p>There is even a drop in replacement wowee.exe that you can download and throw into your Wow 3.3.5a folder and play without installing anything further!</p> .
 <p align="center">
   <img src="assets/Wowee.png" alt="WoWee logo" width="240" />
 </p>
@@ -34,7 +35,11 @@
 </p>
 
 <p align="center">
-  <img src="assets/everything-lighting.png" alt="WoWee everything that glows casts lights and shadows rendering" width="100%" />
+  <img src="assets/water.png" alt="WoWee water rendering" width="100%" />
+</p>
+
+<p align="center">
+  <img src="assets/everything-lighting.png" alt="WoWee everything that glows or lights up emits light and throws shadows" width="100%" />
 </p>
 
 > [!IMPORTANT]
