@@ -1,11 +1,14 @@
-# WoWee - World of Warcraft Engine Experiment
+# WoWee WotlK - A fully reimplemented World of Warcraft Wrath of the Lich King with modern rendering features
+
+<p align="center">
+  <img src="assets/Wowee.png" alt="WoWee logo" width="240" />
+</p>
 
 <em>This fork of <a href="https://github.com/Kelsidavis/WoWee">Wowee</a> is focused on the Wrath of the Lich King expansion. Every other expansion is for now fully untested and may not work or work very poor!</em>
 
-<p>On top of the original Wowee client is added:</p>
+<p>On top of the Wowee client is added:</p>
 <ul>
-
-<p>Everything in game that glows or lights up now illuminates its environment and casts shadows</p>
+<li>Everything in game that glows or lights up now illuminates its environment and casts shadows</li>
 <li>Realistic lights and shadows via raytracing</li>
 <li>Volumetric lights</li>
 <li>Raytraced and interactive water</li>
@@ -17,14 +20,6 @@
 
 <p>You can download the client here: <a href="https://github.com/IchbinkeinReh/WoWee/releases">download</a></p>
 <p>There is even a drop in replacement wowee.exe that you can download and throw into your Wow 3.3.5a folder and play without installing anything further!</p>
-<p align="center">
-  <img src="assets/Wowee.png" alt="WoWee logo" width="240" />
-</p>
-
-<p align="center">
-  A native C++ World of Warcraft client with a custom Vulkan renderer.
-</p>
-
 
 <p align="center">
   <img src="assets/volumetric-light.png" alt="WoWee volumetric light rendering" width="100%" />
