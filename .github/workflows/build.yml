@@ -1492,7 +1492,7 @@ jobs:
   # caches are their own ref's and go with it) or forks, and never red.
   prune-caches-linux:
     needs: build
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && !github.event.repository.fork }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.repository_owner == 'IchbinkeinReh' }}
     permissions:
       actions: write
     uses: ./.github/workflows/prune-caches.yml
@@ -1501,7 +1501,7 @@ jobs:
 
   prune-caches-macos:
     needs: build-macos
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && !github.event.repository.fork }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.repository_owner == 'IchbinkeinReh' }}
     permissions:
       actions: write
     uses: ./.github/workflows/prune-caches.yml
@@ -1510,7 +1510,7 @@ jobs:
 
   prune-caches-windows-arm:
     needs: build-windows-arm
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && !github.event.repository.fork }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.repository_owner == 'IchbinkeinReh' }}
     permissions:
       actions: write
     uses: ./.github/workflows/prune-caches.yml
@@ -1519,7 +1519,7 @@ jobs:
 
   prune-caches-windows:
     needs: build-windows
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && !github.event.repository.fork }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.repository_owner == 'IchbinkeinReh' }}
     permissions:
       actions: write
     uses: ./.github/workflows/prune-caches.yml
@@ -1528,7 +1528,7 @@ jobs:
 
   prune-caches-windows-dropin:
     needs: build-windows-dropin
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && !github.event.repository.fork }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.repository_owner == 'IchbinkeinReh' }}
     permissions:
       actions: write
     uses: ./.github/workflows/prune-caches.yml
@@ -1537,7 +1537,7 @@ jobs:
 
   prune-caches-ios:
     needs: build-ios
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && !github.event.repository.fork }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.repository_owner == 'IchbinkeinReh' }}
     permissions:
       actions: write
     uses: ./.github/workflows/prune-caches.yml
