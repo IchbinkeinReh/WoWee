@@ -1,4 +1,4 @@
-# WoWee WotlK - A fully reimplemented World of Warcraft Wrath of the Lich King with modern rendering features
+# WoWee WotlK - A fully reimplemented World of Warcraft Wrath of the Lich King client with modern rendering features
 
 <p align="center">
   <img src="assets/Wowee.png" alt="WoWee logo" width="240" />
