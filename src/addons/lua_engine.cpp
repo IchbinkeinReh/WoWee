@@ -1,4 +1,5 @@
 #include "core/crt_round.hpp"
+#include "addons/lua_deferred_error.hpp"
 #include "addons/widget_types.hpp"
 #include "addons/event_arg_text.hpp"
 #include "addons/saved_variables.hpp"
@@ -1811,7 +1812,10 @@ static void raiseWithoutFont(lua_State* L, const char* method);
 /// (__ftol2), o/u/x/X round. F prints as f with the decimal comma where that is
 /// on. An unknown conversion and a spec over 0x7d characters are Lua errors. At
 /// most cap - 1 characters come out, and a %c of 0 ends the text.
-static std::string clientFormat(lua_State* L, int fmtIndex, size_t cap) {
+///
+/// An error is not raised here, where the text being built is alive: its
+/// message is left on the stack and nothing returned (lua_deferred_error.hpp).
+static std::optional<std::string> clientFormat(lua_State* L, int fmtIndex, size_t cap) {
     size_t len = 0;
     const char* p = lua_tolstring(L, fmtIndex, &len);
     std::string out;
@@ -1861,7 +1865,10 @@ static std::string clientFormat(lua_State* L, int fmtIndex, size_t cap) {
         if (*q == '-') ++q;
         while (*q >= '0' && *q <= '9') ++q;
         const size_t specLen = static_cast<size_t>(q - s);
-        if (specLen > 0x7d) luaL_error(L, "invalid format (width or precision too long)");
+        if (specLen > 0x7d) {
+            wowee::addons::deferLuaError(L, "invalid format (width or precision too long)");
+            return std::nullopt;
+        }
         std::string spec = "%";
         spec.append(s, specLen);
         const char conv = *q;
@@ -1901,7 +1908,8 @@ static std::string clientFormat(lua_State* L, int fmtIndex, size_t cap) {
             break;
         }
         default:
-            luaL_error(L, "invalid option in `format'");
+            wowee::addons::deferLuaError(L, "invalid option in `format'");
+            return std::nullopt;
         }
     }
     // What SetText is handed is a C string: a %c of 0 ends it there.
@@ -1909,23 +1917,33 @@ static std::string clientFormat(lua_State* L, int fmtIndex, size_t cap) {
     return out;
 }
 
+/// clientFormat's text pushed, or false with its error message on the stack -
+/// raised by the caller, once the text is gone.
+static bool pushClientFormat(lua_State* L, int fmtIndex, size_t cap) {
+    const std::optional<std::string> text = clientFormat(L, fmtIndex, cap);
+    if (!text) return false;
+    lua_pushstring(L, text->c_str());
+    return true;
+}
+
 /// SetFormattedText(fmt,...) on a font string: the font checked, then the text
 /// made by the client's formatter (up to 0x1000 bytes) and set. Not
 /// string.format: a nil argument is 0 or "(null)" there, not an error that left
 /// the format itself on the label.
+
 int lua_FontString_SetFormattedText(lua_State* L) {
     raiseWithoutFont(L, "SetFormattedText");
-    const std::string text = clientFormat(L, 2, 0x1000);
-    lua_settop(L, 1);
-    lua_pushstring(L, text.c_str());
+    if (!pushClientFormat(L, 2, 0x1000)) return lua_error(L);
+    // The frame and the text, as SetText takes them.
+    lua_insert(L, 2);
+    lua_settop(L, 2);
     return lua_FontString_SetText(L);
 }
 
 /// The same formatter for the frames' SetFormattedText written in Lua - a
 /// Button's: the format first, then its values.
 static int lua_WoweeClientFormat(lua_State* L) {
-    const std::string text = clientFormat(L, 1, 0x1000);
-    lua_pushstring(L, text.c_str());
+    if (!pushClientFormat(L, 1, 0x1000)) return lua_error(L);
     return 1;
 }
 
@@ -5081,7 +5099,7 @@ static bool fillAchievementLinkTooltip(lua_State* L, wowee::ui::Widget* w, game:
 /// SetHyperlink(link). One the tooltip shows already closes it - an item, a spell, a
 /// quest or an achievement; `again` is the refill of a tooltip whose link has come to
 /// be known.
-static int setHyperlink(lua_State* L, bool again) {
+static int setHyperlinkBody(lua_State* L, bool again) {
     auto* w = widgetOf(L, 1);
     auto* gh = wowee::addons::getGameHandler(L);
     std::string link = luaL_optstring(L, 2, "");
@@ -5103,7 +5121,7 @@ static int setHyperlink(lua_State* L, bool again) {
     static constexpr const char* kKinds[] = {"item",   "enchant", "dance",       "spell", "unit",
                                              "quest",  "talent",  "trade",       "achievement", "glyph"};
     if (std::none_of(std::begin(kKinds), std::end(kKinds), [&kind](const char* k) { return kind == k; }))
-        return luaL_error(L, "%s:SetHyperlink(): Unknown link type", usageName(L, 1));
+        return deferLuaError(L, "%s:SetHyperlink(): Unknown link type", usageName(L, 1));
     // A profession's opens its window, no tooltip.
     if (kind == "trade") {
         gh->openCraftingLink(link.substr(colon + 1));
@@ -5259,6 +5277,8 @@ static int setHyperlink(lua_State* L, bool again) {
     lua_pushboolean(L, filled ? 1 : 0);
     return 1;
 }
+// Its errors raised once its locals are gone (lua_deferred_error.hpp).
+static int setHyperlink(lua_State* L, bool again) { return raiseDeferred(L, setHyperlinkBody(L, again)); }
 
 // The client answers nothing, whatever it drew; CompanionButton_OnEnter reads
 // that as no refresh. The bootstrap's own setters that draw through a link ask
@@ -8508,13 +8528,13 @@ int lua_Region_GetDrawLayer(lua_State* L) {
 }
 // SetDrawLayer("layer"): one of the five layers by name, any case, or the usage
 // error. 3.3.5 takes no sub-level here, so the region keeps its own.
-int lua_Region_SetDrawLayer(lua_State* L) {
+static int lua_Region_SetDrawLayerBody(lua_State* L) {
     if (auto* w = widgetOf(L, 1)) {
         std::string name = lua_isstring(L, 2) ? lua_tostring(L, 2) : "";
         for (char& c : name) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
         if (name != "BACKGROUND" && name != "BORDER" && name != "ARTWORK" && name != "OVERLAY" &&
             name != "HIGHLIGHT") {
-            return luaL_error(L, "Usage: %s:SetDrawLayer(\"layer\")", w->name.empty() ? "<unnamed>" : w->name.c_str());
+            return deferLuaError(L, "Usage: %s:SetDrawLayer(\"layer\")", w->name.empty() ? "<unnamed>" : w->name.c_str());
         }
         const auto layer = wowee::ui::parseDrawLayer(name);
         // On a status bar this names the layer of the *fill*, which is a
@@ -8527,6 +8547,8 @@ int lua_Region_SetDrawLayer(lua_State* L) {
     }
     return 0;
 }
+// Its errors raised once its locals are gone (lua_deferred_error.hpp).
+int lua_Region_SetDrawLayer(lua_State* L) { return raiseDeferred(L, lua_Region_SetDrawLayerBody(L)); }
 /// Whether links drawn in this frame answer a click, which is separate from
 /// whether the frame has a handler for them. FCF_SetUninteractable turns it off
 /// for a chat window made click-through and back on when it is not.
@@ -8565,25 +8587,27 @@ int lua_Frame_IsMouseEnabled(lua_State* L) {
     return 1;
 }
 
-int lua_Frame_SetFrameStrata(lua_State* L) {
+static int lua_Frame_SetFrameStrataBody(lua_State* L) {
     if (!protectedFrameAllows(L)) return 0;
     if (auto* w = widgetOf(L, 1)) {
         // A string, or the usage error; a name that is not one of the strata
         // (any case) is its own error.
         const char* who = w->name.empty() ? "<unnamed>" : w->name.c_str();
-        if (!lua_isstring(L, 2)) return luaL_error(L, "Usage: %s:SetFrameStrata(level)", who);
+        if (!lua_isstring(L, 2)) return deferLuaError(L, "Usage: %s:SetFrameStrata(level)", who);
         std::string name = lua_tostring(L, 2);
         for (char& c : name) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
         static constexpr const char* kStrata[] = {"WORLD",  "BACKGROUND", "LOW",        "MEDIUM", "HIGH",
                                                   "DIALOG", "FULLSCREEN", "FULLSCREEN_DIALOG", "TOOLTIP"};
         bool known = false;
         for (const char* k : kStrata) known = known || name == k;
-        if (!known) return luaL_error(L, "%s:SetFrameStrata(): Unknown frame strata: %s", who, lua_tostring(L, 2));
+        if (!known) return deferLuaError(L, "%s:SetFrameStrata(): Unknown frame strata: %s", who, lua_tostring(L, 2));
         if (auto* tree = wowee::addons::getWidgetTree(L))
             tree->setFrameStrata(widgetIdOf(L, 1), wowee::ui::parseStrata(name));
     }
     return 0;
 }
+// Its errors raised once its locals are gone (lua_deferred_error.hpp).
+int lua_Frame_SetFrameStrata(lua_State* L) { return raiseDeferred(L, lua_Frame_SetFrameStrataBody(L)); }
 /// Frame:GetFrameStrata() - the stratum SetFrameStrata was given.
 ///
 /// This was a Lua method answering self.__strata, and SetFrameStrata is a C
@@ -8661,7 +8685,7 @@ namespace {
 /// match, so a name of the other axis leaves none set - drawn as the left edge,
 /// or the top, and answered by the getters as 'UNKNOWN'. Anything else is the
 /// usage error.
-int setJustify(lua_State* L, bool horizontal) {
+static int setJustifyBody(lua_State* L, bool horizontal) {
     auto* w = widgetOf(L, 1);
     if (!w) return 0;
     std::string name = lua_isstring(L, 2) ? lua_tostring(L, 2) : "";
@@ -8669,7 +8693,7 @@ int setJustify(lua_State* L, bool horizontal) {
     const bool h = name == "LEFT" || name == "CENTER" || name == "RIGHT";
     const bool v = name == "TOP" || name == "MIDDLE" || name == "BOTTOM";
     if (!h && !v) {
-        return luaL_error(L, horizontal ? "Usage: %s:SetJustifyH(\"justify\")" : "Usage: %s:SetJustifyV(\"justify\")",
+        return deferLuaError(L, horizontal ? "Usage: %s:SetJustifyH(\"justify\")" : "Usage: %s:SetJustifyV(\"justify\")",
                           w->name.empty() ? "<unnamed>" : w->name.c_str());
     }
     if (horizontal) w->justifyH = h ? name : "UNKNOWN";
@@ -8677,6 +8701,8 @@ int setJustify(lua_State* L, bool horizontal) {
     w->fontOwn |= ui::font_follow::kStyle;
     return 0;
 }
+// Its errors raised once its locals are gone (lua_deferred_error.hpp).
+int setJustify(lua_State* L, bool horizontal) { return raiseDeferred(L, setJustifyBody(L, horizontal)); }
 }  // namespace
 // SetJustifyH and SetJustifyV.
 int lua_FontString_SetJustifyH(lua_State* L) { return setJustify(L, true); }
@@ -9084,7 +9110,7 @@ int lua_FontString_SetTextHeight(lua_State* L) {
     w->fontOwn |= ui::font_follow::kFont;
     return 0;
 }
-int lua_FontString_SetFontObject(lua_State* L) {
+static int lua_FontString_SetFontObjectBody(lua_State* L) {
     // On a button this is the label's font, the same redirect SetTextColor
     // makes; on an edit box or a message frame there is no label and the font
     // belongs to the frame itself, which is what draws the text.
@@ -9104,16 +9130,18 @@ int lua_FontString_SetFontObject(lua_State* L) {
     const int type = lua_type(L, 2);
     const char* who = whoName.c_str();
     if (type != LUA_TTABLE && type != LUA_TSTRING && type != LUA_TNIL && type != LUA_TNONE)
-        return luaL_error(L, "Usage: %s:SetFontObject(font or \"font\" or nil)", who);
+        return deferLuaError(L, "Usage: %s:SetFontObject(font or \"font\" or nil)", who);
     if (type == LUA_TSTRING) {
         lua_getglobal(L, lua_tostring(L, 2));
         const bool found = lua_istable(L, -1);
         lua_pop(L, 1);
-        if (!found) return luaL_error(L, "%s:SetFontObject(): Couldn't find font named %s", who, lua_tostring(L, 2));
+        if (!found) return deferLuaError(L, "%s:SetFontObject(): Couldn't find font named %s", who, lua_tostring(L, 2));
     }
     applyFontObject(L, 2, w);
     return 0;
 }
+// Its errors raised once its locals are gone (lua_deferred_error.hpp).
+int lua_FontString_SetFontObject(lua_State* L) { return raiseDeferred(L, lua_FontString_SetFontObjectBody(L)); }
 
 /// FontString:GetFontObject() → the font object its settings came from.
 ///
@@ -9712,9 +9740,9 @@ static int lua_GetNumFrames(lua_State* L) {
 
 /// GetFramesRegisteredForEvent("event"): every frame listening for it, in the
 /// order they registered.
-static int lua_GetFramesRegisteredForEvent(lua_State* L) {
+static int lua_GetFramesRegisteredForEventBody(lua_State* L) {
     if (!lua_isstring(L, 1)) {
-        return luaL_error(L, "Usage: GetFramesRegisteredForEvent(\"event\")");
+        return deferLuaError(L, "Usage: GetFramesRegisteredForEvent(\"event\")");
     }
     const int caller = taint::current();
     int pushed = 0;
@@ -9728,7 +9756,7 @@ static int lua_GetFramesRegisteredForEvent(lua_State* L) {
             const int n = static_cast<int>(lua_objlen(L, list));
             if (!lua_checkstack(L, n + 2)) {
                 lua_pop(L, 2);
-                return luaL_error(L, "GetFramesRegisteredForEvent(%s): Stack overflow",
+                return deferLuaError(L, "GetFramesRegisteredForEvent(%s): Stack overflow",
                                   lua_tostring(L, 1));
             }
             for (int i = 1; i <= n; ++i) lua_rawgeti(L, list, i);
@@ -9741,6 +9769,8 @@ static int lua_GetFramesRegisteredForEvent(lua_State* L) {
     for (int i = 1; i <= pushed; ++i) lua_settaintof(L, -i, caller);
     return pushed;
 }
+// Its errors raised once its locals are gone (lua_deferred_error.hpp).
+static int lua_GetFramesRegisteredForEvent(lua_State* L) { return raiseDeferred(L, lua_GetFramesRegisteredForEventBody(L)); }
 
 /// GetCurrentKeyBoardFocus: the edit box taking keystrokes, or nil.
 static int lua_GetCurrentKeyBoardFocus(lua_State* L) {
@@ -9813,7 +9843,7 @@ namespace {
 /// by kind: frames are its children, textures and font strings its regions.
 /// With `countOnly` the same ones are counted (GetNumChildren,
 /// GetNumRegions) rather than pushed.
-int pushChildWidgets(lua_State* L, bool regions, bool countOnly) {
+static int pushChildWidgetsBody(lua_State* L, bool regions, bool countOnly) {
     auto* tree = wowee::addons::getWidgetTree(L);
     const auto* w = tree ? tree->get(widgetIdOf(L, 1)) : nullptr;
     if (!w) return 0;
@@ -9825,12 +9855,14 @@ int pushChildWidgets(lua_State* L, bool regions, bool countOnly) {
     }
     const int pushed = wowee::addons::pushObjects(L, ids);
     if (pushed < 0)
-        return luaL_error(L, "%s:%s(): Stack overflow", frameNameOnStack(L, 1), regions ? "GetRegions" : "GetChildren");
+        return deferLuaError(L, "%s:%s(): Stack overflow", frameNameOnStack(L, 1), regions ? "GetRegions" : "GetChildren");
     if (!countOnly) return pushed;
     lua_pop(L, pushed);
     lua_pushnumber(L, pushed);
     return 1;
 }
+// Its errors raised once its locals are gone (lua_deferred_error.hpp).
+int pushChildWidgets(lua_State* L, bool regions, bool countOnly) { return raiseDeferred(L, pushChildWidgetsBody(L, regions, countOnly)); }
 
 /// Region:GetSize() - the width and the height, as GetWidth and GetHeight
 /// answer them.
@@ -11410,7 +11442,7 @@ static int lua_Minimap_SetPlayerTextureWidth(lua_State* L) {
 ///
 /// One a script makes without a node has no points until it is given them; the
 /// XML's own, for which true stands in the template's place, has them.
-static int applyRegionTemplate(lua_State* L, int nameIndex, bool fontString, const char* method) {
+static int applyRegionTemplateBody(lua_State* L, int nameIndex, bool fontString, const char* method) {
     if (!lua_isboolean(L, nameIndex) || !lua_toboolean(L, nameIndex))
         if (auto* w = widgetOf(L, lua_gettop(L))) w->needsPoint = true;
     if (!lua_isstring(L, nameIndex)) return 0;
@@ -11446,9 +11478,11 @@ static int applyRegionTemplate(lua_State* L, int nameIndex, bool fontString, con
             return 0;
         }
     }
-    return luaL_error(L, "%s:%s(): Couldn't find inherited node \"%s\"", frameNameOnStack(L, 1), method,
+    return deferLuaError(L, "%s:%s(): Couldn't find inherited node \"%s\"", frameNameOnStack(L, 1), method,
                       inherits.c_str());
 }
+// Its errors raised once its locals are gone (lua_deferred_error.hpp).
+static int applyRegionTemplate(lua_State* L, int nameIndex, bool fontString, const char* method) { return raiseDeferred(L, applyRegionTemplateBody(L, nameIndex, fontString, method)); }
 
 // Frame method: frame:CreateTexture(name, layer, inherits) → a real region
 static int lua_Frame_CreateTexture(lua_State* L) {
@@ -11620,12 +11654,12 @@ static int lua_RecordMissingApi(lua_State* L) {
 }
 
 // CreateFrame(frameType, name, parent, template)
-static int lua_CreateFrame(lua_State* L) {
+static int lua_CreateFrameBody(lua_State* L) {
     // The type must be a string, and the parent, when there is a third argument
     // at all, nil or a frame - a parent's name is not one.
     if (const int t = lua_type(L, 3);
         !lua_isstring(L, 1) || (t != LUA_TNONE && t != LUA_TNIL && t != LUA_TTABLE))
-        return luaL_error(L, "Usage: CreateFrame(\"frameType\" [, \"name\"] [, parent] [, \"template\"] [, id])");
+        return deferLuaError(L, "Usage: CreateFrame(\"frameType\" [, \"name\"] [, parent] [, \"template\"] [, id])");
     // What follows asks for them again with the frame's own table on the stack: of two
     // that would be the third, and the frame its own parent.
     lua_settop(L, 5);
@@ -11633,10 +11667,10 @@ static int lua_CreateFrame(lua_State* L) {
     // region, is refused.
     if (lua_istable(L, 3)) {
         const auto* parentWidget = widgetOf(L, 3);
-        if (!parentWidget) return luaL_error(L, "CreateFrame: Couldn't find 'this' in parent object");
+        if (!parentWidget) return deferLuaError(L, "CreateFrame: Couldn't find 'this' in parent object");
         if (sameWord(parentWidget->objectType.c_str(), "Texture") ||
             sameWord(parentWidget->objectType.c_str(), "FontString"))
-            return luaL_error(L, "CreateFrame: Wrong parent object type, expected frame");
+            return deferLuaError(L, "CreateFrame: Wrong parent object type, expected frame");
     }
     // Every template named must exist, split on spaces and commas.
     if (lua_isstring(L, 4)) {
@@ -11655,7 +11689,7 @@ static int lua_CreateFrame(lua_State* L) {
                 lua_pop(L, 1);
             }
             lua_pop(L, 1);
-            if (!known) return luaL_error(L, "CreateFrame(): Couldn't find inherited node \"%s\"", one.c_str());
+            if (!known) return deferLuaError(L, "CreateFrame(): Couldn't find inherited node \"%s\"", one.c_str());
             at = e == std::string::npos ? list.size() : e;
         }
     }
@@ -11681,7 +11715,7 @@ static int lua_CreateFrame(lua_State* L) {
                 lua_setfield(L, LUA_REGISTRYINDEX, "wowee_worldframe_made");
             }
         }
-        if (!known) return luaL_error(L, "CreateFrame: Unknown frame type '%s'", asked);
+        if (!known) return deferLuaError(L, "CreateFrame: Unknown frame type '%s'", asked);
     }
     const char* frameType = canonicalType;
     const std::string name = ownNameArg(L, 2, lua_istable(L, 3) ? widgetIdOf(L, 3) : 0);
@@ -11960,6 +11994,8 @@ static int lua_CreateFrame(lua_State* L) {
 
     return 1;
 }
+// Its errors raised once its locals are gone (lua_deferred_error.hpp).
+static int lua_CreateFrame(lua_State* L) { return raiseDeferred(L, lua_CreateFrameBody(L)); }
 
 // __WoweeFireOnLoad(frame): the emitter's, with what follows the OnLoad.
 static int lua_wowee_fireOnLoad(lua_State* L) {
@@ -21089,7 +21125,11 @@ void runawayHook(lua_State* L, lua_Debug*) {
     // Off before unwinding, or it fires again inside the error path.
     lua_sethook(L, nullptr, 0, 0);
     LOG_ERROR("LuaEngine: runaway script aborted at ", where);
-    luaL_error(L, "runaway script aborted at %s", where.c_str());
+    // The message pushed while the place is still a string, raised once the
+    // string is gone: lua_error does not come back (lua_deferred_error.hpp).
+    deferLuaError(L, "runaway script aborted at %s", where.c_str());
+    std::string().swap(where);
+    lua_error(L);
 }
 
 /// Installs the deadline for one chunk and takes it off again however that

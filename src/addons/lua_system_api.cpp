@@ -1,6 +1,7 @@
 // lua_system_api.cpp - System, time, sound, locale, map, addons, instances, and utilities Lua API bindings.
 // Extracted from lua_engine.cpp as part of §5.1 (Tame LuaEngine).
 #include <array>
+#include "addons/lua_deferred_error.hpp"
 #include "addons/lua_text_functions.hpp"
 #include "rendering/m2_renderer.hpp"
 #include "rendering/world_map/coordinate_projection.hpp"
@@ -2261,18 +2262,20 @@ static int lua_GetCVar(lua_State* L) {
 /// function. The options panels capture control.defaultValue from this as they
 /// load and the Defaults button writes it back, so aliasing the two made that
 /// button restore each control to the value it already had.
-static int lua_GetCVarDefault(lua_State* L) {
+static int lua_GetCVarDefaultBody(lua_State* L) {
     // The usage line without a string, and an error for a CVar that is not
     // registered or is hidden.
-    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: GetCVarDefault(\"cvar\")");
+    if (!lua_isstring(L, 1)) return deferLuaError(L, "Usage: GetCVarDefault(\"cvar\")");
     std::string n(lua_tostring(L, 1));
     toLowerInPlace(n);
     const auto flags = registeredCVarFlags(n);
     if (!flags || (*flags & kCVarHidden))
-        return luaL_error(L, "Couldn't find CVar named '%s'", lua_tostring(L, 1));
+        return deferLuaError(L, "Couldn't find CVar named '%s'", lua_tostring(L, 1));
     pushCvarDefault(L, n);
     return 1;
 }
+// Its errors raised once its locals are gone (lua_deferred_error.hpp).
+static int lua_GetCVarDefault(lua_State* L) { return raiseDeferred(L, lua_GetCVarDefaultBody(L)); }
 
 /// The client's reading of a setting as yes or no: a leading 0, F or N (any
 /// case) is no and a leading 1-9, T or Y yes; otherwise "off" and "disabled"
@@ -2373,13 +2376,21 @@ static int lua_GetCVarInfo(lua_State* L) {
 /// answers nil, and a name that is no CVar raises.
 static int cvarAbsoluteBound(lua_State* L, bool max, const char* usage) {
     if (!lua_isstring(L, 1)) return luaL_error(L, "%s", usage);
-    std::string n = lua_tostring(L, 1);
-    toLowerInPlace(n);
-    const auto flags = registeredCVarFlags(n);
-    if (!flags || (*flags & kCVarHidden)) {
+    // Looked up in a scope of its own: the error is raised once the lowered
+    // name is gone (lua_deferred_error.hpp).
+    bool known = false;
+    bool shadowQuality = false;
+    {
+        std::string n = lua_tostring(L, 1);
+        toLowerInPlace(n);
+        const auto flags = registeredCVarFlags(n);
+        known = flags && !(*flags & kCVarHidden);
+        shadowQuality = n == "extshadowquality";
+    }
+    if (!known) {
         return luaL_error(L, "Couldn't find CVar named '%s'", lua_tostring(L, 1));
     }
-    if (n != "extshadowquality") {
+    if (!shadowQuality) {
         lua_pushnil(L);
         return 1;
     }
@@ -3073,11 +3084,18 @@ static int lua_SetCVar(lua_State* L) {
     if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: SetCVar(\"cvar\", value [, \"scriptCvar\")");
     const char* name = lua_tostring(L, 1);
     {
-        std::string lower(name);
-        toLowerInPlace(lower);
-        const auto flags = registeredCVarFlags(lower);
-        if (!flags || (*flags & kCVarHidden)) return luaL_error(L, "Couldn't find CVar named '%s'", name);
-        if (*flags & (kCVarReadOnly | 0x100u)) return luaL_error(L, "\"%s\" is read-only", name);
+        // The errors raised once the lowered name is gone (lua_deferred_error.hpp).
+        bool unknown = false;
+        bool readOnly = false;
+        {
+            std::string lower(name);
+            toLowerInPlace(lower);
+            const auto flags = registeredCVarFlags(lower);
+            unknown = !flags || (*flags & kCVarHidden);
+            readOnly = !unknown && (*flags & (kCVarReadOnly | 0x100u));
+        }
+        if (unknown) return luaL_error(L, "Couldn't find CVar named '%s'", name);
+        if (readOnly) return luaL_error(L, "\"%s\" is read-only", name);
     }
     // A number is as valid as a string here and FrameXML passes both; a boolean
     // is neither, so that true writes "0" as nil does.
@@ -3339,12 +3357,12 @@ static int lua_GetAddOnDependencies(lua_State* L) {
 }
 
 // GetAddOnMetadata(addonNameOrIndex, key) → value
-static int lua_GetAddOnMetadata(lua_State* L) {
+static int lua_GetAddOnMetadataBody(lua_State* L) {
     // The addon, then the field as a string, or the usage line.
     static constexpr const char* kUsage = "Usage: GetAddOnMetadata(index or \"name\", \"variable\")";
-    if (!lua_isnumber(L, 1) && !lua_isstring(L, 1)) return luaL_error(L, "%s", kUsage);
+    if (!lua_isnumber(L, 1) && !lua_isstring(L, 1)) return deferLuaError(L, "%s", kUsage);
     const std::string addon = addonNameArg(L, 1, kUsage);
-    if (!lua_isstring(L, 2)) return luaL_error(L, "%s", kUsage);
+    if (!lua_isstring(L, 2)) return deferLuaError(L, "%s", kUsage);
     const std::string key = lua_tostring(L, 2);
     lua_pushstring(L, addon.c_str());
     const int idx = pushAddonRegistryAndIndex(L, lua_gettop(L));
@@ -3356,6 +3374,8 @@ static int lua_GetAddOnMetadata(lua_State* L) {
     lua_getfield(L, -1, key.c_str());
     return 1;
 }
+// Its errors raised once its locals are gone (lua_deferred_error.hpp).
+static int lua_GetAddOnMetadata(lua_State* L) { return raiseDeferred(L, lua_GetAddOnMetadataBody(L)); }
 
 // UnitBuff(unitId, index) / UnitDebuff(unitId, index)
 // Returns: name, rank, icon, count, debuffType, duration, expirationTime, caster, isStealable, shouldConsolidate, spellId
@@ -7574,12 +7594,14 @@ static int lua_CombatLogGetNumEntries(lua_State* L) {
 
 /// CombatLogGetCurrentEntry: the entry's arguments, as COMBAT_LOG_EVENT has
 /// them, or nothing at all.
-static int lua_CombatLogGetCurrentEntry(lua_State* L) {
+static int lua_CombatLogGetCurrentEntryBody(lua_State* L) {
     auto* gh = getGameHandler(L);
     const auto* entry = gh ? gh->combatLogFeed().log().current() : nullptr;
     if (!entry) return 0;
     const auto args = gh->combatLogFeed().argsOf(*entry);
-    luaL_checkstack(L, static_cast<int>(args.size()), "CombatLogGetCurrentEntry");
+    // luaL_checkstack's error, raised once the arguments are gone.
+    if (!lua_checkstack(L, static_cast<int>(args.size())))
+        return deferLuaError(L, "stack overflow (%s)", "CombatLogGetCurrentEntry");
     for (const auto& arg : args) {
         using Kind = wowee::game::combat_log::Arg::Kind;
         if (arg.kind == Kind::Number) lua_pushnumber(L, arg.number);
@@ -7588,6 +7610,8 @@ static int lua_CombatLogGetCurrentEntry(lua_State* L) {
     }
     return static_cast<int>(args.size());
 }
+// Its errors raised once its locals are gone (lua_deferred_error.hpp).
+static int lua_CombatLogGetCurrentEntry(lua_State* L) { return raiseDeferred(L, lua_CombatLogGetCurrentEntryBody(L)); }
 
 /// CombatLogSetCurrentEntry(index [,ignoreFilter]): the index-th from the
 /// oldest, or for 0 and below from the newest back.
@@ -7608,7 +7632,7 @@ static int lua_CombatLogAdvanceEntry(lua_State* L) {
 /// CombatLogAddFilter(events, srcMaskOrGuid, dstMaskOrGuid [,spell]): events a
 /// list of names (nil is all); each side a mask, which has to say something of
 /// every category, or a guid; the spell an id or a name.
-static int lua_CombatLogAddFilter(lua_State* L) {
+static int lua_CombatLogAddFilterBody(lua_State* L) {
     namespace cl = wowee::game::combat_log;
     cl::Filter filter;
     const char* events = lua_tostring(L, 1);
@@ -7617,7 +7641,7 @@ static int lua_CombatLogAddFilter(lua_State* L) {
         if (lua_type(L, idx) == LUA_TNUMBER) {
             mask = static_cast<uint32_t>(std::llround(lua_tonumber(L, idx)));
             if (!cl::maskComplete(mask)) {
-                luaL_error(L, "CombatLogAddFilter(): incomplete filter for %s", which);
+                deferLuaError(L, "CombatLogAddFilter(): incomplete filter for %s", which);
                 return false;
             }
         } else if (lua_type(L, idx) == LUA_TSTRING) {
@@ -7628,13 +7652,15 @@ static int lua_CombatLogAddFilter(lua_State* L) {
         }
         return true;
     };
-    if (!side(2, filter.srcGuid, filter.srcMask, "srcMask")) return 0;
-    if (!side(3, filter.dstGuid, filter.dstMask, "dstMask")) return 0;
+    if (!side(2, filter.srcGuid, filter.srcMask, "srcMask")) return kLuaRaise;
+    if (!side(3, filter.dstGuid, filter.dstMask, "dstMask")) return kLuaRaise;
     if (lua_type(L, 4) == LUA_TNUMBER) filter.spellId = static_cast<uint32_t>(std::llround(lua_tonumber(L, 4)));
     else if (lua_type(L, 4) == LUA_TSTRING) filter.spellName = lua_tostring(L, 4);
     if (auto* log = combatLogOf(L)) log->addFilter(std::move(filter));
     return 0;
 }
+// Its errors raised once its locals are gone (lua_deferred_error.hpp).
+static int lua_CombatLogAddFilter(lua_State* L) { return raiseDeferred(L, lua_CombatLogAddFilterBody(L)); }
 
 /// CombatLogResetFilter.
 static int lua_CombatLogResetFilter(lua_State* L) {
@@ -12147,8 +12173,13 @@ void registerSystemLuaAPI(lua_State* L) {
                 // as CalendarGetDayEvent, so a row that is not a holiday
                 // answers nothing rather than the wrong holiday.
                 {"CalendarGetHolidayInfo", [](lua_State* L) -> int {
-            const auto rows = calendarDayRows(L);
+            // The three arguments checked in their order before the rows are
+            // made: a bad index raises, and the rows alive then would stay
+            // allocated (lua_deferred_error.hpp).
+            luaL_optnumber(L, 1, 0);
+            luaL_optnumber(L, 2, 0);
             const int index = static_cast<int>(luaL_optnumber(L, 3, 0));
+            const auto rows = calendarDayRows(L);
             if (index < 1 || static_cast<size_t>(index) > rows.size()) return 0;
             const auto& row = rows[static_cast<size_t>(index) - 1];
             if (row.kind != wowee::game::CalendarEntryKind::Holiday) return 0;

@@ -1,6 +1,7 @@
 // lua_inventory_api.cpp - Items, containers, merchant, loot, equipment, trading, auction, and mail Lua API bindings.
 // Extracted from lua_engine.cpp as part of §5.1 (Tame LuaEngine).
 #include "ui/unit_look.hpp"
+#include "addons/lua_deferred_error.hpp"
 #include "game/mail_text.hpp"
 #include "game/packed_time.hpp"
 #include "game/item_text.hpp"
@@ -2750,7 +2751,7 @@ static int lua_GetEquipmentSetItemIDs(lua_State* L) {
 }
 
 // SaveEquipmentSet(name, iconIndex) - asks the server to keep it
-static int lua_SaveEquipmentSet(lua_State* L) {
+static int lua_SaveEquipmentSetBody(lua_State* L) {
     // Nothing at all - not even the usage line - until the session's set list
     // has come.
     {
@@ -2759,11 +2760,11 @@ static int lua_SaveEquipmentSet(lua_State* L) {
         if (!inv || !inv->equipmentSetListReceived()) return 0;
     }
     if (!lua_isstring(L, 1) || !lua_isnumber(L, 2))
-        return luaL_error(L, "Usage: SaveEquipmentSet(\"setName\", iconIndex)");
+        return deferLuaError(L, "Usage: SaveEquipmentSet(\"setName\", iconIndex)");
     auto* gh = getGameHandler(L);
     const auto taken = equipmentSetNameTaken(luaL_optstring(L, 1, ""));
     if (!gh) return 0;
-    if (!taken) return luaL_error(L, "Invalid string for setName");
+    if (!taken) return deferLuaError(L, "Invalid string for setName");
     const std::string& name = *taken;
 
     // The icon arrives as a position in the same list the macro picker shows,
@@ -2794,10 +2795,12 @@ static int lua_SaveEquipmentSet(lua_State* L) {
     // same set rather than a new one with the same name. A new one needs a
     // free place among the ten.
     if (!equipmentSetByName(gh, name) && gh->getEquipmentSets().size() >= 10)
-        return luaL_error(L, "Too many sets! You can only have %d sets", 10);
+        return deferLuaError(L, "Too many sets! You can only have %d sets", 10);
     gh->saveEquipmentSet(name, iconName, pendingIgnoredSlotMask());
     return 0;
 }
+// Its errors raised once its locals are gone (lua_deferred_error.hpp).
+static int lua_SaveEquipmentSet(lua_State* L) { return raiseDeferred(L, lua_SaveEquipmentSetBody(L)); }
 
 // RenameEquipmentSet("oldName", "newName"): a name no set has yet, at most 31
 // characters on one line, given to the set - which is saved again as the client
@@ -5152,12 +5155,12 @@ static int lua_GetContainerNumFreeSlots(lua_State* L) {
 
 // GetInventorySlotInfo("slotName") → slotId, textureName, checkRelic
 // GetInventorySlotInfo(name) -> slot, icon, checkRelic.
-static int lua_GetInventorySlotInfo(lua_State* L) {
+static int lua_GetInventorySlotInfoBody(lua_State* L) {
     // PaperDollItemFrame.dbc (ItemButtonName, SlotIcon, SlotNumber), the name
     // matched without regard to case - the slot, its icon as the file names it,
     // and 1 for the ranged slot (18) else nil. A name the file does not have -
     // or no name at all - is the client's error.
-    if (!lua_isstring(L, 1)) return luaL_error(L, "Invalid inventory slot in GetInventorySlotInfo");
+    if (!lua_isstring(L, 1)) return deferLuaError(L, "Invalid inventory slot in GetInventorySlotInfo");
     const char* name = lua_tostring(L, 1);
     auto* gh = getGameHandler(L);
     auto* am = gh ? gh->services().assetManager : nullptr;
@@ -5179,8 +5182,10 @@ static int lua_GetInventorySlotInfo(lua_State* L) {
             return 3;
         }
     }
-    return luaL_error(L, "Invalid inventory slot in GetInventorySlotInfo");
+    return deferLuaError(L, "Invalid inventory slot in GetInventorySlotInfo");
 }
+// Its errors raised once its locals are gone (lua_deferred_error.hpp).
+static int lua_GetInventorySlotInfo(lua_State* L) { return raiseDeferred(L, lua_GetInventorySlotInfoBody(L)); }
 
 /// ShowInventorySellCursor(slot): the coin bag over one of the player's
 /// inventory slots holding an item, under the same guards as the container's.

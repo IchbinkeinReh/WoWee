@@ -3,6 +3,7 @@
 // whether it has a reach at all, which side it is aimed at, what it consumes,
 // and an item's stat summary. Each as the 3.3.5a client answers it.
 #include "addons/lua_api_helpers.hpp"
+#include "addons/lua_deferred_error.hpp"
 #include "addons/lua_api_registrations.hpp"
 #include "game/quest_log_rows.hpp"
 #include "game/item_delta_lines.hpp"
@@ -710,7 +711,7 @@ int getItemStatDelta(lua_State* L) {
 
 /// __WoweeItemDeltaLines(itemLink, wornLink): the lines, none where one of the
 /// two is not known.
-int itemDeltaLines(lua_State* L) {
+static int itemDeltaLinesBody(lua_State* L) {
     auto* gh = getGameHandler(L);
     const auto a = lua_isstring(L, 1) ? linkSummary(gh, lua_tostring(L, 1)) : std::nullopt;
     const auto b = lua_isstring(L, 2) ? linkSummary(gh, lua_tostring(L, 2)) : std::nullopt;
@@ -718,10 +719,14 @@ int itemDeltaLines(lua_State* L) {
     const auto lines = game::item_stats::deltaLines(game::item_stats::delta(*a, *b), [](const std::string& k) {
         return game::interfaceString(k.c_str(), k.c_str());
     });
-    luaL_checkstack(L, static_cast<int>(lines.size()), "too many lines");
+    // luaL_checkstack's error, raised once the lines are gone.
+    if (!lua_checkstack(L, static_cast<int>(lines.size())))
+        return deferLuaError(L, "stack overflow (%s)", "too many lines");
     for (const auto& line : lines) lua_pushstring(L, line.c_str());
     return static_cast<int>(lines.size());
 }
+// Its errors raised once its locals are gone (lua_deferred_error.hpp).
+int itemDeltaLines(lua_State* L) { return raiseDeferred(L, itemDeltaLinesBody(L)); }
 
 /// GetItemGem(item, index) → name, link: the gem in socket 1-3 - from a link's
 /// gem fields, else an item carried by that name's socket enchantments - by its

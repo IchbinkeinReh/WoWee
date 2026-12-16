@@ -1,6 +1,7 @@
 // lua_action_api.cpp - Action bar, cursor/pickup, keyboard input, key bindings, and pet actions Lua API bindings.
 // Extracted from lua_engine.cpp as part of §5.1 (Tame LuaEngine).
 #include "game/grey_triviality.hpp"
+#include "addons/lua_deferred_error.hpp"
 #include "game/item_text.hpp"
 #include "game/equip_slot_fit.hpp"
 // For the cursor's own sounds: the coordinator reaches the manager that asks a
@@ -3682,8 +3683,8 @@ static bool modifiedClickBindingValid(const char* binding) {
 // SetModifiedClick("action", "binding"): the usage line for an action that is
 // no string; "Unknown action (%s) or binding (%s)" for an action Bindings.xml
 // did not declare or a binding that is not one.
-static int lua_SetModifiedClick(lua_State* L) {
-    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: SetModifiedClick(\"action\", \"binding\")");
+static int lua_SetModifiedClickBody(lua_State* L) {
+    if (!lua_isstring(L, 1)) return deferLuaError(L, "Usage: SetModifiedClick(\"action\", \"binding\")");
     const char* action = lua_tostring(L, 1);
     const char* given = lua_isstring(L, 2) ? lua_tostring(L, 2) : nullptr;
     std::string act(action);
@@ -3700,7 +3701,7 @@ static int lua_SetModifiedClick(lua_State* L) {
         lua_pop(L, 1);
     }
     if (!known || !modifiedClickBindingValid(given))
-        return luaL_error(L, "SetModifiedClick(): Unknown action (%s) or binding (%s)",
+        return deferLuaError(L, "SetModifiedClick(): Unknown action (%s) or binding (%s)",
                           action, given ? given : "(null)");
     const char* binding = given ? given : "NONE";
     {
@@ -3720,6 +3721,8 @@ static int lua_SetModifiedClick(lua_State* L) {
     setStoredCVar(stored, binding);
     return 0;
 }
+// Its errors raised once its locals are gone (lua_deferred_error.hpp).
+static int lua_SetModifiedClick(lua_State* L) { return raiseDeferred(L, lua_SetModifiedClickBody(L)); }
 
 
 // --- Trading ---
@@ -4406,8 +4409,11 @@ static int lua_GetBinding(lua_State* L) {
 static bool bindKey(lua_State* L, const std::string& key, const char* command);
 
 static int lua_SetBinding(lua_State* L) {
-    const std::string key = luaL_checkstring(L, 1);
+    // Both read before the key is copied: a bad command raises, and a copy
+    // alive then would stay allocated (lua_deferred_error.hpp).
+    const char* keyArg = luaL_checkstring(L, 1);
     const char* command = lua_isnoneornil(L, 2) ? nullptr : luaL_checkstring(L, 2);
+    const std::string key = keyArg;
     // 1 when bound, else nil - one value either way.
     luaPushOneOrNil(L, bindKey(L, key, command));
     return 1;
@@ -5046,24 +5052,24 @@ void registerActionLuaAPI(lua_State* L) {
                 // CreateMacro(name, iconIndex, body, perCharacter) → the new
                 // macro's index; raises for no name and for a half that is
                 // full.
-                {"CreateMacro",         [](lua_State* L) -> int {
+                {"CreateMacro",         [](lua_State* L) -> int { return raiseDeferred(L, [&]() -> int {
             if (!lua_isstring(L, 1) || !lua_isnumber(L, 2))
-                return luaL_error(L, "Usage: CreateMacro(name, iconIndex, body, perCharacter)");
+                return deferLuaError(L, "Usage: CreateMacro(name, iconIndex, body, perCharacter)");
             // The macro verbs ask the taint check.
             if (!taint::allowed(L, 0xc)) return 0;
             auto* gh = getGameHandler(L);
             if (!gh) return 0;
             const std::string name = lua_tostring(L, 1);
-            if (name.empty()) return luaL_error(L, "CreateMacro() failed, no name specified");
+            if (name.empty()) return deferLuaError(L, "CreateMacro() failed, no name specified");
             const uint32_t id = game::macro_list::newId(gh->macroList(), luaClientSwitchArg(L, 4, false));
-            if (id == 0) return luaL_error(L, "CreateMacro() failed, already have %d macros", 36);
+            if (id == 0) return deferLuaError(L, "CreateMacro() failed, already have %d macros", 36);
             gh->setMacroText(id, lua_isstring(L, 3) ? lua_tostring(L, 3) : "");
             gh->setMacroMeta(id, name, macroIconArg(L, 2).value_or(std::string()));
             // The lists rebuilt and UPDATE_MACROS.
             gh->fireAddonEvent("UPDATE_MACROS", {});
             lua_pushnumber(L, macroIndex(L, id));
             return 1;
-        }},
+        }()); }},
                 // EditMacro(index or name [, name [, iconIndex [, body]]]) →
                 // the macro's index, which its new name may have moved; 0 for
                 // no macro. Each part is optional and nil means "leave it".

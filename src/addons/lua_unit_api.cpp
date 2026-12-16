@@ -1,6 +1,7 @@
 // lua_unit_api.cpp - Unit query, stats, party/raid, and player state Lua API bindings.
 // Extracted from lua_engine.cpp as part of §5.1 (Tame LuaEngine).
 #include "ui/portrait_claims.hpp"
+#include "addons/lua_deferred_error.hpp"
 #include "game/battleground_rules.hpp"
 #include "game/movement_handler.hpp"
 #include "game/shapeshift_forms.hpp"
@@ -4999,14 +5000,14 @@ void registerUnitLuaAPI(lua_State* L) {
                 // (start, duration), not (now, remaining): the cooldown frame
                 // draws a sweep of `duration` beginning at `start`, so the
                 // start is wound back by however much has already run.
-                {"GetCompanionCooldown", [](lua_State* L) -> int {
+                {"GetCompanionCooldown", [](lua_State* L) -> int { return raiseDeferred(L, [&]() -> int {
             // The type CRITTER or MOUNT (any case) and an index other than 0,
             // else the usage line.
             {
                 std::string t = lua_isstring(L, 1) ? lua_tostring(L, 1) : "";
                 for (char& c : t) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
                 if ((t != "CRITTER" && t != "MOUNT") || lua_tonumber(L, 2) == 0.0)
-                    return luaL_error(L, "Usage: GetCompanionCooldown(type, index)");
+                    return deferLuaError(L, "Usage: GetCompanionCooldown(type, index)");
             }
             auto* gh = getGameHandler(L);
             const char* kind = luaL_optstring(L, 1, "");
@@ -5019,7 +5020,7 @@ void registerUnitLuaAPI(lua_State* L) {
             if (index > static_cast<int>(list.size())) return 0;
             // The companion's spell, from the history.
             return pushHistoryCooldown(L, gh->playerSpellCooldown(list[static_cast<size_t>(index) - 1].spellId));
-        }},
+        }()); }},
                 // Summoning a mount or a critter is casting its spell - there
                 // is no separate companion message on the wire in 3.3.5.
                 // CallCompanion(type, index): the usage line for a bad type or

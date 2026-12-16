@@ -15547,3 +15547,47 @@ TEST_CASE("a new item object says UNIT_INVENTORY_CHANGED for its owner (row 93)"
     s.handler().itemTemplateArrivedForRefund(2592);
     CHECK(heard == std::vector<std::string>{"player", "target"});
 }
+
+// T692: the errors raised from C++ with strings, lists or shared pointers
+// alive are raised once those are gone (lua_deferred_error.hpp) - a longjmp
+// past them left their memory behind. The messages are the ones luaL_error
+// gave, word for word, after the caller's position as luaL_where puts it.
+TEST_CASE("deferred Lua errors keep luaL_error's messages (T692)", "[replay][interface]") {
+    Session s;
+    s.spawnPlayer({{UF::UNIT_FIELD_HEALTH, 100}, {UF::UNIT_FIELD_MAXHEALTH, 100}});
+    Interface ui(s);
+    s.setConnected(true);
+    // The whole message after the position, as the protected call hands it back.
+    const auto err = [&](const std::string& call, const std::string& text) {
+        return ui.is("tostring(select(2, pcall(function() " + call + " end))):match('^%[string .-%]:%d+: (.*)$') == [[" +
+                     text + "]]");
+    };
+    const auto has = [&](const std::string& call, const std::string& text) {
+        return ui.is("tostring(select(2, pcall(function() " + call + " end))):find([[" + text + "]], 1, true) ~= nil");
+    };
+    const std::string longName = "NoSuchNameLongEnoughToLiveOnTheHeap";
+    CHECK(err("SendChatMessage('x', 'SAY', 'NoSuchLanguageLongEnoughForTheHeap')",
+              "SendChatMessage(): Unknown language"));
+    CHECK(err("SendChatMessage('x', 'NO_SUCH_CHAT_TYPE_LONG_ENOUGH_FOR_THE_HEAP')",
+              "SendChatMessage(): Unknown chat type"));
+    CHECK(err("SendChatMessage('a |Tx|t long enough to sit on the heap', 'SAY')",
+              "SendChatMessage(): Invalid escape code in chat message"));
+    CHECK(err("SendAddonMessage('prefix', 'a message long enough for the heap', 'OFFICER')",
+              "Unknown addon chat type"));
+    CHECK(err("GetCVarDefault('" + longName + "')", "Couldn't find CVar named '" + longName + "'"));
+    CHECK(err("GetCVarAbsoluteMax('" + longName + "')", "Couldn't find CVar named '" + longName + "'"));
+    CHECK(err("SetCVar('" + longName + "', 1)", "Couldn't find CVar named '" + longName + "'"));
+    CHECK(err("CreateFrame('Frame', nil, UIParent, '" + longName + "')",
+              "CreateFrame(): Couldn't find inherited node \"" + longName + "\""));
+    CHECK(has("CreateFrame('Frame'):SetFrameStrata('" + longName + "')",
+              ":SetFrameStrata(): Unknown frame strata: " + longName));
+    CHECK(err("GetInventorySlotInfo('" + longName + "')", "Invalid inventory slot in GetInventorySlotInfo"));
+    CHECK(err("GetQuestItemInfo('" + longName + "', 1)",
+              "Invalid quest item in GetQuestItemInfo(\"type\", index)"));
+    ui.run("w = UIParent:CreateFontString() w:SetFont('Fonts\\\\FRIZQT__.TTF', 12)");
+    CHECK(err("w:SetFormattedText('a text long enough for the heap %q', 1)", "invalid option in `format'"));
+    CHECK(err("__WoweeClientFormat('a text long enough for the heap %q', 1)", "invalid option in `format'"));
+    // After all of them the formatter and the chat still work.
+    ui.run("w:SetFormattedText('%d-%s', 3, 'x')");
+    CHECK(ui.is("w:GetText() == '3-x'"));
+}

@@ -1,6 +1,7 @@
 // lua_quest_api.cpp - Quest log, skills, talents, glyphs, and achievements Lua API bindings.
 // Extracted from lua_engine.cpp as part of §5.1 (Tame LuaEngine).
 #include "addons/lua_api_registrations.hpp"
+#include "addons/lua_deferred_error.hpp"
 #include "addons/row_selection.hpp"
 #include "core/local_time.hpp"
 #include "addons/lua_api_registrations.hpp"
@@ -4640,7 +4641,7 @@ static int lua_CloseQuest(lua_State* L) {
 //
 // type is "choice" for the rewards a player picks between and "reward" for the
 // ones always given.
-static int lua_GetQuestItemInfo(lua_State* L) {
+static int lua_GetQuestItemInfoBody(lua_State* L) {
     // The type, compared without case ("reward", "choice", "required"), and a
     // 1-based index into the frame's seven slots of each list. Any other type,
     // or an index outside 1..7, is the Lua error. A slot in range always
@@ -4649,14 +4650,14 @@ static int lua_GetQuestItemInfo(lua_State* L) {
     // count, quality 0 and usable 1; a cached item its name, quality -1 where
     // it is no equipment (InventoryType 0, +0x28) and usable by CanUseItem.
     constexpr const char* kInvalid = "Invalid quest item in GetQuestItemInfo(\"type\", index)";
-    if (!lua_isstring(L, 1) || !lua_isnumber(L, 2)) return luaL_error(L, kInvalid);
+    if (!lua_isstring(L, 1) || !lua_isnumber(L, 2)) return deferLuaError(L, kInvalid);
     auto* gh = getGameHandler(L);
     std::string want = lua_tostring(L, 1);
     toLowerInPlace(want);
     const double number = lua_tonumber(L, 2);
     const long long index = std::llround(number) - 1;
     if (index < 0 || index > 6 || (want != "reward" && want != "choice" && want != "required"))
-        return luaL_error(L, kInvalid);
+        return deferLuaError(L, kInvalid);
     // Three lists, not two. "required" is what the *progress* page asks for -
     // the items a quest wants handed in. All three are the frame's slots,
     // which outlive the window (QuestFrameRewards).
@@ -4695,6 +4696,8 @@ static int lua_GetQuestItemInfo(lua_State* L) {
     luaPushOneOrNil(L, !info || !gh || rewardUsable(*gh, info));
     return 5;
 }
+// Its errors raised once its locals are gone (lua_deferred_error.hpp).
+static int lua_GetQuestItemInfo(lua_State* L) { return raiseDeferred(L, lua_GetQuestItemInfoBody(L)); }
 
 // GetQuestItemLink(type, index) → the reward as a link, for shift-clicking it
 // into chat.

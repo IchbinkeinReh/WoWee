@@ -1,6 +1,7 @@
 // lua_social_api.cpp - Chat, guild, friends, ignore, gossip, party management, and emotes Lua API bindings.
 // Extracted from lua_engine.cpp as part of §5.1 (Tame LuaEngine).
 #include "addons/row_selection.hpp"
+#include "addons/lua_deferred_error.hpp"
 #include "addons/unit_or_name.hpp"
 #include "game/mail_text.hpp"
 #include "game/packed_time.hpp"
@@ -55,10 +56,16 @@ static int channelCommand(lua_State* L, game::Opcode opcode, const char* label) 
     // at then.
     auto* gh = getGameHandler(L);
     auto* chat = gh ? gh->getChatHandler() : nullptr;
-    const std::string channel = chat ? chat->resolveChannelArg(ch) : std::string();
-    if (channel.empty()) return 0;
-    if (std::strlen(who) > 48) return luaL_error(L, "Name too long");
-    gh->channelModeration(opcode, channel, who, /*allowEmptyTarget=*/true);
+    // The error raised once the channel's name is gone: a longjmp past it
+    // would leave its buffer behind (lua_deferred_error.hpp).
+    bool nameTooLong = false;
+    {
+        const std::string channel = chat ? chat->resolveChannelArg(ch) : std::string();
+        if (channel.empty()) return 0;
+        nameTooLong = std::strlen(who) > 48;
+        if (!nameTooLong) gh->channelModeration(opcode, channel, who, /*allowEmptyTarget=*/true);
+    }
+    if (nameTooLong) return luaL_error(L, "Name too long");
     return 0;
 }
 
@@ -307,12 +314,14 @@ static int lua_GetNumLanguages(lua_State* L) {
 }
 
 static int lua_GetLanguageByIndex(lua_State* L) {
+    // The index read first: a bad one raises, and a list alive then would
+    // stay allocated (lua_deferred_error.hpp).
+    const int idx = static_cast<int>(luaL_optnumber(L, 1, 1));
     auto* gh = getGameHandler(L);
     std::vector<LanguageEntry> langs;
     if (gh) collectKnownLanguages(gh->getPlayerRace(), langs);
     if (langs.empty()) langs.push_back({"Common", 7});
 
-    const int idx = static_cast<int>(luaL_optnumber(L, 1, 1));
     if (idx < 1 || idx > static_cast<int>(langs.size())) return 0;
     // Languages.dbc's name where the file is there - the interface hands it
     // back to SendChatMessage, which looks it up there.
@@ -323,7 +332,7 @@ static int lua_GetLanguageByIndex(lua_State* L) {
     return 1;   // the name alone
 }
 
-static int lua_SendChatMessage(lua_State* L) {
+static int lua_SendChatMessageBody(lua_State* L) {
     // The client asks the taint check with kind 0xa, which no rule names: chat
     // is never refused for taint, and the hardware event is left alone.
     taint::allowed(L, 0xa);
@@ -331,7 +340,7 @@ static int lua_SendChatMessage(lua_State* L) {
     if (!gh) return 0;
     // The text a string, else its usage line; a type only when it is one (SAY
     // otherwise), the target only when it is one.
-    if (!lua_isstring(L, 1)) return luaL_error(L, "Usage: SendChatMessage(text [,type] [,language] [,targetPlayer])");
+    if (!lua_isstring(L, 1)) return deferLuaError(L, "Usage: SendChatMessage(text [,type] [,language] [,targetPlayer])");
     const char* msg = lua_tostring(L, 1);
     const char* chatType = lua_isstring(L, 2) ? lua_tostring(L, 2) : "SAY";
     const char* target = lua_isstring(L, 4) ? lua_tostring(L, 4) : "";
@@ -367,14 +376,14 @@ static int lua_SendChatMessage(lua_State* L) {
     else if (typeStr == "AFK")       ct = game::ChatType::AFK;
     else if (typeStr == "DND")       ct = game::ChatType::DND;
     else known = false;
-    if (!known) return luaL_error(L, "SendChatMessage(): Unknown chat type");
+    if (!known) return deferLuaError(L, "SendChatMessage(): Unknown chat type");
     // An empty text sends nothing - the away and busy replies aside, where
     // it means the default or clearing them.
     if (!*msg && ct != game::ChatType::AFK && ct != game::ChatType::DND) return 0;
 
     // The text must decode as UTF-8, before anything else is read.
     if (!game::chat_outgoing::wellFormedUtf8(msg))
-        return luaL_error(L, "SendChatMessage(): Chat message must be UTF-8 text");
+        return deferLuaError(L, "SendChatMessage(): Chat message must be UTF-8 text");
 
     // The third argument names the language (before the target is read): a name
     // Languages.dbc does not carry is a Lua error, and one the player does not
@@ -399,7 +408,7 @@ static int lua_SendChatMessage(lua_State* L) {
         for (const auto& e : langs) {
             if (languageId == 0 && sameName(e.name, name)) languageId = static_cast<uint32_t>(e.id);
         }
-        if (languageId == 0) return luaL_error(L, "SendChatMessage(): Unknown language");
+        if (languageId == 0) return deferLuaError(L, "SendChatMessage(): Unknown language");
         const bool speaks = std::any_of(langs.begin(), langs.end(), [&](const LanguageEntry& e) {
             return static_cast<uint32_t>(e.id) == languageId;
         });
@@ -429,7 +438,7 @@ static int lua_SendChatMessage(lua_State* L) {
     };
     if (ct == game::ChatType::WHISPER) {
         if (targetStr.empty())
-            return luaL_error(L, "SendChatMessage(): Whisper message missing target player!");
+            return deferLuaError(L, "SendChatMessage(): Whisper message missing target player!");
     } else if (ct == game::ChatType::PARTY) {
         const int instanceType = gh->currentMapInstanceType();
         if (!partySlot && (!inRaid || (instanceType != 3 && instanceType != 4)))
@@ -459,7 +468,7 @@ static int lua_SendChatMessage(lua_State* L) {
         //
         // The target is a number by atoi - a name is 0 and sends nothing, "3x"
         // is channel 3 - and none is an error.
-        if (targetStr.empty()) return luaL_error(L, "SendChatMessage(): Channel send missing channel number");
+        if (targetStr.empty()) return deferLuaError(L, "SendChatMessage(): Channel send missing channel number");
         const int index = std::atoi(targetStr.c_str());
         targetStr = index >= 1 ? gh->getChannelByIndex(index) : std::string();
         if (targetStr.empty()) {
@@ -498,10 +507,12 @@ static int lua_SendChatMessage(lua_State* L) {
     if (auto* ch = gh->getChatHandler()) line = ch->preparedLine(line);
     game::chat_outgoing::cutAtLineBreak(line);
     if (!game::chat_outgoing::escapesAllowed(line))
-        return luaL_error(L, "SendChatMessage(): Invalid escape code in chat message");
+        return deferLuaError(L, "SendChatMessage(): Invalid escape code in chat message");
     gh->sendChatMessage(ct, line, targetStr, languageId, true);
     return 0;
 }
+// Its errors raised once its locals are gone (lua_deferred_error.hpp).
+static int lua_SendChatMessage(lua_State* L) { return raiseDeferred(L, lua_SendChatMessageBody(L)); }
 
 // JoinChannelByName(name, password, frameId, private) → zoneChannel, shortcut.
 // The fourth value the panel passes is read after all, as a boolean with a
@@ -553,11 +564,11 @@ static int lua_JoinChannelByName(lua_State* L) {
 /// "Unknown addon chat type". RAID outside a raid goes to the party, and the
 /// party outside one goes nowhere: nothing is sent. A whisper needs its
 /// target. Only a prefix and a message both empty is the usage error.
-static int lua_SendAddonMessage(lua_State* L) {
+static int lua_SendAddonMessageBody(lua_State* L) {
     const char* prefix = lua_isstring(L, 1) ? lua_tostring(L, 1) : "";
     const char* text = lua_isstring(L, 2) ? lua_tostring(L, 2) : "";
     if (!*prefix && !*text)
-        return luaL_error(L, "Usage: SendAddonMessage(\"prefix\", \"message\" [,\"type\"] [,\"target\"])");
+        return deferLuaError(L, "Usage: SendAddonMessage(\"prefix\", \"message\" [,\"type\"] [,\"target\"])");
     std::string encoded = std::string(prefix) + "\t" + text;
     if (encoded.size() > 2999) encoded.resize(2999);
 
@@ -570,7 +581,7 @@ static int lua_SendAddonMessage(lua_State* L) {
         else if (typeStr == "GUILD")        ct = game::ChatType::GUILD;
         else if (typeStr == "BATTLEGROUND") ct = game::ChatType::BATTLEGROUND;
         else if (typeStr == "WHISPER")      ct = game::ChatType::WHISPER;
-        else return luaL_error(L, "Unknown addon chat type");
+        else return deferLuaError(L, "Unknown addon chat type");
     }
     auto* gh = getGameHandler(L);
     const bool inGroup = gh && gh->isInGroup();
@@ -579,10 +590,12 @@ static int lua_SendAddonMessage(lua_State* L) {
     if (ct == game::ChatType::PARTY && !inGroup) return 0;
     const char* target = lua_isstring(L, 4) ? lua_tostring(L, 4) : "";
     if (ct == game::ChatType::WHISPER && !*target)
-        return luaL_error(L, "SendAddonMessage(): Whisper message missing target player!");
+        return deferLuaError(L, "SendAddonMessage(): Whisper message missing target player!");
     if (gh) gh->sendAddonMessage(ct, encoded, ct == game::ChatType::WHISPER ? target : "");
     return 0;
 }
+// Its errors raised once its locals are gone (lua_deferred_error.hpp).
+static int lua_SendAddonMessage(lua_State* L) { return raiseDeferred(L, lua_SendAddonMessageBody(L)); }
 
 static int lua_GetNumFriends(lua_State* L) {
     auto* gh = getGameHandler(L);
@@ -1499,8 +1512,10 @@ static int lua_AddOrRemoveFriend(lua_State* L) {
     // and, matching no named row, is added.
     const char* arg = lua_tostring(L, 1);
     if (!gh || !arg) return 0;
+    // The note read before any string is made: a bad one raises.
+    const char* noteArg = luaL_optstring(L, 2, "");
     const std::string name = arg;
-    const std::string note = luaL_optstring(L, 2, "");
+    const std::string note = noteArg;
     // A friend whose name matches without case is removed, else the name is
     // added.
     std::string wanted = name;
@@ -3512,17 +3527,17 @@ void registerSocialLuaAPI(lua_State* L) {
                 // be somebody in the group, and saying so beats choosing a person
                 // the argument never named - which is what the old fallback to
                 // the player did.
-                {"SetLootMethod", [](lua_State* L) -> int {
+                {"SetLootMethod", [](lua_State* L) -> int { return raiseDeferred(L, [&]() -> int {
             auto* gh = getGameHandler(L);
             if (!gh) return 0;
             if (!inAGroup(gh)) { gh->sayGameError(server_notice::kNotInGroup); return 0; }
             if (!isGroupLeader(gh)) { gh->sayGameError(server_notice::kNotLeader); return 0; }
             if (!lua_isstring(L, 1) && !lua_isnumber(L, 1))
-                return luaL_error(L, "Usage: SetLootMethod(\"method\" [,master])");
+                return deferLuaError(L, "Usage: SetLootMethod(\"method\" [,master])");
             std::string method(lua_tostring(L, 1));
             toLowerInPlace(method);
             const int m = lootMethodFromToken(method);
-            if (m < 0) return luaL_error(L, "Invalid loot method");
+            if (m < 0) return deferLuaError(L, "Invalid loot method");
 
             const auto& pd = gh->getPartyData();
             uint64_t masterGuid = 0;
@@ -3557,7 +3572,7 @@ void registerSocialLuaAPI(lua_State* L) {
             }
             gh->setLootMethod(static_cast<uint8_t>(m), masterGuid, pd.lootThreshold);
             return 0;
-        }},
+        }()); }},
                 // The same two group gates first, and this pair has no
                 // raid-officer escape - an assistant may set the assignments and
                 // may not move the loot threshold. Then the number: 2..6, and a
@@ -3602,16 +3617,16 @@ void registerSocialLuaAPI(lua_State* L) {
                 // An assignment of neither name raises, as it does there
                 // ("GetPartyAssignment(): Invalid party assignment"), rather than
                 // answering no for a spelling the client does not have.
-                {"GetPartyAssignment", [](lua_State* L) -> int {
+                {"GetPartyAssignment", [](lua_State* L) -> int { return raiseDeferred(L, [&]() -> int {
             auto* gh = getGameHandler(L);
             if (!gh) return 0;
             if (!lua_isstring(L, 1) && !lua_isnumber(L, 1))
-                return luaL_error(L, "Usage: GetPartyAssignment(\"assignment\" [,\"raidmember\"] [,exactMatch])");
+                return deferLuaError(L, "Usage: GetPartyAssignment(\"assignment\" [,\"raidmember\"] [,exactMatch])");
             std::string what(lua_tostring(L, 1));
             toLowerInPlace(what);
             const uint8_t bit = (what == "maintank") ? 0x02
                               : (what == "mainassist") ? 0x04 : 0x00;
-            if (bit == 0) return luaL_error(L, "GetPartyAssignment(): Invalid party assignment");
+            if (bit == 0) return deferLuaError(L, "GetPartyAssignment(): Invalid party assignment");
 
             const auto& pd = gh->getPartyData();
             const bool raid = game::groupIsRaid(pd.groupType);
@@ -3656,7 +3671,7 @@ void registerSocialLuaAPI(lua_State* L) {
             // A token that named somebody outside the roster: the client reads
             // the flags of the unit it resolved, finds none, and answers no.
             return answer(false);
-        }},
+        }()); }},
                 // The pair, and the two are not the same shape. Set is
                 // Set asks the taint check (kind 4); Clear does not - the
                 // shared body
@@ -3682,19 +3697,19 @@ void registerSocialLuaAPI(lua_State* L) {
                 // the client refuses a second change inside 0x2ee ticks of the last
                 // (the tick it stamped), quietly and with no line; the realm
                 // throttles these itself.
-                {"SetPartyAssignment", [](lua_State* L) -> int {
+                {"SetPartyAssignment", [](lua_State* L) -> int { return raiseDeferred(L, [&]() -> int {
             if (!taint::allowed(L, 4)) return 0;
             auto* gh = getGameHandler(L);
             if (!gh) return 0;
             if (!inAGroup(gh)) { gh->sayGameError(server_notice::kNotInGroup); return 0; }
             if (!maySetPartyAssignment(gh)) { gh->sayGameError(server_notice::kNotLeader); return 0; }
             if (!lua_isstring(L, 1) && !lua_isnumber(L, 1))
-                return luaL_error(L, "Usage: %s(\"assignment\" [,\"raidmember\"] [,exactMatch])",
+                return deferLuaError(L, "Usage: %s(\"assignment\" [,\"raidmember\"] [,exactMatch])",
                                   "SetPartyAssignment");
             std::string what(lua_tostring(L, 1));
             toLowerInPlace(what);
             const int assignment = (what == "maintank") ? 0 : (what == "mainassist") ? 1 : -1;
-            if (assignment < 0) return luaL_error(L, "Invalid Party assignment");
+            if (assignment < 0) return deferLuaError(L, "Invalid Party assignment");
             uint64_t guid = 0;
             if (lua_isstring(L, 2) || lua_isnumber(L, 2)) {
                 std::string who(lua_tostring(L, 2) ? lua_tostring(L, 2) : "");
@@ -3712,20 +3727,20 @@ void registerSocialLuaAPI(lua_State* L) {
             }
             gh->setPartyAssignment(static_cast<uint8_t>(assignment), guid, true);
             return 0;
-        }},
-                {"ClearPartyAssignment", [](lua_State* L) -> int {
+        }()); }},
+                {"ClearPartyAssignment", [](lua_State* L) -> int { return raiseDeferred(L, [&]() -> int {
             // No taint check: see SetPartyAssignment for why the pair differs.
             auto* gh = getGameHandler(L);
             if (!gh) return 0;
             if (!inAGroup(gh)) { gh->sayGameError(server_notice::kNotInGroup); return 0; }
             if (!maySetPartyAssignment(gh)) { gh->sayGameError(server_notice::kNotLeader); return 0; }
             if (!lua_isstring(L, 1) && !lua_isnumber(L, 1))
-                return luaL_error(L, "Usage: %s(\"assignment\" [,\"raidmember\"] [,exactMatch])",
+                return deferLuaError(L, "Usage: %s(\"assignment\" [,\"raidmember\"] [,exactMatch])",
                                   "ClearPartyAssignment");
             std::string what(lua_tostring(L, 1));
             toLowerInPlace(what);
             const int assignment = (what == "maintank") ? 0 : (what == "mainassist") ? 1 : -1;
-            if (assignment < 0) return luaL_error(L, "Invalid Party assignment");
+            if (assignment < 0) return deferLuaError(L, "Invalid Party assignment");
             uint64_t guid = 0;
             if (lua_isstring(L, 2) || lua_isnumber(L, 2)) {
                 std::string who(lua_tostring(L, 2) ? lua_tostring(L, 2) : "");
@@ -3743,7 +3758,7 @@ void registerSocialLuaAPI(lua_State* L) {
             }
             gh->setPartyAssignment(static_cast<uint8_t>(assignment), guid, false);
             return 0;
-        }},
+        }()); }},
                 // ---- Raid group management ----
                 // SetRaidSubgroup(raidIndex, group) - move a member into a
                 // different group of eight. SwapRaidSubgroup exchanges two,
@@ -4882,14 +4897,14 @@ void registerSocialLuaAPI(lua_State* L) {
                 // 48 characters is "Name too long", and the three flags, read as
                 // the client reads one, ride in the invite as its role mask - 2,
                 // 4 and 8.
-                {"InviteUnit", [](lua_State* L) -> int {
+                {"InviteUnit", [](lua_State* L) -> int { return raiseDeferred(L, [&]() -> int {
             auto* gh = getGameHandler(L);
             if (!gh || !lua_isstring(L, 1)) return 0;
             const std::string name = unitOrNameArg(L, gh, lua_tostring(L, 1));
-            if (name.size() > 48) return luaL_error(L, "Name too long");
+            if (name.size() > 48) return deferLuaError(L, "Name too long");
             gh->inviteToGroup(name, groupRolesArg(L, 2));
             return 0;
-        }},
+        }()); }},
                 // UninviteUnit(name [, reason]) - the reason is argument two, and
                 // it is not decoration. The client reads it into a buffer of its
                 // own before it resolves the name, and the packet it then builds

@@ -6,6 +6,7 @@
 // no instance is ever selected and the calls that need one say so as the client
 // does without one.
 #include "addons/lua_api_helpers.hpp"
+#include "addons/lua_deferred_error.hpp"
 #include "addons/lua_api_registrations.hpp"
 #include "game/opcode_table.hpp"
 #include "network/packet.hpp"
@@ -271,14 +272,16 @@ int startInstance(lua_State* L) {
 
 /// CommentatorAddPlayer(team): the target, a player, put in the selected
 /// instance - none is.
-int addPlayer(lua_State* L) {
+static int addPlayerBody(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!isTournament(gh)) return 0;
-    if (gh->getTargetGuid() == 0) return luaL_error(L, "A player must be targeted.");
+    if (gh->getTargetGuid() == 0) return deferLuaError(L, "A player must be targeted.");
     const auto target = gh->getEntityManager().getEntity(gh->getTargetGuid());
-    if (!target || target->getType() != game::ObjectType::PLAYER) return luaL_error(L, "Must target a player.");
-    return luaL_error(L, "Must select an instance first.");
+    if (!target || target->getType() != game::ObjectType::PLAYER) return deferLuaError(L, "Must target a player.");
+    return deferLuaError(L, "Must select an instance first.");
 }
+// Its errors raised once its locals are gone (lua_deferred_error.hpp).
+int addPlayer(lua_State* L) { return raiseDeferred(L, addPlayerBody(L)); }
 
 int removePlayer(lua_State* L) {
     if (!isTournament(getGameHandler(L))) return 0;
@@ -287,18 +290,20 @@ int removePlayer(lua_State* L) {
 
 /// CommentatorSetBattlemaster: the player's target, where it is a unit flagged
 /// a battlemaster (UNIT_NPC_FLAGS 0x100000).
-int setBattlemaster(lua_State* L) {
+static int setBattlemasterBody(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!isCommentator(gh)) return 0;
     const uint64_t target = gh->getTargetGuid();
-    if (target == 0) return luaL_error(L, "Battlemaster must be targeted.");
+    if (target == 0) return deferLuaError(L, "Battlemaster must be targeted.");
     const auto unit = gh->getEntityManager().getEntity(target);
     const uint16_t npcFlags = game::fieldIndex(game::UF::UNIT_NPC_FLAGS);
     if (!unit || !unit->isUnit() || npcFlags == 0xFFFF || (unit->getField(npcFlags) & 0x100000u) == 0)
-        return luaL_error(L, "Targeted unit is not a Battlemaster.");
+        return deferLuaError(L, "Targeted unit is not a Battlemaster.");
     state().battlemaster = target;
     return 0;
 }
+// Its errors raised once its locals are gone (lua_deferred_error.hpp).
+int setBattlemaster(lua_State* L) { return raiseDeferred(L, setBattlemasterBody(L)); }
 
 int setMoveSpeed(lua_State* L) {
     if (!commentatorCamera(getGameHandler(L))) return 0;
