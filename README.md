@@ -16,7 +16,7 @@
 <p>All of the features above give the game a much more satisfying look and feel (even with the untouched original client data).</p>
 
 <p>You can download the client here: <a href="https://github.com/IchbinkeinReh/WoWee/releases">download</a></p>
-<p>There is even a drop in replacement wowee.exe that you can download and throw into your Wow 3.3.5a folder and play without installing anything further!</p> .
+<p>There is even a drop in replacement wowee.exe that you can download and throw into your Wow 3.3.5a folder and play without installing anything further!</p>
 <p align="center">
   <img src="assets/Wowee.png" alt="WoWee logo" width="240" />
 </p>
