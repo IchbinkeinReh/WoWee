@@ -1545,8 +1545,9 @@ jobs:
       prefixes: ccache-ios-
 
   # Every push to master publishes what the builds above made as a GitHub
-  # release of its own, tagged with the run and the commit, and marked as the
-  # latest - so the newest build is always the one the release page offers.
+  # release of its own, tagged with the run and the commit, as a pre-release
+  # and never as the latest: the user marks the latest stable release by
+  # hand, and an automatic build must not take that mark from it (T691).
   # Pull requests and manual runs build only.
   release:
     name: Publish release
@@ -1603,13 +1604,15 @@ jobs:
         printf 'Publishing %s\n' "${FILES[@]}"
 
         if gh release view "${TAG}" >/dev/null 2>&1; then
+          # Files only: whether it is a pre-release or was marked stable by
+          # hand stays as it is.
           gh release upload "${TAG}" --clobber "${FILES[@]}"
-          gh release edit "${TAG}" --latest
         else
           gh release create "${TAG}" \
             --target "${GITHUB_SHA}" \
             --title "Wowee build ${GITHUB_RUN_NUMBER} (${SHORT})" \
             --notes "Built from ${GITHUB_SHA}: ${SUBJECT}" \
-            --latest \
+            --prerelease \
+            --latest=false \
             "${FILES[@]}"
         fi

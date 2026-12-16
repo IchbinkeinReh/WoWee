@@ -770,11 +770,16 @@ jobs:
           FILES+=("$f")
         done
 
+        # A pre-release, never marked as the latest: the user marks the
+        # latest stable release by hand (T691). An existing release gets the
+        # files only and keeps what it is.
         if gh release view "${TAG}" >/dev/null 2>&1; then
           gh release upload "${TAG}" --clobber "${FILES[@]}"
         else
           gh release create "${TAG}" \
             --title "Wowee ${TAG}" \
             --generate-notes \
+            --prerelease \
+            --latest=false \
             "${FILES[@]}"
         fi
