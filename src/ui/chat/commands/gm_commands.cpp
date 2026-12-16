@@ -5,6 +5,7 @@
 // The actual GM commands (.gm, .tele, etc.) are sent to the server as SAY messages;
 // the server (AzerothCore) does the real work.  This file just adds discoverability.
 #include "ui/chat/i_chat_command.hpp"
+#include "ui/chat/own_chat_text.hpp"
 #include "ui/chat/chat_command_registry.hpp"
 #include "ui/chat/gm_command_data.hpp"
 #include "ui/chat/chat_utils.hpp"
@@ -89,9 +90,7 @@ public:
         }
 
         if (cmds.empty()) {
-            ctx.gameHandler.addLocalChatMessage(chat_utils::makeSystemMessage(
-                "Max Out: nichts verlangt. /maxout für alles außer Gold, "
-                "oder Teile nennen: level spells talents skills gear gold."));
+            ctx.gameHandler.addLocalChatMessage(chat_utils::makeSystemMessage(chatText(ChatText::MaxOutNothing)));
             return {};
         }
 
@@ -100,8 +99,7 @@ public:
         // and the run half happens with nothing said about it.
         ctx.gameHandler.queuePacedChat(std::move(cmds));
         ctx.gameHandler.addLocalChatMessage(chat_utils::makeSystemMessage(
-            "Max Out: " + std::to_string(count) + " Befehle eingereiht (" +
-            std::string(exp) + "). Der Server entscheidet, ob Ihr sie ausführen dürft."));
+            chatFormat(ChatText::MaxOutQueued, {std::to_string(count), exp})));
         return {};
     }
     [[nodiscard]] std::vector<std::string> aliases() const override { return {"maxout"}; }

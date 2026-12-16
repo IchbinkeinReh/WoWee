@@ -21,11 +21,13 @@ TEST_CASE("/gps gives the facing in [0, 2 pi)", "[client_gps]") {
 }
 
 TEST_CASE("/gps names the zone and the subzone", "[client_gps]") {
-    // German, as every line the client prints (T369).
-    CHECK(zoneLine("Unterstadt", "Handelsviertel") == "Gebiet: Unterstadt - Handelsviertel");
-    CHECK(zoneLine("Darnassus", "Darnassus") == "Gebiet: Darnassus");
-    CHECK(zoneLine("Darnassus", "") == "Gebiet: Darnassus");
-    CHECK(zoneLine("", "").empty());
+    // German for a German client, English for any other.
+    CHECK(zoneLine("Unterstadt", "Handelsviertel", true) == "Gebiet: Unterstadt - Handelsviertel");
+    CHECK(zoneLine("Darnassus", "Darnassus", true) == "Gebiet: Darnassus");
+    CHECK(zoneLine("Darnassus", "", true) == "Gebiet: Darnassus");
+    CHECK(zoneLine("", "", true).empty());
+    CHECK(zoneLine("Undercity", "Trade Quarter", false) == "Zone: Undercity - Trade Quarter");
+    CHECK(zoneLine("", "", false).empty());
 }
 
 TEST_CASE("/gps shows the sent position only where it parts from the drawn one", "[client_gps]") {
@@ -35,14 +37,15 @@ TEST_CASE("/gps shows the sent position only where it parts from the drawn one",
 
 TEST_CASE("/gps reports the camera as a line /cam takes back", "[client_gps]") {
     const CameraPose c{12.4f, 20.0f, -35.5f};
-    CHECK(cameraLine(c) == "Kamera: Abstand 12.40 Neigung 20.00 Gier -35.50");
-    const auto back = parseCamera(cameraLine(c));
+    CHECK(cameraLine(c, true) == "Kamera: Abstand 12.40 Neigung 20.00 Gier -35.50");
+    CHECK(cameraLine(c, false) == "Camera: distance 12.40 pitch 20.00 yaw -35.50");
+    const auto back = parseCamera(cameraLine(c, true));
     REQUIRE(back);
     CHECK(back->distance == Catch::Approx(12.4f));
     CHECK(back->pitch == Catch::Approx(20.0f));
     CHECK(back->yaw == Catch::Approx(-35.5f));
-    // A report of before T369, in English, still goes back.
-    const auto old = parseCamera("Camera: distance 12.40 pitch 20.00 yaw -35.50");
+    // The English line goes back as well.
+    const auto old = parseCamera(cameraLine(c, false));
     REQUIRE(old);
     CHECK(old->yaw == Catch::Approx(-35.5f));
     // Or the three numbers alone.
@@ -64,12 +67,16 @@ TEST_CASE("/gps reports the time of day the light is drawn for", "[client_gps]")
     CHECK(clockText(4.72f) == "04:43");
     CHECK(clockText(23.999f) == "00:00");
     CHECK(clockText(-0.5f) == "23:30");
-    CHECK(timeLine(14.08f, -1.0f) == "Zeit: 14:05");
+    CHECK(timeLine(14.08f, -1.0f, true) == "Zeit: 14:05");
+    CHECK(timeLine(14.08f, -1.0f, false) == "Time: 14:05");
     // The Debug Time override, with the value /daytime takes back.
-    CHECK(timeLine(19.5f, 19.5f) == "Zeit: 19:30 (Debug-Zeit 19.50)");
-    const auto back = parseTime(timeLine(4.72f, 4.72f));
-    REQUIRE(back);
-    CHECK(back->hours == Catch::Approx(4.72f));
+    CHECK(timeLine(19.5f, 19.5f, true) == "Zeit: 19:30 (Debug-Zeit 19.50)");
+    CHECK(timeLine(19.5f, 19.5f, false) == "Time: 19:30 (Debug Time 19.50)");
+    for (const bool german : {true, false}) {
+        const auto back = parseTime(timeLine(4.72f, 4.72f, german));
+        REQUIRE(back);
+        CHECK(back->hours == Catch::Approx(4.72f));
+    }
 }
 
 TEST_CASE("/daytime takes hours, a clock, off, or the /gps line", "[client_gps]") {
@@ -84,7 +91,7 @@ TEST_CASE("/daytime takes hours, a clock, off, or the /gps line", "[client_gps]"
     CHECK(hours("4:43") == Catch::Approx(4.0f + 43.0f / 60.0f));
     CHECK(hours("Zeit: 14:05") == Catch::Approx(14.0f + 5.0f / 60.0f));
     CHECK(hours("Zeit: 04:43 (Debug-Zeit 4.72)") == Catch::Approx(4.72f));
-    // The English line of before T369 still goes back.
+    // The English line goes back as well.
     CHECK(hours("Time: 14:05") == Catch::Approx(14.0f + 5.0f / 60.0f));
     // The override's own value wins over the rounded clock.
     CHECK(hours("Time: 04:43 (Debug Time 4.72)") == Catch::Approx(4.72f));

@@ -3,6 +3,7 @@
 //                  /focus, /clearfocus
 // Moved from ChatPanel::sendChatMessage() if/else chain (Phase 3).
 #include "ui/chat/i_chat_command.hpp"
+#include "ui/chat/own_chat_text.hpp"
 #include "ui/chat/macro_evaluator.hpp"
 #include "ui/chat_panel.hpp"
 #include "game/game_handler.hpp"
@@ -89,7 +90,7 @@ public:
             game::MessageChatData sysMsg;
             sysMsg.type = game::ChatType::SYSTEM;
             sysMsg.language = game::ChatLanguage::UNIVERSAL;
-            sysMsg.message = "No target matching '" + targetArg + "' found.";
+            sysMsg.message = chatFormat(ChatText::NoTargetMatching, {targetArg});
             ctx.gameHandler.addLocalChatMessage(sysMsg);
         }
         return {};
@@ -201,7 +202,7 @@ public:
                     game::MessageChatData msg;
                     msg.type = game::ChatType::SYSTEM;
                     msg.language = game::ChatLanguage::UNIVERSAL;
-                    msg.message = "No unit matching '" + focusArg + "' found.";
+                    msg.message = chatFormat(ChatText::NoUnitMatching, {focusArg});
                     ctx.gameHandler.addLocalChatMessage(msg);
                 }
             }
@@ -211,7 +212,7 @@ public:
             game::MessageChatData msg;
             msg.type = game::ChatType::SYSTEM;
             msg.language = game::ChatLanguage::UNIVERSAL;
-            msg.message = "You must target a unit to set as focus.";
+            msg.message = chatText(ChatText::MustTargetFocus);
             ctx.gameHandler.addLocalChatMessage(msg);
         }
         return {};

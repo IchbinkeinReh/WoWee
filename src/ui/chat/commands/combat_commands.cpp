@@ -2,6 +2,7 @@
 //                  /startattack, /stopattack, /stopcasting
 // Moved from ChatPanel::sendChatMessage() if/else chain (Phase 3).
 #include "ui/chat/i_chat_command.hpp"
+#include "ui/chat/own_chat_text.hpp"
 #include "ui/chat/macro_evaluator.hpp"
 #include "ui/chat_panel.hpp"
 #include "game/game_handler.hpp"
@@ -116,8 +117,8 @@ public:
             sysMsg.type = game::ChatType::SYSTEM;
             sysMsg.language = game::ChatLanguage::UNIVERSAL;
             sysMsg.message = (reqRank >= 0)
-                ? "You don't know '" + spellName + "' (Rank " + std::to_string(reqRank) + ")."
-                : "Unknown spell: '" + spellName + "'.";
+                ? chatFormat(ChatText::SpellNotKnownRank, {spellName, std::to_string(reqRank)})
+                : chatFormat(ChatText::SpellUnknown, {spellName});
             ctx.gameHandler.addLocalChatMessage(sysMsg);
         }
         return {};
@@ -324,7 +325,7 @@ public:
             game::MessageChatData sysMsg;
             sysMsg.type = game::ChatType::SYSTEM;
             sysMsg.language = game::ChatLanguage::UNIVERSAL;
-            sysMsg.message = "Item not found: '" + useArg + "'.";
+            sysMsg.message = chatFormat(ChatText::ItemNotFound, {useArg});
             ctx.gameHandler.addLocalChatMessage(sysMsg);
         }
         return {};
@@ -376,7 +377,7 @@ public:
             game::MessageChatData sysMsg;
             sysMsg.type = game::ChatType::SYSTEM;
             sysMsg.language = game::ChatLanguage::UNIVERSAL;
-            sysMsg.message = "Item not found: '" + equipArg + "'.";
+            sysMsg.message = chatFormat(ChatText::ItemNotFound, {equipArg});
             ctx.gameHandler.addLocalChatMessage(sysMsg);
         }
         return {};

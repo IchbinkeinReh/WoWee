@@ -1,6 +1,7 @@
 // System commands: /run, /dump, /reload, /stopmacro, /clear, /logout
 // Moved from ChatPanel::sendChatMessage() if/else chain (Phase 3).
 #include "ui/chat/i_chat_command.hpp"
+#include "ui/chat/own_chat_text.hpp"
 #include "ui/chat/macro_evaluator.hpp"
 #include "ui/chat_panel.hpp"
 #include "ui/ui_manager.hpp"
@@ -53,7 +54,7 @@ public:
         if (am) {
             am->runScript(ctx.args);
         } else {
-            ctx.gameHandler.addUIError("Addon-System nicht bereit.");
+            ctx.gameHandler.addUIError(chatText(ChatText::AddonNotReady));
         }
         return {};
     }
@@ -80,7 +81,7 @@ public:
             game::MessageChatData errMsg;
             errMsg.type = game::ChatType::SYSTEM;
             errMsg.language = game::ChatLanguage::UNIVERSAL;
-            errMsg.message = "Addon-System nicht bereit.";
+            errMsg.message = chatText(ChatText::AddonNotReady);
             ctx.gameHandler.addLocalChatMessage(errMsg);
         }
         return {};
@@ -106,7 +107,7 @@ public:
             game::MessageChatData rlMsg;
             rlMsg.type = game::ChatType::SYSTEM;
             rlMsg.language = game::ChatLanguage::UNIVERSAL;
-            rlMsg.message = "Addon-System nicht verfügbar.";
+            rlMsg.message = chatText(ChatText::AddonUnavailable);
             ctx.gameHandler.addLocalChatMessage(rlMsg);
         }
         return {};
@@ -146,7 +147,7 @@ public:
         game::MessageChatData msg;
         msg.type = game::ChatType::SYSTEM;
         msg.language = game::ChatLanguage::UNIVERSAL;
-        msg.message = "FrameXML-Prüfung ins Log geschrieben.";
+        msg.message = chatText(ChatText::FrameXmlCheckLogged);
         ctx.gameHandler.addLocalChatMessage(msg);
         return {};
     }
@@ -228,40 +229,41 @@ public:
         }
         say(client_gps::goXyzLine(mapId, drawn.x, drawn.y, drawn.z, facing));
         if (client_gps::differs(drawn.x, drawn.y, drawn.z, sent.x, sent.y, sent.z)) {
-            say("An den Server gesendet: " + client_gps::goXyzLine(mapId, sent.x, sent.y, sent.z, facing));
+            say(chatFormat(ChatText::GpsSentToServer,
+                           {client_gps::goXyzLine(mapId, sent.x, sent.y, sent.z, facing)}));
         }
         // The view, as /cam puts it back: where the camera is going - its
         // distance, its pitch, its yaw from the facing (it orbits).
+        const bool german = clientChatGerman();
         if (auto* cam = renderer ? renderer->getCameraController() : nullptr) {
             const auto pose = cam->currentViewPose();
-            say(client_gps::cameraLine({pose.distance, pose.pitch, pose.yaw}));
+            say(client_gps::cameraLine({pose.distance, pose.pitch, pose.yaw}, german));
         }
         // The time of day the light is drawn for, and the Debug Time
         // override when one is on - what /daytime takes back.
         if (auto* lighting = renderer ? renderer->getLightingManager() : nullptr) {
-            say(client_gps::timeLine(lighting->getTimeOfDayHours(), renderer->getGameTimeOverride()));
+            say(client_gps::timeLine(lighting->getTimeOfDayHours(), renderer->getGameTimeOverride(), german));
         }
         // On a transport: which, where the client has it, and the offset on
         // it that goes to the server with the position.
         if (ctx.gameHandler.isOnTransport()) {
             const uint64_t tguid = ctx.gameHandler.getPlayerTransportGuid();
             const glm::vec3 off = ctx.gameHandler.getPlayerTransportOffset();
-            std::string line = "Auf Transport " + std::to_string(tguid & 0xFFFFFFu);
+            std::string line = chatFormat(ChatText::GpsOnTransport, german, {std::to_string(tguid & 0xFFFFFFu)});
             if (auto* tm = ctx.gameHandler.getTransportManager()) {
                 if (const auto* tr = tm->getTransport(tguid)) {
                     const glm::vec3 at = core::coords::canonicalToServer(tr->position);
-                    char buf[160];
-                    std::snprintf(buf, sizeof(buf), " (Eintrag %u) bei %.3f %.3f %.3f",
-                                  tr->entry, at.x, at.y, at.z);
-                    line += buf;
+                    char buf[96];
+                    std::snprintf(buf, sizeof(buf), "%.3f %.3f %.3f", at.x, at.y, at.z);
+                    line += chatFormat(ChatText::GpsTransportAt, german, {std::to_string(tr->entry), buf});
                 }
             }
             char buf[96];
-            std::snprintf(buf, sizeof(buf), ", Versatz %.3f %.3f %.3f", off.x, off.y, off.z);
-            say(line + buf);
+            std::snprintf(buf, sizeof(buf), "%.3f %.3f %.3f", off.x, off.y, off.z);
+            say(line + chatFormat(ChatText::GpsTransportOffset, german, {buf}));
         }
         if (const auto* t = renderer ? renderer->getZoneTexts() : nullptr) {
-            const std::string zone = client_gps::zoneLine(t->zone, t->subzone);
+            const std::string zone = client_gps::zoneLine(t->zone, t->subzone, german);
             if (!zone.empty()) say(zone);
         }
         return {};
@@ -287,17 +289,17 @@ public:
         auto* renderer = ctx.services.renderer;
         auto* cam = renderer ? renderer->getCameraController() : nullptr;
         if (!cam) {
-            say("Kamera: keine Kamera zum Setzen.");
+            say(chatText(ChatText::CamNoCamera));
             return {};
         }
         const auto pose = client_gps::parseCamera(ctx.args);
         if (!pose) {
-            say("Aufruf: /cam <Abstand> <Neigung> <Gier>, oder eine Kamera:-Zeile von /gps");
+            say(chatText(ChatText::CamUsage));
             return {};
         }
         cam->goToViewPose({pose->distance, pose->pitch, pose->yaw}, 0.0f);
         const auto now = cam->currentViewPose();
-        say(client_gps::cameraLine({now.distance, now.pitch, now.yaw}));
+        say(client_gps::cameraLine({now.distance, now.pitch, now.yaw}, clientChatGerman()));
         return {};
     }
     [[nodiscard]] std::vector<std::string> aliases() const override { return {"cam"}; }
@@ -322,7 +324,7 @@ public:
         };
         const auto arg = client_gps::parseTime(ctx.args);
         if (!arg) {
-            say("Aufruf: /daytime <Stunden> | <hh:mm> | off, oder eine Zeit:-Zeile von /gps");
+            say(chatText(ChatText::DaytimeUsage));
             return {};
         }
         // Through the settings themselves, not a script of theirs: a client
@@ -340,11 +342,11 @@ public:
             done = true;
         }
         if (!done) {
-            say("Debug-Zeit: nicht gesetzt.");
+            say(chatText(ChatText::DaytimeNotSet));
             return {};
         }
-        say(arg->off ? std::string("Debug-Zeit: aus - wieder die Tageszeit des Servers.")
-                     : "Debug-Zeit: " + client_gps::clockText(arg->hours));
+        say(arg->off ? chatText(ChatText::DaytimeOff)
+                     : chatFormat(ChatText::DaytimeAt, {client_gps::clockText(arg->hours)}));
         return {};
     }
     [[nodiscard]] std::vector<std::string> aliases() const override { return {"daytime"}; }
@@ -368,7 +370,7 @@ public:
         if (ctx.args.find("low") != std::string::npos) {
             renderer->noteSystemLowMemory();
             ctx.gameHandler.addLocalChatMessage(
-                chat_utils::makeSystemMessage("Speicher: Speichermangel-Meldung des Systems nachgestellt."));
+                chat_utils::makeSystemMessage(chatText(ChatText::MemLowSimulated)));
             return {};
         }
         // "/mem dump": every allocation the Vulkan allocator holds, to a file.
@@ -410,7 +412,7 @@ public:
         // alongside the table (the overlay shows the same line).
         const auto saySettings = [&]() {
             if (auto* renderer = ctx.services.renderer) {
-                const std::string line = "Einstellungen: " + renderer->qualitySummary();
+                const std::string line = chatFormat(ChatText::ProfileSettings, {renderer->qualitySummary()});
                 say(line);
                 LOG_WARNING(line);
             }
@@ -419,16 +421,14 @@ public:
         if (arg.empty() || arg == "on" || arg == "off") {
             const bool want = arg.empty() ? !core::FrameProfiler::enabled() : arg == "on";
             prof.setEnabled(want);
-            say(want ? "Bildzeitmessung: an. Die Tabelle füllt sich nach einer Sekunde; /profile dump "
-                       "schreibt sie ins Log."
-                     : "Bildzeitmessung: aus.");
+            say(chatText(want ? ChatText::ProfileOn : ChatText::ProfileOff));
             if (want) saySettings();
         } else if (arg == "dump") {
             // A dump of nothing is no use, so asking for one starts it, and
             // the table lands in the log once a second has been measured.
             if (!core::FrameProfiler::enabled()) prof.setEnabled(true);
             prof.requestDump();
-            say("Bildzeitmessung: die Tabelle der nächsten Sekunde geht ins Log.");
+            say(chatText(ChatText::ProfileDump));
             saySettings();
         } else if (arg == "ablate" || arg == "ablation") {
             // The scene pass's cost by switching each pass off for a few
@@ -436,19 +436,17 @@ public:
             // puts the whole pass on its first mark.
             auto* renderer = ctx.services.renderer;
             if (!renderer) {
-                say("Pass-Abschaltung: kein Renderer.");
+                say(chatText(ChatText::AblateNoRenderer));
             } else if (!renderer->startPassAblation()) {
-                say("Pass-Abschaltung: es läuft schon eine.");
+                say(chatText(ChatText::AblateRunning));
             } else {
-                say("Pass-Abschaltung: gestartet. Steht etwa anderthalb Minuten still im Freien und "
-                    "lasst die Kamera in Ruhe; die Tabelle geht ins Log, und "
-                    "/perf ablate report zeigt sie hier.");
+                say(chatText(ChatText::AblateStarted));
             }
         } else if (arg == "ablate report" || arg == "ablation report") {
             auto* renderer = ctx.services.renderer;
             const std::string report = renderer ? renderer->passAblationReport() : std::string();
             if (report.empty()) {
-                say("Pass-Abschaltung: noch kein Lauf beendet.");
+                say(chatText(ChatText::AblateNoRun));
             } else {
                 size_t start = 0;
                 while (start < report.size()) {
@@ -467,20 +465,19 @@ public:
             while (!path.empty() && std::isspace(static_cast<unsigned char>(path.back()))) path.pop_back();
             if (path == "off" || path == "stop") {
                 prof.stopCsv();
-                say("Bildzeitmessung: CSV geschlossen.");
+                say(chatText(ChatText::ProfileCsvClosed));
             } else {
                 if (path.empty()) path = "wowee_profile.csv";
                 std::string error;
                 if (prof.startCsv(path, error)) {
                     if (!core::FrameProfiler::enabled()) prof.setEnabled(true);
-                    say("Bildzeitmessung: eine Zeile je Abschnitt und Sekunde nach " + path +
-                        " bis /profile csv off.");
+                    say(chatFormat(ChatText::ProfileCsvStarted, {path}));
                 } else {
-                    say("Bildzeitmessung: " + error);
+                    say(chatFormat(ChatText::ProfileError, {error}));
                 }
             }
         } else {
-            say("Aufruf: /profile [on|off|dump|csv [Pfad|off]|ablate [report]]");
+            say(chatText(ChatText::ProfileUsage));
         }
         return {};
     }

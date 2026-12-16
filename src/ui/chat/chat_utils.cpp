@@ -2,6 +2,7 @@
 // Extracted from chat_panel_utils.cpp (Phase 6.6 of chat_panel_ref.md).
 
 #include "ui/chat/chat_utils.hpp"
+#include "ui/chat/own_chat_text.hpp"
 #include "game/game_handler.hpp"
 #include "game/character.hpp"
 #include "game/text_tokens.hpp"
@@ -73,8 +74,7 @@ std::string portBotHelpText() {
         if (!aliases.empty()) aliases += " ";
         aliases += dest.shortAlias;
     }
-    return "PortBot: /w PortBot <dest>. Aliases: " + aliases +
-           ". Also supports '.tele ...' or 'xyz x y z [map [o]]'.";
+    return chatFormat(ChatText::PortBotHelp, {aliases});
 }
 
 } // namespace chat_utils

@@ -3,6 +3,7 @@
 // These commands send messages to specific chat channels and/or switch the
 // chat-type dropdown on the panel.
 #include "ui/chat/i_chat_command.hpp"
+#include "ui/chat/own_chat_text.hpp"
 #include "ui/chat_panel.hpp"
 #include "ui/chat/chat_utils.hpp"
 #include "game/game_handler.hpp"
@@ -33,7 +34,7 @@ bool sendWhisperOrPortBot(wowee::game::GameHandler& gameHandler,
             return true;
         }
         gameHandler.sendChatMessage(wowee::game::ChatType::SAY, cmd, "");
-        msg.message = "PortBot executed: " + cmd;
+        msg.message = wowee::ui::chatFormat(wowee::ui::ChatText::PortBotExecuted, {cmd});
         gameHandler.addLocalChatMessage(msg);
         return true;
     }
@@ -177,7 +178,7 @@ public:
         if (channelName.empty()) {
             game::MessageChatData errMsg;
             errMsg.type = game::ChatType::SYSTEM;
-            errMsg.message = "You are not in channel " + std::to_string(num_) + ".";
+            errMsg.message = chatFormat(ChatText::NotInChannel, {std::to_string(num_)});
             ctx.gameHandler.addLocalChatMessage(errMsg);
             return {};
         }

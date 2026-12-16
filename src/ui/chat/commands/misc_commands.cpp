@@ -3,6 +3,7 @@
 //                /assist, /pvp, /unstuck*, /transport
 // Moved from ChatPanel::sendChatMessage() if/else chain (Phase 3).
 #include "ui/chat/i_chat_command.hpp"
+#include "ui/chat/own_chat_text.hpp"
 #include "ui/chat_panel.hpp"
 #include "game/game_handler.hpp"
 #include "game/transport_manager.hpp"
@@ -36,9 +37,10 @@ public:
             ctx.gameHandler.addLocalChatMessage(m);
         };
         auto* tm = ctx.gameHandler.getTransportManager();
-        if (!tm) { say("Transportverwaltung nicht verfügbar."); return {}; }
+        if (!tm) { say(chatText(ChatText::TransportManagerUnavailable)); return {}; }
         const auto& transports = tm->getTransports();
-        say("Aktive Transporte: " + std::to_string(transports.size()));
+        say(chatFormat(ChatText::TransportsActive, {std::to_string(transports.size())}));
+        const std::string noInstance = chatText(ChatText::TransportNoRenderInstance);
         for (const auto& [guid, t] : transports) {
             char buf[256];
             snprintf(buf, sizeof(buf),
@@ -50,7 +52,7 @@ public:
                                           : "server",
                      t.serverUpdateCount,
                      t.wmoInstanceId,
-                     t.wmoInstanceId == 0 ? " (KEINE RENDER-INSTANZ)" : "");
+                     t.wmoInstanceId == 0 ? noInstance.c_str() : "");
             say(buf);
         }
         return {};
@@ -104,7 +106,7 @@ public:
         game::MessageChatData sysMsg;
         sysMsg.type = game::ChatType::SYSTEM;
         sysMsg.language = game::ChatLanguage::UNIVERSAL;
-        sysMsg.message = zoneName.empty() ? "Ihr seid in keinem bekannten Gebiet." : "Ihr seid in: " + zoneName;
+        sysMsg.message = zoneName.empty() ? chatText(ChatText::ZoneUnknown) : chatFormat(ChatText::ZoneIn, {zoneName});
         ctx.gameHandler.addLocalChatMessage(sysMsg);
         return {};
     }
@@ -268,7 +270,7 @@ public:
                     game::MessageChatData msg;
                     msg.type = game::ChatType::SYSTEM;
                     msg.language = game::ChatLanguage::UNIVERSAL;
-                    msg.message = "No unit matching '" + assistArg + "' found.";
+                    msg.message = chatFormat(ChatText::NoUnitMatching, {assistArg});
                     ctx.gameHandler.addLocalChatMessage(msg);
                 }
             } else {
@@ -345,13 +347,13 @@ public:
                 game::MessageChatData msg;
                 msg.type = game::ChatType::SYSTEM;
                 msg.language = game::ChatLanguage::UNIVERSAL;
-                msg.message = "Testtransport betreten. '/transport leave' verlässt ihn.";
+                msg.message = chatText(ChatText::TransportBoarded);
                 ctx.gameHandler.addLocalChatMessage(msg);
             } else {
                 game::MessageChatData msg;
                 msg.type = game::ChatType::SYSTEM;
                 msg.language = game::ChatLanguage::UNIVERSAL;
-                msg.message = "Transportsystem nicht verfügbar.";
+                msg.message = chatText(ChatText::TransportSystemUnavailable);
                 ctx.gameHandler.addLocalChatMessage(msg);
             }
             return {};
@@ -361,13 +363,13 @@ public:
                 game::MessageChatData msg;
                 msg.type = game::ChatType::SYSTEM;
                 msg.language = game::ChatLanguage::UNIVERSAL;
-                msg.message = "Transport verlassen.";
+                msg.message = chatText(ChatText::TransportLeft);
                 ctx.gameHandler.addLocalChatMessage(msg);
             } else {
                 game::MessageChatData msg;
                 msg.type = game::ChatType::SYSTEM;
                 msg.language = game::ChatLanguage::UNIVERSAL;
-                msg.message = "Ihr seid auf keinem Transport.";
+                msg.message = chatText(ChatText::TransportNone);
                 ctx.gameHandler.addLocalChatMessage(msg);
             }
             return {};

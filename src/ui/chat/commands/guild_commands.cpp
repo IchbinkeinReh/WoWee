@@ -2,6 +2,7 @@
 //                 /ginvite, /gkick, /gcreate, /gdisband, /gleader
 // Moved from ChatPanel::sendChatMessage() if/else chain (Phase 3).
 #include "ui/chat/i_chat_command.hpp"
+#include "ui/chat/own_chat_text.hpp"
 #include "ui/chat_panel.hpp"
 #include "game/game_handler.hpp"
 
@@ -40,7 +41,7 @@ public:
         game::MessageChatData msg;
         msg.type = game::ChatType::SYSTEM;
         msg.language = game::ChatLanguage::UNIVERSAL;
-        msg.message = "Usage: /gmotd <message>";
+        msg.message = chatText(ChatText::UsageGmotd);
         ctx.gameHandler.addLocalChatMessage(msg);
         return {};
     }
@@ -59,7 +60,7 @@ public:
         game::MessageChatData msg;
         msg.type = game::ChatType::SYSTEM;
         msg.language = game::ChatLanguage::UNIVERSAL;
-        msg.message = "Usage: /gpromote <player>";
+        msg.message = chatFormat(ChatText::UsagePlayer, {"/gpromote"});
         ctx.gameHandler.addLocalChatMessage(msg);
         return {};
     }
@@ -78,7 +79,7 @@ public:
         game::MessageChatData msg;
         msg.type = game::ChatType::SYSTEM;
         msg.language = game::ChatLanguage::UNIVERSAL;
-        msg.message = "Usage: /gdemote <player>";
+        msg.message = chatFormat(ChatText::UsagePlayer, {"/gdemote"});
         ctx.gameHandler.addLocalChatMessage(msg);
         return {};
     }
@@ -108,7 +109,7 @@ public:
         game::MessageChatData msg;
         msg.type = game::ChatType::SYSTEM;
         msg.language = game::ChatLanguage::UNIVERSAL;
-        msg.message = "Usage: /ginvite <player>";
+        msg.message = chatFormat(ChatText::UsagePlayer, {"/ginvite"});
         ctx.gameHandler.addLocalChatMessage(msg);
         return {};
     }
@@ -138,7 +139,7 @@ public:
         game::MessageChatData msg;
         msg.type = game::ChatType::SYSTEM;
         msg.language = game::ChatLanguage::UNIVERSAL;
-        msg.message = "Usage: /gleader <player>";
+        msg.message = chatFormat(ChatText::UsagePlayer, {"/gleader"});
         ctx.gameHandler.addLocalChatMessage(msg);
         return {};
     }

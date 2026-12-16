@@ -204,6 +204,12 @@ wowee_add_test(test_item_requirements
 wowee_add_test(test_unit_level_display
     SOURCES test_unit_level_display.cpp)
 
+# This client's own chat lines in both languages: German for a deDE client,
+# English for any other.
+wowee_add_test(test_own_chat_text
+    SOURCES test_own_chat_text.cpp
+            ${CMAKE_SOURCE_DIR}/src/ui/chat/own_chat_text.cpp)
+
 # /gps: the client's position as a `.go xyz` line. Header-only formatting.
 wowee_add_test(test_client_gps
     SOURCES test_client_gps.cpp)

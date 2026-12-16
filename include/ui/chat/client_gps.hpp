@@ -33,12 +33,12 @@ inline std::string goXyzLine(uint32_t mapId, float x, float y, float z, float se
     return buf;
 }
 
-/// The zone line: "Gebiet: Unterstadt - Handelsviertel", the subzone left
-/// out when there is none or it is the zone again; empty with no zone.
-/// German as every line the client prints (T369, the user's answer).
-inline std::string zoneLine(const std::string& zone, const std::string& subzone) {
+/// The zone line: "Gebiet: Unterstadt - Handelsviertel" for a German client
+/// ("Zone: ..." for any other), the subzone left out when there is none or
+/// it is the zone again; empty with no zone.
+inline std::string zoneLine(const std::string& zone, const std::string& subzone, bool german) {
     if (zone.empty() && subzone.empty()) return {};
-    std::string out = "Gebiet: " + (zone.empty() ? subzone : zone);
+    std::string out = (german ? "Gebiet: " : "Zone: ") + (zone.empty() ? subzone : zone);
     if (!zone.empty() && !subzone.empty() && subzone != zone) out += " - " + subzone;
     return out;
 }
@@ -59,18 +59,21 @@ struct CameraPose {
     float yaw = 0.0f;
 };
 
-/// "Kamera: Abstand 12.40 Neigung 20.00 Gier -35.50", which /cam takes back
-/// whole or as its three numbers.
-inline std::string cameraLine(const CameraPose& c) {
+/// "Kamera: Abstand 12.40 Neigung 20.00 Gier -35.50" for a German client,
+/// "Camera: distance 12.40 pitch 20.00 yaw -35.50" for any other, which /cam
+/// takes back whole or as its three numbers.
+inline std::string cameraLine(const CameraPose& c, bool german) {
     char buf[128];
-    std::snprintf(buf, sizeof(buf), "Kamera: Abstand %.2f Neigung %.2f Gier %.2f",
+    std::snprintf(buf, sizeof(buf),
+                  german ? "Kamera: Abstand %.2f Neigung %.2f Gier %.2f"
+                         : "Camera: distance %.2f pitch %.2f yaw %.2f",
                   static_cast<double>(c.distance), static_cast<double>(c.pitch), static_cast<double>(c.yaw));
     return buf;
 }
 
 /// /cam's argument: three numbers - distance, pitch, yaw - or a /gps camera
-/// line with the words (the German ones, or the English ones the line had
-/// before T369, so an older report still goes back); none if it is neither, or a number is not finite or
+/// line with the words (the German ones or the English ones, whichever
+/// client printed it); none if it is neither, or a number is not finite or
 /// the distance is below zero.
 inline std::optional<CameraPose> parseCamera(const std::string& text) {
     std::istringstream in(text);
@@ -106,22 +109,24 @@ inline std::string clockText(float hours) {
     return buf;
 }
 
-/// "Zeit: 19:30" - the time of day the lighting is drawn for - and, with the
-/// Debug Time override on (`overrideHours` at or over 0), "(Debug-Zeit
-/// 19.50)" after it: what /daytime takes back to draw the same light again.
-inline std::string timeLine(float lightHours, float overrideHours) {
-    std::string out = "Zeit: " + clockText(lightHours);
+/// "Zeit: 19:30" ("Time: 19:30" for a client not German) - the time of day
+/// the lighting is drawn for - and, with the Debug Time override on
+/// (`overrideHours` at or over 0), "(Debug-Zeit 19.50)" ("(Debug Time
+/// 19.50)") after it: what /daytime takes back to draw the same light again.
+inline std::string timeLine(float lightHours, float overrideHours, bool german) {
+    std::string out = (german ? "Zeit: " : "Time: ") + clockText(lightHours);
     if (overrideHours >= 0.0f) {
         char buf[48];
-        std::snprintf(buf, sizeof(buf), " (Debug-Zeit %.2f)", static_cast<double>(overrideHours));
+        std::snprintf(buf, sizeof(buf), german ? " (Debug-Zeit %.2f)" : " (Debug Time %.2f)",
+                      static_cast<double>(overrideHours));
         out += buf;
     }
     return out;
 }
 
 /// /daytime's argument: hours ("19.5"), a clock ("19:30"),
-/// "off" for the server's time again, or a /gps "Zeit:" line (or the
-/// English "Time:" line of before T369) - its Debug Time when it names one,
+/// "off" for the server's time again, or a /gps "Zeit:" or "Time:" line -
+/// its Debug Time when it names one,
 /// its clock otherwise.
 struct TimeArg {
     bool off = false;

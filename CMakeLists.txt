@@ -1285,6 +1285,8 @@ set(WOWEE_SOURCES
     src/ui/macro_text.cpp
     src/ui/chat/chat_settings.cpp
     src/ui/chat/chat_utils.cpp
+    src/ui/chat/own_chat_text.cpp
+    src/ui/chat/own_chat_text_client.cpp
     src/ui/chat/chat_bubble_manager.cpp
     src/ui/chat/chat_markup_parser.cpp
     src/ui/plural_escape.cpp

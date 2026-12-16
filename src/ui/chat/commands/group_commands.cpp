@@ -4,6 +4,7 @@
 //                 /lootthreshold, /mark, /roll
 // Moved from ChatPanel::sendChatMessage() if/else chain (Phase 3).
 #include "game/group_defines.hpp"
+#include "ui/chat/own_chat_text.hpp"
 #include "ui/chat/chat_utils.hpp"
 #include "ui/chat/i_chat_command.hpp"
 #include "ui/chat_panel.hpp"
@@ -80,7 +81,7 @@ public:
             game::MessageChatData msg;
             msg.type = game::ChatType::SYSTEM;
             msg.language = game::ChatLanguage::UNIVERSAL;
-            msg.message = "Usage: /uninvite <player name>";
+            msg.message = chatText(ChatText::UsageUninvite);
             ctx.gameHandler.addLocalChatMessage(msg);
         }
         return {};
@@ -116,7 +117,7 @@ public:
             game::MessageChatData msg;
             msg.type = game::ChatType::SYSTEM;
             msg.language = game::ChatLanguage::UNIVERSAL;
-            msg.message = "You must target a player to set as main tank.";
+            msg.message = chatText(ChatText::MustTargetMainTank);
             ctx.gameHandler.addLocalChatMessage(msg);
         }
         return {};
@@ -135,7 +136,7 @@ public:
             game::MessageChatData msg;
             msg.type = game::ChatType::SYSTEM;
             msg.language = game::ChatLanguage::UNIVERSAL;
-            msg.message = "You must target a player to set as main assist.";
+            msg.message = chatText(ChatText::MustTargetMainAssist);
             ctx.gameHandler.addLocalChatMessage(msg);
         }
         return {};

@@ -1,6 +1,7 @@
 // Social commands: /friend, /removefriend, /ignore, /unignore, /invite, /inspect, /who
 // Moved from ChatPanel::sendChatMessage() if/else chain (Phase 3).
 #include "ui/chat/i_chat_command.hpp"
+#include "ui/chat/own_chat_text.hpp"
 #include "ui/chat_panel.hpp"
 #include "game/game_handler.hpp"
 #include <algorithm>
@@ -57,7 +58,7 @@ public:
         game::MessageChatData msg;
         msg.type = game::ChatType::SYSTEM;
         msg.language = game::ChatLanguage::UNIVERSAL;
-        msg.message = "Usage: /friend add <name> or /friend remove <name>";
+        msg.message = chatText(ChatText::UsageFriend);
         ctx.gameHandler.addLocalChatMessage(msg);
         return {};
     }
@@ -76,7 +77,7 @@ public:
         game::MessageChatData msg;
         msg.type = game::ChatType::SYSTEM;
         msg.language = game::ChatLanguage::UNIVERSAL;
-        msg.message = "Usage: /removefriend <name>";
+        msg.message = chatFormat(ChatText::UsageName, {"/removefriend"});
         ctx.gameHandler.addLocalChatMessage(msg);
         return {};
     }
@@ -95,7 +96,7 @@ public:
         game::MessageChatData msg;
         msg.type = game::ChatType::SYSTEM;
         msg.language = game::ChatLanguage::UNIVERSAL;
-        msg.message = "Usage: /ignore <name>";
+        msg.message = chatFormat(ChatText::UsageName, {"/ignore"});
         ctx.gameHandler.addLocalChatMessage(msg);
         return {};
     }
@@ -114,7 +115,7 @@ public:
         game::MessageChatData msg;
         msg.type = game::ChatType::SYSTEM;
         msg.language = game::ChatLanguage::UNIVERSAL;
-        msg.message = "Usage: /unignore <name>";
+        msg.message = chatFormat(ChatText::UsageName, {"/unignore"});
         ctx.gameHandler.addLocalChatMessage(msg);
         return {};
     }
@@ -136,7 +137,7 @@ public:
             game::MessageChatData msg;
             msg.type = game::ChatType::SYSTEM;
             msg.language = game::ChatLanguage::UNIVERSAL;
-            msg.message = "Usage: /whois <playerName>";
+            msg.message = chatFormat(ChatText::UsagePlayer, {"/whois"});
             ctx.gameHandler.addLocalChatMessage(msg);
             return {};
         }
@@ -144,7 +145,7 @@ public:
             game::MessageChatData msg;
             msg.type = game::ChatType::SYSTEM;
             msg.language = game::ChatLanguage::UNIVERSAL;
-            msg.message = "Who commands: /who [name/filter], /whois <name>, /online";
+            msg.message = chatText(ChatText::WhoHelp);
             ctx.gameHandler.addLocalChatMessage(msg);
             return {};
         }
@@ -166,7 +167,7 @@ public:
             game::MessageChatData msg;
             msg.type = game::ChatType::SYSTEM;
             msg.language = game::ChatLanguage::UNIVERSAL;
-            msg.message = "You must target a player to challenge to a duel.";
+            msg.message = chatText(ChatText::MustTargetDuel);
             ctx.gameHandler.addLocalChatMessage(msg);
         }
         return {};
@@ -185,7 +186,7 @@ public:
             game::MessageChatData msg;
             msg.type = game::ChatType::SYSTEM;
             msg.language = game::ChatLanguage::UNIVERSAL;
-            msg.message = "You must target a player to trade with.";
+            msg.message = chatText(ChatText::MustTargetTrade);
             ctx.gameHandler.addLocalChatMessage(msg);
         }
         return {};

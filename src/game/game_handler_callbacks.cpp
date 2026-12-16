@@ -1,4 +1,5 @@
 #include "core/crt_round.hpp"
+#include "ui/chat/own_chat_text.hpp"
 #include "core/app_clock.hpp"
 #include "core/platform.hpp"
 #include "game/weapon_icon.hpp"
@@ -6059,23 +6060,23 @@ uint32_t GameHandler::getItemIdForSpell(uint32_t spellId) const {
 void GameHandler::unstuck() {
     if (unstuckCallback_) {
         unstuckCallback_();
-        addSystemChatMessage("Befreit: nach oben versetzt. /unstuckgy bringt Euch zum Friedhof.");
+        addSystemChatMessage(ui::chatText(ui::ChatText::UnstuckUp));
     }
 }
 
 void GameHandler::unstuckGy() {
     if (unstuckGyCallback_) {
         unstuckGyCallback_();
-        addSystemChatMessage("Befreit: an einen sicheren Ort teleportiert.");
+        addSystemChatMessage(ui::chatText(ui::ChatText::UnstuckGraveyard));
     }
 }
 
 void GameHandler::unstuckHearth() {
     if (unstuckHearthCallback_) {
         unstuckHearthCallback_();
-        addSystemChatMessage("Befreit: zum Ort Eures Ruhesteins teleportiert.");
+        addSystemChatMessage(ui::chatText(ui::ChatText::UnstuckHearth));
     } else {
-        addSystemChatMessage("Für Euren Ruhestein ist kein Ort gesetzt.");
+        addSystemChatMessage(ui::chatText(ui::ChatText::UnstuckNoHearth));
     }
 }
 

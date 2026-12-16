@@ -1,4 +1,5 @@
 #include "ui/macro_text.hpp"
+#include "ui/chat/own_chat_text.hpp"
 #include "ui/chat_panel.hpp"
 #include "ui/chat/chat_utils.hpp"
 #include "ui/chat/macro_evaluator.hpp"
@@ -221,7 +222,7 @@ void ChatPanel::sendChatMessage(game::GameHandler& gameHandler) {
             if (am) {
                 am->runScript(luaCode);
             } else {
-                gameHandler.addUIError("Addon-System nicht bereit.");
+                gameHandler.addUIError(chatText(ChatText::AddonNotReady));
             }
             chatInputBuffer_[0] = '\0';
             return;
@@ -243,7 +244,7 @@ void ChatPanel::sendChatMessage(game::GameHandler& gameHandler) {
                 game::MessageChatData errMsg;
                 errMsg.type = game::ChatType::SYSTEM;
                 errMsg.language = game::ChatLanguage::UNIVERSAL;
-                errMsg.message = "Addon-System nicht bereit.";
+                errMsg.message = chatText(ChatText::AddonNotReady);
                 gameHandler.addLocalChatMessage(errMsg);
             }
             chatInputBuffer_[0] = '\0';
@@ -372,7 +373,7 @@ void ChatPanel::sendChatMessage(game::GameHandler& gameHandler) {
         }
 
         gameHandler.sendChatMessage(game::ChatType::SAY, cmd, "");
-        msg.message = "PortBot executed: " + cmd;
+        msg.message = chatFormat(ChatText::PortBotExecuted, {cmd});
         gameHandler.addLocalChatMessage(msg);
         chatInputBuffer_[0] = '\0';
         return;
@@ -383,7 +384,7 @@ void ChatPanel::sendChatMessage(game::GameHandler& gameHandler) {
         game::MessageChatData msg;
         msg.type = game::ChatType::SYSTEM;
         msg.language = game::ChatLanguage::UNIVERSAL;
-        msg.message = "You must specify a player name for whisper.";
+        msg.message = chatText(ChatText::WhisperNeedsName);
         gameHandler.addLocalChatMessage(msg);
         chatInputBuffer_[0] = '\0';
         return;
