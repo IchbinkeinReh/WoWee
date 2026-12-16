@@ -1,0 +1,83 @@
+name: Prune caches
+
+# Called by Build after a job has saved its caches: of every cache whose key
+# starts with one of `prefixes`, only the newest of each kind stays on this
+# ref. Each run saves its caches under keys of its own (the commit sha, or the
+# Homebrew run id), and the generation before stayed beside them until the
+# repository's 10 GB filled and GitHub evicted by age - which took the caches
+# of the jobs that run least, the macOS arm64 one first, and left it
+# compiling from nothing. A restore takes the newest by prefix anyway, so the
+# older ones were never read again.
+#
+# A kind is the key without its run part: a trailing 40-hex commit sha, or
+# the Homebrew cache's -<year>-W<week>-<run id>-<attempt>. A key with neither
+# is never touched.
+#
+# Never fails: a cache that could not be listed or deleted only stays until
+# the next run.
+
+on:
+  workflow_call:
+    inputs:
+      prefixes:
+        description: Space-separated key prefixes whose older caches go.
+        required: true
+        type: string
+
+permissions:
+  actions: write
+
+jobs:
+  prune:
+    name: Prune older caches
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - name: Delete all but the newest cache of each kind
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        REF: ${{ github.ref }}
+        PREFIXES: ${{ inputs.prefixes }}
+      run: |
+        set -uo pipefail
+        LIST="${RUNNER_TEMP}/caches.tsv"
+        : > "$LIST"
+        for P in $PREFIXES; do
+          gh api --paginate \
+            "repos/${REPO}/actions/caches?ref=${REF}&key=${P}&per_page=100" \
+            --jq '.actions_caches[] | [.id, .key, .created_at, .size_in_bytes] | @tsv' >> "$LIST" \
+            || echo "::warning::Could not list the caches starting with ${P}"
+        done
+        # Newest first; the first of each kind is kept.
+        python3 - "$LIST" > "${RUNNER_TEMP}/delete.tsv" <<'PY'
+        import re, sys
+        rows = {}
+        for line in open(sys.argv[1]):
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) == 4:
+                rows[parts[0]] = parts
+        kept = set()
+        for cid, key, created, size in sorted(rows.values(), key=lambda r: r[2], reverse=True):
+            kind = re.sub(r"-[0-9a-f]{40}$", "", key)
+            if kind == key:
+                kind = re.sub(r"-[0-9]{4}-W[0-9]{2}-[0-9]+-[0-9]+$", "", key)
+            if kind == key:
+                continue
+            if kind in kept:
+                print(f"{cid}\t{key}\t{size}")
+            else:
+                kept.add(kind)
+                print(f"keep {key}", file=sys.stderr)
+        PY
+        FREED=0
+        while IFS=$'\t' read -r ID KEY SIZE; do
+          if gh api -X DELETE "repos/${REPO}/actions/caches/${ID}" >/dev/null; then
+            echo "deleted ${KEY} ($((SIZE / 1048576)) MB)"
+            FREED=$((FREED + SIZE))
+          else
+            echo "::warning::Could not delete ${KEY}"
+          fi
+        done < "${RUNNER_TEMP}/delete.tsv"
+        echo "Freed $((FREED / 1048576)) MB."

@@ -26,12 +26,15 @@ env:
   # mtime and the date/time macros must not make every object a miss.
   CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
   CCACHE_MAXSIZE: 1500M
-  # The repository's Actions cache holds 10 GB, LRU-evicted past that, so the
-  # per-job sizes below add up to about 9 GB with apt / gradle / ffmpeg:
-  # Linux 2 x 1.5G, Windows x86-64 / arm64 1.5G each (full builds fill
-  # them), drop-in 0.75G, macOS 2 x 0.5G, iOS 0.5G, ThinLTO 2 x 0.3 GB,
-  # and the macOS Homebrew kegs (only those the install adds to the image:
-  # next to nothing on arm64, the from-source builds on Intel).
+  # The repository's Actions cache holds 10 GB, LRU-evicted past that. The
+  # prune-caches-* jobs below keep one cache of each kind, so what counts is
+  # one generation: Linux 2 x 1.5G, Windows x86-64 / arm64 1.5G each (full
+  # builds fill them), drop-in 0.75G, macOS 2 x 0.5G, iOS 0.5G, ThinLTO
+  # 2 x 0.3 GB, and the macOS Homebrew kegs (only those the install adds to
+  # the image: next to nothing on arm64, the from-source builds on Intel) -
+  # about 9 GB at the limits, ~5.6 GB as they were filled on 2026-12-16
+  # (Linux arm64 1.36G and Windows x86-64 1.39G near theirs, the rest well
+  # under), plus one job's new cache while its older one is being dropped.
   # ccache 4 compresses with zstd anyway; level 5 packs a little tighter for
   # little time, as only the misses (~100 a run) are compressed.
   CCACHE_COMPRESS: "true"
@@ -1478,6 +1481,68 @@ jobs:
         name: wowee-ios-arm64-ipa
         path: wowee-ios-arm64-unsigned.ipa
         if-no-files-found: error
+
+  # Once a job has saved its caches, the older ones of the same kind go
+  # (prune-caches.yml): every run saves under keys of its own, and the
+  # generation before stayed until the 10 GB filled and GitHub evicted the
+  # least used - the macOS arm64 ccache and the finished Intel Homebrew cache
+  # among them. One job after each build job, not one after all of them, so
+  # two generations of every cache never stand side by side. A job of its
+  # own, so only it holds actions: write; not for pull requests (their
+  # caches are their own ref's and go with it) or forks, and never red.
+  prune-caches-linux:
+    needs: build
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && !github.event.repository.fork }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/prune-caches.yml
+    with:
+      prefixes: ccache-linux-
+
+  prune-caches-macos:
+    needs: build-macos
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && !github.event.repository.fork }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/prune-caches.yml
+    with:
+      prefixes: ccache-macos- thinlto-macos- brew-v2-
+
+  prune-caches-windows-arm:
+    needs: build-windows-arm
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && !github.event.repository.fork }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/prune-caches.yml
+    with:
+      prefixes: ccache-windows-arm64-
+
+  prune-caches-windows:
+    needs: build-windows
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && !github.event.repository.fork }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/prune-caches.yml
+    with:
+      prefixes: ccache-windows-x86-64-clang-
+
+  prune-caches-windows-dropin:
+    needs: build-windows-dropin
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && !github.event.repository.fork }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/prune-caches.yml
+    with:
+      prefixes: ccache-windows-dropin-clang-
+
+  prune-caches-ios:
+    needs: build-ios
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && !github.event.repository.fork }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/prune-caches.yml
+    with:
+      prefixes: ccache-ios-
 
   # Every push to master publishes what the builds above made as a GitHub
   # release of its own, tagged with the run and the commit, and marked as the
